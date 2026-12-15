@@ -10,6 +10,7 @@ import {
   Copy,
   Check,
   RotateCcw,
+  GitFork,
   BookmarkPlus,
   Wrench,
   Sparkles,
@@ -35,6 +36,7 @@ function toolFriendlyLabel(name: string): string {
     web_search: '联网搜索',
     web_fetch: '抓取网页正文',
     ask_user: '向用户确认选项',
+    spawn_subagent: '派生只读调研子代理',
     update_plan: '更新任务步骤',
     create_tool: '现场编写并挂载新工具',
   };
@@ -121,12 +123,14 @@ export function ChatMessageCard({
   isStreaming,
   onEditResend,
   onRewind,
+  onFork,
   onSaveNote,
 }: {
   message: ChatMessageItem;
   isStreaming?: boolean;
   onEditResend?: (messageId: string, newContent: string) => void;
   onRewind?: (messageId: string) => void;
+  onFork?: (messageId: string) => void;
   onSaveNote?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -294,6 +298,17 @@ export function ChatMessageCard({
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
             {copied ? '已复制' : '复制'}
           </button>
+          {onFork && (
+            <button
+              type="button"
+              onClick={() => onFork(message.id)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
+              title="保留原对话不变，从此条消息分叉出一条新分支继续探索"
+            >
+              <GitFork className="w-3.5 h-3.5" />
+              从此分叉
+            </button>
+          )}
           {onRewind && message.checkpointId && (
             <button
               type="button"

@@ -68,6 +68,15 @@ export type WsControlMessage =
       relPath: string;
       workspaceDir?: string;
     }
+  | {
+      type: 'remote.list_sessions';
+      requestId: string;
+    }
+  | {
+      type: 'remote.export_session';
+      requestId: string;
+      sessionId: string;
+    }
   | { type: 'remote.control_action'; requestId: string; taskId: string; action: 'pause' | 'resume' | 'cancel' | 'rewrite_node' | 'rollback_node' | 'approve_effect'; payload?: Record<string, unknown> }
   | { type: 'remote.ack'; requestId: string; ok: boolean; result?: unknown; error?: string }
   | { type: 'stream.event'; event: EventEnvelope }

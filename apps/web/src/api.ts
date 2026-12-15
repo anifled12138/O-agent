@@ -188,7 +188,7 @@ export interface SubstratePluginInfo {
   id: string;
   name: string;
   description: string;
-  category: 'workspace' | 'terminal' | 'web' | 'interaction';
+  category: 'workspace' | 'terminal' | 'web' | 'interaction' | 'runtime';
   enabled: boolean;
   replaceable: true;
   tools: string[];
@@ -419,6 +419,24 @@ export async function streamStepRewrite(
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
+    signal,
+  });
+
+  await readSseStream(res, onEvent);
+}
+
+export async function subscribeSessionStream(
+  sessionId: string,
+  onEvent: (ev: ChatStreamEvent) => void,
+  signal?: AbortSignal,
+  fromIndex = 0,
+): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+
+  const res = await fetch(`/api/v2/sessions/${sessionId}/stream?from=${fromIndex}`, {
+    method: 'GET',
+    headers,
     signal,
   });
 

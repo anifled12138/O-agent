@@ -46,6 +46,7 @@ import { runRealAgentTurn, type StreamEvent } from './agent-runner.js';
 import { ToolWorkshopManager } from './tool-manager.js';
 import { PluginCenter } from './plugin-center.js';
 import { InteractionBroker } from './interaction.js';
+import { ActiveRunManager } from './run-manager.js';
 import { CloudLinkClient, normalizeCloudHttpUrl, type CloudLinkConfig } from './cloud-link.js';
 
 export interface SessionTransferBundle {
@@ -105,11 +106,11 @@ export class HarnessServerApp {
   public readonly cloudLink: CloudLinkClient;
   public readonly approvalBroker: ApprovalBroker;
   public readonly interactionBroker: InteractionBroker;
+  public readonly runManager: ActiveRunManager;
   public readonly store: HarnessStore;
   public readonly vault: SecretVault;
 
   private readonly localNodes = new Map<string, ConnectedLocalNode>();
-  private readonly activeAbortControllers = new Map<string, AbortController>();
 
   constructor(public readonly config: ServerConfig) {
     this.vault = new SecretVault(config.masterSecret);
@@ -137,9 +138,14 @@ export class HarnessServerApp {
       () => this.getSelfNodeInfo(),
       this.kernel,
       this.getDefaultWorkspacesRoot(),
+      {
+        listSessions: () => this.store.listSessions(),
+        exportSession: (sid) => this.exportSessionBundle(sid),
+      },
     );
     this.approvalBroker = new ApprovalBroker();
     this.interactionBroker = new InteractionBroker();
+    this.runManager = new ActiveRunManager();
     this.app = new Hono();
     this.setupRoutes();
   }
@@ -197,7 +203,7 @@ export class HarnessServerApp {
   }
 
   getSelfNodeInfo(): RuntimeNodeInfo {
-    const activeIds = Array.from(this.activeAbortControllers.keys());
+    const activeIds = this.runManager.getActiveSessionIds();
     return {
       nodeId: this.config.runtimeId,
       name: this.config.runtimeName,
@@ -292,6 +298,13 @@ export class HarnessServerApp {
           type: 'remote.fs_read';
           relPath: string;
           workspaceDir?: string;
+        }
+      | {
+          type: 'remote.list_sessions';
+        }
+      | {
+          type: 'remote.export_session';
+          sessionId: string;
         },
     timeoutMs = 30_000,
   ): Promise<T> {
@@ -486,6 +499,58 @@ export class HarnessServerApp {
       return c.json({
         nodes: [this.getSelfNodeInfo(), ...Array.from(this.localNodes.values()).map((n) => n.info)],
       });
+    });
+
+    // Cloud -> Remote Local Node: inspect existing local desktop sessions over WS tunnel
+    this.app.get('/api/v2/nodes/:nodeId/sessions', async (c) => {
+      const nodeId = c.req.param('nodeId');
+      if (nodeId === this.config.runtimeId) {
+        return c.json({ sessions: this.store.listSessions() });
+      }
+      try {
+        const res = await this.dispatchToLocalNode<{ sessions: ChatSession[] }>(nodeId, {
+          type: 'remote.list_sessions',
+        });
+        return c.json({ sessions: res.sessions ?? [] });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    // Cloud -> Remote Local Node: pull an existing desktop session into Cloud (as cloud copy or bound remote control)
+    this.app.post('/api/v2/nodes/:nodeId/pull-session', async (c) => {
+      const nodeId = c.req.param('nodeId');
+      const body = (await c.req.json()) as {
+        remoteSessionId: string;
+        mode?: 'cloud_copy' | 'remote_control';
+      };
+      if (!body.remoteSessionId) return c.json({ error: '缺少 remoteSessionId' }, 400);
+      try {
+        const remoteList = await this.dispatchToLocalNode<{ sessions: ChatSession[] }>(nodeId, {
+          type: 'remote.list_sessions',
+        });
+        const origMeta = remoteList.sessions.find((s) => s.id === body.remoteSessionId);
+        const exported = await this.dispatchToLocalNode<{ bundle: SessionTransferBundle }>(
+          nodeId,
+          { type: 'remote.export_session', sessionId: body.remoteSessionId },
+          60_000,
+        );
+        const isRemoteCtrl = body.mode === 'remote_control';
+        const imported = await this.importSessionBundle(
+          exported.bundle,
+          isRemoteCtrl ? '（远程续聊）' : '（来自桌面端）',
+        );
+        if (isRemoteCtrl) {
+          imported.session.executionNodeId = nodeId;
+          if (origMeta?.workspaceDir) {
+            imported.session.workspaceDir = origMeta.workspaceDir;
+          }
+          this.store.saveSession(imported.session);
+        }
+        return c.json({ ok: true, mode: body.mode ?? 'cloud_copy', ...imported });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
     });
 
     this.app.get('/api/v2/cloud-link', (c) => {
@@ -855,6 +920,7 @@ export class HarnessServerApp {
       return c.json({
         session,
         messages,
+        isRunning: this.runManager.isRunning(session.id),
         pendingApprovals: this.approvalBroker.listBySession(session.id),
         pendingQuestions: this.interactionBroker.listBySession(session.id),
         contextStats: {
@@ -907,12 +973,12 @@ export class HarnessServerApp {
 
     this.app.delete('/api/v2/sessions/:id', (c) => {
       const id = c.req.param('id');
-      this.activeAbortControllers.get(id)?.abort();
+      this.runManager.stopRun(id);
       this.store.deleteSession(id);
       return c.json({ ok: true });
     });
 
-    // 5. Real Streaming Chat Turn (SSE)
+    // 5. Detached Background Streaming Chat Turn (SSE with disconnect resilience)
     this.app.post('/api/v2/sessions/:id/chat', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
@@ -945,18 +1011,8 @@ export class HarnessServerApp {
         this.store.saveSession(session);
       }
 
-      const abort = new AbortController();
-      this.activeAbortControllers.set(session.id, abort);
-
-      return streamSSE(c, async (stream) => {
-        let writeQueue = Promise.resolve();
-        const send = (ev: StreamEvent) => {
-          writeQueue = writeQueue
-            .then(() => stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) }))
-            .catch(() => {});
-        };
-        stream.onAbort(() => abort.abort());
-        try {
+      try {
+        this.runManager.startRun(session.id, async ({ signal, emit }) => {
           await runRealAgentTurn({
             session,
             userContent: body.content?.trim() || '请查看我发送的附件。',
@@ -969,15 +1025,75 @@ export class HarnessServerApp {
             approvalBroker: this.approvalBroker,
             interactionBroker: this.interactionBroker,
             interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
+            subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
             store: this.store,
-            signal: abort.signal,
-            emit: send,
+            signal,
+            emit,
           });
-        } catch {
-          // Error event already queued
+        });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+      }
+
+      return streamSSE(c, async (stream) => {
+        let writeQueue = Promise.resolve();
+        let resolveClosed!: () => void;
+        const clientClosed = new Promise<void>((r) => {
+          resolveClosed = r;
+        });
+        const sub = this.runManager.subscribe(
+          session.id,
+          (ev, idx) => {
+            writeQueue = writeQueue
+              .then(() => stream.writeSSE({ id: String(idx), event: ev.type, data: JSON.stringify(ev) }))
+              .catch(() => {});
+          },
+          0,
+        );
+        // Disconnect only unsubscribes this client — background run continues uninterrupted!
+        stream.onAbort(() => {
+          sub.unsubscribe();
+          resolveClosed();
+        });
+        try {
+          await Promise.race([sub.promise, clientClosed]);
         } finally {
+          sub.unsubscribe();
           await writeQueue;
-          this.activeAbortControllers.delete(session.id);
+        }
+      });
+    });
+
+    // Reconnect to an in-flight background run and replay missed events
+    this.app.get('/api/v2/sessions/:id/stream', (c) => {
+      const id = c.req.param('id');
+      const from = Number(c.req.query('from') ?? 0) || 0;
+      return streamSSE(c, async (stream) => {
+        let writeQueue = Promise.resolve();
+        let resolveClosed!: () => void;
+        const clientClosed = new Promise<void>((r) => {
+          resolveClosed = r;
+        });
+        const sub = this.runManager.subscribe(
+          id,
+          (ev, idx) => {
+            writeQueue = writeQueue
+              .then(() => stream.writeSSE({ id: String(idx), event: ev.type, data: JSON.stringify(ev) }))
+              .catch(() => {});
+          },
+          from,
+        );
+        stream.onAbort(() => {
+          sub.unsubscribe();
+          resolveClosed();
+        });
+        try {
+          if (sub.active) {
+            await Promise.race([sub.promise, clientClosed]);
+          }
+        } finally {
+          sub.unsubscribe();
+          await writeQueue;
         }
       });
     });
@@ -1151,19 +1267,9 @@ export class HarnessServerApp {
       session.updatedAt = new Date().toISOString();
       this.store.saveSession(session);
 
-      const abort = new AbortController();
-      this.activeAbortControllers.set(session.id, abort);
-
-      return streamSSE(c, async (stream) => {
-        let writeQueue = Promise.resolve();
-        const send = (ev: StreamEvent) => {
-          writeQueue = writeQueue
-            .then(() => stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) }))
-            .catch(() => {});
-        };
-        send({ type: 'plan_update', steps: session.planSteps });
-        stream.onAbort(() => abort.abort());
-        try {
+      try {
+        this.runManager.startRun(session.id, async ({ signal, emit }) => {
+          emit({ type: 'plan_update', steps: session.planSteps });
           await runRealAgentTurn({
             session,
             userContent: prepared.rewritePrompt,
@@ -1175,24 +1281,101 @@ export class HarnessServerApp {
             approvalBroker: this.approvalBroker,
             interactionBroker: this.interactionBroker,
             interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
+            subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
             store: this.store,
-            signal: abort.signal,
-            emit: send,
+            signal,
+            emit,
           });
-        } catch {
-          // Error already emitted
+        });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+      }
+
+      return streamSSE(c, async (stream) => {
+        let writeQueue = Promise.resolve();
+        let resolveClosed!: () => void;
+        const clientClosed = new Promise<void>((r) => {
+          resolveClosed = r;
+        });
+        const sub = this.runManager.subscribe(
+          session.id,
+          (ev, idx) => {
+            writeQueue = writeQueue
+              .then(() => stream.writeSSE({ id: String(idx), event: ev.type, data: JSON.stringify(ev) }))
+              .catch(() => {});
+          },
+          0,
+        );
+        stream.onAbort(() => {
+          sub.unsubscribe();
+          resolveClosed();
+        });
+        try {
+          await Promise.race([sub.promise, clientClosed]);
         } finally {
+          sub.unsubscribe();
           await writeQueue;
-          this.activeAbortControllers.delete(session.id);
         }
       });
     });
 
-    // Stop an active generation
+    // Stop an active generation explicitly
     this.app.post('/api/v2/sessions/:id/stop', (c) => {
-      const ctrl = this.activeAbortControllers.get(c.req.param('id'));
-      ctrl?.abort();
+      this.runManager.stopRun(c.req.param('id'));
       return c.json({ ok: true });
+    });
+
+    // Non-destructive Session Fork (Pi-style conversation + workspace tree branching)
+    this.app.post('/api/v2/sessions/:id/fork', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const { messageId } = (await c.req.json().catch(() => ({}))) as { messageId?: string };
+      const allMsgs = this.store.listMessages(session.id);
+      const cutIdx = messageId ? allMsgs.findIndex((m) => m.id === messageId) : allMsgs.length - 1;
+      if (messageId && cutIdx < 0) return c.json({ error: '消息不存在' }, 404);
+
+      const keptMsgs = allMsgs.slice(0, cutIdx + 1);
+      const newSessionId = newId('sess');
+      const newWsDir = path.join(this.getDefaultWorkspacesRoot(), newSessionId);
+      await fs.mkdir(newWsDir, { recursive: true });
+
+      // Restore exact workspace snapshot at fork point (or current workspace if forking from latest)
+      let restoredFromCheckpoint = false;
+      const nextMsg = allMsgs[cutIdx + 1];
+      const ckptId = nextMsg?.checkpointId ?? allMsgs.slice(cutIdx + 1).find((m) => m.checkpointId)?.checkpointId;
+      if (ckptId) {
+        const ckpt = this.store.getCheckpoint(ckptId);
+        if (ckpt) {
+          await restoreWorkspaceSnapshot(newWsDir, ckpt.snapshot, ckpt.workspaceTreeHash);
+          restoredFromCheckpoint = true;
+        }
+      }
+      if (!restoredFromCheckpoint && session.executionNodeId === this.config.runtimeId) {
+        const snap = await captureWorkspaceSnapshot(session.workspaceDir);
+        await restoreWorkspaceSnapshot(newWsDir, snap.workspaceSnapshot, snap.workspaceTreeHash);
+      }
+
+      const now = new Date().toISOString();
+      const forked: ChatSession = {
+        ...session,
+        id: newSessionId,
+        title: `${session.title}（分支）`,
+        workspaceDir: newWsDir,
+        executionNodeId: this.config.runtimeId,
+        status: 'idle',
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.store.saveSession(forked);
+      for (const m of keptMsgs) {
+        this.store.saveMessage({ ...m, id: newId('msg'), sessionId: newSessionId });
+      }
+      return c.json({
+        ok: true,
+        session: forked,
+        messageCount: keptMsgs.length,
+        restoredFromCheckpoint,
+      });
     });
 
     // 6. Real Checkpoint Rewind (restores workspace files + branches chat cleanly)

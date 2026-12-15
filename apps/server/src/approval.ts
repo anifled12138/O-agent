@@ -30,6 +30,7 @@ const READ_ONLY_TOOLS = new Set([
   'read_background_output',
   'update_plan',
   'ask_user',
+  'spawn_subagent',
 ]);
 
 /**

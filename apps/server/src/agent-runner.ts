@@ -46,7 +46,164 @@ export type StreamEvent =
   | { type: 'done'; message: StoredMessage }
   | { type: 'error'; error: string };
 
-const MAX_AGENT_STEPS = 16;
+const MAX_AGENT_STEPS = 20;
+const PARALLEL_SAFE_TOOLS = new Set([
+  'list_files',
+  'read_file',
+  'grep_search',
+  'glob_files',
+  'web_search',
+  'web_fetch',
+  'read_background_output',
+]);
+
+/**
+ * Trim bulky stale tool outputs from earlier steps while keeping the latest 4 tool outputs verbatim,
+ * preventing context window exhaustion during long-horizon research/coding runs.
+ */
+function pruneStaleToolOutputs(messages: ChatMessage[], keepRecentTools = 4, maxOldChars = 1400): void {
+  const toolIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i].role === 'tool') toolIndices.push(i);
+  }
+  if (toolIndices.length <= keepRecentTools) return;
+  const toPrune = toolIndices.slice(0, toolIndices.length - keepRecentTools);
+  for (const idx of toPrune) {
+    const m = messages[idx];
+    if (m.content.length > maxOldChars) {
+      m.content = `${m.content.slice(0, maxOldChars)}\n...[早期工具输出已自动裁剪，原长 ${m.content.length} 字符，如需查看请重新读取]`;
+    }
+  }
+}
+
+function buildSpawnSubagentContract(): CapabilityContract {
+  const now = new Date().toISOString();
+  return {
+    id: 'core.spawn_subagent',
+    name: 'spawn_subagent',
+    version: '2.1.0',
+    tier: 'BUILTIN',
+    digest: computeDigest({ id: 'core.spawn_subagent', v: '2.1.0' }),
+    runtimeScope: 'portable',
+    effectClass: 'read_only',
+    description:
+      '派生一个拥有独立上下文窗口的轻量只读子代理（可执行 list_files/read_file/grep_search/glob_files/web_search/web_fetch）去深入调研大代码库或资料，并仅返回精炼结论，避免污染主对话上下文。',
+    tags: ['core', 'runtime', 'subagent'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        role: { type: 'string', description: '子代理角色简称，如 "代码库调研员"' },
+        task: { type: 'string', description: '交给子代理的具体调研目标与期望返回内容' },
+      },
+      required: ['task'],
+    },
+    outputSchema: { type: 'object' },
+    permissions: {
+      fsReadPaths: ['.'],
+      fsWritePaths: [],
+      netHttpsHosts: [],
+      secretNames: [],
+      trustedCommands: [],
+      maxMemoryMb: 128,
+      timeoutMs: 90000,
+    },
+    status: 'active',
+    evidenceCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+async function runIsolatedSubagentTurn(params: {
+  role: string;
+  task: string;
+  session: ChatSession;
+  modelClient: ModelClient;
+  kernel: Microkernel;
+  remoteToolExecutor?: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ output: unknown; summary?: string }>;
+  signal: AbortSignal;
+}): Promise<{ role: string; summary: string; steps: number; toolCalls: number }> {
+  const subMessages: ChatMessage[] = [
+    {
+      role: 'system',
+      content: `你是主助手派生的只读调研子代理（角色：${params.role}）。当前工作区：${params.session.workspaceDir}。
+请只用只读工具高效调查事实，最后返回一份简洁、精准、带文件路径与行号依据的结构化摘要给主助手。`,
+    },
+    { role: 'user', content: params.task },
+  ];
+
+  let toolCallsCount = 0;
+  let steps = 0;
+  let finalReply = '';
+
+  for (let s = 0; s < 8; s++) {
+    if (params.signal.aborted) throw new Error('子代理已中止');
+    steps++;
+    const lease = params.kernel.acquireLease();
+    try {
+      const readOnlyContracts = lease
+        .listContracts()
+        .filter((c) => PARALLEL_SAFE_TOOLS.has(c.name));
+      pruneStaleToolOutputs(subMessages, 3, 1200);
+      const res = await params.modelClient.complete({
+        messages: subMessages,
+        tools: readOnlyContracts,
+        signal: params.signal,
+      });
+      if (res.content) finalReply = res.content;
+      if (res.toolCalls.length === 0) break;
+
+      subMessages.push({ role: 'assistant', content: res.content, toolCalls: res.toolCalls });
+      const results = await Promise.all(
+        res.toolCalls.map(async (tc) => {
+          toolCallsCount++;
+          try {
+            const out = params.remoteToolExecutor
+              ? await params.remoteToolExecutor(tc.name, tc.arguments)
+              : await lease.invoke(tc.name, tc.arguments, {
+                  taskId: `${params.session.id}:sub`,
+                  nodeId: params.session.executionNodeId,
+                  toolCallId: tc.id,
+                  workspaceDir: params.session.workspaceDir,
+                  runtimeId: params.kernel.runtimeId,
+                  signal: params.signal,
+                });
+            const serialized = JSON.stringify(out.output);
+            return {
+              tc,
+              content: serialized.length > 8000 ? `${serialized.slice(0, 8000)}...(truncated)` : serialized,
+            };
+          } catch (err) {
+            return {
+              tc,
+              content: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
+            };
+          }
+        }),
+      );
+      for (const r of results) {
+        subMessages.push({
+          role: 'tool',
+          toolCallId: r.tc.id,
+          toolName: r.tc.name,
+          content: r.content,
+        });
+      }
+    } finally {
+      await lease.release();
+    }
+  }
+
+  return {
+    role: params.role,
+    summary: finalReply.trim() || '子代理已完成调研。',
+    steps,
+    toolCalls: toolCallsCount,
+  };
+}
 
 function buildSystemPrompt(session: ChatSession, notes: ExperienceNote[]): string {
   const activeNotes = notes.filter((n) => n.enabled).slice(0, 5);
@@ -264,6 +421,7 @@ export async function runRealAgentTurn(params: {
   approvalBroker: ApprovalBroker;
   interactionBroker?: InteractionBroker;
   interactionEnabled?: boolean;
+  subagentEnabled?: boolean;
   store: HarnessStore;
   signal: AbortSignal;
   emit: (event: StreamEvent) => void;
@@ -280,6 +438,7 @@ export async function runRealAgentTurn(params: {
     approvalBroker,
     interactionBroker,
     interactionEnabled,
+    subagentEnabled,
     store,
     signal,
     emit,
@@ -379,6 +538,7 @@ export async function runRealAgentTurn(params: {
   const updatePlanContract = buildUpdatePlanContract();
   const createToolContract = buildCreateToolContract();
   const askUserContract = buildAskUserContract();
+  const spawnSubagentContract = buildSpawnSubagentContract();
 
   try {
     for (let step = 0; step < MAX_AGENT_STEPS; step++) {
@@ -396,7 +556,10 @@ export async function runRealAgentTurn(params: {
           updatePlanContract,
           createToolContract,
           ...(interactionBroker && interactionEnabled !== false ? [askUserContract] : []),
+          ...(subagentEnabled !== false ? [spawnSubagentContract] : []),
         ];
+
+        pruneStaleToolOutputs(llmMessages);
 
         let stepText = '';
         let stepReasoning = '';
@@ -448,6 +611,71 @@ export async function runRealAgentTurn(params: {
           content: response.content,
           toolCalls: response.toolCalls,
         });
+
+        // Fast path: execute multiple safe read-only tool calls in parallel!
+        const canRunInParallel =
+          response.toolCalls.length > 1 &&
+          response.toolCalls.every(
+            (tc) =>
+              PARALLEL_SAFE_TOOLS.has(tc.name) &&
+              !evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments).requiresApproval,
+          );
+
+        if (canRunInParallel) {
+          const parallelResults = await Promise.all(
+            response.toolCalls.map(async (tc) => {
+              const started = performance.now();
+              const trace: ToolCallTrace = {
+                id: tc.id,
+                name: tc.name,
+                args: tc.arguments,
+                status: 'running',
+              };
+              allToolTraces.push(trace);
+              emit({ type: 'tool_start', tool: trace });
+              try {
+                const execRes = remoteToolExecutor
+                  ? await remoteToolExecutor(tc.name, tc.arguments)
+                  : await lease.invoke(tc.name, tc.arguments, {
+                      taskId: session.id,
+                      nodeId: session.executionNodeId,
+                      toolCallId: tc.id,
+                      workspaceDir: session.workspaceDir,
+                      runtimeId: kernel.runtimeId,
+                      signal,
+                    });
+                trace.status = 'done';
+                trace.summary = execRes.summary ?? `完成 ${tc.name}`;
+                trace.output = execRes.output;
+                trace.durationMs = Math.round(performance.now() - started);
+                emit({ type: 'tool_result', tool: trace });
+                const serialized = JSON.stringify(execRes.output);
+                return {
+                  tc,
+                  content:
+                    serialized.length > 16000 ? `${serialized.slice(0, 16000)}...(truncated)` : serialized,
+                };
+              } catch (toolErr) {
+                const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+                trace.status = 'error';
+                trace.error = errMsg;
+                trace.summary = `失败：${errMsg.slice(0, 80)}`;
+                trace.durationMs = Math.round(performance.now() - started);
+                emit({ type: 'tool_result', tool: trace });
+                return { tc, content: JSON.stringify({ error: errMsg }) };
+              }
+            }),
+          );
+          for (const item of parallelResults) {
+            llmMessages.push({
+              role: 'tool',
+              toolCallId: item.tc.id,
+              toolName: item.tc.name,
+              content: item.content,
+            });
+          }
+          continue;
+        }
 
         for (const tc of response.toolCalls) {
           const started = performance.now();
@@ -569,6 +797,21 @@ export async function runRealAgentTurn(params: {
               summary = newlyDoneCheckpointId
                 ? `更新任务步骤（${nextSteps.length} 步，已自动保存工作区检查点）`
                 : `更新任务计划（${nextSteps.length} 步）`;
+            } else if (tc.name === 'spawn_subagent') {
+              const role = String(tc.arguments.role ?? '代码调研子代理').trim() || '调研子代理';
+              const task = String(tc.arguments.task ?? '').trim();
+              if (!task) throw new Error('spawn_subagent 需要提供 task 参数');
+              const subRes = await runIsolatedSubagentTurn({
+                role,
+                task,
+                session,
+                modelClient,
+                kernel,
+                remoteToolExecutor,
+                signal,
+              });
+              resultObj = subRes;
+              summary = `子代理「${role}」完成调研（${subRes.steps} 轮 / ${subRes.toolCalls} 次工具调用）`;
             } else if (tc.name === 'ask_user' && interactionBroker) {
               const qText = String(tc.arguments.question ?? '').trim() || '请确认你的偏好';
               const rawOpts = Array.isArray(tc.arguments.options)

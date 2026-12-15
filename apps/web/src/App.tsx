@@ -26,6 +26,7 @@ import {
   setAuthToken,
   streamChatTurn,
   streamStepRewrite,
+  subscribeSessionStream,
   type ChatMessageItem,
   type ChatSession,
   type ChatStreamEvent,
@@ -48,6 +49,7 @@ import { ApprovalCard } from './components/ApprovalCard';
 import { AskUserCard } from './components/AskUserCard';
 import { RightPanel } from './components/RightPanel';
 import { AuthGate } from './components/AuthGate';
+import { RemoteNodeSessionsSection } from './components/RemoteNodeSessionsSection';
 import { ToolsPage } from './views/ToolsPage';
 import { NotesPage } from './views/NotesPage';
 import { SettingsPage } from './views/SettingsPage';
@@ -106,6 +108,7 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const reconnectAbortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const creatingSessionRef = useRef<Promise<ChatSession> | null>(null);
 
@@ -172,6 +175,7 @@ export default function App() {
       const res = await apiFetch<{
         session: ChatSession;
         messages: ChatMessageItem[];
+        isRunning?: boolean;
         pendingApprovals?: PendingApproval[];
         pendingQuestions?: PendingQuestion[];
         contextStats?: ContextStats;
@@ -183,6 +187,78 @@ export default function App() {
       setSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
       if (res.session.providerId) setSelectedProviderId(res.session.providerId);
       if (res.session.model) setSelectedModel(res.session.model);
+
+      // Auto-reconnect to an in-flight detached background run!
+      if (res.isRunning && !abortRef.current && !reconnectAbortRef.current) {
+        const ctrl = new AbortController();
+        reconnectAbortRef.current = ctrl;
+        setStreaming(true);
+        let draft: ChatMessageItem = {
+          id: 'streaming_draft',
+          sessionId: id,
+          role: 'assistant',
+          content: '',
+          reasoning: '',
+          toolCalls: [],
+          createdAt: new Date().toISOString(),
+        };
+        setStreamingMsg(draft);
+        void subscribeSessionStream(
+          id,
+          (ev) => {
+            if (ev.type === 'reasoning_delta') {
+              draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
+              setStreamingMsg(draft);
+            } else if (ev.type === 'text_delta') {
+              draft = { ...draft, content: draft.content + ev.delta };
+              setStreamingMsg(draft);
+            } else if (ev.type === 'approval_required') {
+              setPendingApprovals((prev) =>
+                prev.some((a) => a.id === ev.approval.id) ? prev : [...prev, ev.approval],
+              );
+            } else if (ev.type === 'approval_resolved') {
+              setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
+            } else if (ev.type === 'question_required') {
+              setPendingQuestions((prev) =>
+                prev.some((q) => q.id === ev.question.id) ? prev : [...prev, ev.question],
+              );
+            } else if (ev.type === 'question_resolved') {
+              setPendingQuestions((prev) => prev.filter((q) => q.id !== ev.questionId));
+            } else if (ev.type === 'tool_start') {
+              draft = {
+                ...draft,
+                toolCalls: draft.toolCalls.some((t) => t.id === ev.tool.id)
+                  ? draft.toolCalls
+                  : [...draft.toolCalls, ev.tool],
+              };
+              setStreamingMsg(draft);
+            } else if (ev.type === 'tool_result') {
+              draft = {
+                ...draft,
+                toolCalls: draft.toolCalls.map((t) => (t.id === ev.tool.id ? ev.tool : t)),
+              };
+              setStreamingMsg(draft);
+            } else if (ev.type === 'plan_update') {
+              setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, planSteps: ev.steps } : s)));
+            } else if (ev.type === 'done') {
+              setStreamingMsg(null);
+              setMessages((prev) =>
+                prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message],
+              );
+            }
+          },
+          ctrl.signal,
+          0,
+        )
+          .catch(() => {})
+          .finally(() => {
+            if (reconnectAbortRef.current === ctrl) {
+              reconnectAbortRef.current = null;
+              setStreaming(false);
+              setStreamingMsg(null);
+            }
+          });
+      }
     } catch {
       // ignore
     }
@@ -193,6 +269,8 @@ export default function App() {
   }, [refreshGlobal]);
 
   useEffect(() => {
+    reconnectAbortRef.current?.abort();
+    reconnectAbortRef.current = null;
     if (activeSessionId) {
       void loadSessionDetail(activeSessionId);
     } else {
@@ -497,8 +575,32 @@ export default function App() {
 
   async function handleStop() {
     abortRef.current?.abort();
+    reconnectAbortRef.current?.abort();
     if (activeSessionId) {
       await apiFetch(`/api/v2/sessions/${activeSessionId}/stop`, { method: 'POST' }).catch(() => {});
+    }
+  }
+
+  async function handleFork(messageId: string) {
+    if (!activeSessionId || streaming) return;
+    try {
+      const res = await apiFetch<{
+        session: ChatSession;
+        messageCount: number;
+        restoredFromCheckpoint: boolean;
+      }>(`/api/v2/sessions/${activeSessionId}/fork`, {
+        method: 'POST',
+        body: JSON.stringify({ messageId }),
+      });
+      await refreshGlobal();
+      setActiveSessionId(res.session.id);
+      showToast(
+        `已创建独立分支会话（保留 ${res.messageCount} 条消息${
+          res.restoredFromCheckpoint ? '与该步工作区快照' : ''
+        }，原会话不受影响）`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
     }
   }
 
@@ -761,6 +863,22 @@ export default function App() {
                 );
               })
             )}
+
+            {/* Online Remote Local Desktop Nodes: inspect & pull existing PC sessions directly from Cloud */}
+            {nodes
+              .filter((n) => n.nodeId !== health?.runtime.nodeId && n.status !== 'offline')
+              .map((rn) => (
+                <RemoteNodeSessionsSection
+                  key={rn.nodeId}
+                  remoteNode={rn}
+                  onImported={(sid) => {
+                    void refreshGlobal();
+                    setActiveSessionId(sid);
+                    setPage('chat');
+                  }}
+                  onToast={showToast}
+                />
+              ))}
           </div>
 
           <div className="p-2 border-t border-zinc-200 dark:border-zinc-800 space-y-0.5 text-xs">
@@ -1052,6 +1170,7 @@ export default function App() {
                             message={m}
                             onEditResend={handleEditResend}
                             onRewind={handleRewind}
+                            onFork={handleFork}
                             onSaveNote={handleSummarizeNote}
                           />
                         ))}

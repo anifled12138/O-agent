@@ -30,7 +30,7 @@ export interface SubstratePluginInfo {
   id: string;
   name: string;
   description: string;
-  category: 'workspace' | 'terminal' | 'web' | 'interaction';
+  category: 'workspace' | 'terminal' | 'web' | 'interaction' | 'runtime';
   enabled: boolean;
   replaceable: true;
   tools: string[];
@@ -137,6 +137,22 @@ export class PluginCenter {
         name: '结构化用户反问',
         setup() {
           // Handled via InteractionBroker in agent-runner when plugin is active
+        },
+      }),
+    });
+
+    this.registerSpec({
+      id: 'core:subagent',
+      name: '轻量只读子代理',
+      description: '允许主助手在调研大代码库或网页资料时派生独立子上下文代理（spawn_subagent），防止撑爆主对话窗口。',
+      category: 'runtime',
+      defaultEnabled: true,
+      tools: ['spawn_subagent'],
+      factory: () => ({
+        id: 'core:subagent',
+        name: '轻量只读子代理',
+        setup() {
+          // Handled via isolated subagent loop in agent-runner when plugin is active
         },
       }),
     });

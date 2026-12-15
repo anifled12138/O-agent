@@ -62,6 +62,10 @@ export class CloudLinkClient {
     private readonly getSelfNodeInfo: () => RuntimeNodeInfo,
     private readonly kernel: Microkernel,
     private readonly defaultWorkspacesRoot: string,
+    private readonly sessionHandlers?: {
+      listSessions: () => unknown[];
+      exportSession: (sessionId: string) => Promise<unknown>;
+    },
   ) {
     this.config = { ...initialConfig, cloudUrl: normalizeCloudHttpUrl(initialConfig.cloudUrl) };
   }
@@ -339,6 +343,51 @@ export class CloudLinkClient {
           requestId: msg.requestId,
           ok: true,
           result: { path: msg.relPath, content: content.slice(0, 100_000) },
+        };
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
+      } catch (err) {
+        const ack: WsControlMessage = {
+          type: 'remote.ack',
+          requestId: msg.requestId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
+      }
+      return;
+    }
+
+    if (msg.type === 'remote.list_sessions') {
+      try {
+        const sessions = this.sessionHandlers ? this.sessionHandlers.listSessions() : [];
+        const ack: WsControlMessage = {
+          type: 'remote.ack',
+          requestId: msg.requestId,
+          ok: true,
+          result: { sessions },
+        };
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
+      } catch (err) {
+        const ack: WsControlMessage = {
+          type: 'remote.ack',
+          requestId: msg.requestId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
+      }
+      return;
+    }
+
+    if (msg.type === 'remote.export_session') {
+      try {
+        if (!this.sessionHandlers) throw new Error('当前节点未启用会话导出');
+        const bundle = await this.sessionHandlers.exportSession(msg.sessionId);
+        const ack: WsControlMessage = {
+          type: 'remote.ack',
+          requestId: msg.requestId,
+          ok: true,
+          result: { bundle },
         };
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
       } catch (err) {
