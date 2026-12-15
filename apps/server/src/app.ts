@@ -31,6 +31,10 @@ import {
 } from './approval.js';
 import { compactSessionContext, estimateSessionContextTokens } from './compaction.js';
 import {
+  computeStepInvalidationClosure,
+  prepareSurgicalStepRewrite,
+} from './step-graph.js';
+import {
   HarnessStore,
   type ChatSession,
   type ExperienceNote,
@@ -736,6 +740,120 @@ export class HarnessServerApp {
         this.store.saveSession(session);
       }
       return c.json({ ok: true, ...res });
+    });
+
+    // Surgical step rollback to committed step checkpoint (preserving independent steps!)
+    this.app.post('/api/v2/sessions/:id/steps/:stepId/rollback', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const stepId = c.req.param('stepId');
+      const target = session.planSteps.find((s) => s.id === stepId);
+      if (!target) return c.json({ error: '步骤不存在' }, 404);
+      if (!target.checkpointId) {
+        return c.json({ error: '该步骤尚未生成检查点，无法直接恢复' }, 400);
+      }
+
+      const ckpt = this.store.getCheckpoint(target.checkpointId);
+      if (!ckpt) return c.json({ error: '对应的检查点快照不存在' }, 404);
+
+      const restored = await restoreWorkspaceSnapshot(
+        session.workspaceDir,
+        ckpt.snapshot,
+        ckpt.workspaceTreeHash,
+      );
+
+      // Compute downstream closure (excluding the target step itself, which stays done at its checkpoint)
+      const { invalidatedIds, preservedDoneIds } = computeStepInvalidationClosure(
+        session.planSteps,
+        stepId,
+      );
+      const downstreamSet = new Set(invalidatedIds.filter((id) => id !== stepId));
+      session.planSteps = session.planSteps.map((s) =>
+        downstreamSet.has(s.id)
+          ? { ...s, status: 'pending', summary: undefined, checkpointId: undefined, updatedAt: new Date().toISOString() }
+          : s,
+      );
+      session.updatedAt = new Date().toISOString();
+      this.store.saveSession(session);
+
+      return c.json({
+        ok: true,
+        verified: restored.verified,
+        workspaceTreeHash: restored.actualTreeHash,
+        invalidatedDownstreamIds: Array.from(downstreamSet),
+        preservedDoneIds: [...preservedDoneIds, stepId],
+        session,
+      });
+    });
+
+    // Surgical step rewrite: invalidates only dependent downstream steps, preserves independent done steps, streams continuation
+    this.app.post('/api/v2/sessions/:id/steps/:stepId/rewrite', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const stepId = c.req.param('stepId');
+      const body = (await c.req.json().catch(() => ({}))) as { instruction?: string; restoreCheckpoint?: boolean };
+
+      let prepared;
+      try {
+        prepared = prepareSurgicalStepRewrite({
+          steps: session.planSteps,
+          targetStepId: stepId,
+          instruction: body.instruction ?? '',
+        });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+
+      let modelClient;
+      try {
+        modelClient = this.resolveModelClient(session.providerId, session.model);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+
+      // Optionally restore workspace to nearest stable upstream checkpoint before re-running this step
+      if (body.restoreCheckpoint !== false && prepared.upstreamCheckpointId) {
+        const ckpt = this.store.getCheckpoint(prepared.upstreamCheckpointId);
+        if (ckpt) {
+          await restoreWorkspaceSnapshot(session.workspaceDir, ckpt.snapshot, ckpt.workspaceTreeHash);
+        }
+      }
+
+      session.planSteps = prepared.updatedSteps;
+      session.updatedAt = new Date().toISOString();
+      this.store.saveSession(session);
+
+      const abort = new AbortController();
+      this.activeAbortControllers.set(session.id, abort);
+
+      return streamSSE(c, async (stream) => {
+        let writeQueue = Promise.resolve();
+        const send = (ev: StreamEvent) => {
+          writeQueue = writeQueue
+            .then(() => stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) }))
+            .catch(() => {});
+        };
+        send({ type: 'plan_update', steps: session.planSteps });
+        stream.onAbort(() => abort.abort());
+        try {
+          await runRealAgentTurn({
+            session,
+            userContent: prepared.rewritePrompt,
+            modelClient,
+            kernel: this.kernel,
+            bootstrap: this.bootstrap,
+            approvalBroker: this.approvalBroker,
+            store: this.store,
+            signal: abort.signal,
+            emit: send,
+          });
+        } catch {
+          // Error already emitted
+        } finally {
+          await writeQueue;
+          this.activeAbortControllers.delete(session.id);
+        }
+      });
     });
 
     // Stop an active generation

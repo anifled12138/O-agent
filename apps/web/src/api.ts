@@ -109,7 +109,14 @@ export function buildOrderedEnabledModels(
 export interface PlanStep {
   id: string;
   title: string;
-  status: 'pending' | 'in_progress' | 'done' | 'failed';
+  goal?: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed' | 'invalidated';
+  dependsOn?: string[];
+  revision?: number;
+  summary?: string;
+  checkpointId?: string;
+  failureReason?: string;
+  updatedAt?: string;
 }
 
 export interface ToolCallTrace {
@@ -259,22 +266,7 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
-export async function streamChatTurn(
-  sessionId: string,
-  payload: { content: string; attachments?: MessageAttachment[]; providerId?: string; model?: string },
-  onEvent: (ev: ChatStreamEvent) => void,
-  signal?: AbortSignal,
-): Promise<void> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (authToken) headers.Authorization = `Bearer ${authToken}`;
-
-  const res = await fetch(`/api/v2/sessions/${sessionId}/chat`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-    signal,
-  });
-
+async function readSseStream(res: Response, onEvent: (ev: ChatStreamEvent) => void): Promise<void> {
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error ?? `请求失败 (${res.status})`);
@@ -302,8 +294,47 @@ export async function streamChatTurn(
       try {
         onEvent(JSON.parse(dataLine) as ChatStreamEvent);
       } catch {
-        // ignore
+        // ignore malformed frame
       }
     }
   }
+}
+
+export async function streamChatTurn(
+  sessionId: string,
+  payload: { content: string; attachments?: MessageAttachment[]; providerId?: string; model?: string },
+  onEvent: (ev: ChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+
+  const res = await fetch(`/api/v2/sessions/${sessionId}/chat`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  await readSseStream(res, onEvent);
+}
+
+export async function streamStepRewrite(
+  sessionId: string,
+  stepId: string,
+  payload: { instruction?: string; restoreCheckpoint?: boolean },
+  onEvent: (ev: ChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+
+  const res = await fetch(`/api/v2/sessions/${sessionId}/steps/${encodeURIComponent(stepId)}/rewrite`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  await readSseStream(res, onEvent);
 }

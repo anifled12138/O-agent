@@ -8,7 +8,14 @@ import type { PermissionProfile } from './approval.js';
 export interface PlanStep {
   id: string;
   title: string;
-  status: 'pending' | 'in_progress' | 'done' | 'failed';
+  goal?: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed' | 'invalidated';
+  dependsOn?: string[];
+  revision?: number;
+  summary?: string;
+  checkpointId?: string;
+  failureReason?: string;
+  updatedAt?: string;
 }
 
 export interface ToolCallTrace {

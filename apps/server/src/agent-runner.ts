@@ -69,13 +69,14 @@ function buildUpdatePlanContract(): CapabilityContract {
   return {
     id: 'session.update_plan',
     name: 'update_plan',
-    version: '2.0.0',
+    version: '2.1.0',
     tier: 'BUILTIN',
-    digest: computeDigest({ id: 'session.update_plan' }),
+    digest: computeDigest({ id: 'session.update_plan', v: '2.1.0' }),
     runtimeScope: 'portable',
     effectClass: 'read_only',
-    description: '创建或更新当前复杂任务的执行步骤清单（向用户展示清晰进度）。',
-    tags: ['plan'],
+    description:
+      '创建或更新长程任务的依赖步骤图（支持 dependsOn 声明步骤间依赖、状态变更与完成摘要；每步标记 done 时系统自动落盘真实工作区检查点）。',
+    tags: ['plan', 'dag'],
     inputSchema: {
       type: 'object',
       properties: {
@@ -84,11 +85,15 @@ function buildUpdatePlanContract(): CapabilityContract {
           items: {
             type: 'object',
             properties: {
-              id: { type: 'string' },
-              title: { type: 'string' },
+              id: { type: 'string', description: '步骤唯一短标识，如 step_1' },
+              title: { type: 'string', description: '简洁步骤标题' },
+              goal: { type: 'string', description: '可选：该步骤具体目标' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'failed'] },
+              dependsOn: { type: 'array', items: { type: 'string' }, description: '前置依赖的步骤 id 数组' },
+              summary: { type: 'string', description: '完成时的简短结果摘要' },
+              failureReason: { type: 'string', description: '失败时的原因说明' },
             },
-            required: ['title', 'status'],
+            required: ['id', 'title', 'status'],
           },
         },
       },
@@ -434,22 +439,73 @@ export async function runRealAgentTurn(params: {
 
             if (tc.name === 'update_plan') {
               const rawSteps = Array.isArray(tc.arguments.steps) ? tc.arguments.steps : [];
+              const prevById = new Map(session.planSteps.map((s) => [s.id, s]));
+              const stepNow = new Date().toISOString();
+
+              // Capture a real workspace checkpoint if any step newly became 'done'
+              let newlyDoneCheckpointId: string | undefined;
+              const hasNewlyDone = rawSteps.some((item, idx) => {
+                const s = item as Record<string, unknown>;
+                const sid = String(s.id ?? `step_${idx + 1}`);
+                const prev = prevById.get(sid);
+                return String(s.status) === 'done' && prev?.status !== 'done';
+              });
+              if (hasNewlyDone) {
+                const stepSnap = await captureWorkspaceSnapshot(session.workspaceDir);
+                newlyDoneCheckpointId = newId('ckpt');
+                store.saveCheckpoint({
+                  id: newlyDoneCheckpointId,
+                  sessionId: session.id,
+                  workspaceTreeHash: stepSnap.workspaceTreeHash,
+                  snapshot: stepSnap.workspaceSnapshot,
+                  createdAt: stepNow,
+                });
+              }
+
               const nextSteps: PlanStep[] = rawSteps.map((item, idx) => {
                 const s = item as Record<string, unknown>;
+                const sid = String(s.id ?? `step_${idx + 1}`);
+                const prev = prevById.get(sid);
+                const status = (['pending', 'in_progress', 'done', 'failed', 'invalidated'].includes(
+                  String(s.status),
+                )
+                  ? String(s.status)
+                  : 'pending') as PlanStep['status'];
+                const dependsOn = Array.isArray(s.dependsOn)
+                  ? s.dependsOn.map(String).filter((d) => d && d !== sid)
+                  : prev?.dependsOn;
+                const ckptId =
+                  status === 'done'
+                    ? prev?.status === 'done' && prev.checkpointId
+                      ? prev.checkpointId
+                      : newlyDoneCheckpointId ?? prev?.checkpointId
+                    : prev?.checkpointId;
                 return {
-                  id: String(s.id ?? `step_${idx + 1}`),
-                  title: String(s.title ?? `步骤 ${idx + 1}`),
-                  status: (['pending', 'in_progress', 'done', 'failed'].includes(String(s.status))
-                    ? String(s.status)
-                    : 'pending') as PlanStep['status'],
+                  id: sid,
+                  title: String(s.title ?? prev?.title ?? `步骤 ${idx + 1}`),
+                  goal: s.goal ? String(s.goal) : prev?.goal,
+                  status,
+                  dependsOn: dependsOn && dependsOn.length > 0 ? dependsOn : undefined,
+                  revision: prev?.revision ?? 1,
+                  summary: s.summary ? String(s.summary) : status === 'done' ? prev?.summary : undefined,
+                  checkpointId: ckptId,
+                  failureReason: s.failureReason ? String(s.failureReason) : undefined,
+                  updatedAt: stepNow,
                 };
               });
+
               session.planSteps = nextSteps;
-              session.updatedAt = new Date().toISOString();
+              session.updatedAt = stepNow;
               store.saveSession(session);
               emit({ type: 'plan_update', steps: nextSteps });
-              resultObj = { ok: true, stepCount: nextSteps.length };
-              summary = `更新任务计划（${nextSteps.length} 步）`;
+              resultObj = {
+                ok: true,
+                stepCount: nextSteps.length,
+                checkpointId: newlyDoneCheckpointId,
+              };
+              summary = newlyDoneCheckpointId
+                ? `更新任务步骤（${nextSteps.length} 步，已自动保存工作区检查点）`
+                : `更新任务计划（${nextSteps.length} 步）`;
             } else if (tc.name === 'create_tool') {
               const forged = await bootstrap.forgeL1Fragment({
                 name: String(tc.arguments.name ?? ''),

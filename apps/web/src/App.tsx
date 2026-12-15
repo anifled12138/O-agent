@@ -22,8 +22,10 @@ import {
   apiFetch,
   buildOrderedEnabledModels,
   streamChatTurn,
+  streamStepRewrite,
   type ChatMessageItem,
   type ChatSession,
+  type ChatStreamEvent,
   type ContextStats,
   type ExperienceNote,
   type HealthInfo,
@@ -232,6 +234,66 @@ export default function App() {
     }
   }
 
+  function createStreamDispatcher(sessionId: string) {
+    let draft: ChatMessageItem = {
+      id: 'streaming_draft',
+      sessionId,
+      role: 'assistant',
+      content: '',
+      reasoning: '',
+      toolCalls: [],
+      createdAt: new Date().toISOString(),
+    };
+    setStreamingMsg(draft);
+
+    return (ev: ChatStreamEvent) => {
+      if (ev.type === 'user_message') {
+        setMessages((prev) => [...prev, ev.message]);
+      } else if (ev.type === 'context_compacted') {
+        showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} → ${ev.afterTokens} tokens）`);
+      } else if (ev.type === 'reasoning_delta') {
+        draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
+        setStreamingMsg(draft);
+      } else if (ev.type === 'text_delta') {
+        draft = { ...draft, content: draft.content + ev.delta };
+        setStreamingMsg(draft);
+      } else if (ev.type === 'approval_required') {
+        setPendingApprovals((prev) => [...prev, ev.approval]);
+      } else if (ev.type === 'approval_resolved') {
+        setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
+        if (ev.decision === 'allow_auto') {
+          setSessions((prev) =>
+            prev.map((s) => (s.id === sessionId ? { ...s, permissionProfile: 'workspace_auto' } : s)),
+          );
+        }
+      } else if (ev.type === 'tool_start') {
+        draft = { ...draft, toolCalls: [...draft.toolCalls, ev.tool] };
+        setStreamingMsg(draft);
+      } else if (ev.type === 'tool_result') {
+        draft = {
+          ...draft,
+          toolCalls: draft.toolCalls.map((t) => (t.id === ev.tool.id ? ev.tool : t)),
+        };
+        setStreamingMsg(draft);
+      } else if (ev.type === 'plan_update') {
+        setSessions((prev) =>
+          prev.map((s) => (s.id === sessionId ? { ...s, planSteps: ev.steps } : s)),
+        );
+        setRightOpen(true);
+      } else if (ev.type === 'capability_created') {
+        showToast(`助手现场创建并挂载了新工具：${ev.capability.name}`);
+        void refreshGlobal();
+      } else if (ev.type === 'done') {
+        setStreamingMsg(null);
+        setMessages((prev) => [...prev, ev.message]);
+        void refreshGlobal();
+        void loadSessionDetail(sessionId);
+      } else if (ev.type === 'error') {
+        showToast(ev.error, true);
+      }
+    };
+  }
+
   async function handleSend(overrideText?: string, overrideSession?: ChatSession) {
     const text = (overrideText ?? input).trim();
     const sendAttachments = overrideText ? [] : attachments;
@@ -253,17 +315,7 @@ export default function App() {
       const session = overrideSession ?? activeSession ?? (await createNewSession());
       const ctrl = new AbortController();
       abortRef.current = ctrl;
-
-      let draft: ChatMessageItem = {
-        id: 'streaming_draft',
-        sessionId: session.id,
-        role: 'assistant',
-        content: '',
-        reasoning: '',
-        toolCalls: [],
-        createdAt: new Date().toISOString(),
-      };
-      setStreamingMsg(draft);
+      const onEvent = createStreamDispatcher(session.id);
 
       await streamChatTurn(
         session.id,
@@ -273,52 +325,7 @@ export default function App() {
           providerId: selectedProviderId || undefined,
           model: selectedModel || undefined,
         },
-        (ev) => {
-          if (ev.type === 'user_message') {
-            setMessages((prev) => [...prev, ev.message]);
-          } else if (ev.type === 'context_compacted') {
-            showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} → ${ev.afterTokens} tokens）`);
-          } else if (ev.type === 'reasoning_delta') {
-            draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
-            setStreamingMsg(draft);
-          } else if (ev.type === 'text_delta') {
-            draft = { ...draft, content: draft.content + ev.delta };
-            setStreamingMsg(draft);
-          } else if (ev.type === 'approval_required') {
-            setPendingApprovals((prev) => [...prev, ev.approval]);
-          } else if (ev.type === 'approval_resolved') {
-            setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
-            if (ev.decision === 'allow_auto') {
-              setSessions((prev) =>
-                prev.map((s) => (s.id === session.id ? { ...s, permissionProfile: 'workspace_auto' } : s)),
-              );
-            }
-          } else if (ev.type === 'tool_start') {
-            draft = { ...draft, toolCalls: [...draft.toolCalls, ev.tool] };
-            setStreamingMsg(draft);
-          } else if (ev.type === 'tool_result') {
-            draft = {
-              ...draft,
-              toolCalls: draft.toolCalls.map((t) => (t.id === ev.tool.id ? ev.tool : t)),
-            };
-            setStreamingMsg(draft);
-          } else if (ev.type === 'plan_update') {
-            setSessions((prev) =>
-              prev.map((s) => (s.id === session.id ? { ...s, planSteps: ev.steps } : s)),
-            );
-            setRightOpen(true);
-          } else if (ev.type === 'capability_created') {
-            showToast(`助手现场创建并挂载了新工具：${ev.capability.name}`);
-            void refreshGlobal();
-          } else if (ev.type === 'done') {
-            setStreamingMsg(null);
-            setMessages((prev) => [...prev, ev.message]);
-            void refreshGlobal();
-            void loadSessionDetail(session.id);
-          } else if (ev.type === 'error') {
-            showToast(ev.error, true);
-          }
-        },
+        onEvent,
         ctrl.signal,
       );
     } catch (err) {
@@ -330,6 +337,60 @@ export default function App() {
       setStreamingMsg(null);
       setPendingApprovals([]);
       abortRef.current = null;
+    }
+  }
+
+  async function handleRewriteStep(stepId: string, instruction: string, restoreCheckpoint: boolean) {
+    if (!activeSession || streaming) return;
+    if (providers.length === 0) {
+      showToast('请先配置一个大模型 API Key', true);
+      setPage('settings');
+      return;
+    }
+    setStreaming(true);
+    try {
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      const onEvent = createStreamDispatcher(activeSession.id);
+
+      await streamStepRewrite(
+        activeSession.id,
+        stepId,
+        { instruction, restoreCheckpoint },
+        onEvent,
+        ctrl.signal,
+      );
+    } catch (err) {
+      if (!(err instanceof Error && err.name === 'AbortError')) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    } finally {
+      setStreaming(false);
+      setStreamingMsg(null);
+      setPendingApprovals([]);
+      abortRef.current = null;
+    }
+  }
+
+  async function handleRollbackStep(stepId: string) {
+    if (!activeSession || streaming) return;
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        verified: boolean;
+        invalidatedDownstreamIds: string[];
+        preservedDoneIds: string[];
+        session: ChatSession;
+      }>(`/api/v2/sessions/${activeSession.id}/steps/${encodeURIComponent(stepId)}/rollback`, {
+        method: 'POST',
+      });
+      setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      await loadSessionDetail(activeSession.id);
+      showToast(
+        `已恢复工作区至该步骤检查点（保留 ${res.preservedDoneIds.length} 个已完成步骤，重置 ${res.invalidatedDownstreamIds.length} 个下游步骤）`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
     }
   }
 
@@ -857,7 +918,13 @@ export default function App() {
           </div>
 
           {page === 'chat' && rightOpen && activeSession && (
-            <RightPanel session={activeSession} onClose={() => setRightOpen(false)} />
+            <RightPanel
+              session={activeSession}
+              streaming={streaming}
+              onRewriteStep={handleRewriteStep}
+              onRollbackStep={handleRollbackStep}
+              onClose={() => setRightOpen(false)}
+            />
           )}
         </div>
       </div>
