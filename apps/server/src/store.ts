@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import type { ModelUsage } from '@harness/protocol';
-import type { ProviderConfig } from '@harness/provider';
+import { inferModelDefaults, type ModelOption, type ProviderConfig } from '@harness/provider';
 
 export interface PlanStep {
   id: string;
@@ -66,6 +66,7 @@ export interface ExperienceNote {
 }
 
 export interface StoredProvider extends ProviderConfig {
+  models: ModelOption[];
   enabledModels: string[];
   availableModels: string[];
   hasApiKey: boolean;
@@ -137,6 +138,7 @@ export class HarnessStore {
         kind TEXT NOT NULL,
         base_url TEXT NOT NULL,
         model TEXT NOT NULL,
+        models_json TEXT NOT NULL DEFAULT '[]',
         enabled_models_json TEXT NOT NULL DEFAULT '[]',
         available_models_json TEXT NOT NULL DEFAULT '[]',
         encrypted_api_key TEXT,
@@ -147,6 +149,7 @@ export class HarnessStore {
     `);
 
     this.ensureColumn('sessions', 'model', 'TEXT');
+    this.ensureColumn('providers', 'models_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'enabled_models_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'available_models_json', "TEXT NOT NULL DEFAULT '[]'");
   }
@@ -338,30 +341,73 @@ export class HarnessStore {
   }
 
   saveProvider(
-    cfg: ProviderConfig & { enabledModels?: string[]; availableModels?: string[] },
+    cfg: ProviderConfig & {
+      models?: ModelOption[];
+      enabledModels?: string[];
+      availableModels?: string[];
+    },
     encryptedApiKey: string | null,
     isDefault = false,
   ): void {
     if (isDefault) {
       this.db.exec('UPDATE providers SET is_default = 0');
     }
-    const enabled = Array.from(
-      new Set((cfg.enabledModels && cfg.enabledModels.length > 0 ? cfg.enabledModels : [cfg.model]).filter(Boolean)),
-    );
-    const available = Array.from(
-      new Set([...(cfg.availableModels ?? []), ...enabled].filter(Boolean)),
-    );
-    const defaultModel = cfg.model || enabled[0] || '';
+
+    // Build normalized canonical ModelOption[]
+    let normalizedModels: ModelOption[] = [];
+    if (cfg.models && cfg.models.length > 0) {
+      const seen = new Set<string>();
+      for (const m of cfg.models) {
+        const id = m.id.trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const defaults = inferModelDefaults(id);
+        normalizedModels.push({
+          id,
+          displayName: m.displayName?.trim() || undefined,
+          enabled: Boolean(m.enabled),
+          contextWindow: Number(m.contextWindow) > 0 ? Number(m.contextWindow) : defaults.contextWindow,
+          supportsVision: Boolean(m.supportsVision),
+          supportsReasoning: Boolean(m.supportsReasoning),
+        });
+      }
+    } else {
+      const enabledSet = new Set(
+        (cfg.enabledModels && cfg.enabledModels.length > 0 ? cfg.enabledModels : [cfg.model])
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      const allIds = Array.from(
+        new Set([...(cfg.availableModels ?? []), ...enabledSet].map((s) => s.trim()).filter(Boolean)),
+      );
+      normalizedModels = allIds.map((id) => ({
+        id,
+        enabled: enabledSet.has(id),
+        ...inferModelDefaults(id),
+      }));
+    }
+
+    const enabledIds = normalizedModels.filter((m) => m.enabled).map((m) => m.id);
+    if (enabledIds.length === 0 && normalizedModels.length > 0) {
+      normalizedModels[0].enabled = true;
+      enabledIds.push(normalizedModels[0].id);
+    }
+    const availableIds = normalizedModels.map((m) => m.id);
+    const defaultModel =
+      (cfg.model && enabledIds.includes(cfg.model) ? cfg.model : enabledIds[0]) ||
+      availableIds[0] ||
+      '';
 
     this.db
       .prepare(
-        `INSERT INTO providers (id, name, kind, base_url, model, enabled_models_json, available_models_json, encrypted_api_key, context_window, is_default, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO providers (id, name, kind, base_url, model, models_json, enabled_models_json, available_models_json, encrypted_api_key, context_window, is_default, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            kind = excluded.kind,
            base_url = excluded.base_url,
            model = excluded.model,
+           models_json = excluded.models_json,
            enabled_models_json = excluded.enabled_models_json,
            available_models_json = excluded.available_models_json,
            encrypted_api_key = COALESCE(excluded.encrypted_api_key, providers.encrypted_api_key),
@@ -375,13 +421,20 @@ export class HarnessStore {
         cfg.kind,
         cfg.baseUrl,
         defaultModel,
-        JSON.stringify(enabled),
-        JSON.stringify(available),
+        JSON.stringify(normalizedModels),
+        JSON.stringify(enabledIds),
+        JSON.stringify(availableIds),
         encryptedApiKey,
         cfg.contextWindow,
         isDefault ? 1 : 0,
         new Date().toISOString(),
       );
+  }
+
+  renameSessionModel(providerId: string, oldModelId: string, newModelId: string): void {
+    this.db
+      .prepare('UPDATE sessions SET model = ? WHERE provider_id = ? AND model = ?')
+      .run(newModelId, providerId, oldModelId);
   }
 
   getProvider(id: string): StoredProvider | undefined {
@@ -392,7 +445,14 @@ export class HarnessStore {
   }
 
   deleteProvider(id: string): void {
+    const target = this.getProvider(id);
     this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
+    if (target?.isDefault) {
+      const next = this.listProviders()[0];
+      if (next) {
+        this.db.prepare('UPDATE providers SET is_default = 1 WHERE id = ?').run(next.id);
+      }
+    }
   }
 
   listProviders(): StoredProvider[] {
@@ -404,28 +464,51 @@ export class HarnessStore {
 
   private mapProvider(r: Record<string, unknown>): StoredProvider {
     const model = String(r.model);
-    let enabled: string[] = [];
-    let available: string[] = [];
+    let models: ModelOption[] = [];
     try {
-      enabled = JSON.parse(String(r.enabled_models_json || '[]')) as string[];
+      const parsed = JSON.parse(String(r.models_json || '[]')) as ModelOption[];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        models = parsed;
+      }
     } catch {
-      enabled = [];
+      models = [];
     }
-    try {
-      available = JSON.parse(String(r.available_models_json || '[]')) as string[];
-    } catch {
-      available = [];
+
+    if (models.length === 0) {
+      let enabled: string[] = [];
+      let available: string[] = [];
+      try {
+        enabled = JSON.parse(String(r.enabled_models_json || '[]')) as string[];
+      } catch {
+        enabled = [];
+      }
+      try {
+        available = JSON.parse(String(r.available_models_json || '[]')) as string[];
+      } catch {
+        available = [];
+      }
+      if (enabled.length === 0 && model) enabled = [model];
+      const allIds = Array.from(new Set([...enabled, ...available].filter(Boolean)));
+      const enabledSet = new Set(enabled);
+      models = allIds.map((id) => ({
+        id,
+        enabled: enabledSet.has(id),
+        ...inferModelDefaults(id),
+      }));
     }
-    if (enabled.length === 0 && model) enabled = [model];
-    if (available.length === 0) available = [...enabled];
+
+    const enabledModels = models.filter((m) => m.enabled).map((m) => m.id);
+    const availableModels = models.map((m) => m.id);
+
     return {
       id: String(r.id),
       name: String(r.name),
       kind: String(r.kind) as ProviderConfig['kind'],
       baseUrl: String(r.base_url),
-      model,
-      enabledModels: enabled,
-      availableModels: available,
+      model: model || enabledModels[0] || availableModels[0] || '',
+      models,
+      enabledModels: enabledModels.length > 0 ? enabledModels : model ? [model] : [],
+      availableModels,
       contextWindow: Number(r.context_window),
       hasApiKey: Boolean(r.encrypted_api_key),
       isDefault: Number(r.is_default) === 1,

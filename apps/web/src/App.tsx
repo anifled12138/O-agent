@@ -659,12 +659,18 @@ export default function App() {
                             <option value="">未配置模型</option>
                           ) : (
                             providers.map((p) => {
-                              const models = p.enabledModels?.length ? p.enabledModels : [p.model];
+                              const enabledOpts =
+                                p.models?.length > 0
+                                  ? p.models.filter((m) => m.enabled)
+                                  : (p.enabledModels?.length ? p.enabledModels : [p.model]).map((id) => ({
+                                      id,
+                                      displayName: undefined,
+                                    }));
                               return (
                                 <optgroup key={p.id} label={p.name}>
-                                  {models.map((m) => (
-                                    <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
-                                      {m}
+                                  {enabledOpts.map((m) => (
+                                    <option key={`${p.id}::${m.id}`} value={`${p.id}::${m.id}`}>
+                                      {m.displayName ? `${m.displayName} (${m.id})` : m.id}
                                     </option>
                                   ))}
                                 </optgroup>

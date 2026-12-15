@@ -41,20 +41,60 @@ describe('O-Agent Real Session & Workspace E2E API', () => {
     const fetched = (await fetchModelsRes.json()) as { models: string[] };
     expect(fetched.models).toContain('mock-model-v1');
 
+    // Edit existing provider: update per-model metadata, rename a model ID, and verify preservation on re-fetch
     const editProvRes = await server.app.request(`/api/v2/providers/${provider.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: 'Test Provider Renamed',
-        model: 'test-reasoner',
-        enabledModels: ['test-reasoner', 'custom-v2'],
+        model: 'custom-v2',
+        models: [
+          {
+            id: 'custom-v2',
+            displayName: 'My Renamed Reasoner',
+            enabled: true,
+            contextWindow: 200000,
+            supportsVision: true,
+            supportsReasoning: true,
+          },
+          {
+            id: 'test-model',
+            enabled: false,
+            contextWindow: 128000,
+            supportsVision: false,
+          },
+        ],
+        renamedModels: [{ from: 'test-reasoner', to: 'custom-v2' }],
       }),
     });
     expect(editProvRes.status).toBe(200);
-    const edited = (await editProvRes.json()) as { provider: { name: string; model: string; enabledModels: string[] } };
+    const edited = (await editProvRes.json()) as {
+      provider: {
+        name: string;
+        model: string;
+        enabledModels: string[];
+        models: Array<{ id: string; displayName?: string; contextWindow: number; supportsVision: boolean }>;
+      };
+    };
     expect(edited.provider.name).toBe('Test Provider Renamed');
-    expect(edited.provider.model).toBe('test-reasoner');
-    expect(edited.provider.enabledModels).toEqual(['test-reasoner', 'custom-v2']);
+    expect(edited.provider.model).toBe('custom-v2');
+    expect(edited.provider.enabledModels).toEqual(['custom-v2']);
+    expect(edited.provider.models[0].displayName).toBe('My Renamed Reasoner');
+    expect(edited.provider.models[0].contextWindow).toBe(200000);
+    expect(edited.provider.models[0].supportsVision).toBe(true);
+
+    // Re-fetching remote models MUST preserve user's custom alias & settings while appending newly discovered ones
+    const refetchRes = await server.app.request('/api/v2/providers/fetch-models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ providerId: provider.id }),
+    });
+    expect(refetchRes.status).toBe(200);
+    const refetched = (await refetchRes.json()) as {
+      modelOptions: Array<{ id: string; displayName?: string; enabled: boolean }>;
+    };
+    expect(refetched.modelOptions.find((m) => m.id === 'custom-v2')?.displayName).toBe('My Renamed Reasoner');
+    expect(refetched.modelOptions.some((m) => m.id === 'mock-model-v1')).toBe(true);
 
     // 1. Create a real session
     const sessRes = await server.app.request('/api/v2/sessions', {

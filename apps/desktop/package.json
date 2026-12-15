@@ -8,7 +8,7 @@
     "gen:icon": "node scripts/gen-icon.mjs",
     "start": "electron .",
     "dev": "electron .",
-    "package": "node scripts/gen-icon.mjs && electron-builder --win --x64 --dir"
+    "package": "node scripts/package.mjs"
   },
   "devDependencies": {
     "electron": "44.3.0",

@@ -26,12 +26,22 @@ export interface RuntimeNodeInfo {
   lastHeartbeatAt: string;
 }
 
+export interface ModelOption {
+  id: string;
+  displayName?: string;
+  enabled: boolean;
+  contextWindow: number;
+  supportsVision: boolean;
+  supportsReasoning?: boolean;
+}
+
 export interface ProviderItem {
   id: string;
   name: string;
   kind: 'deepseek' | 'openai' | 'anthropic' | 'openai-compatible' | 'mock';
   baseUrl: string;
   model: string;
+  models: ModelOption[];
   enabledModels: string[];
   availableModels: string[];
   contextWindow: number;

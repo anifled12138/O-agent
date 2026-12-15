@@ -13,7 +13,14 @@ import {
   type WsControlMessage,
 } from '@harness/protocol';
 import { createCoreToolsPlugin, Microkernel } from '@harness/kernel';
-import { createModelClient, fetchProviderModels, SecretVault, type ProviderConfig } from '@harness/provider';
+import {
+  createModelClient,
+  fetchProviderModels,
+  inferModelDefaults,
+  SecretVault,
+  type ModelOption,
+  type ProviderConfig,
+} from '@harness/provider';
 import { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
 import {
@@ -203,7 +210,13 @@ export class HarnessServerApp {
     }
     const apiKey = picked.encryptedApiKey ? this.vault.decrypt(picked.encryptedApiKey) : undefined;
     const activeModel = modelOverride?.trim() || picked.model || picked.enabledModels[0];
-    return createModelClient({ ...picked, model: activeModel, apiKey });
+    const matchedOpt = picked.models.find((m) => m.id === activeModel);
+    return createModelClient({
+      ...picked,
+      model: activeModel,
+      contextWindow: matchedOpt?.contextWindow ?? picked.contextWindow,
+      apiKey,
+    });
   }
 
   private setupRoutes(): void {
@@ -273,18 +286,34 @@ export class HarnessServerApp {
           return c.json({ error: '请填写接口类型与 Base URL' }, 400);
         }
 
-        const models = await fetchProviderModels({ kind, baseUrl, apiKey });
-        if (body.providerId) {
-          const existing = this.store.getProvider(body.providerId);
-          if (existing) {
-            this.store.saveProvider(
-              { ...existing, availableModels: models },
-              null,
-              existing.isDefault,
-            );
-          }
+        const fetchedIds = await fetchProviderModels({ kind, baseUrl, apiKey });
+        const existing = body.providerId ? this.store.getProvider(body.providerId) : undefined;
+
+        // Merge newly discovered models without overwriting user's customized settings
+        const mergedOptions: ModelOption[] = [];
+        const seen = new Set<string>();
+        for (const m of existing?.models ?? []) {
+          mergedOptions.push(m);
+          seen.add(m.id);
         }
-        return c.json({ ok: true, models });
+        for (const id of fetchedIds) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          mergedOptions.push({
+            id,
+            enabled: false,
+            ...inferModelDefaults(id),
+          });
+        }
+
+        if (existing) {
+          this.store.saveProvider(
+            { ...existing, models: mergedOptions },
+            null,
+            existing.isDefault,
+          );
+        }
+        return c.json({ ok: true, models: fetchedIds, modelOptions: mergedOptions });
       } catch (err) {
         return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
       }
@@ -292,12 +321,18 @@ export class HarnessServerApp {
 
     this.app.post('/api/v2/providers', async (c) => {
       const body = (await c.req.json()) as Partial<ProviderConfig> & {
+        models?: ModelOption[];
         enabledModels?: string[];
         availableModels?: string[];
         isDefault?: boolean;
       };
+      const enabledFromList = body.models?.filter((m) => m.enabled).map((m) => m.id.trim()).filter(Boolean) ?? [];
       const enabledModels = Array.from(
-        new Set((body.enabledModels ?? []).map((m) => m.trim()).filter(Boolean)),
+        new Set(
+          (enabledFromList.length > 0 ? enabledFromList : body.enabledModels ?? [])
+            .map((m) => m.trim())
+            .filter(Boolean),
+        ),
       );
       const primaryModel = body.model?.trim() || enabledModels[0] || '';
       if (!body.name?.trim() || !body.kind || !primaryModel) {
@@ -316,6 +351,7 @@ export class HarnessServerApp {
         kind: body.kind,
         baseUrl: (body.baseUrl ?? 'https://api.deepseek.com/v1').trim(),
         model: finalEnabled.includes(primaryModel) ? primaryModel : finalEnabled[0],
+        models: body.models,
         enabledModels: finalEnabled,
         availableModels: Array.from(
           new Set([...(body.availableModels ?? []), ...finalEnabled].map((m) => m.trim()).filter(Boolean)),
@@ -336,19 +372,25 @@ export class HarnessServerApp {
       if (!existing) return c.json({ error: '供应商配置不存在' }, 404);
 
       const body = (await c.req.json()) as Partial<ProviderConfig> & {
+        models?: ModelOption[];
         enabledModels?: string[];
         availableModels?: string[];
+        renamedModels?: Array<{ from: string; to: string }>;
         isDefault?: boolean;
       };
-      const enabledModels = Array.from(
-        new Set(
-          (body.enabledModels ?? existing.enabledModels).map((m) => m.trim()).filter(Boolean),
-        ),
-      );
+
+      const nextModels = body.models && body.models.length > 0 ? body.models : undefined;
+      const enabledModels = nextModels
+        ? nextModels.filter((m) => m.enabled).map((m) => m.id.trim()).filter(Boolean)
+        : Array.from(
+            new Set(
+              (body.enabledModels ?? existing.enabledModels).map((m) => m.trim()).filter(Boolean),
+            ),
+          );
       const requestedModel = body.model?.trim() || existing.model;
       const finalEnabled = enabledModels.length > 0 ? enabledModels : [requestedModel].filter(Boolean);
       if (finalEnabled.length === 0) {
-        return c.json({ error: '至少保留一个可用模型' }, 400);
+        return c.json({ error: '至少保留一个已启用的模型' }, 400);
       }
       const primaryModel = finalEnabled.includes(requestedModel) ? requestedModel : finalEnabled[0];
 
@@ -358,6 +400,7 @@ export class HarnessServerApp {
         kind: body.kind ?? existing.kind,
         baseUrl: body.baseUrl?.trim() || existing.baseUrl,
         model: primaryModel,
+        models: nextModels,
         enabledModels: finalEnabled,
         availableModels: Array.from(
           new Set([...(body.availableModels ?? existing.availableModels), ...finalEnabled].filter(Boolean)),
@@ -366,6 +409,13 @@ export class HarnessServerApp {
       };
       const enc = body.apiKey?.trim() ? this.vault.encrypt(body.apiKey.trim()) : null;
       this.store.saveProvider(cfg, enc, Boolean(body.isDefault));
+
+      for (const ren of body.renamedModels ?? []) {
+        if (ren.from && ren.to && ren.from !== ren.to) {
+          this.store.renameSessionModel(id, ren.from, ren.to);
+        }
+      }
+
       const saved = this.store.getProvider(id)!;
       const { encryptedApiKey: _hidden, ...publicProvider } = saved;
       return c.json({ ok: true, provider: publicProvider });
