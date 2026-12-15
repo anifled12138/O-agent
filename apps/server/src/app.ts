@@ -10,6 +10,7 @@ import {
   newId,
   type CapabilityContract,
   type MessageAttachment,
+  type PermissionManifest,
   type RuntimeNodeInfo,
   type WsControlMessage,
 } from '@harness/protocol';
@@ -41,6 +42,7 @@ import {
   type StoredMessage,
 } from './store.js';
 import { runRealAgentTurn, type StreamEvent } from './agent-runner.js';
+import { ToolWorkshopManager } from './tool-manager.js';
 
 export interface ServerConfig {
   dataDir: string;
@@ -71,6 +73,7 @@ export class HarnessServerApp {
   public readonly app: Hono;
   public readonly kernel: Microkernel;
   public readonly bootstrap: BootstrapEngine;
+  public readonly toolManager: ToolWorkshopManager;
   public readonly approvalBroker: ApprovalBroker;
   public readonly store: HarnessStore;
   public readonly vault: SecretVault;
@@ -85,6 +88,12 @@ export class HarnessServerApp {
     );
     this.kernel = new Microkernel(config.runtimeId);
     this.bootstrap = new BootstrapEngine(this.kernel);
+    this.toolManager = new ToolWorkshopManager(
+      this.kernel,
+      this.bootstrap,
+      this.store,
+      path.join(this.getDefaultWorkspacesRoot(), '_tool_sandbox'),
+    );
     this.approvalBroker = new ApprovalBroker();
     this.app = new Hono();
     this.setupRoutes();
@@ -92,6 +101,7 @@ export class HarnessServerApp {
 
   async init(): Promise<void> {
     await this.kernel.mountPlugin(createCoreToolsPlugin());
+    await this.toolManager.hydrateFromStore();
 
     // Auto-import API keys from environment variables if user has none configured yet
     if (this.store.listProviders().length === 0) {
@@ -651,6 +661,7 @@ export class HarnessServerApp {
             modelClient,
             kernel: this.kernel,
             bootstrap: this.bootstrap,
+            toolManager: this.toolManager,
             approvalBroker: this.approvalBroker,
             store: this.store,
             signal: abort.signal,
@@ -842,6 +853,7 @@ export class HarnessServerApp {
             modelClient,
             kernel: this.kernel,
             bootstrap: this.bootstrap,
+            toolManager: this.toolManager,
             approvalBroker: this.approvalBroker,
             store: this.store,
             signal: abort.signal,
@@ -992,14 +1004,11 @@ export class HarnessServerApp {
       }
     });
 
-    // 9. Tools & Self-Bootstrapped Extensions
+    // 9. Tools & Self-Bootstrapped Extensions (Module 4 Workshop)
     this.app.get('/api/v2/tools', (c) => {
-      const active = this.kernel
-        .listActiveCapabilities()
-        .filter((cap) => cap.name !== 'fs_write');
       return c.json({
         epoch: this.kernel.currentEpoch,
-        tools: active,
+        tools: this.toolManager.listAllTools(),
         hotSwaps: this.kernel.getHotSwapHistory(),
       });
     });
@@ -1010,17 +1019,68 @@ export class HarnessServerApp {
           name: string;
           description: string;
           sourceCode: string;
-          sampleInput: Record<string, unknown>;
+          sampleInput?: Record<string, unknown>;
+          tier?: 'L1_FRAGMENT' | 'L3_RELEASE';
+          permissions?: Partial<PermissionManifest>;
         };
-        const res = await this.bootstrap.forgeL1Fragment({
+        const res = await this.toolManager.createTool({
           name: body.name,
           description: body.description,
           sourceCode: body.sourceCode,
-          inputSchema: { type: 'object' },
-          outputSchema: { type: 'object' },
-          sampleInputs: [{ input: body.sampleInput ?? {} }],
+          sampleInput: body.sampleInput ?? {},
+          tier: body.tier,
+          permissions: body.permissions,
         });
-        return c.json({ ok: true, tool: res.contract, sampleOutput: res.evidence[0]?.expectedOutputPreview });
+        return c.json({
+          ok: true,
+          tool: res.tool,
+          sampleOutput: res.sampleOutput,
+          durationMs: res.durationMs,
+        });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.patch('/api/v2/tools/:id', async (c) => {
+      try {
+        const id = c.req.param('id');
+        const body = (await c.req.json()) as {
+          description?: string;
+          sourceCode?: string;
+          sampleInput?: Record<string, unknown>;
+          permissions?: Partial<PermissionManifest>;
+          note?: string;
+        };
+        const res = await this.toolManager.updateTool(id, body);
+        return c.json({
+          ok: true,
+          tool: res.tool,
+          sampleOutput: res.sampleOutput,
+          durationMs: res.durationMs,
+        });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/tools/:id/test', async (c) => {
+      try {
+        const id = c.req.param('id');
+        const body = (await c.req.json().catch(() => ({}))) as {
+          input?: Record<string, unknown>;
+          sourceCode?: string;
+          permissions?: Partial<PermissionManifest>;
+          sessionId?: string;
+        };
+        const session = body.sessionId ? this.store.getSession(body.sessionId) : undefined;
+        const res = await this.toolManager.testTool(id, {
+          input: body.input,
+          sourceCode: body.sourceCode,
+          permissions: body.permissions,
+          workspaceDir: session?.workspaceDir,
+        });
+        return c.json(res);
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
@@ -1029,33 +1089,41 @@ export class HarnessServerApp {
     this.app.post('/api/v2/tools/:id/promote', async (c) => {
       try {
         const id = c.req.param('id');
-        const cap = this.bootstrap.getContract(id);
-        if (!cap) return c.json({ error: '工具不存在' }, 404);
-        if (cap.tier === 'L1_FRAGMENT') {
-          const res = await this.bootstrap.promoteToCapsule({ capabilityId: id });
-          return c.json({ ok: true, tool: res.contract, replayReport: res.replayReport });
-        }
-        const res = await this.bootstrap.promoteToRelease({
-          capabilityId: id,
-          approved: true,
-          permissions: {
-            fsReadPaths: ['.'],
-            fsWritePaths: [],
-            netHttpsHosts: [],
-            secretNames: [],
-            trustedCommands: [],
-            maxMemoryMb: 128,
-            timeoutMs: 5000,
-          },
-        });
-        return c.json({ ok: true, tool: res.contract });
+        const body = (await c.req.json().catch(() => ({}))) as {
+          permissions?: Partial<PermissionManifest>;
+        };
+        const res = await this.toolManager.promoteTool(id, { permissions: body.permissions });
+        return c.json({ ok: true, tool: res.tool, replayPassed: res.replayPassed });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/tools/:id/toggle', async (c) => {
+      try {
+        const id = c.req.param('id');
+        const body = (await c.req.json()) as { enabled: boolean };
+        const tool = await this.toolManager.setEnabled(id, Boolean(body.enabled));
+        return c.json({ ok: true, tool });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/tools/:id/rollback', async (c) => {
+      try {
+        const id = c.req.param('id');
+        const body = (await c.req.json()) as { version: string };
+        if (!body.version) return c.json({ error: '请指定要回滚的目标版本号' }, 400);
+        const tool = await this.toolManager.rollbackTool(id, body.version);
+        return c.json({ ok: true, tool });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
     });
 
     this.app.delete('/api/v2/tools/:id', async (c) => {
-      await this.bootstrap.disposeL1Fragment(c.req.param('id'));
+      await this.toolManager.deleteTool(c.req.param('id'));
       return c.json({ ok: true });
     });
 

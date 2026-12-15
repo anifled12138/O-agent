@@ -1,18 +1,32 @@
-import { useState } from 'react';
-import { Wrench, Plus, ArrowUpCircle, Trash2, CheckCircle2, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Wrench, Plus, Search, Sparkles, ShieldCheck, X } from 'lucide-react';
 import { apiFetch, type ToolItem } from '../api';
+import { ToolDetailPane, tierMeta } from '../components/ToolDetailPane';
 
-function tierLabel(tier: ToolItem['tier']): { text: string; cls: string } {
-  switch (tier) {
-    case 'BUILTIN':
-      return { text: '内置核心', cls: 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300' };
-    case 'L1_FRAGMENT':
-      return { text: '临时脚本', cls: 'bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300' };
-    case 'L2_CAPSULE':
-      return { text: '已验证工具', cls: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300' };
-    case 'L3_RELEASE':
-      return { text: '正式插件', cls: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300' };
-  }
+const L1_TEMPLATE_CODE = `(input) => {
+  const nums = Array.isArray(input.values) ? input.values.map(Number).filter(Number.isFinite) : [];
+  if (nums.length === 0) return { count: 0, mean: 0, max: null, min: null };
+  const sum = nums.reduce((a, b) => a + b, 0);
+  return {
+    count: nums.length,
+    mean: Number((sum / nums.length).toFixed(4)),
+    max: Math.max(...nums),
+    min: Math.min(...nums),
+  };
+}`;
+
+const L3_TEMPLATE_CODE = `async (input, broker) => {
+  const target = String(input.path || 'README.md');
+  const content = await broker.fs.read(target);
+  const lines = content.split(/\\r?\\n/);
+  return { path: target, lineCount: lines.length, preview: lines.slice(0, 5).join('\\n') };
+}`;
+
+function parseList(text: string): string[] {
+  return text
+    .split(/[\n,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 export function ToolsPage({
@@ -24,56 +38,85 @@ export function ToolsPage({
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
+  const [search, setSearch] = useState('');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+
+  // Create form state
+  const [newTier, setNewTier] = useState<'L1_FRAGMENT' | 'L3_RELEASE'>('L1_FRAGMENT');
   const [name, setName] = useState('');
   const [desc, setDesc] = useState('');
-  const [code, setCode] = useState(`(input) => {\n  return { result: input };\n}`);
-  const [sample, setSample] = useState('{"text": "hello"}');
+  const [code, setCode] = useState(L1_TEMPLATE_CODE);
+  const [sample, setSample] = useState('{\n  "values": [10, 20, 30, 42]\n}');
+  const [fsReadText, setFsReadText] = useState('.');
+  const [fsWriteText, setFsWriteText] = useState('');
+  const [hostsText, setHostsText] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const builtIn = tools.filter((t) => t.tier === 'BUILTIN');
-  const custom = tools.filter((t) => t.tier !== 'BUILTIN');
+  const filteredTools = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return tools;
+    return tools.filter(
+      (t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q),
+    );
+  }, [tools, search]);
+
+  const customTools = filteredTools.filter((t) => t.tier !== 'BUILTIN');
+  const builtInTools = filteredTools.filter((t) => t.tier === 'BUILTIN');
+
+  useEffect(() => {
+    if (!creating && (!selectedId || !tools.some((t) => t.id === selectedId))) {
+      const firstCustom = tools.find((t) => t.tier !== 'BUILTIN');
+      setSelectedId(firstCustom?.id ?? tools[0]?.id ?? null);
+    }
+  }, [tools, selectedId, creating]);
+
+  const selectedTool = tools.find((t) => t.id === selectedId) ?? null;
+
+  function applyTemplate(tier: 'L1_FRAGMENT' | 'L3_RELEASE') {
+    setNewTier(tier);
+    if (tier === 'L1_FRAGMENT') {
+      setCode(L1_TEMPLATE_CODE);
+      setSample('{\n  "values": [10, 20, 30, 42]\n}');
+    } else {
+      setCode(L3_TEMPLATE_CODE);
+      setSample('{\n  "path": "notes.txt"\n}');
+      setFsReadText('.');
+      setFsWriteText('');
+      setHostsText('');
+    }
+  }
 
   async function handleCreate() {
     if (!name.trim()) return;
     setBusy(true);
     try {
-      const sampleInput = JSON.parse(sample) as Record<string, unknown>;
-      await apiFetch('/api/v2/tools/create', {
+      const sampleInput = JSON.parse(sample || '{}') as Record<string, unknown>;
+      const res = await apiFetch<{ tool: ToolItem; durationMs: number }>('/api/v2/tools/create', {
         method: 'POST',
-        body: JSON.stringify({ name: name.trim(), description: desc.trim() || name.trim(), sourceCode: code, sampleInput }),
+        body: JSON.stringify({
+          name: name.trim(),
+          description: desc.trim() || name.trim(),
+          sourceCode: code,
+          sampleInput,
+          tier: newTier,
+          permissions:
+            newTier === 'L3_RELEASE'
+              ? {
+                  fsReadPaths: parseList(fsReadText),
+                  fsWritePaths: parseList(fsWriteText),
+                  netHttpsHosts: parseList(hostsText),
+                  timeoutMs: 5000,
+                }
+              : undefined,
+        }),
       });
       setCreating(false);
       setName('');
       setDesc('');
       await onRefresh();
-      onToast(`工具 "${name.trim()}" 已通过沙箱测试并立即可用`);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handlePromote(tool: ToolItem) {
-    setBusy(true);
-    try {
-      await apiFetch(`/api/v2/tools/${tool.id}/promote`, { method: 'POST' });
-      await onRefresh();
-      onToast(`工具 "${tool.name}" 已通过校验并升级固化`);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDelete(tool: ToolItem) {
-    setBusy(true);
-    try {
-      await apiFetch(`/api/v2/tools/${tool.id}`, { method: 'DELETE' });
-      await onRefresh();
-      onToast(`已移除工具 "${tool.name}"`);
+      setSelectedId(res.tool.id);
+      onToast(`工具 "${res.tool.name}" 已通过沙箱测试并永久热挂载（${res.durationMs}ms）`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -82,155 +125,285 @@ export function ToolsPage({
   }
 
   return (
-    <div className="max-w-4xl mx-auto px-6 py-8 space-y-8">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">工具与扩展</h1>
-          <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">
-            对话过程中助手不仅能调用内置工具，遇到新需求还可以自己编写、测试并热挂载新工具。
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => setCreating((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 transition shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          新建工具
-        </button>
-      </div>
-
-      {creating && (
-        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-3 shadow-sm">
+    <div className="flex-1 flex min-h-0 h-full">
+      {/* Left Master Sidebar */}
+      <aside className="w-72 shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/40 flex flex-col min-h-0">
+        <div className="p-3.5 border-b border-zinc-200 dark:border-zinc-800 space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100">新建自定义工具（在安全沙箱中测试并热加载）</span>
-            <button type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="工具英文名（如 parse_logs）"
-              className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-sm font-mono"
-            />
-            <input
-              value={desc}
-              onChange={(e) => setDesc(e.target.value)}
-              placeholder="一句话说明用途"
-              className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-sm"
-            />
-          </div>
-          <textarea
-            value={code}
-            onChange={(e) => setCode(e.target.value)}
-            rows={5}
-            className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-950 text-emerald-300 p-3 text-xs font-mono"
-          />
-          <input
-            value={sample}
-            onChange={(e) => setSample(e.target.value)}
-            placeholder='测试输入 JSON，例如 {"values": [1, 2, 3]}'
-            className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-xs font-mono"
-          />
-          <div className="flex justify-end">
+            <h1 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">工具与扩展工坊</h1>
             <button
               type="button"
-              onClick={handleCreate}
-              disabled={busy || !name.trim()}
-              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40"
+              onClick={() => setCreating(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 transition"
             >
-              测试并立即启用
+              <Plus className="w-3.5 h-3.5" />
+              新建
             </button>
           </div>
-        </div>
-      )}
-
-      {/* Agent Self-Created / Custom Tools */}
-      <section className="space-y-3">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-          助手自举与自定义工具 ({custom.length})
-        </h2>
-        {custom.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-8 text-center text-sm text-zinc-400">
-            还没有自定义工具。在对话中让助手帮你编写一个数据处理工具，它会自动出现在这里。
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索工具名或用途..."
+              className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 pl-8 pr-2.5 py-1.5 text-xs focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600"
+            />
           </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {custom.map((tool) => {
-              const badge = tierLabel(tool.tier);
-              return (
-                <div
-                  key={tool.id}
-                  className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 flex flex-col justify-between gap-3"
-                >
-                  <div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2.5 space-y-4">
+          {/* Custom & Agent Self-Bootstrapped Tools */}
+          <div className="space-y-1">
+            <div className="px-2 text-[11px] font-medium text-zinc-400 flex items-center justify-between">
+              <span>自举与自定义工具</span>
+              <span>{customTools.length}</span>
+            </div>
+            {customTools.length === 0 ? (
+              <div className="px-2.5 py-4 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 text-[11px] text-zinc-400 leading-relaxed">
+                还没有自定义工具。点右上角「新建」，或在对话中让助手现场编写并挂载工具。
+              </div>
+            ) : (
+              customTools.map((t) => {
+                const isSelected = !creating && selectedId === t.id;
+                const badge = tierMeta(t.tier);
+                const enabled = t.enabled !== false;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setCreating(false);
+                      setSelectedId(t.id);
+                    }}
+                    className={`w-full text-left px-3 py-2.5 rounded-xl transition space-y-1 ${
+                      isSelected
+                        ? 'bg-white dark:bg-zinc-900 shadow-2xs ring-1 ring-zinc-200 dark:ring-zinc-700'
+                        : 'hover:bg-zinc-200/40 dark:hover:bg-zinc-900/60'
+                    }`}
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-sm font-semibold text-zinc-900 dark:text-zinc-100">{tool.name}</span>
-                      <span className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${badge.cls}`}>{badge.text}</span>
-                    </div>
-                    <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">{tool.description}</p>
-                  </div>
-                  <div className="flex items-center justify-between pt-2 border-t border-zinc-100 dark:border-zinc-800 text-xs">
-                    <span className="text-zinc-400">已验证样本：{tool.evidenceCount} 次</span>
-                    <div className="flex items-center gap-2">
-                      {tool.tier !== 'L3_RELEASE' ? (
-                        <button
-                          type="button"
-                          onClick={() => handlePromote(tool)}
-                          disabled={busy}
-                          className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline"
-                        >
-                          <ArrowUpCircle className="w-3.5 h-3.5" />
-                          {tool.tier === 'L1_FRAGMENT' ? '固化为稳定工具' : '升级为正式插件'}
-                        </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> 已固化
+                      <span className="inline-flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            enabled ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
+                          }`}
+                        />
+                        <span className="font-mono text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                          {t.name}
                         </span>
-                      )}
-                      {tool.tier === 'L1_FRAGMENT' && (
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(tool)}
-                          className="text-zinc-400 hover:text-rose-500"
-                          title="卸载"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                      </span>
+                      <span className={`text-[10px] px-1.5 py-0.5 rounded-full shrink-0 ${badge.cls}`}>
+                        {t.tier === 'L1_FRAGMENT' ? 'L1' : t.tier === 'L2_CAPSULE' ? 'L2' : 'L3'}
+                      </span>
                     </div>
-                  </div>
-                </div>
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate pl-3">
+                      {t.description}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {/* Built-in Core Tools */}
+          <div className="space-y-1">
+            <div className="px-2 text-[11px] font-medium text-zinc-400 flex items-center justify-between">
+              <span>内置核心工具</span>
+              <span>{builtInTools.length}</span>
+            </div>
+            {builtInTools.map((t) => {
+              const isSelected = !creating && selectedId === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setCreating(false);
+                    setSelectedId(t.id);
+                  }}
+                  className={`w-full text-left px-3 py-2 rounded-xl flex items-center gap-2 transition ${
+                    isSelected
+                      ? 'bg-white dark:bg-zinc-900 shadow-2xs ring-1 ring-zinc-200 dark:ring-zinc-700 text-zinc-900 dark:text-zinc-100'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/40 dark:hover:bg-zinc-900/60'
+                  }`}
+                >
+                  <Wrench className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  <span className="font-mono text-xs truncate">{t.name}</span>
+                </button>
               );
             })}
           </div>
-        )}
-      </section>
+        </div>
+      </aside>
 
-      {/* Built-in Core Tools */}
-      <section className="space-y-3">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-          内置核心工具 ({builtIn.length})
-        </h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {builtIn.map((tool) => (
-            <div
-              key={tool.id}
-              className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 flex items-start gap-3"
-            >
-              <div className="p-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
-                <Wrench className="w-4 h-4" />
+      {/* Right Detail / Create Pane */}
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141417]">
+        {creating ? (
+          <div className="flex-1 overflow-y-auto p-6">
+            <div className="max-w-2xl space-y-5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">新建自定义工具</h2>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    创建后自动通过安全审计与沙箱试跑、永久持久化并热挂载，助手在对话中可直接调用。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCreating(false)}
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
+
+              {/* Tier / Template Selector */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => applyTemplate('L1_FRAGMENT')}
+                  className={`text-left rounded-xl border p-3.5 transition space-y-1 ${
+                    newTier === 'L1_FRAGMENT'
+                      ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/30'
+                      : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                    纯函数工具 (L1)
+                  </div>
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    零 I/O 隔离 Worker，适合数据清洗、文本解析、指标统计与格式转换。
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTemplate('L3_RELEASE')}
+                  className={`text-left rounded-xl border p-3.5 transition space-y-1 ${
+                    newTier === 'L3_RELEASE'
+                      ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/30'
+                      : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                    受控插件 (L3 Broker)
+                  </div>
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    通过零信任代理访问白名单内的工作区文件或 HTTPS 接口（自动防越界/SSRF）。
+                  </p>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">工具英文名</label>
+                  <input
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="例如 calc_metrics"
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">一句话用途说明</label>
+                  <input
+                    value={desc}
+                    onChange={(e) => setDesc(e.target.value)}
+                    placeholder="例如：计算数组均值、最大值与最小值"
+                    className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+
               <div>
-                <div className="font-mono text-sm font-medium text-zinc-900 dark:text-zinc-100">{tool.name}</div>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 leading-relaxed">{tool.description}</p>
+                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">
+                  工具源码（{newTier === 'L3_RELEASE' ? 'async (input, broker) => ({ ... })' : '(input) => ({ ... })'}）
+                </label>
+                <textarea
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  rows={8}
+                  spellCheck={false}
+                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-emerald-300 p-3.5 text-xs font-mono leading-relaxed"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">验证输入 (JSON)</label>
+                <textarea
+                  value={sample}
+                  onChange={(e) => setSample(e.target.value)}
+                  rows={3}
+                  spellCheck={false}
+                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 p-2.5 text-xs font-mono"
+                />
+              </div>
+
+              {newTier === 'L3_RELEASE' && (
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <label className="block text-zinc-500 mb-1">允许读路径</label>
+                    <input
+                      value={fsReadText}
+                      onChange={(e) => setFsReadText(e.target.value)}
+                      placeholder="."
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-zinc-500 mb-1">允许写路径</label>
+                    <input
+                      value={fsWriteText}
+                      onChange={(e) => setFsWriteText(e.target.value)}
+                      placeholder="留空只读"
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-zinc-500 mb-1">允许 HTTPS 域名</label>
+                    <input
+                      value={hostsText}
+                      onChange={(e) => setHostsText(e.target.value)}
+                      placeholder="留空断网"
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 font-mono"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCreating(false)}
+                  className="px-4 py-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-600 dark:text-zinc-300"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || !name.trim()}
+                  onClick={() => void handleCreate()}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40 transition"
+                >
+                  {busy ? '正在沙箱测试...' : '测试并热挂载'}
+                </button>
               </div>
             </div>
-          ))}
-        </div>
-      </section>
+          </div>
+        ) : selectedTool ? (
+          <ToolDetailPane
+            tool={selectedTool}
+            onRefresh={onRefresh}
+            onDeleted={() => setSelectedId(null)}
+            onToast={onToast}
+          />
+        ) : (
+          <div className="flex-1 flex items-center justify-center text-xs text-zinc-400">
+            请从左侧选择一个工具查看详情，或点击「新建」创建一个工具。
+          </div>
+        )}
+      </div>
     </div>
   );
 }

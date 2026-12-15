@@ -1,7 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import type { MessageAttachment, ModelUsage } from '@harness/protocol';
+import type {
+  CapabilityTier,
+  JsonSchema,
+  MessageAttachment,
+  ModelUsage,
+  PermissionManifest,
+} from '@harness/protocol';
 import { inferModelDefaults, type ModelOption, type ProviderConfig } from '@harness/provider';
 import type { PermissionProfile } from './approval.js';
 
@@ -73,6 +79,36 @@ export interface ExperienceNote {
   content: string;
   sourceSessionId?: string;
   enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ToolVersionSnapshot {
+  version: string;
+  digest: string;
+  tier: Exclude<CapabilityTier, 'BUILTIN'>;
+  sourceCode: string;
+  permissions: PermissionManifest;
+  sampleInput: Record<string, unknown>;
+  note?: string;
+  savedAt: string;
+}
+
+export interface StoredCustomTool {
+  id: string;
+  name: string;
+  description: string;
+  tier: Exclude<CapabilityTier, 'BUILTIN'>;
+  version: string;
+  digest: string;
+  sourceCode: string;
+  inputSchema: JsonSchema;
+  outputSchema: JsonSchema;
+  sampleInput: Record<string, unknown>;
+  permissions: PermissionManifest;
+  enabled: boolean;
+  evidenceCount: number;
+  versions: ToolVersionSnapshot[];
   createdAt: string;
   updatedAt: string;
 }
@@ -162,6 +198,25 @@ export class HarnessStore {
       CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS custom_tools (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        description TEXT NOT NULL,
+        tier TEXT NOT NULL,
+        version TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        source_code TEXT NOT NULL,
+        input_schema_json TEXT NOT NULL DEFAULT '{"type":"object"}',
+        output_schema_json TEXT NOT NULL DEFAULT '{"type":"object"}',
+        sample_input_json TEXT NOT NULL DEFAULT '{}',
+        permissions_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        evidence_count INTEGER NOT NULL DEFAULT 0,
+        versions_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
     `);
@@ -560,6 +615,91 @@ export class HarnessStore {
       hasApiKey: Boolean(r.encrypted_api_key),
       isDefault: Number(r.is_default) === 1,
       encryptedApiKey: r.encrypted_api_key ? String(r.encrypted_api_key) : undefined,
+    };
+  }
+
+  saveCustomTool(tool: StoredCustomTool): void {
+    this.db
+      .prepare(
+        `INSERT INTO custom_tools (
+           id, name, description, tier, version, digest, source_code,
+           input_schema_json, output_schema_json, sample_input_json,
+           permissions_json, enabled, evidence_count, versions_json,
+           created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           tier = excluded.tier,
+           version = excluded.version,
+           digest = excluded.digest,
+           source_code = excluded.source_code,
+           input_schema_json = excluded.input_schema_json,
+           output_schema_json = excluded.output_schema_json,
+           sample_input_json = excluded.sample_input_json,
+           permissions_json = excluded.permissions_json,
+           enabled = excluded.enabled,
+           evidence_count = excluded.evidence_count,
+           versions_json = excluded.versions_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        tool.id,
+        tool.name,
+        tool.description,
+        tool.tier,
+        tool.version,
+        tool.digest,
+        tool.sourceCode,
+        JSON.stringify(tool.inputSchema),
+        JSON.stringify(tool.outputSchema),
+        JSON.stringify(tool.sampleInput),
+        JSON.stringify(tool.permissions),
+        tool.enabled ? 1 : 0,
+        tool.evidenceCount,
+        JSON.stringify(tool.versions),
+        tool.createdAt,
+        tool.updatedAt,
+      );
+  }
+
+  getCustomTool(idOrName: string): StoredCustomTool | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM custom_tools WHERE id = ? OR name = ?')
+      .get(idOrName, idOrName) as Record<string, unknown> | undefined;
+    return row ? this.mapCustomTool(row) : undefined;
+  }
+
+  listCustomTools(): StoredCustomTool[] {
+    const rows = this.db
+      .prepare('SELECT * FROM custom_tools ORDER BY updated_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCustomTool(r));
+  }
+
+  deleteCustomTool(id: string): void {
+    this.db.prepare('DELETE FROM custom_tools WHERE id = ?').run(id);
+  }
+
+  private mapCustomTool(r: Record<string, unknown>): StoredCustomTool {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description),
+      tier: String(r.tier) as StoredCustomTool['tier'],
+      version: String(r.version),
+      digest: String(r.digest),
+      sourceCode: String(r.source_code),
+      inputSchema: JSON.parse(String(r.input_schema_json || '{"type":"object"}')) as JsonSchema,
+      outputSchema: JSON.parse(String(r.output_schema_json || '{"type":"object"}')) as JsonSchema,
+      sampleInput: JSON.parse(String(r.sample_input_json || '{}')) as Record<string, unknown>,
+      permissions: JSON.parse(String(r.permissions_json)) as PermissionManifest,
+      enabled: Number(r.enabled) === 1,
+      evidenceCount: Number(r.evidence_count ?? 0),
+      versions: JSON.parse(String(r.versions_json || '[]')) as ToolVersionSnapshot[],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
     };
   }
 

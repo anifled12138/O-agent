@@ -18,6 +18,7 @@ import {
   type PendingApproval,
 } from './approval.js';
 import { compactSessionContext, estimateSessionContextTokens } from './compaction.js';
+import type { ToolWorkshopManager } from './tool-manager.js';
 import type {
   ChatSession,
   ExperienceNote,
@@ -209,6 +210,7 @@ export async function runRealAgentTurn(params: {
   modelClient: ModelClient;
   kernel: Microkernel;
   bootstrap: BootstrapEngine;
+  toolManager?: ToolWorkshopManager;
   approvalBroker: ApprovalBroker;
   store: HarnessStore;
   signal: AbortSignal;
@@ -221,6 +223,7 @@ export async function runRealAgentTurn(params: {
     modelClient,
     kernel,
     bootstrap,
+    toolManager,
     approvalBroker,
     store,
     signal,
@@ -507,31 +510,48 @@ export async function runRealAgentTurn(params: {
                 ? `更新任务步骤（${nextSteps.length} 步，已自动保存工作区检查点）`
                 : `更新任务计划（${nextSteps.length} 步）`;
             } else if (tc.name === 'create_tool') {
-              const forged = await bootstrap.forgeL1Fragment({
-                name: String(tc.arguments.name ?? ''),
-                description: String(tc.arguments.description ?? ''),
-                sourceCode: String(tc.arguments.sourceCode ?? ''),
-                inputSchema: { type: 'object' },
-                outputSchema: { type: 'object' },
-                sampleInputs: [
-                  {
-                    input:
-                      (tc.arguments.sampleInput as Record<string, unknown>) &&
-                      typeof tc.arguments.sampleInput === 'object'
-                        ? (tc.arguments.sampleInput as Record<string, unknown>)
-                        : {},
-                  },
-                ],
-                taskId: session.id,
-              });
-              emit({ type: 'capability_created', capability: forged.contract });
-              resultObj = {
-                ok: true,
-                name: forged.contract.name,
-                sampleOutput: forged.evidence[0]?.expectedOutputPreview,
-                message: `工具 "${forged.contract.name}" 已通过安全审计与沙箱测试并热挂载，下一轮可直接调用。`,
-              };
-              summary = `自举并挂载新工具：${forged.contract.name}`;
+              const sampleInput =
+                (tc.arguments.sampleInput as Record<string, unknown>) &&
+                typeof tc.arguments.sampleInput === 'object'
+                  ? (tc.arguments.sampleInput as Record<string, unknown>)
+                  : {};
+              if (toolManager) {
+                const created = await toolManager.createTool({
+                  name: String(tc.arguments.name ?? ''),
+                  description: String(tc.arguments.description ?? ''),
+                  sourceCode: String(tc.arguments.sourceCode ?? ''),
+                  sampleInput,
+                  workspaceDir: session.workspaceDir,
+                  taskId: session.id,
+                });
+                emit({ type: 'capability_created', capability: created.contract });
+                resultObj = {
+                  ok: true,
+                  name: created.contract.name,
+                  version: created.contract.version,
+                  sampleOutput: created.sampleOutput,
+                  message: `工具 "${created.contract.name}" 已通过安全审计与沙箱测试并永久保存、热挂载，下一轮可直接调用。`,
+                };
+                summary = `自举并挂载新工具：${created.contract.name}`;
+              } else {
+                const forged = await bootstrap.forgeL1Fragment({
+                  name: String(tc.arguments.name ?? ''),
+                  description: String(tc.arguments.description ?? ''),
+                  sourceCode: String(tc.arguments.sourceCode ?? ''),
+                  inputSchema: { type: 'object' },
+                  outputSchema: { type: 'object' },
+                  sampleInputs: [{ input: sampleInput }],
+                  taskId: session.id,
+                });
+                emit({ type: 'capability_created', capability: forged.contract });
+                resultObj = {
+                  ok: true,
+                  name: forged.contract.name,
+                  sampleOutput: forged.evidence[0]?.expectedOutputPreview,
+                  message: `工具 "${forged.contract.name}" 已通过安全审计与沙箱测试并热挂载，下一轮可直接调用。`,
+                };
+                summary = `自举并挂载新工具：${forged.contract.name}`;
+              }
             } else {
               const execRes = await lease.invoke(tc.name, tc.arguments, {
                 taskId: session.id,

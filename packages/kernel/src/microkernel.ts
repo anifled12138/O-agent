@@ -385,6 +385,32 @@ export class Microkernel {
     return record;
   }
 
+  /**
+   * Unregister a mounted capability cleanly, advancing epoch and draining old leases.
+   */
+  async unregisterCapability(capabilityId: string): Promise<boolean> {
+    const existing = this.activeMap.get(capabilityId);
+    if (!existing) return false;
+    const fromEpoch = this.epoch;
+    const nextMap = new Map(this.activeMap);
+    nextMap.delete(capabilityId);
+    this.activeMap = nextMap;
+    this.epoch++;
+
+    const leasesPinningOld = Array.from(this.activeLeases.values()).filter(
+      (l) => l.epoch <= fromEpoch,
+    ).length;
+    if (leasesPinningOld === 0) {
+      await existing.scope.dispose();
+    } else {
+      this.drainingQueue.push({
+        mounted: existing,
+        pinnedUntilEpoch: fromEpoch,
+      });
+    }
+    return true;
+  }
+
   /** Wait until all currently draining older capability versions are fully disposed. */
   async drainEligible(): Promise<number> {
     let drained = 0;

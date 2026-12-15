@@ -1,0 +1,620 @@
+import { promises as fs } from 'node:fs';
+import {
+  computeDigest,
+  newId,
+  type CapabilityContract,
+  type JsonSchema,
+  type PermissionManifest,
+} from '@harness/protocol';
+import type { Microkernel } from '@harness/kernel';
+import type { BootstrapEngine } from '@harness/bootstrap';
+import {
+  auditCapabilitySource,
+  HostResourceBroker,
+  runBrokeredCapability,
+  runPureFragment,
+} from '@harness/sandbox';
+import type { HarnessStore, StoredCustomTool, ToolVersionSnapshot } from './store.js';
+
+const RESERVED_TOOL_NAMES = new Set([
+  'list_files',
+  'read_file',
+  'write_file',
+  'edit_file',
+  'run_command',
+  'fs_write',
+  'update_plan',
+  'create_tool',
+  'cap_search',
+  'cap_forge_l1',
+]);
+
+export const DEFAULT_L1_PERMS: PermissionManifest = {
+  fsReadPaths: [],
+  fsWritePaths: [],
+  netHttpsHosts: [],
+  secretNames: [],
+  trustedCommands: [],
+  maxMemoryMb: 64,
+  timeoutMs: 3000,
+};
+
+export const DEFAULT_L3_PERMS: PermissionManifest = {
+  fsReadPaths: ['.'],
+  fsWritePaths: [],
+  netHttpsHosts: [],
+  secretNames: [],
+  trustedCommands: [],
+  maxMemoryMb: 128,
+  timeoutMs: 5000,
+};
+
+export interface WorkshopToolView {
+  id: string;
+  name: string;
+  version: string;
+  tier: CapabilityContract['tier'];
+  description: string;
+  runtimeScope: string;
+  effectClass: string;
+  evidenceCount: number;
+  enabled: boolean;
+  sourceCode?: string;
+  sampleInput?: Record<string, unknown>;
+  permissions?: PermissionManifest;
+  versions?: ToolVersionSnapshot[];
+  updatedAt?: string;
+}
+
+function normalizePermissions(
+  tier: StoredCustomTool['tier'],
+  raw?: Partial<PermissionManifest>,
+): PermissionManifest {
+  const base = tier === 'L3_RELEASE' ? DEFAULT_L3_PERMS : DEFAULT_L1_PERMS;
+  const cleanArr = (arr: unknown, fallback: string[]) =>
+    Array.isArray(arr) ? arr.map((s) => String(s).trim()).filter(Boolean) : [...fallback];
+  return {
+    fsReadPaths: tier === 'L3_RELEASE' ? cleanArr(raw?.fsReadPaths, base.fsReadPaths) : [],
+    fsWritePaths: tier === 'L3_RELEASE' ? cleanArr(raw?.fsWritePaths, base.fsWritePaths) : [],
+    netHttpsHosts: tier === 'L3_RELEASE' ? cleanArr(raw?.netHttpsHosts, base.netHttpsHosts) : [],
+    secretNames: tier === 'L3_RELEASE' ? cleanArr(raw?.secretNames, base.secretNames) : [],
+    trustedCommands: [],
+    maxMemoryMb: Math.min(Math.max(Number(raw?.maxMemoryMb) || base.maxMemoryMb, 32), 256),
+    timeoutMs: Math.min(Math.max(Number(raw?.timeoutMs) || base.timeoutMs, 500), 30000),
+  };
+}
+
+function bumpPatchVersion(version: string, tier: StoredCustomTool['tier']): string {
+  const m = version.match(/^(\d+)\.(\d+)\.(\d+)/);
+  const suffix = tier === 'L1_FRAGMENT' ? '-l1' : tier === 'L2_CAPSULE' ? '-l2' : '';
+  if (!m) {
+    return tier === 'L1_FRAGMENT' ? '0.1.1-l1' : tier === 'L2_CAPSULE' ? '1.0.1-l2' : '2.0.1';
+  }
+  return `${m[1]}.${m[2]}.${Number(m[3]) + 1}${suffix}`;
+}
+
+function makeContract(tool: StoredCustomTool): CapabilityContract {
+  const hasWrite = tool.tier === 'L3_RELEASE' && tool.permissions.fsWritePaths.length > 0;
+  const hasNet = tool.tier === 'L3_RELEASE' && tool.permissions.netHttpsHosts.length > 0;
+  return {
+    id: tool.id,
+    name: tool.name,
+    version: tool.version,
+    tier: tool.tier,
+    digest: tool.digest,
+    runtimeScope: 'portable',
+    effectClass: hasNet ? 'irreversible' : hasWrite ? 'compensatable' : 'read_only',
+    description: tool.description,
+    tags: ['bootstrapped', tool.tier.toLowerCase()],
+    inputSchema: tool.inputSchema,
+    outputSchema: tool.outputSchema,
+    permissions: tool.permissions,
+    status: tool.enabled ? 'active' : 'revoked',
+    sourceCode: tool.sourceCode,
+    evidenceCount: tool.evidenceCount,
+    createdAt: tool.createdAt,
+    updatedAt: tool.updatedAt,
+  };
+}
+
+/**
+ * Practical Self-Bootstrapping Tool Workshop Manager (Module 4).
+ * Bridges Microkernel 2PC hot-swaps, BootstrapEngine verification, Sandbox execution,
+ * and SQLite persistence across app restarts.
+ */
+export class ToolWorkshopManager {
+  constructor(
+    private readonly kernel: Microkernel,
+    private readonly bootstrap: BootstrapEngine,
+    private readonly store: HarnessStore,
+    private readonly defaultTestWorkspaceDir: string,
+  ) {}
+
+  async hydrateFromStore(): Promise<void> {
+    await fs.mkdir(this.defaultTestWorkspaceDir, { recursive: true });
+    const saved = this.store.listCustomTools();
+    for (const tool of saved) {
+      if (!tool.enabled) continue;
+      try {
+        await this.mountToolIntoKernel(tool);
+      } catch {
+        // Skip corrupted entry without blocking server startup
+      }
+    }
+  }
+
+  listAllTools(): WorkshopToolView[] {
+    const builtIns: WorkshopToolView[] = this.kernel
+      .listActiveCapabilities()
+      .filter((c) => c.tier === 'BUILTIN' && c.name !== 'fs_write')
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        version: c.version,
+        tier: 'BUILTIN',
+        description: c.description,
+        runtimeScope: c.runtimeScope,
+        effectClass: c.effectClass,
+        evidenceCount: c.evidenceCount,
+        enabled: true,
+        updatedAt: c.updatedAt,
+      }));
+
+    const customs: WorkshopToolView[] = this.store.listCustomTools().map((t) => ({
+      id: t.id,
+      name: t.name,
+      version: t.version,
+      tier: t.tier,
+      description: t.description,
+      runtimeScope: 'portable',
+      effectClass:
+        t.tier === 'L3_RELEASE' && t.permissions.netHttpsHosts.length > 0
+          ? 'irreversible'
+          : t.tier === 'L3_RELEASE' && t.permissions.fsWritePaths.length > 0
+            ? 'compensatable'
+            : 'read_only',
+      evidenceCount: t.evidenceCount,
+      enabled: t.enabled,
+      sourceCode: t.sourceCode,
+      sampleInput: t.sampleInput,
+      permissions: t.permissions,
+      versions: t.versions,
+      updatedAt: t.updatedAt,
+    }));
+
+    return [...customs, ...builtIns];
+  }
+
+  async createTool(params: {
+    name: string;
+    description: string;
+    sourceCode: string;
+    sampleInput?: Record<string, unknown>;
+    tier?: StoredCustomTool['tier'];
+    permissions?: Partial<PermissionManifest>;
+    workspaceDir?: string;
+    taskId?: string;
+  }): Promise<{ tool: StoredCustomTool; contract: CapabilityContract; sampleOutput: Record<string, unknown>; durationMs: number }> {
+    const name = params.name.trim();
+    if (!/^[a-zA-Z_][a-zA-Z0-9_-]{1,48}$/.test(name)) {
+      throw new Error('工具名仅支持字母、数字、下划线或连字符，且以字母或下划线开头（2~49字符）');
+    }
+    if (RESERVED_TOOL_NAMES.has(name)) {
+      throw new Error(`工具名 "${name}" 为系统内置保留名称，请换一个名称`);
+    }
+    if (this.store.getCustomTool(name)) {
+      throw new Error(`已存在同名工具 "${name}"，请直接编辑原工具或更换名称`);
+    }
+
+    const tier: StoredCustomTool['tier'] = params.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT';
+    const permissions = normalizePermissions(tier, params.permissions);
+    const sampleInput = params.sampleInput && typeof params.sampleInput === 'object' ? params.sampleInput : {};
+    const description = params.description.trim() || name;
+    const inputSchema: JsonSchema = { type: 'object' };
+    const outputSchema: JsonSchema = { type: 'object' };
+
+    const testRes = await this.executeInSandbox({
+      capabilityId: `probe_${name}`,
+      tier,
+      sourceCode: params.sourceCode,
+      input: sampleInput,
+      permissions,
+      workspaceDir: params.workspaceDir ?? this.defaultTestWorkspaceDir,
+    });
+
+    const now = new Date().toISOString();
+    const id = newId('cap');
+    const version = tier === 'L3_RELEASE' ? '2.0.0' : '0.1.0-l1';
+    const digest = computeDigest({
+      tier,
+      name,
+      version,
+      sourceCode: params.sourceCode,
+      permissions,
+    });
+
+    const stored: StoredCustomTool = {
+      id,
+      name,
+      description,
+      tier,
+      version,
+      digest,
+      sourceCode: params.sourceCode,
+      inputSchema,
+      outputSchema,
+      sampleInput,
+      permissions,
+      enabled: true,
+      evidenceCount: 1,
+      versions: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await this.mountToolIntoKernel(stored, params.taskId);
+    this.store.saveCustomTool(stored);
+
+    return {
+      tool: stored,
+      contract: makeContract(stored),
+      sampleOutput: testRes.output,
+      durationMs: testRes.durationMs,
+    };
+  }
+
+  async updateTool(
+    id: string,
+    patch: {
+      description?: string;
+      sourceCode?: string;
+      sampleInput?: Record<string, unknown>;
+      permissions?: Partial<PermissionManifest>;
+      note?: string;
+      workspaceDir?: string;
+    },
+  ): Promise<{ tool: StoredCustomTool; sampleOutput: Record<string, unknown>; durationMs: number }> {
+    const existing = this.store.getCustomTool(id);
+    if (!existing) throw new Error('工具不存在');
+
+    const nextSource = patch.sourceCode !== undefined ? patch.sourceCode : existing.sourceCode;
+    const nextSample =
+      patch.sampleInput && typeof patch.sampleInput === 'object' ? patch.sampleInput : existing.sampleInput;
+    const nextPerms =
+      patch.permissions !== undefined
+        ? normalizePermissions(existing.tier, { ...existing.permissions, ...patch.permissions })
+        : existing.permissions;
+    const nextDesc = patch.description !== undefined ? patch.description.trim() || existing.name : existing.description;
+
+    // Always verify in real sandbox before committing or hot-swapping
+    const testRes = await this.executeInSandbox({
+      capabilityId: existing.id,
+      tier: existing.tier,
+      sourceCode: nextSource,
+      input: nextSample,
+      permissions: nextPerms,
+      workspaceDir: patch.workspaceDir ?? this.defaultTestWorkspaceDir,
+    });
+
+    const now = new Date().toISOString();
+    const prevSnapshot: ToolVersionSnapshot = {
+      version: existing.version,
+      digest: existing.digest,
+      tier: existing.tier,
+      sourceCode: existing.sourceCode,
+      permissions: existing.permissions,
+      sampleInput: existing.sampleInput,
+      note: patch.note?.trim() || '修改前快照',
+      savedAt: existing.updatedAt,
+    };
+
+    const nextVersion = bumpPatchVersion(existing.version, existing.tier);
+    const nextDigest = computeDigest({
+      tier: existing.tier,
+      name: existing.name,
+      version: nextVersion,
+      sourceCode: nextSource,
+      permissions: nextPerms,
+    });
+
+    const updated: StoredCustomTool = {
+      ...existing,
+      description: nextDesc,
+      version: nextVersion,
+      digest: nextDigest,
+      sourceCode: nextSource,
+      sampleInput: nextSample,
+      permissions: nextPerms,
+      evidenceCount: existing.evidenceCount + 1,
+      versions: [prevSnapshot, ...existing.versions].slice(0, 20),
+      updatedAt: now,
+    };
+
+    if (updated.enabled) {
+      await this.mountToolIntoKernel(updated);
+    }
+    this.store.saveCustomTool(updated);
+    return { tool: updated, sampleOutput: testRes.output, durationMs: testRes.durationMs };
+  }
+
+  async testTool(
+    id: string,
+    params: {
+      input?: Record<string, unknown>;
+      sourceCode?: string;
+      permissions?: Partial<PermissionManifest>;
+      workspaceDir?: string;
+    },
+  ): Promise<{ ok: true; output: Record<string, unknown>; durationMs: number; evidenceCount: number }> {
+    const existing = this.store.getCustomTool(id);
+    if (!existing) throw new Error('工具不存在');
+
+    const sourceCode = params.sourceCode !== undefined ? params.sourceCode : existing.sourceCode;
+    const isDraft = params.sourceCode !== undefined && params.sourceCode !== existing.sourceCode;
+    const permissions =
+      params.permissions !== undefined
+        ? normalizePermissions(existing.tier, { ...existing.permissions, ...params.permissions })
+        : existing.permissions;
+    const testInput =
+      params.input && typeof params.input === 'object' ? params.input : existing.sampleInput;
+
+    const res = await this.executeInSandbox({
+      capabilityId: existing.id,
+      tier: existing.tier,
+      sourceCode,
+      input: testInput,
+      permissions,
+      workspaceDir: params.workspaceDir ?? this.defaultTestWorkspaceDir,
+    });
+
+    let evidenceCount = existing.evidenceCount;
+    if (!isDraft) {
+      evidenceCount += 1;
+      existing.evidenceCount = evidenceCount;
+      existing.updatedAt = new Date().toISOString();
+      this.store.saveCustomTool(existing);
+    }
+
+    return { ok: true, output: res.output, durationMs: res.durationMs, evidenceCount };
+  }
+
+  async promoteTool(
+    id: string,
+    params?: { permissions?: Partial<PermissionManifest>; workspaceDir?: string },
+  ): Promise<{ tool: StoredCustomTool; replayPassed?: boolean }> {
+    const existing = this.store.getCustomTool(id);
+    if (!existing) throw new Error('工具不存在');
+
+    if (existing.tier === 'L3_RELEASE') {
+      throw new Error('该工具已经是最高等级（正式插件 L3）');
+    }
+
+    const now = new Date().toISOString();
+    const prevSnapshot: ToolVersionSnapshot = {
+      version: existing.version,
+      digest: existing.digest,
+      tier: existing.tier,
+      sourceCode: existing.sourceCode,
+      permissions: existing.permissions,
+      sampleInput: existing.sampleInput,
+      note: `升级前版本 (${existing.tier})`,
+      savedAt: existing.updatedAt,
+    };
+
+    if (existing.tier === 'L1_FRAGMENT') {
+      // Deterministic replay verification: run sample input twice & verify identical digest
+      const first = await this.executeInSandbox({
+        capabilityId: existing.id,
+        tier: 'L1_FRAGMENT',
+        sourceCode: existing.sourceCode,
+        input: existing.sampleInput,
+        permissions: existing.permissions,
+        workspaceDir: params?.workspaceDir ?? this.defaultTestWorkspaceDir,
+      });
+      const second = await this.executeInSandbox({
+        capabilityId: existing.id,
+        tier: 'L1_FRAGMENT',
+        sourceCode: existing.sourceCode,
+        input: existing.sampleInput,
+        permissions: existing.permissions,
+        workspaceDir: params?.workspaceDir ?? this.defaultTestWorkspaceDir,
+      });
+      if (computeDigest(first.output) !== computeDigest(second.output)) {
+        throw new Error('确定性回放校验未通过：同一输入产生了不一致的输出');
+      }
+
+      const nextVersion = '1.0.0-l2';
+      const nextDigest = computeDigest({
+        tier: 'L2_CAPSULE',
+        name: existing.name,
+        version: nextVersion,
+        sourceCode: existing.sourceCode,
+        permissions: existing.permissions,
+      });
+
+      const promoted: StoredCustomTool = {
+        ...existing,
+        tier: 'L2_CAPSULE',
+        version: nextVersion,
+        digest: nextDigest,
+        versions: [prevSnapshot, ...existing.versions].slice(0, 20),
+        updatedAt: now,
+      };
+      if (promoted.enabled) {
+        await this.mountToolIntoKernel(promoted);
+      }
+      this.store.saveCustomTool(promoted);
+      return { tool: promoted, replayPassed: true };
+    }
+
+    // L2_CAPSULE -> L3_RELEASE
+    const nextPerms = normalizePermissions('L3_RELEASE', params?.permissions ?? DEFAULT_L3_PERMS);
+    await this.executeInSandbox({
+      capabilityId: existing.id,
+      tier: 'L3_RELEASE',
+      sourceCode: existing.sourceCode,
+      input: existing.sampleInput,
+      permissions: nextPerms,
+      workspaceDir: params?.workspaceDir ?? this.defaultTestWorkspaceDir,
+    });
+
+    const nextVersion = '2.0.0';
+    const nextDigest = computeDigest({
+      tier: 'L3_RELEASE',
+      name: existing.name,
+      version: nextVersion,
+      sourceCode: existing.sourceCode,
+      permissions: nextPerms,
+    });
+
+    const promoted: StoredCustomTool = {
+      ...existing,
+      tier: 'L3_RELEASE',
+      version: nextVersion,
+      digest: nextDigest,
+      permissions: nextPerms,
+      versions: [prevSnapshot, ...existing.versions].slice(0, 20),
+      updatedAt: now,
+    };
+    if (promoted.enabled) {
+      await this.mountToolIntoKernel(promoted);
+    }
+    this.store.saveCustomTool(promoted);
+    return { tool: promoted };
+  }
+
+  async setEnabled(id: string, enabled: boolean): Promise<StoredCustomTool> {
+    const existing = this.store.getCustomTool(id);
+    if (!existing) throw new Error('工具不存在');
+    existing.enabled = enabled;
+    existing.updatedAt = new Date().toISOString();
+    if (enabled) {
+      await this.mountToolIntoKernel(existing);
+    } else {
+      await this.kernel.unregisterCapability(existing.id);
+    }
+    this.store.saveCustomTool(existing);
+    return existing;
+  }
+
+  async rollbackTool(id: string, targetVersion: string): Promise<StoredCustomTool> {
+    const existing = this.store.getCustomTool(id);
+    if (!existing) throw new Error('工具不存在');
+    const target = existing.versions.find((v) => v.version === targetVersion);
+    if (!target) throw new Error(`未找到历史版本 ${targetVersion}`);
+
+    const now = new Date().toISOString();
+    const currentSnapshot: ToolVersionSnapshot = {
+      version: existing.version,
+      digest: existing.digest,
+      tier: existing.tier,
+      sourceCode: existing.sourceCode,
+      permissions: existing.permissions,
+      sampleInput: existing.sampleInput,
+      note: `回滚至 ${target.version} 前的备份`,
+      savedAt: existing.updatedAt,
+    };
+
+    const rolledVersion = bumpPatchVersion(existing.version, target.tier);
+    const rolled: StoredCustomTool = {
+      ...existing,
+      tier: target.tier,
+      version: rolledVersion,
+      digest: computeDigest({
+        tier: target.tier,
+        name: existing.name,
+        version: rolledVersion,
+        sourceCode: target.sourceCode,
+        permissions: target.permissions,
+      }),
+      sourceCode: target.sourceCode,
+      permissions: target.permissions,
+      sampleInput: target.sampleInput,
+      versions: [currentSnapshot, ...existing.versions].slice(0, 20),
+      updatedAt: now,
+    };
+
+    if (rolled.enabled) {
+      await this.mountToolIntoKernel(rolled);
+    }
+    this.store.saveCustomTool(rolled);
+    return rolled;
+  }
+
+  async deleteTool(id: string): Promise<void> {
+    await this.bootstrap.disposeL1Fragment(id).catch(() => {});
+    await this.kernel.unregisterCapability(id).catch(() => {});
+    this.store.deleteCustomTool(id);
+  }
+
+  private async executeInSandbox(params: {
+    capabilityId: string;
+    tier: StoredCustomTool['tier'];
+    sourceCode: string;
+    input: Record<string, unknown>;
+    permissions: PermissionManifest;
+    workspaceDir: string;
+  }): Promise<{ output: Record<string, unknown>; durationMs: number }> {
+    const auditTier = params.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT';
+    const audit = auditCapabilitySource(params.sourceCode, auditTier);
+    if (!audit.passed) {
+      throw new Error(
+        `安全审计未通过：${audit.issues.map((i) => `[${i.rule}] ${i.message}`).join('；')}`,
+      );
+    }
+
+    if (params.tier === 'L3_RELEASE') {
+      await fs.mkdir(params.workspaceDir, { recursive: true });
+      const broker = new HostResourceBroker(
+        params.capabilityId,
+        params.workspaceDir,
+        params.permissions,
+        new Map(),
+      );
+      return runBrokeredCapability({
+        sourceCode: params.sourceCode,
+        input: params.input,
+        broker,
+        timeoutMs: params.permissions.timeoutMs,
+      });
+    }
+
+    return runPureFragment({
+      sourceCode: params.sourceCode,
+      input: params.input,
+      timeoutMs: params.permissions.timeoutMs,
+      maxMemoryMb: params.permissions.maxMemoryMb,
+    });
+  }
+
+  private async mountToolIntoKernel(tool: StoredCustomTool, taskId?: string): Promise<void> {
+    const contract = makeContract(tool);
+    await this.kernel.hotSwapCapability({
+      taskId,
+      contract,
+      prepare: async () => ({
+        handler: async (args, ctx) => {
+          const res = await this.executeInSandbox({
+            capabilityId: tool.id,
+            tier: tool.tier,
+            sourceCode: tool.sourceCode,
+            input: args,
+            permissions: tool.permissions,
+            workspaceDir: ctx.workspaceDir || this.defaultTestWorkspaceDir,
+          });
+          // Persist incremented real invocation evidence
+          const latest = this.store.getCustomTool(tool.id);
+          if (latest) {
+            latest.evidenceCount += 1;
+            this.store.saveCustomTool(latest);
+          }
+          return {
+            output: res.output,
+            summary: `调用工具 ${tool.name}@${tool.version} (${res.durationMs}ms)`,
+          };
+        },
+        healthCheck: async () => true,
+      }),
+    });
+  }
+}

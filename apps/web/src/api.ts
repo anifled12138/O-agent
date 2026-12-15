@@ -191,6 +191,27 @@ export interface ChatMessageItem {
   createdAt: string;
 }
 
+export interface ToolPermissions {
+  fsReadPaths: string[];
+  fsWritePaths: string[];
+  netHttpsHosts: string[];
+  secretNames: string[];
+  trustedCommands: string[];
+  maxMemoryMb: number;
+  timeoutMs: number;
+}
+
+export interface ToolVersionSnapshot {
+  version: string;
+  digest: string;
+  tier: 'L1_FRAGMENT' | 'L2_CAPSULE' | 'L3_RELEASE';
+  sourceCode: string;
+  permissions: ToolPermissions;
+  sampleInput: Record<string, unknown>;
+  note?: string;
+  savedAt: string;
+}
+
 export interface ToolItem {
   id: string;
   name: string;
@@ -200,7 +221,12 @@ export interface ToolItem {
   runtimeScope: string;
   effectClass: string;
   evidenceCount: number;
+  enabled?: boolean;
   sourceCode?: string;
+  sampleInput?: Record<string, unknown>;
+  permissions?: ToolPermissions;
+  versions?: ToolVersionSnapshot[];
+  updatedAt?: string;
 }
 
 export interface ExperienceNote {
