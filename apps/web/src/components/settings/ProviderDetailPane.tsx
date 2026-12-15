@@ -144,43 +144,78 @@ export function ProviderDetailPane({
     setDirty(true);
   }
 
+  async function autoPersistModels(
+    nextModels: ModelOption[],
+    nextDefaultModel: string,
+    extraRenamed: Array<{ from: string; to: string }> = [],
+    successToast?: string,
+  ) {
+    if (isCreatingNew || !provider) {
+      setDirty(true);
+      return;
+    }
+    const enabledList = nextModels.filter((m) => m.enabled);
+    if (enabledList.length === 0) {
+      setDirty(true);
+      return;
+    }
+    const primary = enabledList.some((m) => m.id === nextDefaultModel)
+      ? nextDefaultModel
+      : enabledList[0].id;
+    try {
+      await apiFetch(`/api/v2/providers/${provider.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: name.trim() || provider.name,
+          kind,
+          baseUrl: baseUrl.trim() || provider.baseUrl,
+          model: primary,
+          models: nextModels,
+          renamedModels: [...renamedModels, ...extraRenamed],
+          apiKey: apiKey.trim() || undefined,
+          isDefault: isDefaultProvider,
+        }),
+      });
+      setRenamedModels([]);
+      setDirty(false);
+      await onSaved(provider.id);
+      if (successToast) onToast(successToast);
+    } catch (err) {
+      setDirty(true);
+      onToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
   function handleToggleModel(id: string) {
-    setModels((prev) => {
-      const next = prev.map((m) => (m.id === id ? { ...m, enabled: !m.enabled } : m));
-      const enabledIds = next.filter((m) => m.enabled).map((m) => m.id);
-      if (!enabledIds.includes(defaultModel)) {
-        setDefaultModel(enabledIds[0] ?? '');
-      }
-      return next;
-    });
-    setDirty(true);
+    const next = models.map((m) => (m.id === id ? { ...m, enabled: !m.enabled } : m));
+    const enabledIds = next.filter((m) => m.enabled).map((m) => m.id);
+    const nextDef = enabledIds.includes(defaultModel) ? defaultModel : enabledIds[0] ?? '';
+    setModels(next);
+    setDefaultModel(nextDef);
+    void autoPersistModels(next, nextDef);
   }
 
   function handleUpdateModel(oldId: string, updated: ModelOption) {
-    setModels((prev) => {
-      // Avoid duplicate ID collision when renaming
-      if (oldId !== updated.id && prev.some((m) => m.id === updated.id)) {
-        onToast(`模型 ID "${updated.id}" 已存在`, true);
-        return prev;
-      }
-      return prev.map((m) => (m.id === oldId ? updated : m));
-    });
-    if (oldId !== updated.id) {
-      setRenamedModels((prev) => [...prev, { from: oldId, to: updated.id }]);
-      if (defaultModel === oldId) setDefaultModel(updated.id);
+    if (oldId !== updated.id && models.some((m) => m.id === updated.id)) {
+      onToast(`模型 ID "${updated.id}" 已存在`, true);
+      return;
     }
-    setDirty(true);
+    const next = models.map((m) => (m.id === oldId ? updated : m));
+    const nextDef = defaultModel === oldId ? updated.id : defaultModel;
+    const ren = oldId !== updated.id ? [{ from: oldId, to: updated.id }] : [];
+    setModels(next);
+    setDefaultModel(nextDef);
+    if (ren.length > 0) setRenamedModels((prev) => [...prev, ...ren]);
+    void autoPersistModels(next, nextDef, ren, `已保存模型 "${updated.displayName || updated.id}" 配置`);
   }
 
   function handleDeleteModel(id: string) {
-    setModels((prev) => {
-      const next = prev.filter((m) => m.id !== id);
-      if (defaultModel === id) {
-        setDefaultModel(next.find((m) => m.enabled)?.id ?? next[0]?.id ?? '');
-      }
-      return next;
-    });
-    setDirty(true);
+    const next = models.filter((m) => m.id !== id);
+    const nextDef =
+      defaultModel === id ? next.find((m) => m.enabled)?.id ?? next[0]?.id ?? '' : defaultModel;
+    setModels(next);
+    setDefaultModel(nextDef);
+    void autoPersistModels(next, nextDef, [], `已移除模型 "${id}"`);
   }
 
   function handleAddCustomModel() {
@@ -197,10 +232,12 @@ export function ProviderDetailPane({
       supportsVision: false,
       supportsReasoning: false,
     };
-    setModels((prev) => [newOpt, ...prev]);
-    if (!defaultModel) setDefaultModel(id);
+    const next = [newOpt, ...models];
+    const nextDef = defaultModel || id;
+    setModels(next);
+    setDefaultModel(nextDef);
     setCustomModelId('');
-    setDirty(true);
+    void autoPersistModels(next, nextDef, [], `已添加并启用模型 "${id}"`);
   }
 
   async function handleFetchModels() {
@@ -228,27 +265,33 @@ export function ProviderDetailPane({
       );
 
       // Merge remote models cleanly into current draft without losing edits
-      setModels((prev) => {
-        const existingIds = new Set(prev.map((m) => m.id));
-        const incoming = res.modelOptions ?? res.models.map((id) => ({
-          id,
-          enabled: false,
-          contextWindow: 128000,
-          supportsVision: false,
-          supportsReasoning: false,
-        }));
-        const additions = incoming.filter((m) => !existingIds.has(m.id));
-        const merged = [...prev, ...additions];
-        // If nothing is enabled yet, enable the first 2 fetched models for convenience
-        if (merged.every((m) => !m.enabled) && merged.length > 0) {
-          merged[0].enabled = true;
-          if (merged[1]) merged[1].enabled = true;
-          setDefaultModel(merged[0].id);
-        }
-        return merged;
-      });
-      setDirty(true);
-      onToast(`成功拉取 ${res.models.length} 个模型，勾选启用后点击右上角「保存配置」`);
+      const existingIds = new Set(models.map((m) => m.id));
+      const incoming = res.modelOptions ?? res.models.map((id) => ({
+        id,
+        enabled: false,
+        contextWindow: 128000,
+        supportsVision: false,
+        supportsReasoning: false,
+      }));
+      const additions = incoming.filter((m) => !existingIds.has(m.id));
+      const merged = [...models, ...additions];
+      let nextDef = defaultModel;
+      if (merged.every((m) => !m.enabled) && merged.length > 0) {
+        merged[0] = { ...merged[0], enabled: true };
+        if (merged[1]) merged[1] = { ...merged[1], enabled: true };
+        nextDef = merged[0].id;
+      }
+      setModels(merged);
+      setDefaultModel(nextDef);
+      setFilterMode('all');
+
+      if (!isCreatingNew && provider) {
+        await onSaved(provider.id);
+        onToast(`已从接口拉取 ${res.models.length} 个模型（新增 ${additions.length} 个），直接拨动开关即可启用`);
+      } else {
+        setDirty(true);
+        onToast(`成功拉取 ${res.models.length} 个模型，勾选启用后点击右上角「保存配置」`);
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -544,14 +587,25 @@ export function ProviderDetailPane({
           <div className="flex items-center gap-2 text-xs">
             <button
               type="button"
-              onClick={() => {
-                setModels((prev) => prev.map((m) => ({ ...m, enabled: true })));
-                if (!defaultModel && models[0]) setDefaultModel(models[0].id);
-                setDirty(true);
-              }}
-              className="text-indigo-600 dark:text-indigo-400 hover:underline"
+              onClick={handleFetchModels}
+              disabled={fetching}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/30 text-indigo-700 dark:text-indigo-300 font-medium transition disabled:opacity-40"
             >
-              全部启用
+              {fetching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              从接口拉取模型
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next = models.map((m) => ({ ...m, enabled: true }));
+                const nextDef = defaultModel || next[0]?.id || '';
+                setModels(next);
+                setDefaultModel(nextDef);
+                void autoPersistModels(next, nextDef);
+              }}
+              className="text-zinc-600 dark:text-zinc-300 hover:underline"
+            >
+              全选
             </button>
             <span className="text-zinc-300 dark:text-zinc-700">|</span>
             <button
@@ -561,9 +615,9 @@ export function ProviderDetailPane({
                 setDefaultModel('');
                 setDirty(true);
               }}
-              className="text-zinc-500 hover:underline"
+              className="text-zinc-400 hover:underline"
             >
-              全部隐藏
+              清空
             </button>
           </div>
         </div>
@@ -613,11 +667,12 @@ export function ProviderDetailPane({
                 key={m.id}
                 model={m}
                 isDefault={defaultModel === m.id}
+                suggestions={models.map((x) => x.id)}
                 testState={testStates[m.id]}
                 onToggleEnabled={() => handleToggleModel(m.id)}
                 onSetDefault={() => {
                   setDefaultModel(m.id);
-                  setDirty(true);
+                  void autoPersistModels(models, m.id, [], `已将 "${m.displayName || m.id}" 设为默认模型`);
                 }}
                 onUpdate={handleUpdateModel}
                 onDelete={() => handleDeleteModel(m.id)}

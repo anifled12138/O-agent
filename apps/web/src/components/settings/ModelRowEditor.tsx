@@ -28,6 +28,7 @@ function formatContext(tokens: number): string {
 export function ModelRowEditor({
   model,
   isDefault,
+  suggestions,
   testState,
   onToggleEnabled,
   onSetDefault,
@@ -37,6 +38,7 @@ export function ModelRowEditor({
 }: {
   model: ModelOption;
   isDefault: boolean;
+  suggestions?: string[];
   testState?: { status: 'testing' | 'ok' | 'error'; detail?: string };
   onToggleEnabled: () => void;
   onSetDefault: () => void;
@@ -207,13 +209,21 @@ export function ModelRowEditor({
         <div className="px-3.5 pb-3.5 pt-2.5 border-t border-zinc-100 dark:border-zinc-800 space-y-3 bg-zinc-50/60 dark:bg-zinc-950/40 rounded-b-xl">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <div>
-              <label className="block text-[11px] text-zinc-500 mb-1">模型 ID（实际请求接口的参数名）</label>
+              <label className="block text-[11px] text-zinc-500 mb-1">模型 ID（可下拉选择或手动输入）</label>
               <input
+                list={`model-suggestions-${model.id}`}
                 value={draftId}
                 onChange={(e) => setDraftId(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && applyEdit()}
                 className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs font-mono"
               />
+              {suggestions && suggestions.length > 0 && (
+                <datalist id={`model-suggestions-${model.id}`}>
+                  {suggestions.map((s) => (
+                    <option key={s} value={s} />
+                  ))}
+                </datalist>
+              )}
             </div>
             <div>
               <label className="block text-[11px] text-zinc-500 mb-1">自定义显示名（可选）</label>
