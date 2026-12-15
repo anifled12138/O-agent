@@ -30,7 +30,7 @@ export function CloudDevicesPane({
   onPulledSession: (sessionId: string) => void;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [cloudUrl, setCloudUrl] = useState(cloudLink?.cloudUrl || 'http://1.15.153.41:8787');
+  const [cloudUrl, setCloudUrl] = useState(cloudLink?.cloudUrl || '');
   const [deviceName, setDeviceName] = useState(cloudLink?.deviceName || 'Windows 桌面端');
   const [token, setToken] = useState('');
   const [saving, setSaving] = useState(false);
@@ -232,7 +232,7 @@ export function CloudDevicesPane({
               <input
                 value={cloudUrl}
                 onChange={(e) => setCloudUrl(e.target.value)}
-                placeholder="http://1.15.153.41:8787"
+                placeholder="https://your-cloud-host:8787"
                 className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 font-mono"
               />
             </div>

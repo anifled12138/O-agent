@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { memo, useEffect, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -19,8 +19,38 @@ import {
   Image as ImageIcon,
 } from 'lucide-react';
 import type { ChatMessageItem, StructuredDiff, ToolCallTrace, UiArtifactPayload } from '../api';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { DiffViewer } from './DiffViewer';
 import { UiArtifactCard } from './UiArtifactCard';
+
+function CodeFenceBlock({ language, code }: { language: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="my-2.5 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950 text-zinc-100">
+      <div className="px-3 py-1.5 bg-zinc-900/90 border-b border-zinc-800 flex items-center justify-between text-[11px] text-zinc-400">
+        <span className="font-mono uppercase tracking-wider">{language || 'code'}</span>
+        <button
+          type="button"
+          onClick={() => {
+            void copyTextToClipboard(code).then((ok) => {
+              if (!ok) return;
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1600);
+            });
+          }}
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-zinc-800 hover:text-zinc-100 transition"
+          title="复制代码"
+        >
+          {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+          <span>{copied ? '已复制' : '复制'}</span>
+        </button>
+      </div>
+      <pre className="p-3 m-0 overflow-x-auto text-[12.5px] leading-relaxed font-mono bg-transparent border-0">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
 
 function toolFriendlyLabel(name: string): string {
   const map: Record<string, string> = {
@@ -99,7 +129,13 @@ function extractUiArtifact(output: unknown): UiArtifactPayload | null {
 function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
   const diff = extractDiff(tool.output);
   const uiArtifact = extractUiArtifact(tool.output);
-  const [open, setOpen] = useState(Boolean(diff || uiArtifact));
+  const hasRichCard = Boolean(diff || uiArtifact);
+  const [open, setOpen] = useState(hasRichCard);
+
+  // Auto-expand when diff or UI artifact arrives asynchronously on live `tool_result`
+  useEffect(() => {
+    if (hasRichCard) setOpen(true);
+  }, [hasRichCard]);
 
   return (
     <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 overflow-hidden text-xs">
@@ -162,7 +198,7 @@ function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
   );
 }
 
-export function ChatMessageCard({
+export const ChatMessageCard = memo(function ChatMessageCard({
   message,
   isStreaming,
   onEditResend,
@@ -253,13 +289,15 @@ export function ChatMessageCard({
             <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 px-4 py-2.5 text-[14px] leading-relaxed shadow-sm whitespace-pre-wrap">
               {message.content}
             </div>
-            <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+            <div className="flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
               <ActionIconButton
                 label={copied ? '已复制' : '复制'}
                 onClick={() => {
-                  void navigator.clipboard.writeText(message.content);
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1600);
+                  void copyTextToClipboard(message.content).then((ok) => {
+                    if (!ok) return;
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1600);
+                  });
                 }}
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
@@ -313,9 +351,56 @@ export function ChatMessageCard({
         </div>
       )}
 
-      <div className="prose-chat text-[14.5px] text-zinc-800 dark:text-zinc-100 [&_pre]:bg-zinc-900 [&_pre]:text-zinc-100 dark:[&_pre]:bg-zinc-950 dark:[&_pre]:border dark:[&_pre]:border-zinc-800 [&_:not(pre)>code]:bg-zinc-100 dark:[&_:not(pre)>code]:bg-zinc-800">
+      <div className="prose-chat text-[14.5px] text-zinc-800 dark:text-zinc-100 [&_:not(pre)>code]:bg-zinc-100 dark:[&_:not(pre)>code]:bg-zinc-800">
         {message.content ? (
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            components={{
+              a({ href, children, ...rest }) {
+                return (
+                  <a
+                    {...rest}
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:opacity-80"
+                  >
+                    {children}
+                  </a>
+                );
+              },
+              table({ children, ...rest }) {
+                return (
+                  <div className="overflow-x-auto my-2">
+                    <table {...rest}>{children}</table>
+                  </div>
+                );
+              },
+              img({ src, alt }) {
+                const safeSrc =
+                  typeof src === 'string' &&
+                  (src.startsWith('data:image/') || src.startsWith('blob:') || src.startsWith('/'))
+                    ? src
+                    : null;
+                if (!safeSrc) {
+                  return <span className="text-xs text-zinc-400">[外部图片已屏蔽: {alt || src}]</span>;
+                }
+                return <img src={safeSrc} alt={alt || ''} className="max-w-full rounded-xl my-2" />;
+              },
+              pre({ children }) {
+                const child = Array.isArray(children) ? children[0] : children;
+                if (child && typeof child === 'object' && 'props' in child) {
+                  const props = (child as { props?: { className?: string; children?: unknown } }).props;
+                  const match = /language-([^\s]+)/.exec(props?.className ?? '');
+                  const rawCode = String(props?.children ?? '').replace(/\n$/, '');
+                  return <CodeFenceBlock language={match?.[1] ?? ''} code={rawCode} />;
+                }
+                return <pre className="p-3 rounded-xl bg-zinc-900 text-zinc-100 overflow-x-auto">{children}</pre>;
+              },
+            }}
+          >
+            {message.content}
+          </ReactMarkdown>
         ) : isStreaming ? (
           <span className="inline-flex items-center gap-2 text-zinc-400 text-sm">
             <Loader2 className="w-4 h-4 animate-spin" />
@@ -325,13 +410,15 @@ export function ChatMessageCard({
       </div>
 
       {!isStreaming && (
-        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs text-zinc-400">
+        <div className="flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs text-zinc-400">
           <ActionIconButton
             label={copied ? '已复制' : '复制'}
             onClick={() => {
-              void navigator.clipboard.writeText(message.content);
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1600);
+              void copyTextToClipboard(message.content).then((ok) => {
+                if (!ok) return;
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1600);
+              });
             }}
           >
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
@@ -363,4 +450,4 @@ export function ChatMessageCard({
       )}
     </div>
   );
-}
+});

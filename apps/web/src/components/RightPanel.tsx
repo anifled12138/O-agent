@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FolderOpen,
   FileText,
@@ -49,6 +49,8 @@ export function RightPanel({
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<string>('');
   const [loadingFiles, setLoadingFiles] = useState(false);
+  const fileReqSeqRef = useRef(0);
+  const listReqSeqRef = useRef(0);
 
   const stepIndexMap = useMemo(
     () => new Map(session.planSteps.map((s, i) => [s.id, i + 1])),
@@ -59,21 +61,31 @@ export function RightPanel({
   const progressPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
 
   async function loadFiles() {
+    const seq = ++listReqSeqRef.current;
     setLoadingFiles(true);
     try {
       const res = await apiFetch<{ files: WorkspaceFile[] }>(`/api/v2/sessions/${session.id}/files`);
-      setFiles(res.files);
+      if (seq === listReqSeqRef.current) {
+        setFiles(res.files);
+      }
     } catch {
       // ignore
     } finally {
-      setLoadingFiles(false);
+      if (seq === listReqSeqRef.current) {
+        setLoadingFiles(false);
+      }
     }
   }
 
+  // Only reset previewed file when switching to a different session (not on updatedAt ticks)
   useEffect(() => {
-    void loadFiles();
     setSelectedFile(null);
     setFileContent('');
+    setTab(session.planSteps.length > 0 ? 'steps' : 'files');
+  }, [session.id]);
+
+  useEffect(() => {
+    void loadFiles();
   }, [session.id, session.updatedAt]);
 
   useEffect(() => {
@@ -83,15 +95,20 @@ export function RightPanel({
   }, [session.planSteps, selectedStepId]);
 
   async function openFile(relPath: string) {
+    const seq = ++fileReqSeqRef.current;
     setSelectedFile(relPath);
     setFileContent('读取中...');
     try {
       const res = await apiFetch<{ content: string }>(
         `/api/v2/sessions/${session.id}/file?path=${encodeURIComponent(relPath)}`,
       );
-      setFileContent(res.content);
+      if (seq === fileReqSeqRef.current) {
+        setFileContent(res.content);
+      }
     } catch {
-      setFileContent('无法预览该文件');
+      if (seq === fileReqSeqRef.current) {
+        setFileContent('无法预览该文件');
+      }
     }
   }
 

@@ -75,8 +75,11 @@ function fileToBase64(file: File): Promise<string> {
 export default function App() {
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('o_agent_theme') === 'dark');
   const [page, setPage] = useState<PageKey>('chat');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
+  );
   const [rightOpen, setRightOpen] = useState(false);
+  const [initialLoaded, setInitialLoaded] = useState(false);
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [authLocked, setAuthLocked] = useState(false);
@@ -111,8 +114,17 @@ export default function App() {
 
   const abortRef = useRef<AbortController | null>(null);
   const reconnectAbortRef = useRef<AbortController | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const selectedModelRef = useRef<{ providerId: string; model: string }>({ providerId: '', model: '' });
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const creatingSessionRef = useRef<Promise<ChatSession> | null>(null);
+
+  activeSessionIdRef.current = activeSessionId;
+  selectedModelRef.current = { providerId: selectedProviderId, model: selectedModel };
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -120,8 +132,12 @@ export default function App() {
   }, [dark]);
 
   const showToast = useCallback((msg: string, err = false) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ msg, err });
-    setTimeout(() => setToast(null), 3800);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 3800);
   }, []);
 
   const refreshGlobal = useCallback(async () => {
@@ -130,6 +146,7 @@ export default function App() {
       setHealth(h);
       if (h.authRequired && !getAuthToken()) {
         setAuthLocked(true);
+        setInitialLoaded(true);
         return;
       }
 
@@ -156,7 +173,7 @@ export default function App() {
       setNotes(no.notes);
       const ordered = buildOrderedEnabledModels(p.providers, nextOrder);
       if (ordered.length > 0) {
-        const currentKey = `${selectedProviderId}::${selectedModel}`;
+        const currentKey = `${selectedModelRef.current.providerId}::${selectedModelRef.current.model}`;
         if (!ordered.some((e) => e.key === currentKey)) {
           setSelectedProviderId(ordered[0].providerId);
           setSelectedModel(ordered[0].model.id);
@@ -171,110 +188,159 @@ export default function App() {
         setAuthToken('');
         setAuthLocked(true);
       }
-    }
-  }, [selectedProviderId, selectedModel]);
-
-  const loadSessionDetail = useCallback(async (id: string) => {
-    try {
-      const res = await apiFetch<{
-        session: ChatSession;
-        messages: ChatMessageItem[];
-        isRunning?: boolean;
-        pendingApprovals?: PendingApproval[];
-        pendingQuestions?: PendingQuestion[];
-        contextStats?: ContextStats;
-      }>(`/api/v2/sessions/${id}`);
-      setMessages(res.messages);
-      setPendingApprovals(res.pendingApprovals ?? []);
-      setPendingQuestions(res.pendingQuestions ?? []);
-      setContextStats(res.contextStats ?? null);
-      setSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
-      if (res.session.providerId) setSelectedProviderId(res.session.providerId);
-      if (res.session.model) setSelectedModel(res.session.model);
-
-      // Auto-reconnect to an in-flight detached background run!
-      if (res.isRunning && !abortRef.current && !reconnectAbortRef.current) {
-        const ctrl = new AbortController();
-        reconnectAbortRef.current = ctrl;
-        setStreaming(true);
-        let draft: ChatMessageItem = {
-          id: 'streaming_draft',
-          sessionId: id,
-          role: 'assistant',
-          content: '',
-          reasoning: '',
-          toolCalls: [],
-          createdAt: new Date().toISOString(),
-        };
-        setStreamingMsg(draft);
-        void subscribeSessionStream(
-          id,
-          (ev) => {
-            if (ev.type === 'reasoning_delta') {
-              draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
-              setStreamingMsg(draft);
-            } else if (ev.type === 'text_delta') {
-              draft = { ...draft, content: draft.content + ev.delta };
-              setStreamingMsg(draft);
-            } else if (ev.type === 'approval_required') {
-              setPendingApprovals((prev) =>
-                prev.some((a) => a.id === ev.approval.id) ? prev : [...prev, ev.approval],
-              );
-            } else if (ev.type === 'approval_resolved') {
-              setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
-            } else if (ev.type === 'question_required') {
-              setPendingQuestions((prev) =>
-                prev.some((q) => q.id === ev.question.id) ? prev : [...prev, ev.question],
-              );
-            } else if (ev.type === 'question_resolved') {
-              setPendingQuestions((prev) => prev.filter((q) => q.id !== ev.questionId));
-            } else if (ev.type === 'tool_start') {
-              draft = {
-                ...draft,
-                toolCalls: draft.toolCalls.some((t) => t.id === ev.tool.id)
-                  ? draft.toolCalls
-                  : [...draft.toolCalls, ev.tool],
-              };
-              setStreamingMsg(draft);
-            } else if (ev.type === 'tool_result') {
-              draft = {
-                ...draft,
-                toolCalls: draft.toolCalls.map((t) => (t.id === ev.tool.id ? ev.tool : t)),
-              };
-              setStreamingMsg(draft);
-            } else if (ev.type === 'plan_update') {
-              setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, planSteps: ev.steps } : s)));
-            } else if (ev.type === 'done') {
-              setStreamingMsg(null);
-              setMessages((prev) =>
-                prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message],
-              );
-            }
-          },
-          ctrl.signal,
-          0,
-        )
-          .catch(() => {})
-          .finally(() => {
-            if (reconnectAbortRef.current === ctrl) {
-              reconnectAbortRef.current = null;
-              setStreaming(false);
-              setStreamingMsg(null);
-            }
-          });
-      }
-    } catch {
-      // ignore
+    } finally {
+      setInitialLoaded(true);
     }
   }, []);
+
+  const loadSessionDetailRef = useRef<(id: string) => Promise<void>>(async () => {});
+
+  const createStreamDispatcher = useCallback(
+    (sessionId: string, options?: { isReconnect?: boolean }) => {
+      let draft: ChatMessageItem = {
+        id: 'streaming_draft',
+        sessionId,
+        role: 'assistant',
+        content: '',
+        reasoning: '',
+        toolCalls: [],
+        createdAt: new Date().toISOString(),
+      };
+      if (activeSessionIdRef.current === sessionId) {
+        setStreamingMsg(draft);
+      }
+
+      return (ev: ChatStreamEvent) => {
+        if (activeSessionIdRef.current !== sessionId) return;
+        if (ev.type === 'user_message') {
+          if (!options?.isReconnect) {
+            setMessages((prev) =>
+              prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message],
+            );
+          }
+        } else if (ev.type === 'context_compacted') {
+          showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} → ${ev.afterTokens} tokens）`);
+        } else if (ev.type === 'reasoning_delta') {
+          draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
+          setStreamingMsg(draft);
+        } else if (ev.type === 'text_delta') {
+          draft = { ...draft, content: draft.content + ev.delta };
+          setStreamingMsg(draft);
+        } else if (ev.type === 'approval_required') {
+          setPendingApprovals((prev) =>
+            prev.some((a) => a.id === ev.approval.id) ? prev : [...prev, ev.approval],
+          );
+        } else if (ev.type === 'approval_resolved') {
+          setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
+          if (ev.decision === 'allow_auto') {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === sessionId ? { ...s, permissionProfile: 'workspace_auto' } : s)),
+            );
+          }
+        } else if (ev.type === 'question_required') {
+          setPendingQuestions((prev) =>
+            prev.some((q) => q.id === ev.question.id) ? prev : [...prev, ev.question],
+          );
+        } else if (ev.type === 'question_resolved') {
+          setPendingQuestions((prev) => prev.filter((q) => q.id !== ev.questionId));
+        } else if (ev.type === 'tool_start') {
+          draft = {
+            ...draft,
+            toolCalls: draft.toolCalls.some((t) => t.id === ev.tool.id)
+              ? draft.toolCalls
+              : [...draft.toolCalls, ev.tool],
+          };
+          setStreamingMsg(draft);
+        } else if (ev.type === 'tool_result') {
+          draft = {
+            ...draft,
+            toolCalls: draft.toolCalls.map((t) => (t.id === ev.tool.id ? ev.tool : t)),
+          };
+          setStreamingMsg(draft);
+        } else if (ev.type === 'plan_update') {
+          setSessions((prev) =>
+            prev.map((s) => (s.id === sessionId ? { ...s, planSteps: ev.steps } : s)),
+          );
+          setRightOpen(true);
+        } else if (ev.type === 'capability_created') {
+          showToast(`助手现场创建并挂载了新工具：${ev.capability.name}`);
+          void refreshGlobal();
+        } else if (ev.type === 'done') {
+          setStreamingMsg(null);
+          setMessages((prev) =>
+            prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message],
+          );
+          void refreshGlobal();
+          void loadSessionDetailRef.current(sessionId);
+        } else if (ev.type === 'error') {
+          showToast(ev.error, true);
+        }
+      };
+    },
+    [refreshGlobal, showToast],
+  );
+
+  const loadSessionDetail = useCallback(
+    async (id: string) => {
+      const seq = ++loadSeqRef.current;
+      try {
+        const res = await apiFetch<{
+          session: ChatSession;
+          messages: ChatMessageItem[];
+          isRunning?: boolean;
+          pendingApprovals?: PendingApproval[];
+          pendingQuestions?: PendingQuestion[];
+          contextStats?: ContextStats;
+        }>(`/api/v2/sessions/${id}`);
+        if (seq !== loadSeqRef.current || activeSessionIdRef.current !== id) return;
+        setMessages(res.messages);
+        setPendingApprovals(res.pendingApprovals ?? []);
+        setPendingQuestions(res.pendingQuestions ?? []);
+        setContextStats(res.contextStats ?? null);
+        setSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
+        if (res.session.providerId) setSelectedProviderId(res.session.providerId);
+        if (res.session.model) setSelectedModel(res.session.model);
+
+        // Auto-reconnect to an in-flight detached background run!
+        if (res.isRunning && !abortRef.current && !reconnectAbortRef.current) {
+          const ctrl = new AbortController();
+          reconnectAbortRef.current = ctrl;
+          setStreaming(true);
+          const onEvent = createStreamDispatcher(id, { isReconnect: true });
+          void subscribeSessionStream(id, onEvent, ctrl.signal, 0)
+            .catch(() => {})
+            .finally(() => {
+              if (reconnectAbortRef.current === ctrl) {
+                reconnectAbortRef.current = null;
+                if (activeSessionIdRef.current === id) {
+                  setStreaming(false);
+                  setStreamingMsg(null);
+                }
+              }
+            });
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [createStreamDispatcher],
+  );
+  loadSessionDetailRef.current = loadSessionDetail;
 
   useEffect(() => {
     void refreshGlobal();
   }, [refreshGlobal]);
 
   useEffect(() => {
+    // Detach any prior session's client SSE reader (server-side runs stay alive & auto-reconnect when switching back!)
+    abortRef.current?.abort();
+    abortRef.current = null;
     reconnectAbortRef.current?.abort();
     reconnectAbortRef.current = null;
+    setStreaming(false);
+    setStreamingMsg(null);
+    setAttachments([]);
+    stickToBottomRef.current = true;
     if (activeSessionId) {
       void loadSessionDetail(activeSessionId);
     } else {
@@ -286,8 +352,17 @@ export default function App() {
   }, [activeSessionId, loadSessionDetail]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, streamingMsg?.content, streamingMsg?.toolCalls.length, pendingApprovals.length]);
+    if (!stickToBottomRef.current) return;
+    bottomRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
+  }, [
+    messages.length,
+    streamingMsg?.content,
+    streamingMsg?.reasoning,
+    streamingMsg?.toolCalls.length,
+    pendingApprovals.length,
+    pendingQuestions.length,
+    streaming,
+  ]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
@@ -385,70 +460,6 @@ export default function App() {
     }
   }
 
-  function createStreamDispatcher(sessionId: string) {
-    let draft: ChatMessageItem = {
-      id: 'streaming_draft',
-      sessionId,
-      role: 'assistant',
-      content: '',
-      reasoning: '',
-      toolCalls: [],
-      createdAt: new Date().toISOString(),
-    };
-    setStreamingMsg(draft);
-
-    return (ev: ChatStreamEvent) => {
-      if (ev.type === 'user_message') {
-        setMessages((prev) => [...prev, ev.message]);
-      } else if (ev.type === 'context_compacted') {
-        showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} → ${ev.afterTokens} tokens）`);
-      } else if (ev.type === 'reasoning_delta') {
-        draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
-        setStreamingMsg(draft);
-      } else if (ev.type === 'text_delta') {
-        draft = { ...draft, content: draft.content + ev.delta };
-        setStreamingMsg(draft);
-      } else if (ev.type === 'approval_required') {
-        setPendingApprovals((prev) => [...prev, ev.approval]);
-      } else if (ev.type === 'approval_resolved') {
-        setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
-        if (ev.decision === 'allow_auto') {
-          setSessions((prev) =>
-            prev.map((s) => (s.id === sessionId ? { ...s, permissionProfile: 'workspace_auto' } : s)),
-          );
-        }
-      } else if (ev.type === 'question_required') {
-        setPendingQuestions((prev) => [...prev, ev.question]);
-      } else if (ev.type === 'question_resolved') {
-        setPendingQuestions((prev) => prev.filter((q) => q.id !== ev.questionId));
-      } else if (ev.type === 'tool_start') {
-        draft = { ...draft, toolCalls: [...draft.toolCalls, ev.tool] };
-        setStreamingMsg(draft);
-      } else if (ev.type === 'tool_result') {
-        draft = {
-          ...draft,
-          toolCalls: draft.toolCalls.map((t) => (t.id === ev.tool.id ? ev.tool : t)),
-        };
-        setStreamingMsg(draft);
-      } else if (ev.type === 'plan_update') {
-        setSessions((prev) =>
-          prev.map((s) => (s.id === sessionId ? { ...s, planSteps: ev.steps } : s)),
-        );
-        setRightOpen(true);
-      } else if (ev.type === 'capability_created') {
-        showToast(`助手现场创建并挂载了新工具：${ev.capability.name}`);
-        void refreshGlobal();
-      } else if (ev.type === 'done') {
-        setStreamingMsg(null);
-        setMessages((prev) => [...prev, ev.message]);
-        void refreshGlobal();
-        void loadSessionDetail(sessionId);
-      } else if (ev.type === 'error') {
-        showToast(ev.error, true);
-      }
-    };
-  }
-
   async function handleSend(overrideText?: string, overrideSession?: ChatSession) {
     const text = (overrideText ?? input).trim();
     const sendAttachments = overrideText ? [] : attachments;
@@ -460,17 +471,29 @@ export default function App() {
       return;
     }
 
+    const prevInput = input;
+    const prevAttachments = attachments;
     if (!overrideText) {
       setInput('');
       setAttachments([]);
     }
+    stickToBottomRef.current = true;
     setStreaming(true);
+    let receivedAnyEvent = false;
+    let ctrl: AbortController | null = null;
+    let targetSessionId = overrideSession?.id ?? activeSession?.id ?? '';
 
     try {
       const session = overrideSession ?? activeSession ?? (await createNewSession(text));
-      const ctrl = new AbortController();
+      targetSessionId = session.id;
+      activeSessionIdRef.current = session.id;
+      ctrl = new AbortController();
       abortRef.current = ctrl;
-      const onEvent = createStreamDispatcher(session.id);
+      const baseDispatch = createStreamDispatcher(session.id);
+      const onEvent = (ev: ChatStreamEvent) => {
+        receivedAnyEvent = true;
+        baseDispatch(ev);
+      };
 
       await streamChatTurn(
         session.id,
@@ -485,14 +508,22 @@ export default function App() {
       );
     } catch (err) {
       if (!(err instanceof Error && err.name === 'AbortError')) {
+        if (!receivedAnyEvent && !overrideText) {
+          setInput(prevInput);
+          setAttachments(prevAttachments);
+        }
         showToast(err instanceof Error ? err.message : String(err), true);
       }
     } finally {
-      setStreaming(false);
-      setStreamingMsg(null);
-      setPendingApprovals([]);
-      setPendingQuestions([]);
-      abortRef.current = null;
+      if (abortRef.current === ctrl) {
+        abortRef.current = null;
+        if (!targetSessionId || activeSessionIdRef.current === targetSessionId) {
+          setStreaming(false);
+          setStreamingMsg(null);
+          setPendingApprovals([]);
+          setPendingQuestions([]);
+        }
+      }
     }
   }
 
@@ -552,9 +583,11 @@ export default function App() {
   }
 
   async function handleResolveApproval(approvalId: string, decision: 'allow' | 'allow_auto' | 'deny') {
-    if (!activeSessionId) return;
+    const targetSessionId =
+      pendingApprovals.find((a) => a.id === approvalId)?.sessionId ?? activeSessionId;
+    if (!targetSessionId) return;
     try {
-      await apiFetch(`/api/v2/sessions/${activeSessionId}/approvals/${approvalId}`, {
+      await apiFetch(`/api/v2/sessions/${targetSessionId}/approvals/${approvalId}`, {
         method: 'POST',
         body: JSON.stringify({ decision }),
       });
@@ -565,9 +598,11 @@ export default function App() {
   }
 
   async function handleAnswerQuestion(questionId: string, answer: string) {
-    if (!activeSessionId) return;
+    const targetSessionId =
+      pendingQuestions.find((q) => q.id === questionId)?.sessionId ?? activeSessionId;
+    if (!targetSessionId) return;
     try {
-      await apiFetch(`/api/v2/sessions/${activeSessionId}/questions/${questionId}`, {
+      await apiFetch(`/api/v2/sessions/${targetSessionId}/questions/${questionId}`, {
         method: 'POST',
         body: JSON.stringify({ answer }),
       });
@@ -609,7 +644,7 @@ export default function App() {
   }
 
   async function handleRewind(messageId: string) {
-    if (!activeSessionId) return;
+    if (!activeSessionId || streaming) return;
     try {
       const res = await apiFetch<{ messages: ChatMessageItem[]; restoredFiles: boolean }>(
         `/api/v2/sessions/${activeSessionId}/rewind`,
@@ -625,6 +660,11 @@ export default function App() {
 
   async function handleEditResend(messageId: string, newContent: string) {
     if (!activeSession || streaming) return;
+    if (providers.length === 0) {
+      showToast('请先配置一个大模型 API Key', true);
+      setPage('settings');
+      return;
+    }
     try {
       const res = await apiFetch<{ messages: ChatMessageItem[] }>(
         `/api/v2/sessions/${activeSession.id}/rewind`,
@@ -767,11 +807,18 @@ export default function App() {
   }
 
   async function handleDeleteSession(id: string) {
-    await apiFetch(`/api/v2/sessions/${id}`, { method: 'DELETE' });
-    setSessions((prev) => prev.filter((s) => s.id !== id));
-    if (activeSessionId === id) {
-      setActiveSessionId(null);
-      setMessages([]);
+    try {
+      if (activeSessionId === id && streaming) {
+        await handleStop();
+      }
+      await apiFetch(`/api/v2/sessions/${id}`, { method: 'DELETE' });
+      setSessions((prev) => prev.filter((s) => s.id !== id));
+      if (activeSessionId === id) {
+        setActiveSessionId(null);
+        setMessages([]);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
     }
   }
 
@@ -806,9 +853,14 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-white dark:bg-[#141417] text-zinc-900 dark:text-zinc-100">
-      {/* Left Minimal Sidebar */}
+      {/* Left Minimal Sidebar (overlay drawer on narrow mobile screens, fixed rail on desktop) */}
       {sidebarOpen && (
-        <aside className="w-64 shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-[#f7f7f8] dark:bg-[#0e0e11] flex flex-col">
+        <>
+          <div
+            onClick={() => setSidebarOpen(false)}
+            className="fixed inset-0 z-30 bg-black/30 md:hidden"
+          />
+          <aside className="fixed md:static inset-y-0 left-0 z-40 w-64 shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-[#f7f7f8] dark:bg-[#0e0e11] flex flex-col">
           <div className="h-13 px-3 flex items-center justify-between">
             <button
               type="button"
@@ -859,7 +911,7 @@ export default function App() {
                         e.stopPropagation();
                         void handleDeleteSession(s.id);
                       }}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded hover:text-rose-500 transition"
+                      className="sm:opacity-0 sm:group-hover:opacity-100 p-1 rounded hover:text-rose-500 transition"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
@@ -937,7 +989,7 @@ export default function App() {
               >
                 {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
-              {health?.authRequired && (
+              {Boolean(getAuthToken()) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -953,6 +1005,7 @@ export default function App() {
             </div>
           </div>
         </aside>
+        </>
       )}
 
       {/* Main Content */}
@@ -977,7 +1030,10 @@ export default function App() {
                       <input
                         value={wsInput}
                         onChange={(e) => setWsInput(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && void handleSaveWorkspace()}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if (e.key === 'Enter') void handleSaveWorkspace();
+                        }}
                         className="text-xs font-mono px-2 py-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 w-60"
                         autoFocus
                       />
@@ -1117,7 +1173,15 @@ export default function App() {
 
             {page === 'chat' && (
               <div className="flex-1 flex flex-col min-h-0">
-                <div className="flex-1 overflow-y-auto px-4 py-6">
+                <div
+                  ref={chatScrollRef}
+                  onScroll={(e) => {
+                    const el = e.currentTarget;
+                    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                    stickToBottomRef.current = distFromBottom < 80;
+                  }}
+                  className="flex-1 overflow-y-auto px-4 py-6"
+                >
                   <div className="max-w-3xl mx-auto space-y-6">
                     {activeSession?.compactedSummary && (
                       <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 px-3.5 py-2.5 text-xs text-zinc-500 dark:text-zinc-400">
@@ -1140,7 +1204,7 @@ export default function App() {
                           </p>
                         </div>
 
-                        {providers.length === 0 ? (
+                        {initialLoaded && providers.length === 0 ? (
                           <div className="max-w-md mx-auto rounded-2xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/20 p-5 text-left space-y-3">
                             <div className="flex items-center gap-2 text-sm font-medium text-amber-900 dark:text-amber-200">
                               <KeyRound className="w-4 h-4" />

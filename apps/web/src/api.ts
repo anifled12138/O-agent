@@ -420,14 +420,8 @@ async function readSseStream(res: Response, onEvent: (ev: ChatStreamEvent) => vo
   const decoder = new TextDecoder();
   let buffer = '';
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r?\n\r?\n/);
-    buffer = frames.pop() ?? '';
-
-    for (const frame of frames) {
+  const dispatchFrames = (rawFrames: string[]) => {
+    for (const frame of rawFrames) {
       const dataLine = frame
         .split(/\r?\n/)
         .filter((l) => l.startsWith('data:'))
@@ -440,6 +434,23 @@ async function readSseStream(res: Response, onEvent: (ev: ChatStreamEvent) => vo
         // ignore malformed frame
       }
     }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? '';
+      dispatchFrames(frames);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      dispatchFrames(buffer.split(/\r?\n\r?\n/));
+    }
+  } finally {
+    reader.releaseLock();
   }
 }
 

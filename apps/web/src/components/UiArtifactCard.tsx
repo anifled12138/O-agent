@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Code2, Download, Maximize2, Minimize2, Sparkles } from 'lucide-react';
 import type { UiArtifactPayload } from '../api';
 
@@ -40,8 +40,18 @@ function buildSandboxedSrcDoc(rawHtml: string, isDark: boolean): string {
 export function UiArtifactCard({ artifact }: { artifact: UiArtifactPayload }) {
   const [showCode, setShowCode] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const isDark =
-    typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
+  const [isDark, setIsDark] = useState(
+    () => typeof document !== 'undefined' && document.documentElement.classList.contains('dark'),
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const obs = new MutationObserver(() => {
+      setIsDark(document.documentElement.classList.contains('dark'));
+    });
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    return () => obs.disconnect();
+  }, []);
 
   const srcDoc = useMemo(() => buildSandboxedSrcDoc(artifact.html, isDark), [artifact.html, isDark]);
   const height = expanded ? Math.min(Math.max(artifact.height * 1.6, 520), 820) : artifact.height;

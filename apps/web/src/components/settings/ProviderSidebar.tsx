@@ -77,7 +77,7 @@ export function ProviderSidebar({
           ) : (
             providers.map((p) => {
               const active = mode === 'provider' && selectedId === p.id;
-              const enabledCount = (p.models?.filter((m) => m.enabled).length ?? p.enabledModels?.length) || 1;
+              const enabledCount = p.models?.filter((m) => m.enabled).length ?? p.enabledModels?.length ?? 0;
               const totalCount = p.models?.length || enabledCount;
               return (
                 <button

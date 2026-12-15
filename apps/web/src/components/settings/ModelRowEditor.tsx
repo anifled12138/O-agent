@@ -222,7 +222,10 @@ export function ModelRowEditor({
                 list={`model-suggestions-${model.id}`}
                 value={draftId}
                 onChange={(e) => setDraftId(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && applyEdit()}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') applyEdit();
+                }}
                 className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs font-mono"
               />
               {suggestions && suggestions.length > 0 && (
@@ -238,7 +241,10 @@ export function ModelRowEditor({
               <input
                 value={draftAlias}
                 onChange={(e) => setDraftAlias(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && applyEdit()}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') applyEdit();
+                }}
                 placeholder={draftId}
                 className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs"
               />

@@ -1,4 +1,4 @@
-import { useRef, type ClipboardEvent } from 'react';
+import { useEffect, useMemo, useRef, type ClipboardEvent } from 'react';
 import {
   Send,
   Square,
@@ -68,7 +68,18 @@ export function ChatComposer({
   onStop: () => void;
 }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const orderedModels = buildOrderedEnabledModels(providers, modelOrder);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const orderedModels = useMemo(
+    () => buildOrderedEnabledModels(providers, modelOrder),
+    [providers, modelOrder],
+  );
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 44), 168)}px`;
+  }, [input]);
 
   function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
     const items = Array.from(e.clipboardData?.items ?? []);
@@ -132,10 +143,12 @@ export function ChatComposer({
         )}
 
         <textarea
+          ref={textareaRef}
           value={input}
           onChange={(e) => onInputChange(e.target.value)}
           onPaste={handlePaste}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               onSend();
@@ -143,7 +156,7 @@ export function ChatComposer({
           }}
           rows={2}
           placeholder="输入任务或问题（支持粘贴截图 / 拖拽文件，Enter 发送，Shift + Enter 换行）..."
-          className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none px-1"
+          className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none px-1 overflow-y-auto"
         />
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-1 border-t border-zinc-100 dark:border-zinc-800/80">

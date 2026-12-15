@@ -75,13 +75,13 @@ export function ToolDetailPane({
     setSampleJson(formatted);
     setTestInputJson(formatted);
     setSaveNote('');
-    setFsReadText((tool.permissions?.fsReadPaths ?? (tool.tier === 'L3_RELEASE' ? ['.'] : ['.'])).join('\n'));
+    setFsReadText((tool.permissions?.fsReadPaths ?? ['.']).join('\n'));
     setFsWriteText((tool.permissions?.fsWritePaths ?? []).join('\n'));
     setHostsText((tool.permissions?.netHttpsHosts ?? []).join('\n'));
     setTimeoutMs(tool.permissions?.timeoutMs ?? 5000);
     setTestResult(null);
     setSubTab('code');
-  }, [tool.id, tool.version, tool.updatedAt]);
+  }, [tool.id, tool.version]);
 
   const badge = tierMeta(tool.tier);
   const isBuiltIn = tool.tier === 'BUILTIN';
