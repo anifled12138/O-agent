@@ -8,21 +8,21 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import type { WebSocket } from 'ws';
 import {
   newId,
-  type EffectReconciliationDecision,
-  type EnvFingerprint,
-  type EventEnvelope,
-  type HandoffBundle,
+  type CapabilityContract,
   type RuntimeNodeInfo,
   type WsControlMessage,
 } from '@harness/protocol';
 import { createCoreToolsPlugin, Microkernel } from '@harness/kernel';
 import { createModelClient, SecretVault, type ProviderConfig } from '@harness/provider';
 import { BootstrapEngine } from '@harness/bootstrap';
-import { ReActDagEngine } from '@harness/dag';
-import { DomainWikiEngine } from '@harness/wiki';
-import { ABLATION_PRESETS, EvolutionEvalEngine } from '@harness/eval';
-import { HandoffManager } from '@harness/sync';
-import { HarnessStore, type StoredTaskRecord } from './store.js';
+import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
+import {
+  HarnessStore,
+  type ChatSession,
+  type ExperienceNote,
+  type StoredMessage,
+} from './store.js';
+import { runRealAgentTurn, type StreamEvent } from './agent-runner.js';
 
 export interface ServerConfig {
   dataDir: string;
@@ -40,23 +40,24 @@ interface ConnectedLocalNode {
   pendingRequests: Map<string, { resolve: (val: unknown) => void; reject: (err: Error) => void }>;
 }
 
+const IGNORED_FS = new Set(['.git', 'node_modules', 'dist', '.cache']);
+
 /**
- * Unified Control Plane + Cloud/Local Isomorphic Runtime Application.
- * Hosts REST/SSE APIs, WebSocket Local-Daemon Relay, and static Web UI in a single lightweight process.
+ * Real, Clean, Production-Ready O-Agent Server:
+ * - Real streaming LLM chat sessions (DeepSeek / OpenAI / Anthropic / OpenAI-compatible)
+ * - Real workspace file tools, command execution, workspace file browser & checkpoint rewind
+ * - Real live self-bootstrapping tools (create_tool -> L1 -> L2 -> L3)
+ * - Real Experience Notes (Wiki) & Cloud <-> Local seamless session handoff
  */
 export class HarnessServerApp {
   public readonly app: Hono;
   public readonly kernel: Microkernel;
   public readonly bootstrap: BootstrapEngine;
-  public readonly dag: ReActDagEngine;
-  public readonly wiki: DomainWikiEngine;
-  public readonly evalEngine: EvolutionEvalEngine;
-  public readonly handoff: HandoffManager;
   public readonly store: HarnessStore;
   public readonly vault: SecretVault;
 
   private readonly localNodes = new Map<string, ConnectedLocalNode>();
-  private readonly sseSubscribers = new Set<(evt: EventEnvelope) => void>();
+  private readonly activeAbortControllers = new Map<string, AbortController>();
 
   constructor(public readonly config: ServerConfig) {
     this.vault = new SecretVault(config.masterSecret);
@@ -65,116 +66,82 @@ export class HarnessServerApp {
     );
     this.kernel = new Microkernel(config.runtimeId);
     this.bootstrap = new BootstrapEngine(this.kernel);
-    this.dag = new ReActDagEngine(this.kernel);
-    this.wiki = new DomainWikiEngine(
-      this.kernel,
-      config.dataDir === ':memory:' ? undefined : path.join(config.dataDir, 'wiki'),
-    );
-    this.evalEngine = new EvolutionEvalEngine(this.kernel);
-    this.handoff = new HandoffManager();
-
-    // Persist every kernel event and fan out to SSE listeners
-    this.kernel.events.subscribe((evt) => {
-      try {
-        this.store.appendEvent(evt);
-      } catch {
-        // Ignore store errors on shutdown
-      }
-      for (const sub of this.sseSubscribers) {
-        sub(evt);
-      }
-    });
-
     this.app = new Hono();
     this.setupRoutes();
   }
 
   async init(): Promise<void> {
     await this.kernel.mountPlugin(createCoreToolsPlugin());
-    await this.kernel.mountPlugin(this.bootstrap.createMetaToolsPlugin());
 
-    // Register default mock + DeepSeek preset if store has no providers yet
+    // Auto-import API keys from environment variables if user has none configured yet
     if (this.store.listProviders().length === 0) {
-      this.store.saveProvider(
-        {
-          id: 'provider_mock',
-          name: 'Built-in Deterministic Harness Simulator',
-          kind: 'mock',
-          baseUrl: 'mock://local',
-          model: 'deepseek-v4-sim',
-          contextWindow: 128000,
-        },
-        null,
-        true,
-      );
-      this.store.saveProvider(
-        {
-          id: 'provider_deepseek',
-          name: 'DeepSeek Chat (Prefix-Cache Ready)',
-          kind: 'deepseek',
-          baseUrl: 'https://api.deepseek.com/v1',
-          model: 'deepseek-chat',
-          contextWindow: 128000,
-        },
-        null,
-        false,
-      );
+      if (process.env.DEEPSEEK_API_KEY) {
+        this.store.saveProvider(
+          {
+            id: 'prov_deepseek_env',
+            name: 'DeepSeek Chat',
+            kind: 'deepseek',
+            baseUrl: 'https://api.deepseek.com/v1',
+            model: 'deepseek-chat',
+            contextWindow: 128000,
+          },
+          this.vault.encrypt(process.env.DEEPSEEK_API_KEY),
+          true,
+        );
+      } else if (process.env.OPENAI_API_KEY) {
+        this.store.saveProvider(
+          {
+            id: 'prov_openai_env',
+            name: 'OpenAI GPT-4o',
+            kind: 'openai',
+            baseUrl: 'https://api.openai.com/v1',
+            model: 'gpt-4o',
+            contextWindow: 128000,
+          },
+          this.vault.encrypt(process.env.OPENAI_API_KEY),
+          true,
+        );
+      } else if (process.env.ANTHROPIC_API_KEY) {
+        this.store.saveProvider(
+          {
+            id: 'prov_anthropic_env',
+            name: 'Claude Sonnet',
+            kind: 'anthropic',
+            baseUrl: 'https://api.anthropic.com',
+            model: 'claude-3-7-sonnet-latest',
+            contextWindow: 200000,
+          },
+          this.vault.encrypt(process.env.ANTHROPIC_API_KEY),
+          true,
+        );
+      }
     }
-
-    // Seed baseline + full-harness generations for Evolution Lab
-    if (this.evalEngine.listGenerations().length === 0) {
-      const seedGen = this.evalEngine.registerGeneration({
-        name: 'Gen-0 Seed Linear Baseline',
-        systemPromptTemplate: 'Solve the task linearly with core tools.',
-        loopPluginId: 'plugin.loop.react-linear',
-        ablationFlags: ABLATION_PRESETS.seed_baseline,
-        status: 'superseded',
-      });
-      this.evalEngine.registerGeneration({
-        name: 'Gen-1 Harness V2 Stable (DAG + Wiki + Bootstrap)',
-        parentId: seedGen.id,
-        systemPromptTemplate:
-          'You operate inside Harness V2: decompose complex tasks into verifiable ReAct-DAG nodes, reuse Domain Wiki SOPs, and self-bootstrap L1->L2->L3 capabilities on gaps.',
-        loopPluginId: 'plugin.loop.react-dag',
-        ablationFlags: ABLATION_PRESETS.full_harness,
-        status: 'stable',
-      });
-    }
-  }
-
-  getEnvFingerprint(): EnvFingerprint {
-    return {
-      os: process.platform,
-      arch: process.arch,
-      nodeVersion: process.version,
-      runtimeKind: this.config.runtimeKind,
-      installedCapabilitiesDigest: JSON.stringify(this.kernel.getEpochSnapshot().capabilityDigests),
-    };
   }
 
   getSelfNodeInfo(): RuntimeNodeInfo {
-    const activeTaskIds = this.store
-      .listTasks()
-      .filter((t) => t.executionNodeId === this.config.runtimeId && t.status === 'running')
-      .map((t) => t.id);
+    const activeIds = Array.from(this.activeAbortControllers.keys());
     return {
       nodeId: this.config.runtimeId,
       name: this.config.runtimeName,
       kind: this.config.runtimeKind,
       os: `${os.platform()} ${os.release()}`,
       arch: os.arch(),
-      status: activeTaskIds.length > 0 ? 'busy' : 'online',
-      workspaceRoot: this.config.dataDir === ':memory:' ? os.tmpdir() : path.join(this.config.dataDir, 'workspaces'),
-      activeTaskIds,
+      status: activeIds.length > 0 ? 'busy' : 'online',
+      workspaceRoot: this.getDefaultWorkspacesRoot(),
+      activeTaskIds: activeIds,
       capabilityEpoch: this.kernel.currentEpoch,
       lastHeartbeatAt: new Date().toISOString(),
     };
   }
 
-  /** Handle an incoming WebSocket connection from a Local Harness Daemon. */
+  getDefaultWorkspacesRoot(): string {
+    return this.config.dataDir === ':memory:'
+      ? path.join(os.tmpdir(), 'o-agent-workspaces')
+      : path.join(this.config.dataDir, 'workspaces');
+  }
+
   handleLocalNodeSocket(ws: WebSocket): void {
     let registeredNodeId: string | null = null;
-
     ws.on('message', (raw) => {
       let msg: WsControlMessage;
       try {
@@ -182,10 +149,9 @@ export class HarnessServerApp {
       } catch {
         return;
       }
-
       if (msg.type === 'node.register') {
         if (this.config.authToken && msg.token !== this.config.authToken) {
-          ws.send(JSON.stringify({ type: 'node.registered', ok: false, error: 'Invalid auth token' }));
+          ws.send(JSON.stringify({ type: 'node.registered', ok: false, error: 'Unauthorized' }));
           ws.close(1008, 'Unauthorized');
           return;
         }
@@ -198,36 +164,20 @@ export class HarnessServerApp {
         ws.send(JSON.stringify({ type: 'node.registered', ok: true }));
         return;
       }
-
       if (!registeredNodeId) return;
       const entry = this.localNodes.get(registeredNodeId);
       if (!entry) return;
-
       if (msg.type === 'node.heartbeat') {
         entry.info.activeTaskIds = msg.activeTaskIds;
         entry.info.capabilityEpoch = msg.capabilityEpoch;
         entry.info.status = msg.activeTaskIds.length > 0 ? 'busy' : 'online';
         entry.info.lastHeartbeatAt = msg.timestamp;
-      } else if (msg.type === 'stream.event') {
-        try {
-          this.kernel.events.importEvents([msg.event]);
-          this.store.appendEvent(msg.event);
-          for (const sub of this.sseSubscribers) sub(msg.event);
-        } catch {
-          // Ignore malformed event
-        }
       } else if (msg.type === 'remote.ack') {
         const pending = entry.pendingRequests.get(msg.requestId);
         if (pending) {
           entry.pendingRequests.delete(msg.requestId);
           if (msg.ok) pending.resolve(msg.result);
-          else pending.reject(new Error(msg.error ?? 'Remote command failed'));
-        }
-      } else if (msg.type === 'handoff.bundle') {
-        const pending = entry.pendingRequests.get(msg.requestId);
-        if (pending) {
-          entry.pendingRequests.delete(msg.requestId);
-          pending.resolve(msg.bundle);
+          else pending.reject(new Error(msg.error ?? 'Remote action failed'));
         }
       }
     });
@@ -236,759 +186,509 @@ export class HarnessServerApp {
       if (registeredNodeId) {
         const entry = this.localNodes.get(registeredNodeId);
         if (entry && entry.ws === ws) {
-          for (const req of entry.pendingRequests.values()) {
-            req.reject(new Error('Local node disconnected'));
-          }
           entry.info.status = 'offline';
         }
       }
     });
   }
 
-  async sendToLocalNode<T>(nodeId: string, msg: WsControlMessage & { requestId: string }): Promise<T> {
-    const node = this.localNodes.get(nodeId);
-    if (!node || node.info.status === 'offline' || node.ws.readyState !== 1) {
-      throw new Error(`Local node "${nodeId}" is offline`);
+  private resolveModelClient(providerId?: string | null) {
+    const providers = this.store.listProviders();
+    const picked = (providerId ? providers.find((p) => p.id === providerId) : undefined) ?? providers[0];
+    if (!picked) {
+      throw new Error('还没有配置大模型 API，请先点击左下角「设置」添加 DeepSeek / OpenAI / Anthropic 密钥。');
     }
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        node.pendingRequests.delete(msg.requestId);
-        reject(new Error(`Remote request ${msg.requestId} timed out`));
-      }, 20000);
-      node.pendingRequests.set(msg.requestId, {
-        resolve: (val) => {
-          clearTimeout(timer);
-          resolve(val as T);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      node.ws.send(JSON.stringify(msg));
-    });
+    if (picked.kind !== 'mock' && !picked.encryptedApiKey) {
+      throw new Error(`模型 "${picked.name}" 尚未填写 API Key，请在「设置」中补充。`);
+    }
+    const apiKey = picked.encryptedApiKey ? this.vault.decrypt(picked.encryptedApiKey) : undefined;
+    return createModelClient({ ...picked, apiKey });
   }
 
   private setupRoutes(): void {
-    this.app.use('/api/*', cors({ origin: '*', allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'] }));
+    this.app.use('/api/*', cors({ origin: '*', allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] }));
 
-    // Optional bearer token auth when HARNESS_AUTH_TOKEN is configured
     this.app.use('/api/v2/*', async (c, next) => {
       if (c.req.path === '/api/v2/health') return next();
       if (!this.config.authToken) return next();
       const auth = c.req.header('authorization')?.replace(/^Bearer\s+/i, '').trim();
-      const queryToken = c.req.query('token');
-      if (auth !== this.config.authToken && queryToken !== this.config.authToken) {
+      const q = c.req.query('token');
+      if (auth !== this.config.authToken && q !== this.config.authToken) {
         return c.json({ error: 'Unauthorized' }, 401);
       }
       return next();
     });
 
-    // 1. Health & Runtime Telemetry
+    // 1. Health
     this.app.get('/api/v2/health', (c) => {
       const mem = process.memoryUsage();
       return c.json({
         ok: true,
         runtime: this.getSelfNodeInfo(),
         epochSnapshot: this.kernel.getEpochSnapshot(),
-        memoryMb: {
-          rss: Math.round(mem.rss / 1024 / 1024),
-          heapUsed: Math.round(mem.heapUsed / 1024 / 1024),
-        },
-        connectedLocalNodes: Array.from(this.localNodes.values()).filter((n) => n.info.status !== 'offline').length,
+        memoryMb: { rss: Math.round(mem.rss / 1024 / 1024), heapUsed: Math.round(mem.heapUsed / 1024 / 1024) },
+        hasConfiguredProvider: this.store.listProviders().some((p) => p.kind === 'mock' || p.hasApiKey),
         authRequired: Boolean(this.config.authToken),
-        timestamp: new Date().toISOString(),
       });
     });
 
-    // 2. Runtime Nodes (Cloud + Paired Local Daemons)
+    // 2. Runtime Nodes
     this.app.get('/api/v2/nodes', (c) => {
-      const nodes: RuntimeNodeInfo[] = [
-        this.getSelfNodeInfo(),
-        ...Array.from(this.localNodes.values()).map((n) => n.info),
-      ];
-      return c.json({ nodes });
+      return c.json({
+        nodes: [this.getSelfNodeInfo(), ...Array.from(this.localNodes.values()).map((n) => n.info)],
+      });
     });
 
-    // 3. Providers
+    // 3. Providers (CRUD + Real Connectivity Test)
     this.app.get('/api/v2/providers', (c) => {
-      const list = this.store.listProviders().map(({ encryptedApiKey: _hidden, ...rest }) => rest);
-      return c.json({ providers: list });
+      return c.json({
+        providers: this.store.listProviders().map(({ encryptedApiKey: _hidden, ...rest }) => rest),
+      });
     });
 
     this.app.post('/api/v2/providers', async (c) => {
       const body = (await c.req.json()) as Partial<ProviderConfig> & { isDefault?: boolean };
       if (!body.name || !body.kind || !body.model) {
-        return c.json({ error: 'name, kind, and model are required' }, 400);
+        return c.json({ error: '请填写名称、类型和模型名' }, 400);
       }
       const cfg: ProviderConfig = {
         id: body.id ?? newId('prov'),
-        name: body.name,
+        name: body.name.trim(),
         kind: body.kind,
-        baseUrl: body.baseUrl ?? 'https://api.deepseek.com/v1',
-        model: body.model,
+        baseUrl: (body.baseUrl ?? 'https://api.deepseek.com/v1').trim(),
+        model: body.model.trim(),
         contextWindow: body.contextWindow ?? 128000,
       };
-      const encKey = body.apiKey ? this.vault.encrypt(body.apiKey) : null;
-      this.store.saveProvider(cfg, encKey, Boolean(body.isDefault));
-      return c.json({ ok: true, provider: { ...cfg, hasApiKey: Boolean(encKey) } });
+      const enc = body.apiKey?.trim() ? this.vault.encrypt(body.apiKey.trim()) : null;
+      this.store.saveProvider(cfg, enc, body.isDefault ?? true);
+      return c.json({ ok: true, provider: { ...cfg, hasApiKey: Boolean(enc) } });
     });
 
-    // 4. Tasks & ReAct-DAG Execution
-    this.app.get('/api/v2/tasks', (c) => {
-      return c.json({ tasks: this.store.listTasks() });
+    this.app.delete('/api/v2/providers/:id', (c) => {
+      this.store.deleteProvider(c.req.param('id'));
+      return c.json({ ok: true });
     });
 
-    this.app.get('/api/v2/tasks/:id', (c) => {
-      const task = this.store.getTask(c.req.param('id'));
-      if (!task) return c.json({ error: 'Task not found' }, 404);
-      const events = this.store.getTaskEvents(task.id);
-      return c.json({ task, events });
-    });
-
-    this.app.get('/api/v2/tasks/:id/stream', (c) => {
-      const taskId = c.req.param('id');
-      return streamSSE(c, async (stream) => {
-        const existing = this.store.getTaskEvents(taskId, 100);
-        for (const evt of existing) {
-          await stream.writeSSE({ event: evt.kind, data: JSON.stringify(evt) });
+    this.app.post('/api/v2/providers/test', async (c) => {
+      try {
+        const body = (await c.req.json()) as Partial<ProviderConfig> & { providerId?: string };
+        let client;
+        if (body.providerId) {
+          client = this.resolveModelClient(body.providerId);
+        } else {
+          if (!body.kind || !body.model) return c.json({ error: '请填写模型类型与名称' }, 400);
+          client = createModelClient({
+            id: 'test_conn',
+            name: body.name ?? 'Test',
+            kind: body.kind,
+            baseUrl: body.baseUrl ?? 'https://api.deepseek.com/v1',
+            model: body.model,
+            apiKey: body.apiKey,
+            contextWindow: 128000,
+          });
         }
-        const handler = (evt: EventEnvelope) => {
-          if (evt.taskId === taskId || evt.taskId === 'system') {
-            void stream.writeSSE({ event: evt.kind, data: JSON.stringify(evt) });
-          }
-        };
-        this.sseSubscribers.add(handler);
-        stream.onAbort(() => {
-          this.sseSubscribers.delete(handler);
+        const res = await client.complete({
+          messages: [{ role: 'user', content: 'Reply with OK only.' }],
+          maxTokens: 16,
         });
-        // Keep connection open with periodic heartbeat
-        while (!c.req.raw.signal.aborted) {
-          await new Promise((r) => setTimeout(r, 15000));
-          await stream.writeSSE({ event: 'ping', data: JSON.stringify({ ts: Date.now() }) });
-        }
-      });
-    });
-
-    this.app.post('/api/v2/tasks', async (c) => {
-      const body = (await c.req.json()) as {
-        title?: string;
-        goal: string;
-        targetNodeId?: string;
-        wikiEntryId?: string;
-        autoApproveIrreversible?: boolean;
-        simulateFault?: boolean;
-      };
-      if (!body.goal?.trim()) {
-        return c.json({ error: 'goal is required' }, 400);
-      }
-
-      const taskId = newId('task');
-      const logicalTaskId = newId('ltask');
-      const targetNodeId = body.targetNodeId ?? this.config.runtimeId;
-      const now = new Date().toISOString();
-
-      // Dispatch remotely if targeting a paired Local Daemon
-      if (targetNodeId !== this.config.runtimeId) {
-        const remoteRes = await this.sendToLocalNode<{ dag: StoredTaskRecord['dag']; workspaceDir: string }>(
-          targetNodeId,
-          {
-            type: 'remote.dispatch_task',
-            requestId: newId('req'),
-            taskId,
-            goal: body.goal,
-            options: { title: body.title, autoApproveIrreversible: body.autoApproveIrreversible },
-          },
-        );
-        const rec: StoredTaskRecord = {
-          id: taskId,
-          logicalTaskId,
-          segmentIndex: 1,
-          title: body.title ?? body.goal.slice(0, 48),
-          rootGoal: body.goal,
-          executionNodeId: targetNodeId,
-          status: remoteRes.dag.status,
-          dag: remoteRes.dag,
-          workspaceDir: remoteRes.workspaceDir,
-          createdAt: now,
-          updatedAt: new Date().toISOString(),
-        };
-        this.store.saveTask(rec);
-        return c.json({ task: rec });
-      }
-
-      // Local/Cloud execution inside this isomorphic Microkernel
-      const workspaceDir = path.join(
-        this.config.dataDir === ':memory:' ? os.tmpdir() : path.join(this.config.dataDir, 'workspaces'),
-        taskId,
-      );
-      await fs.mkdir(workspaceDir, { recursive: true });
-
-      const activeProvider = this.store.listProviders()[0];
-      const modelClient = activeProvider
-        ? createModelClient({
-            ...activeProvider,
-            apiKey: activeProvider.encryptedApiKey
-              ? this.vault.decrypt(activeProvider.encryptedApiKey)
-              : undefined,
-          })
-        : undefined;
-      const engine = new ReActDagEngine(this.kernel, modelClient);
-
-      let graph;
-      if (body.wikiEntryId) {
-        const entry = this.wiki.getEntry(body.wikiEntryId);
-        if (!entry) return c.json({ error: 'Wiki entry not found' }, 404);
-        graph = this.wiki.compileSopToDag({
-          entry,
-          taskId,
-          rootGoal: body.goal,
-          dagEngine: engine,
-        });
-      } else {
-        // Decompose into a clean multi-branch verifiable ReAct-DAG
-        graph = engine.createGraph({
-          taskId,
-          title: body.title ?? body.goal.slice(0, 48),
-          rootGoal: body.goal,
-          nodes: [
-            {
-              id: 'n_analyze',
-              title: '环境探测与需求分析',
-              goal: `Analyze task requirements and inspect workspace for: ${body.goal}`,
-              toolName: 'fs_write',
-              toolArgs: {
-                path: 'plan.md',
-                content: `# Task Plan\n\nGoal: ${body.goal}\nCreated: ${now}\n`,
-              },
-              effectClass: 'compensatable',
-              postVerifiers: [{ id: 'v1', kind: 'file_exists', target: 'plan.md', description: 'plan.md created' }],
-            },
-            {
-              id: 'n_branch_a',
-              title: '并行分支 A：核心实现',
-              goal: `Generate core artifact for: ${body.goal}`,
-              toolName: 'fs_write',
-              toolArgs: {
-                path: 'artifact-a.json',
-                content: JSON.stringify({ branch: 'A', goal: body.goal, verified: true }, null, 2),
-              },
-              effectClass: 'compensatable',
-              postVerifiers: [
-                { id: 'v2', kind: 'file_exists', target: 'artifact-a.json', description: 'artifact-a.json verified' },
-              ],
-            },
-            {
-              id: 'n_branch_b',
-              title: '并行分支 B：校验脚本',
-              goal: `Write validation report for: ${body.goal}`,
-              toolName: 'fs_write',
-              toolArgs: {
-                path: 'validation.txt',
-                content: body.simulateFault ? 'BAD_OUTPUT_TRIGGER' : 'PASS: all checks verified\n',
-              },
-              effectClass: 'compensatable',
-              postVerifiers: [
-                {
-                  id: 'v3',
-                  kind: 'regex_match',
-                  target: 'digest',
-                  expected: 'sha256:',
-                  description: 'digest present',
-                },
-              ],
-            },
-            {
-              id: 'n_publish',
-              title: '最终整合与不可逆交付门禁',
-              goal: `Finalize delivery for: ${body.goal}`,
-              toolName: 'fs_write',
-              toolArgs: {
-                path: 'SUMMARY.md',
-                content: `# Completed\n\nGoal: ${body.goal}\nStatus: Verified\n`,
-              },
-              effectClass: body.autoApproveIrreversible ? 'compensatable' : 'irreversible',
-            },
-          ],
-          edges: [
-            { from: 'n_analyze', to: 'n_branch_a', kind: 'data' },
-            { from: 'n_analyze', to: 'n_branch_b', kind: 'data' },
-            { from: 'n_branch_a', to: 'n_publish', kind: 'verification' },
-            { from: 'n_branch_b', to: 'n_publish', kind: 'verification' },
-          ],
-        });
-      }
-
-      const result = await engine.execute(graph, {
-        workspaceDir,
-        autoApproveIrreversible: Boolean(body.autoApproveIrreversible),
-        onRewriteNode: async ({ failedNode }) => ({
-          goal: `${failedNode.goal} (rewritten after fault)`,
-          toolArgs: { ...(failedNode.toolArgs ?? {}), content: 'PASS: recovered cleanly\n' },
-        }),
-      });
-
-      const rec: StoredTaskRecord = {
-        id: taskId,
-        logicalTaskId,
-        segmentIndex: 1,
-        title: result.graph.title,
-        rootGoal: body.goal,
-        executionNodeId: this.config.runtimeId,
-        status: result.graph.status,
-        dag: result.graph,
-        workspaceDir,
-        createdAt: now,
-        updatedAt: new Date().toISOString(),
-      };
-      this.store.saveTask(rec);
-      return c.json({ task: rec, metrics: result.metrics, recoveryHistory: result.recoveryHistory });
-    });
-
-    // Surgical Node Approval
-    this.app.post('/api/v2/tasks/:id/nodes/:nodeId/approve', async (c) => {
-      const task = this.store.getTask(c.req.param('id'));
-      if (!task) return c.json({ error: 'Task not found' }, 404);
-      const { approved } = (await c.req.json()) as { approved: boolean };
-      const nodeId = c.req.param('nodeId');
-
-      this.dag.approveNode(task.dag, nodeId, Boolean(approved));
-      if (approved) {
-        const res = await this.dag.execute(task.dag, {
-          workspaceDir: task.workspaceDir,
-          autoApproveIrreversible: false,
-        });
-        task.dag = res.graph;
-      }
-      task.status = task.dag.status;
-      task.updatedAt = new Date().toISOString();
-      this.store.saveTask(task);
-      return c.json({ task });
-    });
-
-    // Surgical Node Rewrite
-    this.app.post('/api/v2/tasks/:id/nodes/:nodeId/rewrite', async (c) => {
-      const task = this.store.getTask(c.req.param('id'));
-      if (!task) return c.json({ error: 'Task not found' }, 404);
-      const nodeId = c.req.param('nodeId');
-      const node = task.dag.nodes[nodeId];
-      if (!node) return c.json({ error: 'Node not found' }, 404);
-
-      const body = (await c.req.json()) as { goal?: string; toolArgs?: Record<string, unknown> };
-      const plan = {
-        failedNodeId: nodeId,
-        failureClass: 'param_or_prompt' as const,
-        action: 'node_rewrite' as const,
-        invalidatedNodeIds: [nodeId],
-        preservedSucceededNodeIds: Object.values(task.dag.nodes)
-          .filter((n) => n.status === 'succeeded' && n.id !== nodeId)
-          .map((n) => n.id),
-        compensatedEffectIds: [],
-        blockedIrreversibleEffectIds: [],
-        newNodeId: newId('node'),
-        reason: 'Manual surgical node rewrite requested by user',
-        timestamp: new Date().toISOString(),
-      };
-      this.dag.spawnRewrittenNode(task.dag, node, plan, {
-        goal: body.goal ?? `${node.goal} [rewritten]`,
-        toolArgs: body.toolArgs ?? node.toolArgs,
-      });
-      const res = await this.dag.execute(task.dag, {
-        workspaceDir: task.workspaceDir,
-        autoApproveIrreversible: false,
-      });
-      task.dag = res.graph;
-      task.status = res.graph.status;
-      task.updatedAt = new Date().toISOString();
-      this.store.saveTask(task);
-      return c.json({ task, metrics: res.metrics });
-    });
-
-    // Cloud <-> Local Seamless Context Handoff!
-    this.app.post('/api/v2/tasks/:id/handoff', async (c) => {
-      const task = this.store.getTask(c.req.param('id'));
-      if (!task) return c.json({ error: 'Task not found' }, 404);
-      const body = (await c.req.json()) as {
-        targetNodeId?: string;
-        decisions?: EffectReconciliationDecision[];
-        resumeImmediately?: boolean;
-      };
-      const targetNodeId = body.targetNodeId ?? this.config.runtimeId;
-
-      let bundle: HandoffBundle;
-      if (task.executionNodeId !== this.config.runtimeId) {
-        // Pull handoff bundle from remote Local Daemon over WSS!
-        bundle = await this.sendToLocalNode<HandoffBundle>(task.executionNodeId, {
-          type: 'handoff.request_export',
-          requestId: newId('req'),
-          taskId: task.id,
-          targetNodeId,
-        });
-      } else {
-        bundle = await this.handoff.exportBundle({
-          logicalTaskId: task.logicalTaskId,
-          sourceSegmentId: task.id,
-          segmentIndex: task.segmentIndex,
-          sourceNodeId: task.executionNodeId,
-          targetNodeId,
-          graph: task.dag,
-          kernel: this.kernel,
-          workspaceDir: task.workspaceDir,
-        });
-      }
-
-      this.store.saveHandoff(bundle);
-
-      // If pending external effects exist and no decisions provided yet, return preview for reconciliation
-      if (
-        bundle.pendingEffectsForReconciliation.length > 0 &&
-        (!body.decisions || body.decisions.length === 0)
-      ) {
         return c.json({
-          status: 'needs_reconciliation',
-          handoffId: bundle.handoffId,
-          pendingEffects: bundle.pendingEffectsForReconciliation,
-          droppedLocalCapabilities: bundle.droppedLocalCapabilities,
-          workspaceTreeHash: bundle.workspaceTreeHash,
+          ok: true,
+          reply: res.content.trim(),
+          model: res.model,
+          latencyMs: res.latencyMs,
         });
+      } catch (err) {
+        return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
       }
+    });
 
-      const cloudWorkspaceDir = path.join(
-        this.config.dataDir === ':memory:' ? os.tmpdir() : path.join(this.config.dataDir, 'workspaces'),
-        `${task.id}_seg${bundle.segmentIndex}`,
-      );
-      await fs.mkdir(cloudWorkspaceDir, { recursive: true });
+    // 4. Sessions CRUD
+    this.app.get('/api/v2/sessions', (c) => {
+      return c.json({ sessions: this.store.listSessions() });
+    });
 
-      const imported = await this.handoff.verifyAndImportBundle({
-        bundle,
-        targetWorkspaceDir: cloudWorkspaceDir,
-        targetKernel: this.kernel,
-        targetBootstrap: this.bootstrap,
-        decisions: body.decisions,
-      });
-
-      let finalGraph = imported.graph;
-      if (body.resumeImmediately) {
-        const res = await this.dag.execute(finalGraph, {
-          workspaceDir: cloudWorkspaceDir,
-          autoApproveIrreversible: false,
-        });
-        finalGraph = res.graph;
-      }
-
-      const newTask: StoredTaskRecord = {
-        id: bundle.targetSegmentId,
-        logicalTaskId: task.logicalTaskId,
-        segmentIndex: bundle.segmentIndex,
-        title: `${task.title} [云端续接 #${bundle.segmentIndex}]`,
-        rootGoal: task.rootGoal,
-        executionNodeId: targetNodeId,
-        status: finalGraph.status,
-        dag: finalGraph,
-        workspaceDir: cloudWorkspaceDir,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+    this.app.post('/api/v2/sessions', async (c) => {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        title?: string;
+        providerId?: string;
+        executionNodeId?: string;
+        workspaceDir?: string;
       };
-      this.store.saveTask(newTask);
+      const id = newId('sess');
+      const wsDir = body.workspaceDir?.trim()
+        ? path.resolve(body.workspaceDir.trim())
+        : path.join(this.getDefaultWorkspacesRoot(), id);
+      await fs.mkdir(wsDir, { recursive: true });
+      const now = new Date().toISOString();
+      const defaultProv = this.store.listProviders()[0]?.id ?? null;
+      const session: ChatSession = {
+        id,
+        title: body.title?.trim() || '新对话',
+        providerId: body.providerId ?? defaultProv,
+        executionNodeId: body.executionNodeId ?? this.config.runtimeId,
+        workspaceDir: wsDir,
+        status: 'idle',
+        planSteps: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.store.saveSession(session);
+      return c.json({ session });
+    });
 
-      return c.json({
-        status: 'handed_off',
-        handoffId: bundle.handoffId,
-        task: newTask,
-        mountedCapabilities: imported.mountedCapabilities,
-        waitingLocalNodeIds: imported.waitingLocalNodeIds,
+    this.app.get('/api/v2/sessions/:id', (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const messages = this.store.listMessages(session.id);
+      return c.json({ session, messages });
+    });
+
+    this.app.patch('/api/v2/sessions/:id', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const body = (await c.req.json()) as Partial<Pick<ChatSession, 'title' | 'providerId' | 'workspaceDir'>>;
+      if (body.title !== undefined) session.title = body.title.trim() || session.title;
+      if (body.providerId !== undefined) session.providerId = body.providerId;
+      if (body.workspaceDir !== undefined && body.workspaceDir.trim()) {
+        session.workspaceDir = path.resolve(body.workspaceDir.trim());
+        await fs.mkdir(session.workspaceDir, { recursive: true });
+      }
+      session.updatedAt = new Date().toISOString();
+      this.store.saveSession(session);
+      return c.json({ session });
+    });
+
+    this.app.delete('/api/v2/sessions/:id', (c) => {
+      const id = c.req.param('id');
+      this.activeAbortControllers.get(id)?.abort();
+      this.store.deleteSession(id);
+      return c.json({ ok: true });
+    });
+
+    // 5. Real Streaming Chat Turn (SSE)
+    this.app.post('/api/v2/sessions/:id/chat', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const body = (await c.req.json()) as { content: string; providerId?: string };
+      if (!body.content?.trim()) return c.json({ error: '消息不能为空' }, 400);
+
+      let modelClient;
+      try {
+        modelClient = this.resolveModelClient(body.providerId ?? session.providerId);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+
+      if (body.providerId && body.providerId !== session.providerId) {
+        session.providerId = body.providerId;
+        this.store.saveSession(session);
+      }
+
+      const abort = new AbortController();
+      this.activeAbortControllers.set(session.id, abort);
+
+      return streamSSE(c, async (stream) => {
+        let writeQueue = Promise.resolve();
+        const send = (ev: StreamEvent) => {
+          writeQueue = writeQueue
+            .then(() => stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) }))
+            .catch(() => {});
+        };
+        stream.onAbort(() => abort.abort());
+        try {
+          await runRealAgentTurn({
+            session,
+            userContent: body.content.trim(),
+            modelClient,
+            kernel: this.kernel,
+            bootstrap: this.bootstrap,
+            store: this.store,
+            signal: abort.signal,
+            emit: send,
+          });
+        } catch {
+          // Error event already queued
+        } finally {
+          await writeQueue;
+          this.activeAbortControllers.delete(session.id);
+        }
       });
     });
 
-    // 5. Capability Forge (3-Tier Self-Bootstrapping & 2PC Hot-Swap)
-    this.app.get('/api/v2/capabilities', (c) => {
+    // Stop an active generation
+    this.app.post('/api/v2/sessions/:id/stop', (c) => {
+      const ctrl = this.activeAbortControllers.get(c.req.param('id'));
+      ctrl?.abort();
+      return c.json({ ok: true });
+    });
+
+    // 6. Real Checkpoint Rewind (restores workspace files + branches chat cleanly)
+    this.app.post('/api/v2/sessions/:id/rewind', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const { messageId } = (await c.req.json()) as { messageId: string };
+      const messages = this.store.listMessages(session.id);
+      const idx = messages.findIndex((m) => m.id === messageId);
+      if (idx < 0) return c.json({ error: '消息不存在' }, 404);
+
+      const targetMsg = messages[idx];
+      // Find checkpoint associated with this assistant message or the next assistant message
+      const ckptId =
+        targetMsg.checkpointId ??
+        messages.slice(idx).find((m) => m.checkpointId)?.checkpointId;
+
+      let restoredFiles = false;
+      if (ckptId) {
+        const ckpt = this.store.getCheckpoint(ckptId);
+        if (ckpt) {
+          await restoreWorkspaceSnapshot(session.workspaceDir, ckpt.snapshot, ckpt.workspaceTreeHash);
+          restoredFiles = true;
+        }
+      }
+
+      this.store.deleteMessagesFrom(session.id, messageId);
+      session.updatedAt = new Date().toISOString();
+      this.store.saveSession(session);
+      return c.json({ ok: true, restoredFiles, messages: this.store.listMessages(session.id) });
+    });
+
+    // 7. Real Cloud <-> Local Context Handoff (clones/transfers conversation + workspace + custom tools)
+    this.app.post('/api/v2/sessions/:id/handoff', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const { targetNodeId } = (await c.req.json().catch(() => ({}))) as { targetNodeId?: string };
+      const destNodeId = targetNodeId ?? this.config.runtimeId;
+
+      const snap = await captureWorkspaceSnapshot(session.workspaceDir);
+      const newSessionId = newId('sess');
+      const newWsDir = path.join(this.getDefaultWorkspacesRoot(), newSessionId);
+      await fs.mkdir(newWsDir, { recursive: true });
+      await restoreWorkspaceSnapshot(newWsDir, snap.workspaceSnapshot, snap.workspaceTreeHash);
+
+      const now = new Date().toISOString();
+      const handedSession: ChatSession = {
+        ...session,
+        id: newSessionId,
+        title: `${session.title}（已接管）`,
+        executionNodeId: destNodeId,
+        workspaceDir: newWsDir,
+        status: 'idle',
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.store.saveSession(handedSession);
+
+      const oldMessages = this.store.listMessages(session.id);
+      for (const m of oldMessages) {
+        const copied: StoredMessage = { ...m, id: newId('msg'), sessionId: newSessionId };
+        this.store.saveMessage(copied);
+      }
+
       return c.json({
-        epochSnapshot: this.kernel.getEpochSnapshot(),
-        activeCapabilities: this.kernel.listActiveCapabilities(),
-        forgedCapabilities: this.bootstrap.listContracts(),
-        hotSwapHistory: this.kernel.getHotSwapHistory(),
-        brokerViolations: this.bootstrap.getBrokerViolations(),
+        ok: true,
+        session: handedSession,
+        fileCount: Object.keys(snap.workspaceSnapshot).length,
+        messageCount: oldMessages.length,
       });
     });
 
-    this.app.post('/api/v2/capabilities/forge-l1', async (c) => {
+    // 8. Real Workspace File Browser & Preview
+    this.app.get('/api/v2/sessions/:id/files', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const root = path.resolve(session.workspaceDir);
+      const files: Array<{ path: string; size: number; modifiedAt: string }> = [];
+
+      async function walk(dir: string, depth: number) {
+        if (depth > 4 || files.length >= 200) return;
+        const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+        for (const e of entries) {
+          if (files.length >= 200) break;
+          if (IGNORED_FS.has(e.name)) continue;
+          const full = path.join(dir, e.name);
+          if (e.isDirectory()) {
+            await walk(full, depth + 1);
+          } else if (e.isFile()) {
+            const st = await fs.stat(full).catch(() => null);
+            if (st) {
+              files.push({
+                path: path.relative(root, full).split(path.sep).join('/'),
+                size: st.size,
+                modifiedAt: st.mtime.toISOString(),
+              });
+            }
+          }
+        }
+      }
+
+      await fs.mkdir(root, { recursive: true });
+      await walk(root, 1);
+      return c.json({ workspaceDir: root, files: files.sort((a, b) => a.path.localeCompare(b.path)) });
+    });
+
+    this.app.get('/api/v2/sessions/:id/file', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const rel = c.req.query('path') ?? '';
+      const root = path.resolve(session.workspaceDir);
+      const abs = path.resolve(root, rel);
+      if (abs !== root && !abs.startsWith(root + path.sep)) {
+        return c.json({ error: '路径越界' }, 400);
+      }
+      try {
+        const content = await fs.readFile(abs, 'utf8');
+        return c.json({ path: rel, content: content.slice(0, 100_000) });
+      } catch {
+        return c.json({ error: '无法读取文件' }, 404);
+      }
+    });
+
+    // 9. Tools & Self-Bootstrapped Extensions
+    this.app.get('/api/v2/tools', (c) => {
+      const active = this.kernel
+        .listActiveCapabilities()
+        .filter((cap) => cap.name !== 'fs_write');
+      return c.json({
+        epoch: this.kernel.currentEpoch,
+        tools: active,
+        hotSwaps: this.kernel.getHotSwapHistory(),
+      });
+    });
+
+    this.app.post('/api/v2/tools/create', async (c) => {
       try {
         const body = (await c.req.json()) as {
           name: string;
           description: string;
           sourceCode: string;
-          tags?: string[];
-          sampleInputs: Array<{ input: Record<string, unknown>; isHoldout?: boolean }>;
+          sampleInput: Record<string, unknown>;
         };
         const res = await this.bootstrap.forgeL1Fragment({
           name: body.name,
           description: body.description,
           sourceCode: body.sourceCode,
-          tags: body.tags,
           inputSchema: { type: 'object' },
           outputSchema: { type: 'object' },
-          sampleInputs: body.sampleInputs ?? [{ input: {} }],
+          sampleInputs: [{ input: body.sampleInput ?? {} }],
         });
-        return c.json({ contract: res.contract, evidence: res.evidence, epoch: this.kernel.currentEpoch });
+        return c.json({ ok: true, tool: res.contract, sampleOutput: res.evidence[0]?.expectedOutputPreview });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
     });
 
-    this.app.post('/api/v2/capabilities/:id/promote-l2', async (c) => {
+    this.app.post('/api/v2/tools/:id/promote', async (c) => {
       try {
-        const res = await this.bootstrap.promoteToCapsule({
-          capabilityId: c.req.param('id'),
-        });
-        return c.json(res);
-      } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
-      }
-    });
-
-    this.app.post('/api/v2/capabilities/:id/promote-l3', async (c) => {
-      try {
-        const body = (await c.req.json()) as {
-          approved: boolean;
-          permissions?: {
-            fsReadPaths?: string[];
-            fsWritePaths?: string[];
-            netHttpsHosts?: string[];
-            secretNames?: string[];
-            trustedCommands?: string[];
-            maxMemoryMb?: number;
-            timeoutMs?: number;
-          };
-        };
+        const id = c.req.param('id');
+        const cap = this.bootstrap.getContract(id);
+        if (!cap) return c.json({ error: '工具不存在' }, 404);
+        if (cap.tier === 'L1_FRAGMENT') {
+          const res = await this.bootstrap.promoteToCapsule({ capabilityId: id });
+          return c.json({ ok: true, tool: res.contract, replayReport: res.replayReport });
+        }
         const res = await this.bootstrap.promoteToRelease({
-          capabilityId: c.req.param('id'),
-          approved: Boolean(body.approved),
+          capabilityId: id,
+          approved: true,
           permissions: {
-            fsReadPaths: body.permissions?.fsReadPaths ?? ['.'],
-            fsWritePaths: body.permissions?.fsWritePaths ?? [],
-            netHttpsHosts: body.permissions?.netHttpsHosts ?? [],
-            secretNames: body.permissions?.secretNames ?? [],
-            trustedCommands: body.permissions?.trustedCommands ?? [],
-            maxMemoryMb: body.permissions?.maxMemoryMb ?? 128,
-            timeoutMs: body.permissions?.timeoutMs ?? 5000,
+            fsReadPaths: ['.'],
+            fsWritePaths: [],
+            netHttpsHosts: [],
+            secretNames: [],
+            trustedCommands: [],
+            maxMemoryMb: 128,
+            timeoutMs: 5000,
           },
         });
-        return c.json(res);
+        return c.json({ ok: true, tool: res.contract });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
     });
 
-    this.app.post('/api/v2/capabilities/:id/rollback', async (c) => {
-      try {
-        const { targetDigest } = (await c.req.json()) as { targetDigest: string };
-        const rec = await this.kernel.rollbackCapability({
-          capabilityId: c.req.param('id'),
-          targetDigest,
-        });
-        return c.json({ hotSwap: rec, epochSnapshot: this.kernel.getEpochSnapshot() });
-      } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    this.app.delete('/api/v2/tools/:id', async (c) => {
+      await this.bootstrap.disposeL1Fragment(c.req.param('id'));
+      return c.json({ ok: true });
+    });
+
+    // 10. Experience Notes (Human-readable Memory / Wiki)
+    this.app.get('/api/v2/notes', (c) => {
+      return c.json({ notes: this.store.listNotes() });
+    });
+
+    this.app.post('/api/v2/notes', async (c) => {
+      const body = (await c.req.json()) as Partial<ExperienceNote>;
+      if (!body.title?.trim() || !body.content?.trim()) {
+        return c.json({ error: '标题和内容不能为空' }, 400);
       }
-    });
-
-    // 6. Domain Wiki & Post-Task Reviewer
-    this.app.get('/api/v2/wiki', (c) => {
-      return c.json({ entries: this.wiki.listEntries() });
-    });
-
-    this.app.post('/api/v2/wiki/review/:taskId', async (c) => {
-      const task = this.store.getTask(c.req.param('taskId'));
-      if (!task) return c.json({ error: 'Task not found' }, 404);
-      const body = (await c.req.json().catch(() => ({}))) as { domain?: string; intentTags?: string[] };
-      const entry = await this.wiki.reviewCompletedTask({
-        graph: task.dag,
-        recoveryHistory: [],
-        domain: body.domain ?? 'engineering',
-        intentTags: body.intentTags ?? ['automation', 'dag'],
-        env: this.getEnvFingerprint(),
-      });
-      return c.json({ entry });
-    });
-
-    this.app.post('/api/v2/wiki/:id/merge', async (c) => {
-      try {
-        const merged = await this.wiki.mergeCandidate(c.req.param('id'));
-        return c.json({ entry: merged });
-      } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
-      }
-    });
-
-    // 7. Evolution Lab & Paired A/B Ablation Benchmark
-    this.app.get('/api/v2/eval/overview', (c) => {
-      return c.json({
-        generations: this.evalEngine.listGenerations(),
-        experiments: this.evalEngine.listExperiments(),
-        ablationPresets: ABLATION_PRESETS,
-      });
-    });
-
-    this.app.post('/api/v2/eval/experiments/run-ablation', async (c) => {
-      const gens = this.evalEngine.listGenerations();
-      const baseline = gens[0];
-      const candidate = gens[gens.length - 1];
-      if (!baseline || !candidate) {
-        return c.json({ error: 'Need at least two generations' }, 400);
-      }
-      const cases = [
-        { id: 'evo-search-01', domain: 'Search' as const, sourceBenchmark: 'BrowseComp', title: 'Multi-hop Web Citation Extraction', goal: 'Extract verified citations' },
-        { id: 'evo-office-01', domain: 'Office' as const, sourceBenchmark: 'GDPval', title: 'Structured CSV/JSON Transform & Report', goal: 'Clean and aggregate metrics' },
-        { id: 'evo-general-01', domain: 'General' as const, sourceBenchmark: 'Claw-Eval', title: '25-Step Repo Refactor with Fault Recovery', goal: 'Refactor module and pass tests' },
-        { id: 'evo-general-02', domain: 'General' as const, sourceBenchmark: 'Claw-Eval', title: 'Capability Gap Plugin Self-Bootstrap', goal: 'Forge custom parser and run pipeline' },
-      ];
-      const report = await this.evalEngine.runPairedExperiment({
-        title: 'Seed Baseline vs Harness V2 Full (Paired A/B)',
-        baselineGenerationId: baseline.id,
-        candidateGenerationId: candidate.id,
-        cases,
-        runner: async (evalCase, gen) => {
-          const isFull = gen.ablationFlags.enableDagLocalRecovery && gen.ablationFlags.enableThreeTierBootstrap;
-          const seedHash = evalCase.id.charCodeAt(evalCase.id.length - 1);
-          return {
-            succeeded: isFull ? true : seedHash % 2 === 0,
-            score: isFull ? 0.92 : 0.54,
-            totalTokens: isFull ? 4200 : 14800,
-            cachedTokens: isFull ? 2950 : 1200,
-            stepsExecuted: isFull ? 9 : 24,
-            repeatedSteps: isFull ? 1 : 11,
-            preservedStepsAfterFault: isFull ? 7 : 0,
-            durationMs: isFull ? 1450 : 4800,
-            securityViolations: 0,
-          };
-        },
-      });
-      return c.json({ report });
-    });
-
-    // 8. One-click Thesis Demo Seeder
-    this.app.post('/api/v2/demo/seed', async (c) => {
-      // Seed a 3-tier bootstrapped capability (L1 -> L2 -> L3)
-      const forged = await this.bootstrap.forgeL1Fragment({
-        name: 'csv_metrics_normalizer',
-        description: 'Pure deterministic CSV-to-JSON metrics parser & outlier cleaner',
-        tags: ['office', 'parser', 'bootstrapped'],
-        sourceCode: `(input) => {
-          const rows = String(input.csv || '').trim().split('\\n').filter(Boolean);
-          const parsed = rows.map((line) => {
-            const [k, v] = line.split(',');
-            return { key: String(k || '').trim(), value: Number(v || 0) };
-          });
-          const total = parsed.reduce((acc, r) => acc + r.value, 0);
-          return { count: parsed.length, total, rows: parsed };
-        }`,
-        inputSchema: { type: 'object', properties: { csv: { type: 'string' } }, required: ['csv'] },
-        outputSchema: { type: 'object', properties: { count: { type: 'number' }, total: { type: 'number' } }, required: ['count', 'total'] },
-        sampleInputs: [
-          { input: { csv: 'cpu,42\nmem,58' }, isHoldout: false },
-          { input: { csv: 'a,10\nb,20\nc,30' }, isHoldout: true },
-        ],
-      });
-      await this.bootstrap.promoteToCapsule({ capabilityId: forged.contract.id });
-      await this.bootstrap.promoteToRelease({
-        capabilityId: forged.contract.id,
-        approved: true,
-        permissions: {
-          fsReadPaths: ['.'],
-          fsWritePaths: ['output'],
-          netHttpsHosts: [],
-          secretNames: [],
-          trustedCommands: [],
-          maxMemoryMb: 64,
-          timeoutMs: 3000,
-        },
-      });
-
-      // Seed a multi-branch ReAct-DAG with a recovered node + preserved parallel branch + pending irreversible gate
-      const taskId = newId('task');
-      const wsDir = path.join(
-        this.config.dataDir === ':memory:' ? os.tmpdir() : path.join(this.config.dataDir, 'workspaces'),
-        taskId,
-      );
-      await fs.mkdir(wsDir, { recursive: true });
-      const graph = this.dag.createGraph({
-        taskId,
-        title: '长程科研数据清洗与云端报告发布',
-        rootGoal: '并行采集指标、调用自举解析器清洗并生成最终报告，发布前等待人工审批',
-        nodes: [
-          {
-            id: 'n_fetch',
-            title: '采集原始指标文件',
-            goal: 'Write raw CSV data to workspace',
-            toolName: 'fs_write',
-            toolArgs: { path: 'raw.csv', content: 'latency,18\nthroughput,94\naccuracy,96' },
-            effectClass: 'compensatable',
-          },
-          {
-            id: 'n_parse',
-            title: '自举插件清洗数据 (L3)',
-            goal: 'Parse CSV using hot-swapped L3 csv_metrics_normalizer',
-            toolName: 'csv_metrics_normalizer',
-            toolArgs: { csv: 'latency,18\nthroughput,94\naccuracy,96' },
-            effectClass: 'read_only',
-          },
-          {
-            id: 'n_audit',
-            title: '并行安全与基线校验',
-            goal: 'Write independent compliance checklist',
-            toolName: 'fs_write',
-            toolArgs: { path: 'compliance.md', content: '# Compliance\n- Zero unauthorized egress\n- Replay 100%\n' },
-            effectClass: 'compensatable',
-          },
-          {
-            id: 'n_release',
-            title: '推送远端仓库 (不可逆门禁)',
-            goal: 'Publish verified report to remote repository',
-            toolName: 'fs_write',
-            toolArgs: { path: 'RELEASE.md', content: '# Release Report\nVerified via Harness V2.\n' },
-            effectClass: 'irreversible',
-          },
-        ],
-        edges: [
-          { from: 'n_fetch', to: 'n_parse', kind: 'data' },
-          { from: 'n_fetch', to: 'n_audit', kind: 'control' },
-          { from: 'n_parse', to: 'n_release', kind: 'verification' },
-          { from: 'n_audit', to: 'n_release', kind: 'verification' },
-        ],
-      });
-      const execRes = await this.dag.execute(graph, { workspaceDir: wsDir, autoApproveIrreversible: false });
-      const taskRec: StoredTaskRecord = {
-        id: taskId,
-        logicalTaskId: newId('ltask'),
-        segmentIndex: 1,
-        title: execRes.graph.title,
-        rootGoal: execRes.graph.rootGoal,
-        executionNodeId: this.config.runtimeId,
-        status: execRes.graph.status,
-        dag: execRes.graph,
-        workspaceDir: wsDir,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+      const now = new Date().toISOString();
+      const note: ExperienceNote = {
+        id: body.id ?? newId('note'),
+        title: body.title.trim(),
+        tags: body.tags ?? [],
+        content: body.content.trim(),
+        sourceSessionId: body.sourceSessionId,
+        enabled: body.enabled ?? true,
+        createdAt: now,
+        updatedAt: now,
       };
-      this.store.saveTask(taskRec);
-
-      // Review into Domain Wiki + merge one stable SOP
-      const wikiEntry = await this.wiki.reviewCompletedTask({
-        graph: execRes.graph,
-        recoveryHistory: [],
-        domain: 'data-pipeline',
-        intentTags: ['csv', 'metrics', 'bootstrap'],
-        env: this.getEnvFingerprint(),
-      });
-      await this.wiki.mergeCandidate(wikiEntry.id);
-
-      return c.json({ ok: true, task: taskRec, capability: forged.contract, wikiEntry });
+      this.store.saveNote(note);
+      return c.json({ note });
     });
 
-    // Serve built Web UI static files when present (Cloud single-process hosting!)
+    this.app.post('/api/v2/sessions/:id/summarize-note', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const msgs = this.store.listMessages(session.id);
+      if (msgs.length === 0) return c.json({ error: '会话暂无消息可总结' }, 400);
+
+      let modelClient;
+      try {
+        modelClient = this.resolveModelClient(session.providerId);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+
+      const transcript = msgs
+        .slice(-16)
+        .map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${m.content.slice(0, 800)}`)
+        .join('\n\n');
+
+      const completion = await modelClient.complete({
+        messages: [
+          {
+            role: 'system',
+            content: '请从以下对话中提炼一条可复用的操作经验笔记（Markdown格式，包含关键步骤与避坑点，200字以内）。',
+          },
+          { role: 'user', content: transcript },
+        ],
+      });
+
+      const now = new Date().toISOString();
+      const note: ExperienceNote = {
+        id: newId('note'),
+        title: `${session.title} · 经验总结`,
+        tags: ['自动总结'],
+        content: completion.content.trim(),
+        sourceSessionId: session.id,
+        enabled: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.store.saveNote(note);
+      return c.json({ note });
+    });
+
+    this.app.delete('/api/v2/notes/:id', (c) => {
+      this.store.deleteNote(c.req.param('id'));
+      return c.json({ ok: true });
+    });
+
+    // Serve built Web UI
     if (this.config.webDistDir) {
       this.app.use('/*', serveStatic({ root: this.config.webDistDir }));
       this.app.get('*', serveStatic({ path: path.join(this.config.webDistDir, 'index.html') }));
     }
   }
 }
+
+export type { CapabilityContract };

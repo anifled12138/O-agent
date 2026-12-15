@@ -27,8 +27,14 @@ export interface CompletionRequest {
   signal?: AbortSignal;
 }
 
+export interface StreamCallbacks {
+  onTextDelta?: (delta: string) => void;
+  onReasoningDelta?: (delta: string) => void;
+}
+
 export interface CompletionResponse {
   content: string;
+  reasoning?: string;
   toolCalls: ToolCallRequest[];
   usage: ModelUsage;
   finishReason: 'stop' | 'tool_calls' | 'length';
@@ -39,6 +45,7 @@ export interface CompletionResponse {
 export interface ModelClient {
   readonly config: ProviderConfig;
   complete(request: CompletionRequest): Promise<CompletionResponse>;
+  streamComplete?(request: CompletionRequest, callbacks: StreamCallbacks): Promise<CompletionResponse>;
 }
 
 function normalizeOpenAITools(tools?: CapabilityContract[]) {
@@ -80,9 +87,21 @@ function toOpenAIMessages(messages: ChatMessage[]) {
   });
 }
 
+function parseJsonArgs(raw: string): Record<string, unknown> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : { value: parsed };
+  } catch {
+    return { _raw: raw };
+  }
+}
+
 /**
- * Unified HTTP Model Client supporting DeepSeek (with prompt_cache_hit_tokens),
- * OpenAI, OpenAI-compatible, and Anthropic Messages API.
+ * Unified HTTP Model Client supporting DeepSeek (including reasoning_content & prompt_cache_hit_tokens),
+ * OpenAI, OpenAI-compatible proxies, and Anthropic Messages API — with true SSE token streaming.
  */
 export class HttpModelClient implements ModelClient {
   constructor(public readonly config: ProviderConfig) {}
@@ -92,6 +111,181 @@ export class HttpModelClient implements ModelClient {
       return this.completeAnthropic(request);
     }
     return this.completeOpenAICompatible(request);
+  }
+
+  async streamComplete(
+    request: CompletionRequest,
+    callbacks: StreamCallbacks,
+  ): Promise<CompletionResponse> {
+    if (this.config.kind === 'anthropic') {
+      const res = await this.completeAnthropic(request);
+      if (res.content) callbacks.onTextDelta?.(res.content);
+      return res;
+    }
+    return this.streamOpenAICompatible(request, callbacks);
+  }
+
+  private async streamOpenAICompatible(
+    request: CompletionRequest,
+    callbacks: StreamCallbacks,
+  ): Promise<CompletionResponse> {
+    const started = performance.now();
+    const base = this.config.baseUrl.replace(/\/+$/, '');
+    const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+    const body: Record<string, unknown> = {
+      model: this.config.model,
+      messages: toOpenAIMessages(request.messages),
+      temperature: request.temperature ?? this.config.temperature ?? 0.2,
+      stream: true,
+    };
+    const tools = normalizeOpenAITools(request.tools);
+    if (tools) body.tools = tools;
+    if (request.maxTokens ?? this.config.maxTokens) {
+      body.max_tokens = request.maxTokens ?? this.config.maxTokens;
+    }
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(this.config.apiKey ? { Authorization: `Bearer ${this.config.apiKey}` } : {}),
+      },
+      body: JSON.stringify(body),
+      signal: request.signal,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`模型接口请求失败 (${res.status}): ${errText.slice(0, 400)}`);
+    }
+
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.includes('text/event-stream') || !res.body) {
+      // Fallback if proxy returned non-streaming JSON
+      const data = (await res.json()) as Record<string, unknown>;
+      const parsed = this.parseOpenAIJson(data, started);
+      if (parsed.reasoning) callbacks.onReasoningDelta?.(parsed.reasoning);
+      if (parsed.content) callbacks.onTextDelta?.(parsed.content);
+      return parsed;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let content = '';
+    let reasoning = '';
+    let modelName = this.config.model;
+    let finishReason: 'stop' | 'tool_calls' | 'length' = 'stop';
+    const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+    let usage: ModelUsage = {
+      promptTokens: 0,
+      completionTokens: 0,
+      cachedPromptTokens: 0,
+      totalTokens: 0,
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || !line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') continue;
+
+        let chunk: {
+          model?: string;
+          choices?: Array<{
+            finish_reason?: string | null;
+            delta?: {
+              content?: string | null;
+              reasoning_content?: string | null;
+              tool_calls?: Array<{
+                index?: number;
+                id?: string;
+                function?: { name?: string; arguments?: string };
+              }>;
+            };
+          }>;
+          usage?: {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            total_tokens?: number;
+            prompt_cache_hit_tokens?: number;
+            prompt_tokens_details?: { cached_tokens?: number };
+          };
+        };
+        try {
+          chunk = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+
+        if (chunk.model) modelName = chunk.model;
+        if (chunk.usage) {
+          const promptTokens = chunk.usage.prompt_tokens ?? 0;
+          const completionTokens = chunk.usage.completion_tokens ?? 0;
+          usage = {
+            promptTokens,
+            completionTokens,
+            cachedPromptTokens:
+              chunk.usage.prompt_cache_hit_tokens ??
+              chunk.usage.prompt_tokens_details?.cached_tokens ??
+              0,
+            totalTokens: chunk.usage.total_tokens ?? promptTokens + completionTokens,
+          };
+        }
+
+        const choice = chunk.choices?.[0];
+        if (!choice) continue;
+        if (choice.finish_reason === 'length') finishReason = 'length';
+        if (choice.finish_reason === 'tool_calls') finishReason = 'tool_calls';
+
+        const delta = choice.delta;
+        if (delta?.reasoning_content) {
+          reasoning += delta.reasoning_content;
+          callbacks.onReasoningDelta?.(delta.reasoning_content);
+        }
+        if (delta?.content) {
+          content += delta.content;
+          callbacks.onTextDelta?.(delta.content);
+        }
+        if (delta?.tool_calls) {
+          for (const tc of delta.tool_calls) {
+            const idx = tc.index ?? 0;
+            const prev = toolAcc.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: '', args: '' };
+            if (tc.id) prev.id = tc.id;
+            if (tc.function?.name) prev.name += tc.function.name;
+            if (tc.function?.arguments) prev.args += tc.function.arguments;
+            toolAcc.set(idx, prev);
+          }
+        }
+      }
+    }
+
+    const toolCalls: ToolCallRequest[] = Array.from(toolAcc.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, v]) => ({
+        id: v.id,
+        name: v.name,
+        arguments: parseJsonArgs(v.args),
+      }));
+
+    if (toolCalls.length > 0) finishReason = 'tool_calls';
+
+    return {
+      content,
+      reasoning: reasoning || undefined,
+      toolCalls,
+      usage,
+      finishReason,
+      model: modelName,
+      latencyMs: Math.round(performance.now() - started),
+    };
   }
 
   private async completeOpenAICompatible(request: CompletionRequest): Promise<CompletionResponse> {
@@ -122,12 +316,18 @@ export class HttpModelClient implements ModelClient {
       const errText = await res.text().catch(() => '');
       throw new Error(`Provider ${this.config.name} HTTP ${res.status}: ${errText.slice(0, 400)}`);
     }
-    const data = (await res.json()) as {
+    const data = (await res.json()) as Record<string, unknown>;
+    return this.parseOpenAIJson(data, started);
+  }
+
+  private parseOpenAIJson(raw: Record<string, unknown>, started: number): CompletionResponse {
+    const data = raw as {
       model?: string;
       choices?: Array<{
         finish_reason?: string;
         message?: {
           content?: string | null;
+          reasoning_content?: string | null;
           tool_calls?: Array<{
             id: string;
             function: { name: string; arguments: string };
@@ -145,15 +345,11 @@ export class HttpModelClient implements ModelClient {
 
     const choice = data.choices?.[0];
     const msg = choice?.message;
-    const toolCalls: ToolCallRequest[] = (msg?.tool_calls ?? []).map((tc) => {
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        parsedArgs = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
-      } catch {
-        parsedArgs = { _raw: tc.function.arguments };
-      }
-      return { id: tc.id, name: tc.function.name, arguments: parsedArgs };
-    });
+    const toolCalls: ToolCallRequest[] = (msg?.tool_calls ?? []).map((tc) => ({
+      id: tc.id,
+      name: tc.function.name,
+      arguments: parseJsonArgs(tc.function.arguments),
+    }));
 
     const promptTokens = data.usage?.prompt_tokens ?? 0;
     const completionTokens = data.usage?.completion_tokens ?? 0;
@@ -164,6 +360,7 @@ export class HttpModelClient implements ModelClient {
 
     return {
       content: msg?.content ?? '',
+      reasoning: msg?.reasoning_content ?? undefined,
       toolCalls,
       usage: {
         promptTokens,
@@ -187,10 +384,35 @@ export class HttpModelClient implements ModelClient {
       .join('\n\n');
     const nonSystem = request.messages
       .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role === 'tool' ? 'user' : m.role,
-        content: m.role === 'tool' ? `[Tool ${m.toolName ?? ''} result]: ${m.content}` : m.content,
-      }));
+      .map((m) => {
+        if (m.role === 'tool') {
+          return {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: m.toolCallId ?? 'call_unknown',
+                content: m.content,
+              },
+            ],
+          };
+        }
+        if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+          return {
+            role: 'assistant',
+            content: [
+              ...(m.content ? [{ type: 'text', text: m.content }] : []),
+              ...m.toolCalls.map((tc) => ({
+                type: 'tool_use',
+                id: tc.id,
+                name: tc.name,
+                input: tc.arguments,
+              })),
+            ],
+          };
+        }
+        return { role: m.role, content: m.content };
+      });
 
     const body: Record<string, unknown> = {
       model: this.config.model,
@@ -260,7 +482,7 @@ export class HttpModelClient implements ModelClient {
 export type MockResponder = (request: CompletionRequest, callIndex: number) => CompletionResponse;
 
 /**
- * Deterministic Mock Model Client for unit tests, fault injection, and offline demos.
+ * Deterministic Mock Model Client strictly for automated unit tests.
  */
 export class MockModelClient implements ModelClient {
   public readonly config: ProviderConfig;
@@ -268,7 +490,7 @@ export class MockModelClient implements ModelClient {
 
   constructor(
     private readonly responder: MockResponder,
-    name = 'mock-deepseek-v4',
+    name = 'test-mock',
   ) {
     this.config = {
       id: 'provider_mock',
@@ -283,6 +505,15 @@ export class MockModelClient implements ModelClient {
   async complete(request: CompletionRequest): Promise<CompletionResponse> {
     return this.responder(request, this.callIndex++);
   }
+
+  async streamComplete(
+    request: CompletionRequest,
+    callbacks: StreamCallbacks,
+  ): Promise<CompletionResponse> {
+    const res = await this.complete(request);
+    if (res.content) callbacks.onTextDelta?.(res.content);
+    return res;
+  }
 }
 
 export function createModelClient(config: ProviderConfig): ModelClient {
@@ -290,17 +521,12 @@ export function createModelClient(config: ProviderConfig): ModelClient {
     return new MockModelClient((req) => {
       const last = req.messages[req.messages.length - 1]?.content ?? '';
       return {
-        content: `[Mock Model] Completed step for: ${last.slice(0, 120)}`,
+        content: `[Test Mock] ${last.slice(0, 120)}`,
         toolCalls: [],
-        usage: {
-          promptTokens: 240,
-          completionTokens: 64,
-          cachedPromptTokens: 180,
-          totalTokens: 304,
-        },
+        usage: { promptTokens: 100, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 120 },
         finishReason: 'stop',
         model: config.model,
-        latencyMs: 12,
+        latencyMs: 5,
       };
     }, config.model);
   }

@@ -11,167 +11,10 @@ export interface RuntimeNodeInfo {
   lastHeartbeatAt: string;
 }
 
-export interface DAGNode {
-  id: string;
-  logicalId: string;
-  revision: number;
-  title: string;
-  goal: string;
-  toolName?: string;
-  toolArgs?: Record<string, unknown>;
-  effectClass: 'read_only' | 'idempotent' | 'compensatable' | 'irreversible';
-  status: string;
-  output?: Record<string, unknown>;
-  outputDigest?: string;
-  checkpointId?: string;
-  failureClass?: string;
-  failureReason?: string;
-  supersededBy?: string;
-  branchId: string;
-}
-
-export interface DAGEdge {
-  from: string;
-  to: string;
-  kind: 'data' | 'control' | 'verification';
-}
-
-export interface EffectRecord {
-  id: string;
-  nodeId: string;
-  toolCallId: string;
-  toolName: string;
-  effectClass: 'read_only' | 'idempotent' | 'compensatable' | 'irreversible';
-  summary: string;
-  status: string;
-  createdAt: string;
-}
-
-export interface NodeCheckpoint {
-  id: string;
-  nodeId: string;
-  workspaceTreeHash: string;
-  artifactRefs: string[];
-  capabilityEpoch: number;
-  createdAt: string;
-}
-
-export interface DAGGraph {
-  id: string;
-  taskId: string;
-  title: string;
-  rootGoal: string;
-  branchId: string;
-  nodes: Record<string, DAGNode>;
-  edges: DAGEdge[];
-  checkpoints: Record<string, NodeCheckpoint>;
-  effects: EffectRecord[];
-  compiledFromWikiId?: string;
-  capabilityEpoch: number;
-  status: string;
-  updatedAt: string;
-}
-
-export interface TaskRecord {
-  id: string;
-  logicalTaskId: string;
-  segmentIndex: number;
-  title: string;
-  rootGoal: string;
-  executionNodeId: string;
-  status: string;
-  dag: DAGGraph;
-  workspaceDir: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface CapabilityContract {
-  id: string;
-  name: string;
-  version: string;
-  tier: 'BUILTIN' | 'L1_FRAGMENT' | 'L2_CAPSULE' | 'L3_RELEASE';
-  digest: string;
-  runtimeScope: 'portable' | 'local-only' | 'cloud-only';
-  effectClass: string;
-  description: string;
-  tags: string[];
-  status: string;
-  evidenceCount: number;
-  sourceCode?: string;
-  permissions: {
-    fsReadPaths: string[];
-    fsWritePaths: string[];
-    netHttpsHosts: string[];
-    secretNames: string[];
-    maxMemoryMb: number;
-    timeoutMs: number;
-  };
-}
-
-export interface HotSwapRecord {
-  id: string;
-  capabilityId: string;
-  fromDigest: string | null;
-  toDigest: string;
-  fromEpoch: number;
-  toEpoch: number;
-  phase: string;
-  commitLatencyMs: number;
-  activeLeasesDrained: number;
-  timestamp: string;
-}
-
-export interface WikiEntry {
-  id: string;
-  slug: string;
-  title: string;
-  domain: string;
-  intentTags: string[];
-  envConstraints: { os?: string[]; runtimeKind?: string[]; requiredCapabilities?: string[] };
-  preconditions: string[];
-  sopSteps: Array<{ order: number; title: string; goal: string; recommendedCapability?: string; effectClass: string; dependsOnOrders: number[] }>;
-  antiPatterns: Array<{ id: string; trigger: string; recoveryAction: string; defenseAssertion: string }>;
-  evidenceRefs: Array<{ taskId: string; outcome: string; recordedAt: string }>;
-  confidence: number;
-  status: 'candidate' | 'stable' | 'deprecated';
-  version: number;
-  branchName: string;
-  gitCommit?: string;
-  updatedAt: string;
-}
-
-export interface EvalReport {
-  id: string;
-  title: string;
-  baselineGenerationId: string;
-  candidateGenerationId: string;
-  status: string;
-  summary?: {
-    baselinePassRate: number;
-    candidatePassRate: number;
-    passRateDelta: number;
-    bootstrapCi95: [number, number];
-    tokenReductionRatio: number;
-    pairedRegressions: number;
-    recommendation: 'promote' | 'reject' | 'inconclusive';
-  };
-  createdAt: string;
-}
-
-export interface HealthInfo {
-  ok: boolean;
-  runtime: RuntimeNodeInfo;
-  epochSnapshot: { epoch: number; activeLeaseCount: number };
-  memoryMb: { rss: number; heapUsed: number };
-  connectedLocalNodes: number;
-  authRequired: boolean;
-}
-
 export interface ProviderItem {
   id: string;
   name: string;
-  kind: string;
+  kind: 'deepseek' | 'openai' | 'anthropic' | 'openai-compatible' | 'mock';
   baseUrl: string;
   model: string;
   contextWindow: number;
@@ -179,29 +22,169 @@ export interface ProviderItem {
   isDefault: boolean;
 }
 
-let authToken = localStorage.getItem('harness_v2_token') ?? '';
+export interface PlanStep {
+  id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed';
+}
 
-export function setAuthToken(token: string) {
-  authToken = token;
-  localStorage.setItem('harness_v2_token', token);
+export interface ToolCallTrace {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: 'running' | 'done' | 'error';
+  summary?: string;
+  output?: unknown;
+  error?: string;
+  durationMs?: number;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  providerId: string | null;
+  executionNodeId: string;
+  workspaceDir: string;
+  status: 'idle' | 'running' | 'error';
+  planSteps: PlanStep[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  sessionId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  reasoning?: string;
+  toolCalls: ToolCallTrace[];
+  checkpointId?: string;
+  usage?: {
+    promptTokens: number;
+    completionTokens: number;
+    cachedPromptTokens: number;
+    totalTokens: number;
+  };
+  createdAt: string;
+}
+
+export interface ToolItem {
+  id: string;
+  name: string;
+  version: string;
+  tier: 'BUILTIN' | 'L1_FRAGMENT' | 'L2_CAPSULE' | 'L3_RELEASE';
+  description: string;
+  runtimeScope: string;
+  effectClass: string;
+  evidenceCount: number;
+  sourceCode?: string;
+}
+
+export interface ExperienceNote {
+  id: string;
+  title: string;
+  tags: string[];
+  content: string;
+  sourceSessionId?: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceFile {
+  path: string;
+  size: number;
+  modifiedAt: string;
+}
+
+export interface HealthInfo {
+  ok: boolean;
+  runtime: RuntimeNodeInfo;
+  memoryMb: { rss: number; heapUsed: number };
+  hasConfiguredProvider: boolean;
+  authRequired: boolean;
+}
+
+export type ChatStreamEvent =
+  | { type: 'user_message'; message: ChatMessageItem }
+  | { type: 'checkpoint'; checkpointId: string }
+  | { type: 'reasoning_delta'; delta: string }
+  | { type: 'text_delta'; delta: string }
+  | { type: 'plan_update'; steps: PlanStep[] }
+  | { type: 'tool_start'; tool: ToolCallTrace }
+  | { type: 'tool_result'; tool: ToolCallTrace }
+  | { type: 'capability_created'; capability: ToolItem }
+  | { type: 'done'; message: ChatMessageItem }
+  | { type: 'error'; error: string };
+
+let authToken = localStorage.getItem('o_agent_token') ?? '';
+
+export function setAuthToken(t: string) {
+  authToken = t;
+  localStorage.setItem('o_agent_token', t);
 }
 
 export function getAuthToken() {
   return authToken;
 }
 
-export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(init?.headers as Record<string, string> | undefined),
   };
-  if (authToken) {
-    headers.Authorization = `Bearer ${authToken}`;
-  }
-  const res = await fetch(path, { ...init, headers });
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+  const res = await fetch(url, { ...init, headers });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error ?? `HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(data.error ?? `请求失败 (${res.status})`);
   return data;
+}
+
+export async function streamChatTurn(
+  sessionId: string,
+  payload: { content: string; providerId?: string },
+  onEvent: (ev: ChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+
+  const res = await fetch(`/api/v2/sessions/${sessionId}/chat`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error ?? `请求失败 (${res.status})`);
+  }
+  if (!res.body) return;
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop() ?? '';
+
+    for (const frame of frames) {
+      const dataLine = frame
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim())
+        .join('\n');
+      if (!dataLine) continue;
+      try {
+        onEvent(JSON.parse(dataLine) as ChatStreamEvent);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }

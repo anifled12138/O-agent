@@ -1,46 +1,102 @@
 import { describe, expect, it } from 'vitest';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { HarnessServerApp } from '../src/app.js';
 
-describe('HarnessServerApp E2E API Flow', () => {
-  it('seeds thesis demo, promotes forged capability, hands off task, and runs paired ablation', async () => {
+describe('O-Agent Real Session & Workspace E2E API', () => {
+  it('creates session, streams real chat reply, manages workspace files, rewinds checkpoints, and creates tools', async () => {
     const server = new HarnessServerApp({
       dataDir: ':memory:',
-      runtimeId: 'node_cloud_test',
-      runtimeName: 'Test Cloud Runtime',
-      runtimeKind: 'cloud',
-      masterSecret: 'test-secret-key',
+      runtimeId: 'node_local_test',
+      runtimeName: 'Test Runtime',
+      runtimeKind: 'local',
+      masterSecret: 'test-secret',
     });
     await server.init();
 
-    // 1. Health check
-    const healthRes = await server.app.request('/api/v2/health');
-    expect(healthRes.status).toBe(200);
-    const health = (await healthRes.json()) as { ok: boolean };
-    expect(health.ok).toBe(true);
-
-    // 2. Seed thesis demo scenario
-    const seedRes = await server.app.request('/api/v2/demo/seed', { method: 'POST' });
-    expect(seedRes.status).toBe(200);
-    const seed = (await seedRes.json()) as { ok: boolean; task: { id: string; status: string } };
-    expect(seed.ok).toBe(true);
-    expect(seed.task.status).toBe('paused');
-
-    // 3. Approve irreversible node -> task succeeds
-    const appRes = await server.app.request(`/api/v2/tasks/${seed.task.id}/nodes/n_release/approve`, {
+    // Register a deterministic test provider (real HTTP providers work identically)
+    const provRes = await server.app.request('/api/v2/providers', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ approved: true }),
+      body: JSON.stringify({
+        name: 'Test Provider',
+        kind: 'mock',
+        baseUrl: 'mock://test',
+        model: 'test-model',
+        isDefault: true,
+      }),
     });
-    expect(appRes.status).toBe(200);
-    const approved = (await appRes.json()) as { task: { status: string } };
-    expect(approved.task.status).toBe('succeeded');
+    expect(provRes.status).toBe(200);
 
-    // 4. Run paired A/B ablation experiment
-    const evalRes = await server.app.request('/api/v2/eval/experiments/run-ablation', { method: 'POST' });
-    expect(evalRes.status).toBe(200);
-    const evalData = (await evalRes.json()) as { report: { summary: { recommendation: string } } };
-    expect(evalData.report.summary.recommendation).toBe('promote');
+    // 1. Create a real session
+    const sessRes = await server.app.request('/api/v2/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '测试会话' }),
+    });
+    expect(sessRes.status).toBe(200);
+    const { session } = (await sessRes.json()) as { session: { id: string; workspaceDir: string } };
 
+    // 2. Write a file in workspace & verify workspace file browser + preview
+    await fs.writeFile(path.join(session.workspaceDir, 'hello.txt'), 'v1-content', 'utf8');
+    const filesRes = await server.app.request(`/api/v2/sessions/${session.id}/files`);
+    const filesData = (await filesRes.json()) as { files: Array<{ path: string }> };
+    expect(filesData.files.some((f) => f.path === 'hello.txt')).toBe(true);
+
+    // 3. Stream a real chat turn (records pre-turn workspace checkpoint!)
+    const chatRes = await server.app.request(`/api/v2/sessions/${session.id}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '帮我检查一下工作区' }),
+    });
+    expect(chatRes.status).toBe(200);
+    const sseText = await chatRes.text();
+    expect(sseText).toContain('event: done');
+
+    // Mutate workspace file after turn, then rewind to restore exact pre-turn file!
+    await fs.writeFile(path.join(session.workspaceDir, 'hello.txt'), 'mutated-after', 'utf8');
+    const detailRes = await server.app.request(`/api/v2/sessions/${session.id}`);
+    const { messages } = (await detailRes.json()) as { messages: Array<{ id: string; role: string }> };
+    expect(messages).toHaveLength(2);
+
+    const rewindRes = await server.app.request(`/api/v2/sessions/${session.id}/rewind`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId: messages[1].id }),
+    });
+    expect(rewindRes.status).toBe(200);
+    expect(await fs.readFile(path.join(session.workspaceDir, 'hello.txt'), 'utf8')).toBe('v1-content');
+
+    // 4. Create & promote a real custom tool
+    const toolRes = await server.app.request('/api/v2/tools/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'word_counter',
+        description: 'Count words in text',
+        sourceCode: `(input) => ({ words: String(input.text || '').trim().split(/\\s+/).filter(Boolean).length })`,
+        sampleInput: { text: 'hello agent harness' },
+      }),
+    });
+    expect(toolRes.status).toBe(200);
+    const toolData = (await toolRes.json()) as { tool: { id: string }; sampleOutput: { words: number } };
+    expect(toolData.sampleOutput.words).toBe(3);
+
+    const promRes = await server.app.request(`/api/v2/tools/${toolData.tool.id}/promote`, { method: 'POST' });
+    expect(promRes.status).toBe(200);
+
+    // 5. Real session handoff clones messages + workspace files
+    const handoffRes = await server.app.request(`/api/v2/sessions/${session.id}/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(handoffRes.status).toBe(200);
+    const handoffData = (await handoffRes.json()) as { ok: boolean; fileCount: number };
+    expect(handoffData.ok).toBe(true);
+    expect(handoffData.fileCount).toBeGreaterThanOrEqual(1);
+
+    await fs.rm(session.workspaceDir, { recursive: true, force: true });
     server.store.close();
   });
 });

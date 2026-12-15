@@ -1,0 +1,203 @@
+import { useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  ChevronDown,
+  ChevronRight,
+  CheckCircle2,
+  Loader2,
+  AlertCircle,
+  Copy,
+  Check,
+  RotateCcw,
+  BookmarkPlus,
+  Wrench,
+  Sparkles,
+} from 'lucide-react';
+import type { ChatMessageItem, ToolCallTrace } from '../api';
+
+function toolFriendlyLabel(name: string): string {
+  const map: Record<string, string> = {
+    list_files: '浏览工作区目录',
+    read_file: '读取文件',
+    write_file: '写入文件',
+    edit_file: '修改文件',
+    run_command: '运行终端命令',
+    update_plan: '更新任务步骤',
+    create_tool: '现场编写并挂载新工具',
+  };
+  return map[name] ?? `调用工具 ${name}`;
+}
+
+function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 overflow-hidden text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50 transition"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {tool.status === 'running' ? (
+            <Loader2 className="w-3.5 h-3.5 text-indigo-500 animate-spin shrink-0" />
+          ) : tool.status === 'error' ? (
+            <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+          )}
+          <Wrench className="w-3 h-3 text-zinc-400 shrink-0" />
+          <span className="font-medium text-zinc-800 dark:text-zinc-200 truncate">
+            {tool.summary || toolFriendlyLabel(tool.name)}
+          </span>
+        </div>
+        <div className="flex items-center gap-2 shrink-0 text-zinc-400">
+          {tool.durationMs !== undefined && <span className="font-mono text-[11px]">{tool.durationMs}ms</span>}
+          {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+        </div>
+      </button>
+
+      {open && (
+        <div className="border-t border-zinc-200 dark:border-zinc-800 px-3 py-2.5 space-y-2 bg-white dark:bg-zinc-950/70">
+          <div>
+            <div className="text-[11px] text-zinc-400 mb-1">参数</div>
+            <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
+              {JSON.stringify(tool.args, null, 2)}
+            </pre>
+          </div>
+          {tool.error && (
+            <div className="text-rose-600 dark:text-rose-400 text-[11px] font-mono">{tool.error}</div>
+          )}
+          {tool.output !== undefined && (
+            <div>
+              <div className="text-[11px] text-zinc-400 mb-1">返回结果</div>
+              <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-56 whitespace-pre-wrap">
+                {typeof tool.output === 'string' ? tool.output : JSON.stringify(tool.output, null, 2)}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ChatMessageCard({
+  message,
+  isStreaming,
+  onRewind,
+  onSaveNote,
+}: {
+  message: ChatMessageItem;
+  isStreaming?: boolean;
+  onRewind?: (messageId: string) => void;
+  onSaveNote?: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [showThinking, setShowThinking] = useState(false);
+
+  if (message.role === 'user') {
+    return (
+      <div className="flex justify-end">
+        <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 px-4 py-2.5 text-[14px] leading-relaxed shadow-sm whitespace-pre-wrap">
+          {message.content}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="group flex flex-col gap-2.5">
+      {/* Optional DeepSeek Reasoning Block */}
+      {message.reasoning && (
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/50 text-xs">
+          <button
+            type="button"
+            onClick={() => setShowThinking((v) => !v)}
+            className="w-full px-3 py-2 flex items-center justify-between text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+          >
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+              思考过程
+            </span>
+            {showThinking ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+          </button>
+          {showThinking && (
+            <div className="px-3 pb-3 pt-1 text-zinc-600 dark:text-zinc-400 whitespace-pre-wrap leading-relaxed border-t border-zinc-200/70 dark:border-zinc-800/70">
+              {message.reasoning}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Inline Collapsible Tool Calls */}
+      {message.toolCalls.length > 0 && (
+        <div className="space-y-1.5">
+          {message.toolCalls.map((tc) => (
+            <ToolCallRow key={tc.id} tool={tc} />
+          ))}
+        </div>
+      )}
+
+      {/* Clean Markdown Response */}
+      <div className="prose-chat text-[14.5px] text-zinc-800 dark:text-zinc-100 [&_pre]:bg-zinc-900 [&_pre]:text-zinc-100 dark:[&_pre]:bg-zinc-950 dark:[&_pre]:border dark:[&_pre]:border-zinc-800 [&_:not(pre)>code]:bg-zinc-100 dark:[&_:not(pre)>code]:bg-zinc-800">
+        {message.content ? (
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
+        ) : isStreaming ? (
+          <span className="inline-flex items-center gap-2 text-zinc-400 text-sm">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            正在思考...
+          </span>
+        ) : null}
+      </div>
+
+      {/* Subtle Action Footer */}
+      {!isStreaming && (
+        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs text-zinc-400">
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard.writeText(message.content);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1600);
+            }}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
+          >
+            {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+            {copied ? '已复制' : '复制'}
+          </button>
+          {onRewind && message.checkpointId && (
+            <button
+              type="button"
+              onClick={() => onRewind(message.id)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
+              title="恢复到此轮之前的工作区文件状态并重新开始"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              撤回此步并恢复文件
+            </button>
+          )}
+          {onSaveNote && (
+            <button
+              type="button"
+              onClick={onSaveNote}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              总结为经验笔记
+            </button>
+          )}
+          {message.usage && message.usage.totalTokens > 0 && (
+            <span className="ml-auto font-mono text-[11px] text-zinc-400">
+              {message.usage.totalTokens.toLocaleString()} tokens
+              {message.usage.cachedPromptTokens > 0
+                ? ` · 缓存命中 ${message.usage.cachedPromptTokens.toLocaleString()}`
+                : ''}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

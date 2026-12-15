@@ -1,43 +1,42 @@
 @import "tailwindcss";
-@import "@xyflow/react/dist/style.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   body {
     font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    background-color: #09090b;
-    color: #f4f4f5;
   }
-
   code, pre, .font-mono {
     font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
   }
 }
 
-.react-flow__background {
-  background-color: #0b0b0f;
+/* Clean Markdown Typography */
+.prose-chat h1 { font-size: 1.25rem; font-weight: 600; margin: 1rem 0 0.5rem; }
+.prose-chat h2 { font-size: 1.1rem; font-weight: 600; margin: 0.9rem 0 0.4rem; }
+.prose-chat h3 { font-size: 0.975rem; font-weight: 600; margin: 0.75rem 0 0.35rem; }
+.prose-chat p { margin: 0.5rem 0; line-height: 1.7; }
+.prose-chat ul { list-style: disc; padding-left: 1.25rem; margin: 0.5rem 0; }
+.prose-chat ol { list-style: decimal; padding-left: 1.25rem; margin: 0.5rem 0; }
+.prose-chat li { margin: 0.25rem 0; line-height: 1.65; }
+.prose-chat pre {
+  margin: 0.75rem 0;
+  padding: 0.875rem 1rem;
+  border-radius: 0.75rem;
+  overflow-x: auto;
+  font-size: 0.8125rem;
+  line-height: 1.6;
 }
+.prose-chat :not(pre) > code {
+  padding: 0.15rem 0.4rem;
+  border-radius: 0.375rem;
+  font-size: 0.85em;
+}
+.prose-chat table { width: 100%; border-collapse: collapse; margin: 0.75rem 0; font-size: 0.85rem; }
+.prose-chat th, .prose-chat td { border: 1px solid rgba(128,128,128,0.25); padding: 0.4rem 0.65rem; text-align: left; }
+.prose-chat blockquote { border-left: 3px solid rgba(128,128,128,0.35); padding-left: 0.85rem; margin: 0.6rem 0; opacity: 0.85; }
 
-.react-flow__controls button {
-  background-color: #18181b !important;
-  border-color: rgba(255, 255, 255, 0.1) !important;
-  color: #d4d4d8 !important;
-}
-
-.react-flow__controls button:hover {
-  background-color: #27272a !important;
-}
-
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
-  border-radius: 999px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.24);
-}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.25); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(128, 128, 128, 0.45); }

@@ -1,29 +1,78 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import type {
-  DAGGraph,
-  EventEnvelope,
-  HandoffBundle,
-} from '@harness/protocol';
+import type { ModelUsage } from '@harness/protocol';
 import type { ProviderConfig } from '@harness/provider';
 
-export interface StoredTaskRecord {
+export interface PlanStep {
   id: string;
-  logicalTaskId: string;
-  segmentIndex: number;
   title: string;
-  rootGoal: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed';
+}
+
+export interface ToolCallTrace {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: 'running' | 'done' | 'error';
+  summary?: string;
+  output?: unknown;
+  error?: string;
+  durationMs?: number;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  providerId: string | null;
   executionNodeId: string;
-  status: DAGGraph['status'];
-  dag: DAGGraph;
   workspaceDir: string;
+  status: 'idle' | 'running' | 'error';
+  planSteps: PlanStep[];
   createdAt: string;
   updatedAt: string;
 }
 
+export interface StoredMessage {
+  id: string;
+  sessionId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  reasoning?: string;
+  toolCalls: ToolCallTrace[];
+  checkpointId?: string;
+  usage?: ModelUsage;
+  createdAt: string;
+}
+
+export interface StoredCheckpoint {
+  id: string;
+  sessionId: string;
+  workspaceTreeHash: string;
+  snapshot: Record<string, string>;
+  createdAt: string;
+}
+
+export interface ExperienceNote {
+  id: string;
+  title: string;
+  tags: string[];
+  content: string;
+  sourceSessionId?: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredProvider extends ProviderConfig {
+  hasApiKey: boolean;
+  isDefault: boolean;
+  encryptedApiKey?: string;
+}
+
 /**
- * Lightweight zero-native-build SQLite persistence using Node 22 built-in `node:sqlite`.
+ * Clean SQLite store powered by Node 22 built-in `node:sqlite`.
+ * Single source of truth for real sessions, messages, workspace checkpoints, notes, and encrypted providers.
  */
 export class HarnessStore {
   private readonly db: DatabaseSync;
@@ -35,29 +84,49 @@ export class HarnessStore {
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS tasks (
+      CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
-        logical_task_id TEXT NOT NULL,
-        segment_index INTEGER NOT NULL DEFAULT 1,
         title TEXT NOT NULL,
-        root_goal TEXT NOT NULL,
+        provider_id TEXT,
         execution_node_id TEXT NOT NULL,
-        status TEXT NOT NULL,
-        dag_json TEXT NOT NULL,
         workspace_dir TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'idle',
+        plan_steps_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS events (
+      CREATE TABLE IF NOT EXISTS messages (
         id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        kind TEXT NOT NULL,
-        event_json TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        reasoning TEXT,
+        tool_calls_json TEXT NOT NULL DEFAULT '[]',
+        checkpoint_id TEXT,
+        usage_json TEXT,
         created_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS checkpoints (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        workspace_tree_hash TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS notes (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        content TEXT NOT NULL,
+        source_session_id TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS providers (
         id TEXT PRIMARY KEY,
@@ -70,89 +139,183 @@ export class HarnessStore {
         is_default INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
-
-      CREATE TABLE IF NOT EXISTS handoffs (
-        id TEXT PRIMARY KEY,
-        logical_task_id TEXT NOT NULL,
-        source_node_id TEXT NOT NULL,
-        target_node_id TEXT NOT NULL,
-        bundle_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
     `);
   }
 
-  saveTask(record: StoredTaskRecord): void {
+  saveSession(s: ChatSession): void {
     this.db
       .prepare(
-        `INSERT INTO tasks (id, logical_task_id, segment_index, title, root_goal, execution_node_id, status, dag_json, workspace_dir, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO sessions (id, title, provider_id, execution_node_id, workspace_dir, status, plan_steps_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           provider_id = excluded.provider_id,
            execution_node_id = excluded.execution_node_id,
+           workspace_dir = excluded.workspace_dir,
            status = excluded.status,
-           dag_json = excluded.dag_json,
+           plan_steps_json = excluded.plan_steps_json,
            updated_at = excluded.updated_at`,
       )
       .run(
-        record.id,
-        record.logicalTaskId,
-        record.segmentIndex,
-        record.title,
-        record.rootGoal,
-        record.executionNodeId,
-        record.status,
-        JSON.stringify(record.dag),
-        record.workspaceDir,
-        record.createdAt,
-        record.updatedAt,
+        s.id,
+        s.title,
+        s.providerId,
+        s.executionNodeId,
+        s.workspaceDir,
+        s.status,
+        JSON.stringify(s.planSteps),
+        s.createdAt,
+        s.updatedAt,
       );
   }
 
-  getTask(id: string): StoredTaskRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return undefined;
-    return this.mapTaskRow(row);
+  getSession(id: string): ChatSession | undefined {
+    const row = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapSession(row) : undefined;
   }
 
-  listTasks(): StoredTaskRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 100')
-      .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapTaskRow(r));
+  listSessions(): ChatSession[] {
+    const rows = this.db.prepare('SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 100').all() as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((r) => this.mapSession(r));
   }
 
-  private mapTaskRow(row: Record<string, unknown>): StoredTaskRecord {
+  deleteSession(id: string): void {
+    this.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM checkpoints WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+  }
+
+  private mapSession(r: Record<string, unknown>): ChatSession {
     return {
-      id: String(row.id),
-      logicalTaskId: String(row.logical_task_id),
-      segmentIndex: Number(row.segment_index),
-      title: String(row.title),
-      rootGoal: String(row.root_goal),
-      executionNodeId: String(row.execution_node_id),
-      status: String(row.status) as DAGGraph['status'],
-      dag: JSON.parse(String(row.dag_json)) as DAGGraph,
-      workspaceDir: String(row.workspace_dir),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
+      id: String(r.id),
+      title: String(r.title),
+      providerId: r.provider_id ? String(r.provider_id) : null,
+      executionNodeId: String(r.execution_node_id),
+      workspaceDir: String(r.workspace_dir),
+      status: String(r.status) as ChatSession['status'],
+      planSteps: JSON.parse(String(r.plan_steps_json || '[]')) as PlanStep[],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
     };
   }
 
-  appendEvent(evt: EventEnvelope): void {
+  saveMessage(m: StoredMessage): void {
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO events (id, task_id, seq, kind, event_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (id, session_id, role, content, reasoning, tool_calls_json, checkpoint_id, usage_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           content = excluded.content,
+           reasoning = excluded.reasoning,
+           tool_calls_json = excluded.tool_calls_json,
+           checkpoint_id = excluded.checkpoint_id,
+           usage_json = excluded.usage_json`,
       )
-      .run(evt.id, evt.taskId, evt.seq, evt.kind, JSON.stringify(evt), evt.timestamp);
+      .run(
+        m.id,
+        m.sessionId,
+        m.role,
+        m.content,
+        m.reasoning ?? null,
+        JSON.stringify(m.toolCalls),
+        m.checkpointId ?? null,
+        m.usage ? JSON.stringify(m.usage) : null,
+        m.createdAt,
+      );
   }
 
-  getTaskEvents(taskId: string, limit = 200): EventEnvelope[] {
+  listMessages(sessionId: string): StoredMessage[] {
     const rows = this.db
-      .prepare('SELECT event_json FROM events WHERE task_id = ? ORDER BY seq ASC LIMIT ?')
-      .all(taskId, limit) as Array<{ event_json: string }>;
-    return rows.map((r) => JSON.parse(r.event_json) as EventEnvelope);
+      .prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid ASC')
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      role: String(r.role) as 'user' | 'assistant',
+      content: String(r.content),
+      reasoning: r.reasoning ? String(r.reasoning) : undefined,
+      toolCalls: JSON.parse(String(r.tool_calls_json || '[]')) as ToolCallTrace[],
+      checkpointId: r.checkpoint_id ? String(r.checkpoint_id) : undefined,
+      usage: r.usage_json ? (JSON.parse(String(r.usage_json)) as ModelUsage) : undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  deleteMessagesFrom(sessionId: string, fromMessageId: string): void {
+    const row = this.db
+      .prepare('SELECT rowid FROM messages WHERE session_id = ? AND id = ?')
+      .get(sessionId, fromMessageId) as { rowid: number } | undefined;
+    if (!row) return;
+    this.db.prepare('DELETE FROM messages WHERE session_id = ? AND rowid >= ?').run(sessionId, row.rowid);
+  }
+
+  saveCheckpoint(ckpt: StoredCheckpoint): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO checkpoints (id, session_id, workspace_tree_hash, snapshot_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(ckpt.id, ckpt.sessionId, ckpt.workspaceTreeHash, JSON.stringify(ckpt.snapshot), ckpt.createdAt);
+  }
+
+  getCheckpoint(id: string): StoredCheckpoint | undefined {
+    const row = this.db.prepare('SELECT * FROM checkpoints WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return undefined;
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      workspaceTreeHash: String(row.workspace_tree_hash),
+      snapshot: JSON.parse(String(row.snapshot_json)) as Record<string, string>,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  saveNote(note: ExperienceNote): void {
+    this.db
+      .prepare(
+        `INSERT INTO notes (id, title, tags_json, content, source_session_id, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           tags_json = excluded.tags_json,
+           content = excluded.content,
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        note.id,
+        note.title,
+        JSON.stringify(note.tags),
+        note.content,
+        note.sourceSessionId ?? null,
+        note.enabled ? 1 : 0,
+        note.createdAt,
+        note.updatedAt,
+      );
+  }
+
+  listNotes(): ExperienceNote[] {
+    const rows = this.db.prepare('SELECT * FROM notes ORDER BY updated_at DESC').all() as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((r) => ({
+      id: String(r.id),
+      title: String(r.title),
+      tags: JSON.parse(String(r.tags_json || '[]')) as string[],
+      content: String(r.content),
+      sourceSessionId: r.source_session_id ? String(r.source_session_id) : undefined,
+      enabled: Number(r.enabled) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  deleteNote(id: string): void {
+    this.db.prepare('DELETE FROM notes WHERE id = ?').run(id);
   }
 
   saveProvider(cfg: ProviderConfig, encryptedApiKey: string | null, isDefault = false): void {
@@ -186,7 +349,11 @@ export class HarnessStore {
       );
   }
 
-  listProviders(): Array<ProviderConfig & { hasApiKey: boolean; isDefault: boolean; encryptedApiKey?: string }> {
+  deleteProvider(id: string): void {
+    this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
+  }
+
+  listProviders(): StoredProvider[] {
     const rows = this.db.prepare('SELECT * FROM providers ORDER BY is_default DESC, updated_at DESC').all() as Array<
       Record<string, unknown>
     >;
@@ -201,29 +368,6 @@ export class HarnessStore {
       isDefault: Number(r.is_default) === 1,
       encryptedApiKey: r.encrypted_api_key ? String(r.encrypted_api_key) : undefined,
     }));
-  }
-
-  saveHandoff(bundle: HandoffBundle): void {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO handoffs (id, logical_task_id, source_node_id, target_node_id, bundle_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        bundle.handoffId,
-        bundle.logicalTaskId,
-        bundle.sourceNodeId,
-        bundle.targetNodeId,
-        JSON.stringify(bundle),
-        bundle.createdAt,
-      );
-  }
-
-  getHandoff(id: string): HandoffBundle | undefined {
-    const row = this.db.prepare('SELECT bundle_json FROM handoffs WHERE id = ?').get(id) as
-      | { bundle_json: string }
-      | undefined;
-    return row ? (JSON.parse(row.bundle_json) as HandoffBundle) : undefined;
   }
 
   close(): void {
