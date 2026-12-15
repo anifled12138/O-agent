@@ -273,19 +273,33 @@ export default function App() {
     }
   }
 
-  async function handleSaveWorkspace() {
-    if (!activeSession || !wsInput.trim()) return;
+  async function handleSaveWorkspace(overrideDir?: string) {
+    const dir = (overrideDir ?? wsInput).trim();
+    if (!activeSession || !dir) return;
     try {
       const res = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${activeSession.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ workspaceDir: wsInput.trim() }),
+        body: JSON.stringify({ workspaceDir: dir }),
       });
       setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
       setEditingWs(false);
-      showToast('已切换工作区目录');
+      showToast(`工作区已切换至 ${res.session.workspaceDir}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
+  }
+
+  async function handlePickWorkspace() {
+    if (!activeSession) return;
+    if (window.oDesktop?.isDesktop) {
+      const picked = await window.oDesktop.pickDirectory();
+      if (picked) {
+        await handleSaveWorkspace(picked);
+      }
+      return;
+    }
+    setWsInput(activeSession.workspaceDir);
+    setEditingWs(true);
   }
 
   async function handleDeleteSession(id: string) {
@@ -450,18 +464,15 @@ export default function App() {
                         className="text-xs font-mono px-2 py-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 w-60"
                         autoFocus
                       />
-                      <button type="button" onClick={handleSaveWorkspace} className="text-xs text-indigo-600 px-1.5">保存</button>
+                      <button type="button" onClick={() => void handleSaveWorkspace()} className="text-xs text-indigo-600 px-1.5">保存</button>
                       <button type="button" onClick={() => setEditingWs(false)} className="text-xs text-zinc-400">取消</button>
                     </div>
                   ) : (
                     <button
                       type="button"
-                      onClick={() => {
-                        setWsInput(activeSession.workspaceDir);
-                        setEditingWs(true);
-                      }}
+                      onClick={() => void handlePickWorkspace()}
                       className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 text-[11px] font-mono text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 max-w-xs truncate transition"
-                      title="点击修改当前会话的工作区文件夹路径"
+                      title={window.oDesktop?.isDesktop ? '点击弹出系统文件夹选择框切换工作区' : '点击修改当前会话的工作区文件夹路径'}
                     >
                       <FolderOpen className="w-3 h-3 shrink-0" />
                       <span className="truncate">{activeSession.workspaceDir}</span>

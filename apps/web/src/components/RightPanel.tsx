@@ -9,6 +9,7 @@ import {
   RefreshCw,
   X,
   ListChecks,
+  ExternalLink,
 } from 'lucide-react';
 import { apiFetch, type ChatSession, type WorkspaceFile } from '../api';
 
@@ -135,14 +136,26 @@ export function RightPanel({
             <span className="text-[11px] font-mono text-zinc-500 truncate" title={session.workspaceDir}>
               {session.workspaceDir}
             </span>
-            <button
-              type="button"
-              onClick={loadFiles}
-              className="p-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-              title="刷新文件列表"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingFiles ? 'animate-spin' : ''}`} />
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              {window.oDesktop?.isDesktop && (
+                <button
+                  type="button"
+                  onClick={() => void window.oDesktop?.openPath(session.workspaceDir)}
+                  className="p-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                  title="在资源管理器中打开"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={loadFiles}
+                className="p-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                title="刷新文件列表"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingFiles ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
           </div>
 
           <div className="flex-1 overflow-y-auto p-2 space-y-1">

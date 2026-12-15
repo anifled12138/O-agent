@@ -1,3 +1,18 @@
+export interface DesktopBridge {
+  isDesktop: boolean;
+  platform: string;
+  pickDirectory: () => Promise<string | null>;
+  openPath: (targetPath: string) => Promise<boolean>;
+  openExternal: (url: string) => Promise<boolean>;
+  getInfo: () => Promise<{ isDesktop: boolean; platform: string; dataDir: string; port: number }>;
+}
+
+declare global {
+  interface Window {
+    oDesktop?: DesktopBridge;
+  }
+}
+
 export interface RuntimeNodeInfo {
   nodeId: string;
   name: string;
