@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -57,6 +57,30 @@ function extractDiff(output: unknown): StructuredDiff | null {
     return d as StructuredDiff;
   }
   return null;
+}
+
+function ActionIconButton({
+  label,
+  onClick,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      className="relative group/tip inline-flex items-center justify-center p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
+    >
+      {children}
+      <span className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2 py-1 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-[11px] font-medium whitespace-nowrap opacity-0 group-hover/tip:opacity-100 group-focus-visible/tip:opacity-100 transition-opacity shadow-sm z-20">
+        {label}
+      </span>
+    </button>
+  );
 }
 
 function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
@@ -214,31 +238,27 @@ export function ChatMessageCard({
             <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 px-4 py-2.5 text-[14px] leading-relaxed shadow-sm whitespace-pre-wrap">
               {message.content}
             </div>
-            <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity text-xs text-zinc-400">
-              <button
-                type="button"
+            <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+              <ActionIconButton
+                label={copied ? '已复制' : '复制'}
                 onClick={() => {
                   void navigator.clipboard.writeText(message.content);
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1600);
                 }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200"
               >
-                {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
-                {copied ? '已复制' : '复制'}
-              </button>
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+              </ActionIconButton>
               {onEditResend && (
-                <button
-                  type="button"
+                <ActionIconButton
+                  label="编辑重发"
                   onClick={() => {
                     setEditText(message.content);
                     setEditing(true);
                   }}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200"
                 >
-                  <Pencil className="w-3 h-3" />
-                  编辑重发
-                </button>
+                  <Pencil className="w-3.5 h-3.5" />
+                </ActionIconButton>
               )}
             </div>
           </>
@@ -290,53 +310,34 @@ export function ChatMessageCard({
       </div>
 
       {!isStreaming && (
-        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs text-zinc-400">
-          <button
-            type="button"
+        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs text-zinc-400">
+          <ActionIconButton
+            label={copied ? '已复制' : '复制'}
             onClick={() => {
               void navigator.clipboard.writeText(message.content);
               setCopied(true);
               setTimeout(() => setCopied(false), 1600);
             }}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
           >
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied ? '已复制' : '复制'}
-          </button>
+          </ActionIconButton>
           {onFork && (
-            <button
-              type="button"
-              onClick={() => onFork(message.id)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
-              title="保留原对话不变，从此条消息分叉出一条新分支继续探索"
-            >
+            <ActionIconButton label="从此分叉" onClick={() => onFork(message.id)}>
               <GitFork className="w-3.5 h-3.5" />
-              从此分叉
-            </button>
+            </ActionIconButton>
           )}
           {onRewind && message.checkpointId && (
-            <button
-              type="button"
-              onClick={() => onRewind(message.id)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
-              title="恢复到此轮之前的工作区文件状态并重新开始"
-            >
+            <ActionIconButton label="撤回此步并恢复文件" onClick={() => onRewind(message.id)}>
               <RotateCcw className="w-3.5 h-3.5" />
-              撤回此步并恢复文件
-            </button>
+            </ActionIconButton>
           )}
           {onSaveNote && (
-            <button
-              type="button"
-              onClick={onSaveNote}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
-            >
+            <ActionIconButton label="总结为经验笔记" onClick={onSaveNote}>
               <BookmarkPlus className="w-3.5 h-3.5" />
-              总结为经验笔记
-            </button>
+            </ActionIconButton>
           )}
           {message.usage && message.usage.totalTokens > 0 && (
-            <span className="ml-auto font-mono text-[11px] text-zinc-400">
+            <span className="ml-auto font-mono text-[11px] text-zinc-400 whitespace-nowrap shrink-0">
               {message.usage.totalTokens.toLocaleString()} tokens
               {message.usage.cachedPromptTokens > 0
                 ? ` · 缓存命中 ${message.usage.cachedPromptTokens.toLocaleString()}`
