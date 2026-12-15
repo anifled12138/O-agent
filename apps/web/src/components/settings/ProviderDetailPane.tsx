@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Eye,
   EyeOff,
@@ -13,44 +13,12 @@ import { apiFetch, type ModelOption, type ProviderItem } from '../../api';
 import { ModelRowEditor } from './ModelRowEditor';
 
 const QUICK_PRESETS = [
-  {
-    label: 'DeepSeek',
-    kind: 'deepseek' as const,
-    baseUrl: 'https://api.deepseek.com/v1',
-    models: [
-      { id: 'deepseek-chat', enabled: true, contextWindow: 128000, supportsVision: false, supportsReasoning: false },
-      { id: 'deepseek-reasoner', enabled: true, contextWindow: 128000, supportsVision: false, supportsReasoning: true },
-    ],
-  },
-  {
-    label: 'OpenAI',
-    kind: 'openai' as const,
-    baseUrl: 'https://api.openai.com/v1',
-    models: [
-      { id: 'gpt-4o', enabled: true, contextWindow: 128000, supportsVision: true, supportsReasoning: false },
-      { id: 'gpt-4o-mini', enabled: true, contextWindow: 128000, supportsVision: true, supportsReasoning: false },
-    ],
-  },
-  {
-    label: 'Claude',
-    kind: 'anthropic' as const,
-    baseUrl: 'https://api.anthropic.com',
-    models: [
-      { id: 'claude-3-7-sonnet-latest', enabled: true, contextWindow: 200000, supportsVision: true, supportsReasoning: true },
-    ],
-  },
-  {
-    label: 'OpenRouter',
-    kind: 'openai-compatible' as const,
-    baseUrl: 'https://openrouter.ai/api/v1',
-    models: [],
-  },
-  {
-    label: '自定义中转站',
-    kind: 'openai-compatible' as const,
-    baseUrl: 'https://api.openai.com/v1',
-    models: [],
-  },
+  { label: 'DeepSeek', kind: 'deepseek' as const, baseUrl: 'https://api.deepseek.com/v1' },
+  { label: 'OpenAI', kind: 'openai' as const, baseUrl: 'https://api.openai.com/v1' },
+  { label: 'Claude', kind: 'anthropic' as const, baseUrl: 'https://api.anthropic.com' },
+  { label: 'Google Gemini', kind: 'gemini' as const, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+  { label: 'One-API / 中转站', kind: 'openai-compatible' as const, baseUrl: 'https://api.openai.com/v1' },
+  { label: '本地 Ollama', kind: 'ollama' as const, baseUrl: 'http://127.0.0.1:11434/v1' },
 ];
 
 export function ProviderDetailPane({
@@ -66,14 +34,14 @@ export function ProviderDetailPane({
   onDeleted: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [name, setName] = useState('DeepSeek');
-  const [kind, setKind] = useState<ProviderItem['kind']>('deepseek');
-  const [baseUrl, setBaseUrl] = useState('https://api.deepseek.com/v1');
+  const [name, setName] = useState('One-API / 中转站');
+  const [kind, setKind] = useState<ProviderItem['kind']>('openai-compatible');
+  const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
-  const [models, setModels] = useState<ModelOption[]>(QUICK_PRESETS[0].models);
-  const [defaultModel, setDefaultModel] = useState('deepseek-chat');
-  const [isDefaultProvider, setIsDefaultProvider] = useState(true);
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [defaultModel, setDefaultModel] = useState('');
+  const [isDefaultProvider, setIsDefaultProvider] = useState(false);
   const [renamedModels, setRenamedModels] = useState<Array<{ from: string; to: string }>>([]);
   const [dirty, setDirty] = useState(false);
 
@@ -86,22 +54,34 @@ export function ProviderDetailPane({
     Record<string, { status: 'testing' | 'ok' | 'error'; detail?: string }>
   >({});
 
-  // Sync local form whenever selected provider changes
+  // Guards against async race condition when user switches providers while /models fetch is in flight
+  const fetchSeqRef = useRef(0);
+  const contextKeyRef = useRef<string>('new');
+
   useEffect(() => {
+    const nextCtxKey = isCreatingNew || !provider ? 'new' : provider.id;
+    contextKeyRef.current = nextCtxKey;
+    fetchSeqRef.current += 1;
+    setFetching(false);
+
     if (isCreatingNew || !provider) {
       setName('DeepSeek');
       setKind('deepseek');
       setBaseUrl('https://api.deepseek.com/v1');
       setApiKey('');
       setShowKey(false);
-      setModels(QUICK_PRESETS[0].models);
-      setDefaultModel('deepseek-chat');
+      // Start clean with zero fake placeholder models so fetched models are never polluted!
+      setModels([]);
+      setDefaultModel('');
       setIsDefaultProvider(!provider);
       setRenamedModels([]);
       setDirty(true);
+      setFilterMode('all');
+      setSearchQuery('');
       setTestStates({});
       return;
     }
+
     setName(provider.name);
     setKind(provider.kind);
     setBaseUrl(provider.baseUrl);
@@ -121,10 +101,22 @@ export function ProviderDetailPane({
     setIsDefaultProvider(provider.isDefault);
     setRenamedModels([]);
     setDirty(false);
+    setSearchQuery('');
     setTestStates({});
   }, [provider?.id, isCreatingNew]);
 
   const enabledCount = useMemo(() => models.filter((m) => m.enabled).length, [models]);
+  const missingUpstreamCount = useMemo(
+    () => models.filter((m) => m.missingUpstream).length,
+    [models],
+  );
+  const endpointUnchanged = Boolean(
+    !isCreatingNew &&
+      provider &&
+      provider.baseUrl.replace(/\/+$/, '') === baseUrl.trim().replace(/\/+$/, '') &&
+      provider.kind === kind &&
+      !apiKey.trim(),
+  );
 
   const displayedModels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -139,8 +131,9 @@ export function ProviderDetailPane({
     setName(preset.label);
     setKind(preset.kind);
     setBaseUrl(preset.baseUrl);
-    setModels(preset.models);
-    setDefaultModel(preset.models[0]?.id ?? '');
+    // Keep clean model list when picking a preset for a new API
+    setModels([]);
+    setDefaultModel('');
     setDirty(true);
   }
 
@@ -150,7 +143,7 @@ export function ProviderDetailPane({
     extraRenamed: Array<{ from: string; to: string }> = [],
     successToast?: string,
   ) {
-    if (isCreatingNew || !provider) {
+    if (isCreatingNew || !provider || !endpointUnchanged) {
       setDirty(true);
       return;
     }
@@ -172,7 +165,6 @@ export function ProviderDetailPane({
           model: primary,
           models: nextModels,
           renamedModels: [...renamedModels, ...extraRenamed],
-          apiKey: apiKey.trim() || undefined,
           isDefault: isDefaultProvider,
         }),
       });
@@ -200,7 +192,9 @@ export function ProviderDetailPane({
       onToast(`模型 ID "${updated.id}" 已存在`, true);
       return;
     }
-    const next = models.map((m) => (m.id === oldId ? updated : m));
+    const next = models.map((m) =>
+      m.id === oldId ? { ...updated, missingUpstream: false } : m,
+    );
     const nextDef = defaultModel === oldId ? updated.id : defaultModel;
     const ren = oldId !== updated.id ? [{ from: oldId, to: updated.id }] : [];
     setModels(next);
@@ -218,6 +212,16 @@ export function ProviderDetailPane({
     void autoPersistModels(next, nextDef, [], `已移除模型 "${id}"`);
   }
 
+  function handlePruneMissingUpstream() {
+    const next = models.filter((m) => !m.missingUpstream);
+    const nextDef = next.some((m) => m.id === defaultModel)
+      ? defaultModel
+      : next.find((m) => m.enabled)?.id ?? next[0]?.id ?? '';
+    setModels(next);
+    setDefaultModel(nextDef);
+    void autoPersistModels(next, nextDef, [], '已清理所有接口下线的旧模型');
+  }
+
   function handleAddCustomModel() {
     const id = customModelId.trim();
     if (!id) return;
@@ -231,6 +235,8 @@ export function ProviderDetailPane({
       contextWindow: 128000,
       supportsVision: false,
       supportsReasoning: false,
+      origin: 'custom',
+      missingUpstream: false,
     };
     const next = [newOpt, ...models];
     const nextDef = defaultModel || id;
@@ -245,57 +251,83 @@ export function ProviderDetailPane({
       onToast('请先填写 Base URL', true);
       return;
     }
-    if (isCreatingNew && !apiKey.trim() && kind !== 'mock') {
+    const keyRequired = kind !== 'mock' && kind !== 'ollama';
+    if (isCreatingNew && keyRequired && !apiKey.trim()) {
       onToast('请先填写 API Key 再拉取模型列表', true);
       return;
     }
-    setFetching(true);
-    try {
-      const res = await apiFetch<{ ok: boolean; models: string[]; modelOptions?: ModelOption[] }>(
-        '/api/v2/providers/fetch-models',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            providerId: !isCreatingNew && provider ? provider.id : undefined,
-            kind,
-            baseUrl: baseUrl.trim(),
-            apiKey: apiKey.trim() || undefined,
-          }),
-        },
-      );
 
-      // Merge remote models cleanly into current draft without losing edits
-      const existingIds = new Set(models.map((m) => m.id));
-      const incoming = res.modelOptions ?? res.models.map((id) => ({
-        id,
-        enabled: false,
-        contextWindow: 128000,
-        supportsVision: false,
-        supportsReasoning: false,
-      }));
-      const additions = incoming.filter((m) => !existingIds.has(m.id));
-      const merged = [...models, ...additions];
+    const reqSeq = ++fetchSeqRef.current;
+    const reqCtxKey = contextKeyRef.current;
+    setFetching(true);
+
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        models: string[];
+        modelOptions?: ModelOption[];
+        persisted?: boolean;
+      }>('/api/v2/providers/fetch-models', {
+        method: 'POST',
+        body: JSON.stringify({
+          providerId: !isCreatingNew && provider ? provider.id : undefined,
+          kind,
+          baseUrl: baseUrl.trim(),
+          apiKey: apiKey.trim() || undefined,
+          persist: endpointUnchanged,
+        }),
+      });
+
+      // Discard stale response if user switched to another provider while request was in flight!
+      if (fetchSeqRef.current !== reqSeq || contextKeyRef.current !== reqCtxKey) {
+        return;
+      }
+
+      const fetchedSet = new Set(res.models);
+      let merged: ModelOption[];
+      if (isCreatingNew) {
+        // For new provider: replace cleanly with actual remote models (keep any manually added custom models)
+        const customs = models.filter((m) => m.origin === 'custom');
+        const customIds = new Set(customs.map((c) => c.id));
+        const remoteOpts = (res.modelOptions ?? []).filter((m) => !customIds.has(m.id));
+        merged = [...customs, ...remoteOpts];
+      } else {
+        // For existing provider: keep existing settings, flag vanished remote models, append new ones
+        const updatedExisting = models.map((m) => ({
+          ...m,
+          missingUpstream: m.origin === 'remote' && !fetchedSet.has(m.id),
+        }));
+        const existingIds = new Set(updatedExisting.map((m) => m.id));
+        const incoming = (res.modelOptions ?? []).filter((m) => !existingIds.has(m.id));
+        merged = [...updatedExisting, ...incoming];
+      }
+
       let nextDef = defaultModel;
       if (merged.every((m) => !m.enabled) && merged.length > 0) {
         merged[0] = { ...merged[0], enabled: true };
         if (merged[1]) merged[1] = { ...merged[1], enabled: true };
         nextDef = merged[0].id;
       }
+
       setModels(merged);
       setDefaultModel(nextDef);
       setFilterMode('all');
 
-      if (!isCreatingNew && provider) {
+      if (res.persisted && provider) {
         await onSaved(provider.id);
-        onToast(`已从接口拉取 ${res.models.length} 个模型（新增 ${additions.length} 个），直接拨动开关即可启用`);
+        onToast(`已从接口拉取 ${res.models.length} 个模型，直接拨动开关即可启用`);
       } else {
         setDirty(true);
-        onToast(`成功拉取 ${res.models.length} 个模型，勾选启用后点击右上角「保存配置」`);
+        onToast(`成功拉取 ${res.models.length} 个模型，勾选启用后请点击右上角「保存配置」`);
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), true);
+      if (fetchSeqRef.current === reqSeq && contextKeyRef.current === reqCtxKey) {
+        onToast(err instanceof Error ? err.message : String(err), true);
+      }
     } finally {
-      setFetching(false);
+      if (fetchSeqRef.current === reqSeq && contextKeyRef.current === reqCtxKey) {
+        setFetching(false);
+      }
     }
   }
 
@@ -335,7 +367,8 @@ export function ProviderDetailPane({
       onToast('请至少启用 1 个模型，再保存配置', true);
       return;
     }
-    if (isCreatingNew && !apiKey.trim() && kind !== 'mock') {
+    const keyRequired = kind !== 'mock' && kind !== 'ollama';
+    if (isCreatingNew && keyRequired && !apiKey.trim()) {
       onToast('新建供应商必须填写 API Key', true);
       return;
     }
@@ -406,7 +439,9 @@ export function ProviderDetailPane({
             )}
           </div>
           <p className="text-xs text-zinc-400 mt-0.5">
-            {isCreatingNew ? '填写 API 后点击拉取模型，勾选需要展示在对话框的模型' : '所有修改会在点击右侧「保存配置」后立即生效'}
+            {isCreatingNew
+              ? '填好 API 地址和密钥后，点「从接口拉取模型」勾选要展示的模型，再保存'
+              : '已保存供应商的模型开关与参数修改会自动保存；改 URL/密钥后请点右侧保存'}
           </p>
         </div>
 
@@ -482,8 +517,10 @@ export function ProviderDetailPane({
             >
               <option value="deepseek">DeepSeek (OpenAI 兼容)</option>
               <option value="openai">OpenAI 官方</option>
-              <option value="openai-compatible">通用 OpenAI 兼容 / 中转站</option>
+              <option value="openai-compatible">通用 OpenAI 兼容 / One-API 中转站</option>
               <option value="anthropic">Anthropic Claude</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="ollama">本地 Ollama（免 Key）</option>
             </select>
           </div>
         </div>
@@ -503,41 +540,38 @@ export function ProviderDetailPane({
 
         <div>
           <div className="flex items-center justify-between mb-1">
-            <label className="text-xs text-zinc-500">API Key</label>
+            <label className="text-xs text-zinc-500">
+              API Key {kind === 'ollama' ? '（本地 Ollama 可留空）' : ''}
+            </label>
             {!isCreatingNew && provider?.hasApiKey && (
               <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
                 已本地加密保存 · 留空则保持原密钥不变
               </span>
             )}
           </div>
-          <div className="flex gap-2">
-            <div className="relative flex-1">
-              <input
-                type={showKey ? 'text' : 'password'}
-                value={apiKey}
-                onChange={(e) => {
-                  setApiKey(e.target.value);
-                  setDirty(true);
-                }}
-                placeholder={!isCreatingNew && provider?.hasApiKey ? '••••••••••••••••••••（留空保持不变）' : 'sk-...'}
-                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 pl-3 pr-9 py-2 text-sm font-mono"
-              />
-              <button
-                type="button"
-                onClick={() => setShowKey((v) => !v)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-              >
-                {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
+          <div className="relative">
+            <input
+              type={showKey ? 'text' : 'password'}
+              value={apiKey}
+              onChange={(e) => {
+                setApiKey(e.target.value);
+                setDirty(true);
+              }}
+              placeholder={
+                kind === 'ollama'
+                  ? '本地 Ollama 无需填写 Key'
+                  : !isCreatingNew && provider?.hasApiKey
+                    ? '••••••••••••••••••••（留空保持不变）'
+                    : 'sk-...'
+              }
+              className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 pl-3 pr-9 py-2 text-sm font-mono"
+            />
             <button
               type="button"
-              onClick={handleFetchModels}
-              disabled={fetching}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-xs font-medium shrink-0 transition disabled:opacity-40"
+              onClick={() => setShowKey((v) => !v)}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
             >
-              {fetching ? <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" /> : <RefreshCw className="w-3.5 h-3.5" />}
-              获取模型列表
+              {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
           </div>
         </div>
@@ -584,7 +618,7 @@ export function ProviderDetailPane({
             </button>
           </div>
 
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex items-center gap-2 text-xs flex-wrap">
             <button
               type="button"
               onClick={handleFetchModels}
@@ -594,6 +628,15 @@ export function ProviderDetailPane({
               {fetching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
               从接口拉取模型
             </button>
+            {missingUpstreamCount > 0 && (
+              <button
+                type="button"
+                onClick={handlePruneMissingUpstream}
+                className="text-rose-600 dark:text-rose-400 hover:underline"
+              >
+                清理已下线 ({missingUpstreamCount})
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -638,7 +681,7 @@ export function ProviderDetailPane({
               value={customModelId}
               onChange={(e) => setCustomModelId(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), handleAddCustomModel())}
-              placeholder="手动添加新模型 ID（如 deepseek-v3）"
+              placeholder="手动添加模型 ID（如 deepseek-v4）"
               className="flex-1 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs font-mono"
             />
             <button
@@ -658,7 +701,7 @@ export function ProviderDetailPane({
           {displayedModels.length === 0 ? (
             <div className="text-xs text-zinc-400 text-center py-8">
               {models.length === 0
-                ? '点击上方「获取模型列表」读取可用模型，或在右侧手动输入模型 ID。'
+                ? '点击上方「从接口拉取模型」读取该 API 可用模型，或直接手动输入模型 ID。'
                 : '没有匹配的模型。'}
             </div>
           ) : (

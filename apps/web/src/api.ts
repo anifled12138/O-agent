@@ -33,12 +33,14 @@ export interface ModelOption {
   contextWindow: number;
   supportsVision: boolean;
   supportsReasoning?: boolean;
+  origin?: 'remote' | 'custom';
+  missingUpstream?: boolean;
 }
 
 export interface ProviderItem {
   id: string;
   name: string;
-  kind: 'deepseek' | 'openai' | 'anthropic' | 'openai-compatible' | 'mock';
+  kind: 'deepseek' | 'openai' | 'anthropic' | 'ollama' | 'gemini' | 'openai-compatible' | 'mock';
   baseUrl: string;
   model: string;
   models: ModelOption[];
@@ -47,6 +49,61 @@ export interface ProviderItem {
   contextWindow: number;
   hasApiKey: boolean;
   isDefault: boolean;
+}
+
+export interface EnabledModelEntry {
+  key: string;
+  providerId: string;
+  providerName: string;
+  providerKind: ProviderItem['kind'];
+  isDefaultProvider: boolean;
+  model: ModelOption;
+  isProviderDefaultModel: boolean;
+}
+
+/**
+ * Single source of truth for building the ordered list of all enabled models across all providers.
+ * Used identically by GlobalModelsOverview and the Chat Composer dropdown.
+ */
+export function buildOrderedEnabledModels(
+  providers: ProviderItem[],
+  modelOrder: string[],
+): EnabledModelEntry[] {
+  const entries: EnabledModelEntry[] = [];
+  for (const p of providers) {
+    const list =
+      p.models?.length > 0
+        ? p.models.filter((m) => m.enabled)
+        : (p.enabledModels?.length ? p.enabledModels : [p.model]).map((id) => ({
+            id,
+            enabled: true,
+            contextWindow: p.contextWindow || 128000,
+            supportsVision: false,
+          }));
+    for (const m of list) {
+      entries.push({
+        key: `${p.id}::${m.id}`,
+        providerId: p.id,
+        providerName: p.name,
+        providerKind: p.kind,
+        isDefaultProvider: p.isDefault,
+        model: m,
+        isProviderDefaultModel: p.model === m.id,
+      });
+    }
+  }
+
+  const orderIndex = new Map(modelOrder.map((k, idx) => [k, idx]));
+  return entries.sort((a, b) => {
+    const ia = orderIndex.get(a.key);
+    const ib = orderIndex.get(b.key);
+    if (ia !== undefined && ib !== undefined) return ia - ib;
+    if (ia !== undefined) return -1;
+    if (ib !== undefined) return 1;
+    if (a.isDefaultProvider !== b.isDefaultProvider) return a.isDefaultProvider ? -1 : 1;
+    if (a.isProviderDefaultModel !== b.isProviderDefaultModel) return a.isProviderDefaultModel ? -1 : 1;
+    return 0;
+  });
 }
 
 export interface PlanStep {

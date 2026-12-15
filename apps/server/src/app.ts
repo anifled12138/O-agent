@@ -205,7 +205,7 @@ export class HarnessServerApp {
     if (!picked) {
       throw new Error('还没有配置大模型 API，请先点击左下角「设置与设备」添加模型密钥。');
     }
-    if (picked.kind !== 'mock' && !picked.encryptedApiKey) {
+    if (picked.kind !== 'mock' && picked.kind !== 'ollama' && !picked.encryptedApiKey) {
       throw new Error(`模型 "${picked.name}" 尚未填写 API Key，请在「设置与设备」中补充。`);
     }
     const apiKey = picked.encryptedApiKey ? this.vault.decrypt(picked.encryptedApiKey) : undefined;
@@ -253,11 +253,22 @@ export class HarnessServerApp {
       });
     });
 
-    // 3. Providers (CRUD + Live Model Fetch + Connectivity Test)
+    // 3. Providers (CRUD + Live Model Fetch + Global Enabled Model Order + Test)
     this.app.get('/api/v2/providers', (c) => {
       return c.json({
         providers: this.store.listProviders().map(({ encryptedApiKey: _hidden, ...rest }) => rest),
+        modelOrder: this.store.getSetting<string[]>('enabled_model_order', []),
       });
+    });
+
+    this.app.put('/api/v2/models/order', async (c) => {
+      const body = (await c.req.json()) as { order: string[] };
+      if (!Array.isArray(body.order)) {
+        return c.json({ error: 'order 必须是数组' }, 400);
+      }
+      const clean = Array.from(new Set(body.order.map((x) => String(x).trim()).filter(Boolean)));
+      this.store.setSetting('enabled_model_order', clean);
+      return c.json({ ok: true, modelOrder: clean });
     });
 
     this.app.post('/api/v2/providers/fetch-models', async (c) => {
@@ -267,14 +278,17 @@ export class HarnessServerApp {
           kind?: ProviderConfig['kind'];
           baseUrl?: string;
           apiKey?: string;
+          persist?: boolean;
         };
         let kind = body.kind;
         let baseUrl = body.baseUrl;
         let apiKey = body.apiKey?.trim();
 
-        if (body.providerId) {
-          const existing = this.store.getProvider(body.providerId);
-          if (!existing) return c.json({ error: '供应商配置不存在' }, 404);
+        const existing = body.providerId ? this.store.getProvider(body.providerId) : undefined;
+        if (body.providerId && !existing) {
+          return c.json({ error: '供应商配置不存在' }, 404);
+        }
+        if (existing) {
           kind = kind ?? existing.kind;
           baseUrl = baseUrl || existing.baseUrl;
           if (!apiKey && existing.encryptedApiKey) {
@@ -287,13 +301,18 @@ export class HarnessServerApp {
         }
 
         const fetchedIds = await fetchProviderModels({ kind, baseUrl, apiKey });
-        const existing = body.providerId ? this.store.getProvider(body.providerId) : undefined;
+        const fetchedSet = new Set(fetchedIds);
 
-        // Merge newly discovered models without overwriting user's customized settings
+        // Merge newly discovered models without overwriting user customizations,
+        // and accurately flag previously-remote models that disappeared upstream!
         const mergedOptions: ModelOption[] = [];
         const seen = new Set<string>();
         for (const m of existing?.models ?? []) {
-          mergedOptions.push(m);
+          const isMissing = m.origin === 'remote' && !fetchedSet.has(m.id);
+          mergedOptions.push({
+            ...m,
+            missingUpstream: isMissing,
+          });
           seen.add(m.id);
         }
         for (const id of fetchedIds) {
@@ -302,18 +321,30 @@ export class HarnessServerApp {
           mergedOptions.push({
             id,
             enabled: false,
+            origin: 'remote',
+            missingUpstream: false,
             ...inferModelDefaults(id),
           });
         }
 
-        if (existing) {
+        // Only auto-persist to DB if caller didn't alter baseUrl/apiKey in-memory without saving
+        const sameEndpoint =
+          existing &&
+          existing.baseUrl.replace(/\/+$/, '') === baseUrl.replace(/\/+$/, '') &&
+          !body.apiKey?.trim();
+        if (existing && sameEndpoint && body.persist !== false) {
           this.store.saveProvider(
             { ...existing, models: mergedOptions },
             null,
             existing.isDefault,
           );
         }
-        return c.json({ ok: true, models: fetchedIds, modelOptions: mergedOptions });
+        return c.json({
+          ok: true,
+          models: fetchedIds,
+          modelOptions: mergedOptions,
+          persisted: Boolean(existing && sameEndpoint && body.persist !== false),
+        });
       } catch (err) {
         return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
       }
@@ -340,7 +371,7 @@ export class HarnessServerApp {
       }
       const id = body.id ?? newId('prov');
       const existing = this.store.getProvider(id);
-      if (!existing && body.kind !== 'mock' && !body.apiKey?.trim()) {
+      if (!existing && body.kind !== 'mock' && body.kind !== 'ollama' && !body.apiKey?.trim()) {
         return c.json({ error: '新建供应商需要填写 API Key' }, 400);
       }
 

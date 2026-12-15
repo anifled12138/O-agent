@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import {
   apiFetch,
+  buildOrderedEnabledModels,
   streamChatTurn,
   type ChatMessageItem,
   type ChatSession,
@@ -53,6 +54,7 @@ export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [nodes, setNodes] = useState<RuntimeNodeInfo[]>([]);
   const [providers, setProviders] = useState<ProviderItem[]>([]);
+  const [modelOrder, setModelOrder] = useState<string[]>([]);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
@@ -86,27 +88,25 @@ export default function App() {
       const [h, n, p, s, t, no] = await Promise.all([
         apiFetch<HealthInfo>('/api/v2/health'),
         apiFetch<{ nodes: RuntimeNodeInfo[] }>('/api/v2/nodes'),
-        apiFetch<{ providers: ProviderItem[] }>('/api/v2/providers'),
+        apiFetch<{ providers: ProviderItem[]; modelOrder?: string[] }>('/api/v2/providers'),
         apiFetch<{ sessions: ChatSession[] }>('/api/v2/sessions'),
         apiFetch<{ tools: ToolItem[] }>('/api/v2/tools'),
         apiFetch<{ notes: ExperienceNote[] }>('/api/v2/notes'),
       ]);
+      const nextOrder = p.modelOrder ?? [];
       setHealth(h);
       setNodes(n.nodes);
       setProviders(p.providers);
+      setModelOrder(nextOrder);
       setSessions(s.sessions);
       setTools(t.tools);
       setNotes(no.notes);
-      if (p.providers.length > 0) {
-        const currentProv = p.providers.find((x) => x.id === selectedProviderId) ?? p.providers[0];
-        if (!selectedProviderId || !p.providers.some((x) => x.id === selectedProviderId)) {
-          setSelectedProviderId(currentProv.id);
-          setSelectedModel(currentProv.model || currentProv.enabledModels[0] || '');
-        } else {
-          const validModels = currentProv.enabledModels.length > 0 ? currentProv.enabledModels : [currentProv.model];
-          if (!selectedModel || !validModels.includes(selectedModel)) {
-            setSelectedModel(currentProv.model || validModels[0] || '');
-          }
+      const ordered = buildOrderedEnabledModels(p.providers, nextOrder);
+      if (ordered.length > 0) {
+        const currentKey = `${selectedProviderId}::${selectedModel}`;
+        if (!ordered.some((e) => e.key === currentKey)) {
+          setSelectedProviderId(ordered[0].providerId);
+          setSelectedModel(ordered[0].model.id);
         }
       } else {
         setSelectedProviderId('');
@@ -548,7 +548,14 @@ export default function App() {
             {page === 'tools' && <ToolsPage tools={tools} onRefresh={refreshGlobal} onToast={showToast} />}
             {page === 'notes' && <NotesPage notes={notes} onRefresh={refreshGlobal} onToast={showToast} />}
             {page === 'settings' && (
-              <SettingsPage providers={providers} nodes={nodes} onRefresh={refreshGlobal} onToast={showToast} />
+              <SettingsPage
+                providers={providers}
+                modelOrder={modelOrder}
+                nodes={nodes}
+                onOrderChanged={setModelOrder}
+                onRefresh={refreshGlobal}
+                onToast={showToast}
+              />
             )}
 
             {page === 'chat' && (
@@ -655,28 +662,15 @@ export default function App() {
                           }}
                           className="text-xs bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 rounded-lg px-2.5 py-1.5 focus:outline-none max-w-[280px] truncate"
                         >
-                          {providers.length === 0 ? (
-                            <option value="">未配置模型</option>
-                          ) : (
-                            providers.map((p) => {
-                              const enabledOpts =
-                                p.models?.length > 0
-                                  ? p.models.filter((m) => m.enabled)
-                                  : (p.enabledModels?.length ? p.enabledModels : [p.model]).map((id) => ({
-                                      id,
-                                      displayName: undefined,
-                                    }));
-                              return (
-                                <optgroup key={p.id} label={p.name}>
-                                  {enabledOpts.map((m) => (
-                                    <option key={`${p.id}::${m.id}`} value={`${p.id}::${m.id}`}>
-                                      {m.displayName ? `${m.displayName} (${m.id})` : m.id}
-                                    </option>
-                                  ))}
-                                </optgroup>
-                              );
-                            })
-                          )}
+                          {(() => {
+                            const ordered = buildOrderedEnabledModels(providers, modelOrder);
+                            if (ordered.length === 0) return <option value="">未配置模型</option>;
+                            return ordered.map((entry) => (
+                              <option key={entry.key} value={entry.key}>
+                                {entry.model.displayName || entry.model.id} · {entry.providerName}
+                              </option>
+                            ));
+                          })()}
                         </select>
                       </div>
 

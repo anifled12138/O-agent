@@ -138,6 +138,14 @@ export function ModelRowEditor({
                   默认
                 </span>
               )}
+              {model.missingUpstream && (
+                <span
+                  className="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-300"
+                  title="上次从接口拉取模型列表时未包含此模型，可能已下线或改名"
+                >
+                  接口已下线
+                </span>
+              )}
             </div>
             {testState && testState.status !== 'testing' && (
               <div

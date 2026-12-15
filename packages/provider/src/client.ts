@@ -5,7 +5,7 @@ import type {
   ToolCallRequest,
 } from '@harness/protocol';
 
-export type ProviderKind = 'deepseek' | 'openai' | 'anthropic' | 'openai-compatible' | 'mock';
+export type ProviderKind = 'deepseek' | 'openai' | 'anthropic' | 'ollama' | 'gemini' | 'openai-compatible' | 'mock';
 
 export interface ModelOption {
   /** Exact API model ID sent to the upstream endpoint (can be renamed anytime) */
@@ -20,6 +20,10 @@ export interface ModelOption {
   supportsVision: boolean;
   /** Whether this model emits reasoning/thinking traces */
   supportsReasoning?: boolean;
+  /** Tracks whether this model came from remote /models, was manually added, or disappeared upstream */
+  origin?: 'remote' | 'custom';
+  /** True if previously pulled from remote /models but absent in the latest fetch */
+  missingUpstream?: boolean;
 }
 
 export function inferModelDefaults(modelId: string): Omit<ModelOption, 'id' | 'enabled'> {
@@ -584,8 +588,9 @@ export function createModelClient(config: ProviderConfig): ModelClient {
 }
 
 /**
- * Queries the provider's live `/models` endpoint (OpenAI / DeepSeek / OpenAI-compatible / Anthropic)
- * and returns a clean, sorted list of available model IDs.
+ * Queries the provider's live model-listing endpoint across OpenAI / DeepSeek /
+ * OpenAI-compatible relays (with automatic /v1/models fallback), Ollama (/api/tags),
+ * Anthropic (/v1/models), and Gemini (/v1beta/models).
  */
 export async function fetchProviderModels(params: {
   kind: ProviderKind;
@@ -597,6 +602,7 @@ export async function fetchProviderModels(params: {
   }
   const base = params.baseUrl.replace(/\/+$/, '');
 
+  // 1. Anthropic
   if (params.kind === 'anthropic') {
     const url = base.endsWith('/models')
       ? base
@@ -613,7 +619,11 @@ export async function fetchProviderModels(params: {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`拉取 Anthropic 模型失败 (${res.status}): ${text.slice(0, 300)}`);
+      throw new Error(
+        res.status === 404
+          ? '该 Anthropic 代理未开放 /v1/models 接口，请直接使用手动添加模型 ID'
+          : `拉取 Anthropic 模型失败 (${res.status}): ${text.slice(0, 240)}`,
+      );
     }
     const data = (await res.json()) as { data?: Array<{ id?: string }> };
     return Array.from(
@@ -621,27 +631,80 @@ export async function fetchProviderModels(params: {
     ).sort();
   }
 
-  // OpenAI / DeepSeek / OpenAI-compatible
-  const cleanedBase = base.replace(/\/chat\/completions$/, '');
-  const url = cleanedBase.endsWith('/models') ? cleanedBase : `${cleanedBase}/models`;
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: {
-      ...(params.apiKey ? { Authorization: `Bearer ${params.apiKey}` } : {}),
-    },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`拉取模型列表失败 (${res.status}): ${text.slice(0, 300)}`);
+  // 2. Gemini native API (or OpenAI-compat endpoint)
+  if (params.kind === 'gemini' && !base.includes('/openai')) {
+    const url = `${base.endsWith('/models') ? base : `${base.replace(/\/v1beta$/, '')}/v1beta/models`}${
+      params.apiKey ? `?key=${encodeURIComponent(params.apiKey)}` : ''
+    }`;
+    const res = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(15000) });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`拉取 Gemini 模型失败 (${res.status}): ${text.slice(0, 240)}`);
+    }
+    const data = (await res.json()) as { models?: Array<{ name?: string }> };
+    return Array.from(
+      new Set(
+        (data.models ?? [])
+          .map((m) => String(m.name ?? '').replace(/^models\//, '').trim())
+          .filter(Boolean),
+      ),
+    ).sort();
   }
-  const json = (await res.json()) as {
-    data?: Array<{ id?: string }>;
-    models?: Array<{ id?: string; name?: string }>;
-  };
-  const rawList =
-    json.data?.map((m) => String(m.id ?? '').trim()) ??
-    json.models?.map((m) => String(m.id ?? m.name ?? '').trim()) ??
-    [];
-  return Array.from(new Set(rawList.filter(Boolean))).sort();
+
+  // 3. Ollama native /api/tags fallback + OpenAI-compat /v1/models
+  const cleanedBase = base.replace(/\/chat\/completions$/, '');
+  const candidateUrls: string[] = [];
+  if (cleanedBase.endsWith('/models')) {
+    candidateUrls.push(cleanedBase);
+  } else {
+    candidateUrls.push(`${cleanedBase}/models`);
+    if (!cleanedBase.endsWith('/v1')) {
+      candidateUrls.push(`${cleanedBase}/v1/models`);
+    }
+  }
+  if (params.kind === 'ollama' || cleanedBase.includes(':11434')) {
+    const ollamaRoot = cleanedBase.replace(/\/v1$/, '');
+    candidateUrls.push(`${ollamaRoot}/api/tags`);
+  }
+
+  let lastStatus = 0;
+  let lastErrorText = '';
+
+  for (const url of candidateUrls) {
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: {
+          ...(params.apiKey ? { Authorization: `Bearer ${params.apiKey}` } : {}),
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) {
+        lastStatus = res.status;
+        lastErrorText = await res.text().catch(() => '');
+        // Only try next candidate URL on 404/405
+        if (res.status === 404 || res.status === 405) continue;
+        throw new Error(`拉取模型列表失败 (${res.status}): ${lastErrorText.slice(0, 240)}`);
+      }
+      const json = (await res.json()) as {
+        data?: Array<{ id?: string }>;
+        models?: Array<{ id?: string; name?: string }>;
+      };
+      const rawList =
+        json.data?.map((m) => String(m.id ?? '').trim()) ??
+        json.models?.map((m) => String(m.id ?? m.name ?? '').trim()) ??
+        [];
+      return Array.from(new Set(rawList.filter(Boolean))).sort();
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('拉取模型列表失败')) {
+        throw err;
+      }
+      lastErrorText = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  if (lastStatus === 404 || lastStatus === 405) {
+    throw new Error('该接口未开放 /models 模型列表（如火山方舟/Azure/部分代理），请直接使用右侧「手动添加模型 ID」');
+  }
+  throw new Error(`拉取模型列表失败${lastStatus ? ` (${lastStatus})` : ''}: ${lastErrorText.slice(0, 240)}`);
 }

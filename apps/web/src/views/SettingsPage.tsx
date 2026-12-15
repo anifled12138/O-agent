@@ -1,35 +1,45 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Cloud, Laptop, Copy, Check, KeyRound, Server } from 'lucide-react';
-import type { ProviderItem, RuntimeNodeInfo } from '../api';
-import { ProviderSidebar } from '../components/settings/ProviderSidebar';
+import { buildOrderedEnabledModels, type ProviderItem, type RuntimeNodeInfo } from '../api';
+import { ProviderSidebar, type ProviderSidebarMode } from '../components/settings/ProviderSidebar';
 import { ProviderDetailPane } from '../components/settings/ProviderDetailPane';
+import { GlobalModelsOverview } from '../components/settings/GlobalModelsOverview';
 
 export function SettingsPage({
   providers,
+  modelOrder,
   nodes,
+  onOrderChanged,
   onRefresh,
   onToast,
 }: {
   providers: ProviderItem[];
+  modelOrder: string[];
   nodes: RuntimeNodeInfo[];
+  onOrderChanged: (nextOrder: string[]) => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
   const [section, setSection] = useState<'models' | 'devices'>('models');
+  const [mode, setMode] = useState<ProviderSidebarMode>(providers.length > 0 ? 'overview' : 'create');
   const [selectedId, setSelectedId] = useState<string | null>(providers[0]?.id ?? null);
-  const [isCreatingNew, setIsCreatingNew] = useState<boolean>(providers.length === 0);
   const [copied, setCopied] = useState(false);
+
+  const totalEnabledModels = useMemo(
+    () => buildOrderedEnabledModels(providers, modelOrder).length,
+    [providers, modelOrder],
+  );
 
   useEffect(() => {
     if (providers.length === 0) {
       setSelectedId(null);
-      setIsCreatingNew(true);
+      setMode('create');
       return;
     }
-    if (!isCreatingNew && (!selectedId || !providers.some((p) => p.id === selectedId))) {
+    if (mode === 'provider' && (!selectedId || !providers.some((p) => p.id === selectedId))) {
       setSelectedId(providers[0].id);
     }
-  }, [providers, selectedId, isCreatingNew]);
+  }, [providers, selectedId, mode]);
 
   const selectedProvider = providers.find((p) => p.id === selectedId) ?? null;
   const wsUrl = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws/node`;
@@ -42,7 +52,7 @@ export function SettingsPage({
         <div>
           <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">设置与设备</h1>
           <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-0.5">
-            管理大模型供应商、拉取并配置每个模型的名称与能力，以及查看云端与本地执行设备。
+            支持多 API 供应商独立拉取模型，在「全部已启用模型」中总览跨渠道模型并自由调整对话顺序。
           </p>
         </div>
 
@@ -74,33 +84,51 @@ export function SettingsPage({
         </div>
       </div>
 
-      {/* Master-Detail Provider & Model Panel */}
+      {/* Master-Detail Provider & Global Overview Panel */}
       {section === 'models' && (
         <div className="flex flex-col md:flex-row items-start gap-5">
           <ProviderSidebar
             providers={providers}
+            mode={mode}
             selectedId={selectedId}
-            isCreatingNew={isCreatingNew}
-            onSelect={(p) => {
-              setIsCreatingNew(false);
+            totalEnabledModels={totalEnabledModels}
+            onSelectOverview={() => setMode('overview')}
+            onSelectProvider={(p) => {
               setSelectedId(p.id);
+              setMode('provider');
             }}
-            onCreateNew={() => setIsCreatingNew(true)}
+            onCreateNew={() => setMode('create')}
           />
-          <ProviderDetailPane
-            provider={selectedProvider}
-            isCreatingNew={isCreatingNew}
-            onSaved={async (savedId) => {
-              setIsCreatingNew(false);
-              setSelectedId(savedId);
-              await onRefresh();
-            }}
-            onDeleted={async () => {
-              setSelectedId(null);
-              await onRefresh();
-            }}
-            onToast={onToast}
-          />
+
+          {mode === 'overview' ? (
+            <GlobalModelsOverview
+              providers={providers}
+              modelOrder={modelOrder}
+              onOrderChanged={onOrderChanged}
+              onJumpToProvider={(provId) => {
+                setSelectedId(provId);
+                setMode('provider');
+              }}
+              onRefresh={onRefresh}
+              onToast={onToast}
+            />
+          ) : (
+            <ProviderDetailPane
+              provider={mode === 'create' ? null : selectedProvider}
+              isCreatingNew={mode === 'create'}
+              onSaved={async (savedId) => {
+                setSelectedId(savedId);
+                setMode('provider');
+                await onRefresh();
+              }}
+              onDeleted={async () => {
+                setSelectedId(null);
+                setMode('overview');
+                await onRefresh();
+              }}
+              onToast={onToast}
+            />
+          )}
         </div>
       )}
 

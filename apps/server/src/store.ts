@@ -146,6 +146,12 @@ export class HarnessStore {
         is_default INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     this.ensureColumn('sessions', 'model', 'TEXT');
@@ -369,6 +375,8 @@ export class HarnessStore {
           contextWindow: Number(m.contextWindow) > 0 ? Number(m.contextWindow) : defaults.contextWindow,
           supportsVision: Boolean(m.supportsVision),
           supportsReasoning: Boolean(m.supportsReasoning),
+          origin: m.origin ?? 'custom',
+          missingUpstream: Boolean(m.missingUpstream),
         });
       }
     } else {
@@ -514,6 +522,30 @@ export class HarnessStore {
       isDefault: Number(r.is_default) === 1,
       encryptedApiKey: r.encrypted_api_key ? String(r.encrypted_api_key) : undefined,
     };
+  }
+
+  getSetting<T>(key: string, fallback: T): T {
+    const row = this.db.prepare('SELECT value_json FROM app_settings WHERE key = ?').get(key) as
+      | { value_json: string }
+      | undefined;
+    if (!row) return fallback;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
+  setSetting(key: string, value: unknown): void {
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(key, JSON.stringify(value), new Date().toISOString());
   }
 
   close(): void {

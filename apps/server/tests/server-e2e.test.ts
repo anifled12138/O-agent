@@ -96,6 +96,18 @@ describe('O-Agent Real Session & Workspace E2E API', () => {
     expect(refetched.modelOptions.find((m) => m.id === 'custom-v2')?.displayName).toBe('My Renamed Reasoner');
     expect(refetched.modelOptions.some((m) => m.id === 'mock-model-v1')).toBe(true);
 
+    // Save and read back global enabled model order
+    const orderKey = `${provider.id}::custom-v2`;
+    const orderRes = await server.app.request('/api/v2/models/order', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ order: [orderKey] }),
+    });
+    expect(orderRes.status).toBe(200);
+    const listProvRes = await server.app.request('/api/v2/providers');
+    const listProvData = (await listProvRes.json()) as { modelOrder: string[] };
+    expect(listProvData.modelOrder).toEqual([orderKey]);
+
     // 1. Create a real session
     const sessRes = await server.app.request('/api/v2/sessions', {
       method: 'POST',
