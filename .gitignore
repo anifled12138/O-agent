@@ -22,6 +22,6 @@ aisi/
 *.db-shm
 .env
 .env.local
-backend/
-frontend/
-desktop/
+/backend/
+/frontend/
+/desktop/

@@ -1,0 +1,66 @@
+{
+  "name": "@harness/desktop",
+  "version": "2.0.0",
+  "private": true,
+  "description": "O-Agent Desktop Application",
+  "main": "main.cjs",
+  "scripts": {
+    "gen:icon": "node scripts/gen-icon.mjs",
+    "start": "electron .",
+    "dev": "electron .",
+    "package": "node scripts/gen-icon.mjs && electron-builder --win --x64 --dir"
+  },
+  "devDependencies": {
+    "electron": "44.3.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "dev.oagent.harness",
+    "productName": "O-Agent",
+    "directories": {
+      "output": "../../release/desktop"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "assets/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../server/dist",
+        "to": "runtime/apps/server/dist"
+      },
+      {
+        "from": "../server/package.json",
+        "to": "runtime/apps/server/package.json"
+      },
+      {
+        "from": "../web/dist",
+        "to": "runtime/apps/web/dist"
+      },
+      {
+        "from": "../../packages",
+        "to": "runtime/node_modules/@harness",
+        "filter": [
+          "*/package.json",
+          "*/dist/**"
+        ]
+      },
+      {
+        "from": "../../node_modules",
+        "to": "runtime/node_modules",
+        "filter": [
+          "hono/**",
+          "@hono/**",
+          "ws/**"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "dir"
+      ],
+      "icon": "assets/icon.ico"
+    }
+  }
+}
