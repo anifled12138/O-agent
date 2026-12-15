@@ -190,4 +190,114 @@ describe('Stage A: Everything-as-a-Plugin Substrate (Search, Diff, Bg Terminal, 
     });
     expect(customReplace.status).toBe(200);
   });
+
+  it('automatically reuses DeepSeek LLM provider API key for DeepSeek Search and Fetch APIs', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'o-agent-ds-web-'));
+    const server = new HarnessServerApp({
+      dataDir,
+      runtimeId: 'test-ds-web',
+      runtimeName: 'Test DeepSeek Web',
+      runtimeKind: 'local',
+      masterSecret: 'secret-ds-web',
+    });
+    // Save a DeepSeek LLM provider BEFORE init
+    server.store.saveProvider(
+      {
+        id: 'prov_ds_1',
+        name: 'DeepSeek Official',
+        kind: 'deepseek',
+        baseUrl: 'https://api.deepseek.com/v1',
+        model: 'deepseek-chat',
+        contextWindow: 128000,
+      },
+      server.vault.encrypt('sk_ds_shared_key_5678'),
+      true,
+    );
+    await server.init();
+    cleanups.push(async () => {
+      server.scheduler.stop();
+      await server.kernel.shutdown();
+      server.store.close();
+      await fs.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    });
+
+    // Verify automatic reuse of DeepSeek provider key
+    const stRes = await server.app.request('/api/v2/plugins/web-search/settings');
+    const { settings } = (await stRes.json()) as {
+      settings: { provider: string; configured: boolean; usingSharedDeepSeekKey: boolean; keyHint: string };
+    };
+    expect(settings.provider).toBe('deepseek');
+    expect(settings.configured).toBe(true);
+    expect(settings.usingSharedDeepSeekKey).toBe(true);
+    expect(settings.keyHint).toBe('sk_d••••5678');
+
+    // Mock DeepSeek /v1/tools/search and /v1/tools/fetch
+    const mockDs = http.createServer((req, res) => {
+      expect(req.headers.authorization).toBe('Bearer sk_ds_shared_key_5678');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/v1/tools/search') {
+        res.end(
+          JSON.stringify({
+            results: [
+              {
+                rerank_score: 2.5,
+                title: 'DeepSeek V4 Release',
+                url: 'https://api-docs.deepseek.com/v4',
+                snippet: 'Short snippet',
+                summary: 'Detailed DeepSeek summary for LLM',
+                site_name: 'DeepSeek Docs',
+                authority: 4,
+              },
+            ],
+          }),
+        );
+      } else {
+        res.end(JSON.stringify({ title: 'DeepSeek Article', content: '# DeepSeek Article\n\nMarkdown body.' }));
+      }
+    });
+    await new Promise<void>((r) => mockDs.listen(0, '127.0.0.1', () => r()));
+    cleanups.push(() => new Promise<void>((r) => mockDs.close(() => r())));
+    const port = (mockDs.address() as { port: number }).port;
+
+    // Point DeepSeek Search & Fetch endpoints to mock (WITHOUT passing any separate apiKey!)
+    await server.app.request('/api/v2/plugins/web-search/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'deepseek', baseUrl: `http://127.0.0.1:${port}/v1/tools/search` }),
+    });
+    await server.app.request('/api/v2/plugins/web-fetch/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'deepseek', deepseekBaseUrl: `http://127.0.0.1:${port}/v1/tools/fetch` }),
+    });
+    await server.app.request('/api/v2/plugins/core%3Aweb-search/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    });
+
+    const lease = server.kernel.acquireLease();
+    try {
+      const sRes = await lease.invoke(
+        'web_search',
+        { query: 'DeepSeek V4', limit: 3 },
+        { taskId: 't', nodeId: 'n', toolCallId: '1', workspaceDir: dataDir, runtimeId: 'r' },
+      );
+      expect(sRes.output.provider).toBe('DeepSeek Search');
+      const first = (sRes.output.results as Array<{ title: string; authority: number; snippets: string[] }>)[0];
+      expect(first.title).toBe('DeepSeek V4 Release');
+      expect(first.authority).toBe(4);
+      expect(first.snippets[0]).toContain('Detailed DeepSeek summary');
+
+      const fRes = await lease.invoke(
+        'web_fetch',
+        { url: 'https://example.com/article' },
+        { taskId: 't', nodeId: 'n', toolCallId: '2', workspaceDir: dataDir, runtimeId: 'r' },
+      );
+      expect(fRes.output.provider).toBe('DeepSeek Fetch');
+      expect(fRes.output.content).toContain('# DeepSeek Article');
+    } finally {
+      await lease.release();
+    }
+  });
 });

@@ -14,7 +14,7 @@ import {
   type RuntimeNodeInfo,
   type WsControlMessage,
 } from '@harness/protocol';
-import { Microkernel, type WebSearchProviderKind } from '@harness/kernel';
+import { Microkernel, type WebFetchMode, type WebSearchProviderKind } from '@harness/kernel';
 import {
   createModelClient,
   fetchProviderModels,
@@ -1805,6 +1805,19 @@ export class HarnessServerApp {
         };
         const res = await this.pluginCenter.testWebSearch(body);
         return c.json(res);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.put('/api/v2/plugins/web-fetch/settings', async (c) => {
+      try {
+        const body = (await c.req.json()) as {
+          mode?: WebFetchMode;
+          deepseekBaseUrl?: string;
+        };
+        const settings = this.pluginCenter.updateWebFetchSettings(body);
+        return c.json({ ok: true, settings });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }

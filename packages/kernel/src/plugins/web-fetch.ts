@@ -3,6 +3,15 @@ import net from 'node:net';
 import type { KernelPlugin } from '../microkernel.js';
 import { makeCoreContract } from './shared.js';
 
+export type WebFetchMode = 'auto' | 'deepseek' | 'direct';
+
+export interface WebFetchConfig {
+  mode: WebFetchMode;
+  deepseekApiKey?: string;
+  deepseekBaseUrl?: string;
+}
+
+export const DEEPSEEK_FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CHARS = 16_000;
 
@@ -22,6 +31,9 @@ function isPrivateIp(ip: string): boolean {
 }
 
 async function assertPublicUrl(rawUrl: string): Promise<URL> {
+  if (rawUrl.length > 8192) {
+    throw new Error('URL 长度不能超过 8192 字符');
+  }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -75,11 +87,111 @@ function htmlToReadableText(html: string): { title: string; text: string } {
   return { title, text: cleaned };
 }
 
+async function fetchViaDeepSeek(
+  targetUrl: string,
+  apiKey: string,
+  endpoint = DEEPSEEK_FETCH_URL,
+  maxChars = DEFAULT_MAX_CHARS,
+  signal?: AbortSignal,
+) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15_000);
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ url: targetUrl }),
+      signal: ctrl.signal,
+    });
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > MAX_BODY_BYTES) {
+      throw new Error('DeepSeek Fetch 响应体积超过 2 MiB 上限');
+    }
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const errJson = JSON.parse(buf.toString('utf8')) as { error?: { message?: string } };
+        detail = errJson.error?.message ? `（${errJson.error.message}）` : '';
+      } catch {
+        // ignore
+      }
+      throw new Error(`DeepSeek Fetch 返回 HTTP ${res.status}${detail}`);
+    }
+    const parsed = JSON.parse(buf.toString('utf8')) as { title?: string; content?: string };
+    const content = String(parsed.content ?? '');
+    return {
+      url: targetUrl,
+      status: 200,
+      provider: 'DeepSeek Fetch',
+      contentType: 'text/markdown',
+      title: String(parsed.title ?? '').trim(),
+      truncated: content.length > maxChars,
+      content: content.slice(0, maxChars),
+    };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15_000);
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const res = await fetch(parsed.toString(), {
+      method: 'GET',
+      headers: {
+        Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.8',
+        'User-Agent': 'O-Agent/2.1 (+https://github.com/anifled12138/O-agent)',
+      },
+      redirect: 'follow',
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`网页请求返回 HTTP ${res.status}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > MAX_BODY_BYTES) {
+      throw new Error('网页响应体积超过 2 MiB 安全上限');
+    }
+    const contentType = res.headers.get('content-type') ?? '';
+    const rawText = buf.toString('utf8');
+    let title = '';
+    let content = rawText;
+    if (contentType.includes('text/html') || /^\s*<!doctype html|^\s*<html/i.test(rawText)) {
+      const extracted = htmlToReadableText(rawText);
+      title = extracted.title;
+      content = extracted.text;
+    }
+    return {
+      url: res.url || parsed.toString(),
+      status: res.status,
+      provider: 'Direct Fetch',
+      contentType,
+      title,
+      truncated: content.length > maxChars,
+      content: content.slice(0, maxChars),
+    };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 /**
  * Built-in Replaceable Substrate Plugin: `core:web-fetch`
- * Fetches public web pages or JSON APIs with SSRF protection, 2 MiB cap, and HTML-to-text extraction.
+ * Supports DeepSeek Fetch API (clean Markdown, shared API Key) + SSRF-safe direct fetch fallback.
  */
-export function createWebFetchPlugin(): KernelPlugin {
+export function createWebFetchPlugin(getConfig?: () => WebFetchConfig): KernelPlugin {
   const pluginId = 'core:web-fetch';
   return {
     id: pluginId,
@@ -92,7 +204,8 @@ export function createWebFetchPlugin(): KernelPlugin {
           name: 'web_fetch',
           pluginId,
           effectClass: 'read_only',
-          description: '抓取公开网页或 JSON 接口正文内容（自动过滤 HTML 标签并拦截内网 SSRF），适用于查阅文档、文章与 API 数据。',
+          description:
+            '抓取公开网页或 JSON 接口正文内容并返回干净 Markdown / 文本（支持 DeepSeek Fetch 引擎与本地直连回退，内置内网 SSRF 防护）。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -103,53 +216,51 @@ export function createWebFetchPlugin(): KernelPlugin {
           },
           timeoutMs: 20000,
         }),
-        async (args) => {
+        async (args, ctx) => {
           const rawUrl = String(args.url ?? '').trim();
           const parsed = await assertPublicUrl(rawUrl);
           const maxChars = Math.min(Math.max(Number(args.maxChars ?? DEFAULT_MAX_CHARS), 500), 40_000);
+          const cfg: WebFetchConfig = getConfig?.() ?? { mode: 'direct' };
 
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 15_000);
-          try {
-            const res = await fetch(parsed.toString(), {
-              method: 'GET',
-              headers: {
-                Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.8',
-                'User-Agent': 'O-Agent/2.1 (+https://github.com/anifled12138/O-agent)',
-              },
-              redirect: 'follow',
-              signal: ctrl.signal,
-            });
-            if (!res.ok) {
-              throw new Error(`网页请求返回 HTTP ${res.status}`);
-            }
-            const buf = Buffer.from(await res.arrayBuffer());
-            if (buf.length > MAX_BODY_BYTES) {
-              throw new Error('网页响应体积超过 2 MiB 安全上限');
-            }
-            const contentType = res.headers.get('content-type') ?? '';
-            const rawText = buf.toString('utf8');
-            let title = '';
-            let content = rawText;
-            if (contentType.includes('text/html') || /^\s*<!doctype html|^\s*<html/i.test(rawText)) {
-              const extracted = htmlToReadableText(rawText);
-              title = extracted.title;
-              content = extracted.text;
-            }
+          const dsKey = cfg.deepseekApiKey?.trim();
+          if (cfg.mode === 'deepseek') {
+            if (!dsKey) throw new Error('当前抓取模式设为 DeepSeek Fetch，但尚未配置 DeepSeek API Key');
+            const out = await fetchViaDeepSeek(
+              parsed.toString(),
+              dsKey,
+              cfg.deepseekBaseUrl || DEEPSEEK_FETCH_URL,
+              maxChars,
+              ctx.signal,
+            );
             return {
-              output: {
-                url: res.url || parsed.toString(),
-                status: res.status,
-                contentType,
-                title,
-                truncated: content.length > maxChars,
-                content: content.slice(0, maxChars),
-              },
-              summary: `抓取网页 ${parsed.hostname}${title ? `：${title.slice(0, 40)}` : ''}`,
+              output: out,
+              summary: `抓取网页 ${parsed.hostname}（DeepSeek Markdown${out.title ? ` · ${out.title.slice(0, 32)}` : ''}）`,
             };
-          } finally {
-            clearTimeout(timer);
           }
+
+          if (cfg.mode === 'auto' && dsKey) {
+            try {
+              const out = await fetchViaDeepSeek(
+                parsed.toString(),
+                dsKey,
+                cfg.deepseekBaseUrl || DEEPSEEK_FETCH_URL,
+                maxChars,
+                ctx.signal,
+              );
+              return {
+                output: out,
+                summary: `抓取网页 ${parsed.hostname}（DeepSeek Markdown${out.title ? ` · ${out.title.slice(0, 32)}` : ''}）`,
+              };
+            } catch {
+              // Automatically fall back to direct SSRF-safe fetch when DeepSeek returns 404/policy block
+            }
+          }
+
+          const out = await fetchDirect(parsed, maxChars, ctx.signal);
+          return {
+            output: out,
+            summary: `抓取网页 ${parsed.hostname}${out.title ? `：${out.title.slice(0, 40)}` : ''}`,
+          };
         },
       );
     },

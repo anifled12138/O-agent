@@ -13,9 +13,16 @@ import {
 } from 'lucide-react';
 import { apiFetch, type SubstratePluginInfo } from '../api';
 
-const PROVIDER_DEFAULTS: Record<'exa' | 'tavily' | 'custom', { label: string; url: string; hint: string }> = {
+type SearchProviderKey = 'deepseek' | 'exa' | 'tavily' | 'custom';
+
+const PROVIDER_DEFAULTS: Record<SearchProviderKey, { label: string; url: string; hint: string }> = {
+  deepseek: {
+    label: 'DeepSeek 官方搜索（推荐 · 与大模型共用 Key）',
+    url: 'https://api.deepseek.com/v1/tools/search',
+    hint: '自动复用「模型与供应商」中已配置的 DeepSeek API Key，支持 site:/after:/lang: 搜索语法（5元/1000次成功请求，无结果不计费）',
+  },
   exa: {
-    label: 'Exa Search（推荐 · 原项目同款）',
+    label: 'Exa Search（原项目同款）',
     url: 'https://api.exa.ai/search',
     hint: '在 dashboard.exa.ai 获取 API Key（带免费试用额度，支持高光摘要）',
   },
@@ -45,9 +52,11 @@ export function SubstratePluginPane({
 
   // Web search specific config state
   const ws = plugin.webSearchSettings;
-  const [provider, setProvider] = useState<'exa' | 'tavily' | 'custom'>(ws?.provider ?? 'exa');
-  const [baseUrl, setBaseUrl] = useState(ws?.baseUrl ?? PROVIDER_DEFAULTS.exa.url);
+  const wf = plugin.webFetchSettings;
+  const [provider, setProvider] = useState<SearchProviderKey>(ws?.provider ?? 'deepseek');
+  const [baseUrl, setBaseUrl] = useState(ws?.baseUrl ?? PROVIDER_DEFAULTS.deepseek.url);
   const [apiKey, setApiKey] = useState('');
+  const [fetchMode, setFetchMode] = useState<'auto' | 'deepseek' | 'direct'>(wf?.mode ?? 'auto');
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     message: string;
@@ -58,9 +67,29 @@ export function SubstratePluginPane({
       setProvider(ws.provider);
       setBaseUrl(ws.baseUrl);
     }
+    if (wf) {
+      setFetchMode(wf.mode);
+    }
     setApiKey('');
     setTestResult(null);
-  }, [plugin.id, ws?.provider, ws?.baseUrl, ws?.configured]);
+  }, [plugin.id, ws?.provider, ws?.baseUrl, ws?.configured, wf?.mode]);
+
+  async function handleSaveWebFetch(nextMode: 'auto' | 'deepseek' | 'direct') {
+    setFetchMode(nextMode);
+    setBusy(true);
+    try {
+      await apiFetch('/api/v2/plugins/web-fetch/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ mode: nextMode }),
+      });
+      await onRefresh();
+      onToast('已更新网页抓取驱动模式');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleToggle() {
     setBusy(true);
@@ -212,7 +241,9 @@ export function SubstratePluginPane({
               </div>
               {ws?.configured ? (
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                  已配置 ({ws.keyHint})
+                  {ws.usingSharedDeepSeekKey
+                    ? `自动复用 DeepSeek 密钥 (${ws.keyHint})`
+                    : `已配置独立密钥 (${ws.keyHint})`}
                 </span>
               ) : (
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300">
@@ -227,7 +258,7 @@ export function SubstratePluginPane({
                 <select
                   value={provider}
                   onChange={(e) => {
-                    const next = e.target.value as 'exa' | 'tavily' | 'custom';
+                    const next = e.target.value as SearchProviderKey;
                     setProvider(next);
                     setBaseUrl(PROVIDER_DEFAULTS[next].url);
                   }}
@@ -253,13 +284,21 @@ export function SubstratePluginPane({
 
               <div>
                 <label className="block text-zinc-500 mb-1">
-                  API Key（AES-256-GCM 加密存储，接口永不回传明文）
+                  {provider === 'deepseek'
+                    ? '独立 DeepSeek API Key（可选：留空则自动复用已配置的 DeepSeek 模型密钥）'
+                    : 'API Key（AES-256-GCM 加密存储，接口永不回传明文）'}
                 </label>
                 <input
                   type="password"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={ws?.configured ? `已保存 ${ws.keyHint}，留空保持不变` : '粘贴你的 Exa / Tavily API Key'}
+                  placeholder={
+                    provider === 'deepseek' && ws?.usingSharedDeepSeekKey
+                      ? `已自动复用 DeepSeek 供应商密钥 ${ws.keyHint}（无需重复填写）`
+                      : ws?.configured
+                        ? `已保存 ${ws.keyHint}，留空保持不变`
+                        : '粘贴 API Key'
+                  }
                   className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2 font-mono text-xs"
                 />
               </div>
@@ -287,16 +326,16 @@ export function SubstratePluginPane({
                   </button>
                 </div>
 
-                {ws?.configured && (
+                {ws?.hasDedicatedKey && (
                   <button
                     type="button"
                     disabled={busy || plugin.enabled}
                     onClick={() => void handleClearKey()}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40"
-                    title={plugin.enabled ? '需先停用插件才可清除密钥' : '清除已保存密钥'}
+                    title={plugin.enabled ? '需先停用插件才可清除独立密钥' : '清除已保存的独立密钥'}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    清除密钥
+                    清除独立密钥
                   </button>
                 )}
               </div>
@@ -319,8 +358,61 @@ export function SubstratePluginPane({
               )}
 
               <p className="text-[11px] text-zinc-400 leading-relaxed">
-                提示：保存 API Key 后，点击右上角「启用」即可让助手在对话中使用 <code className="font-mono">web_search</code>。测试连接会发起 1 次真实检索请求并消耗对应免费/计费额度。
+                提示：保存 API Key（或使用自动复用的 DeepSeek 密钥）后，点击右上角「启用」即可让助手在对话中使用 <code className="font-mono">web_search</code>。测试连接会发起 1 次真实检索请求。
               </p>
+            </div>
+          </div>
+        )}
+
+        {/* Web Fetch Driver Card (Auto DeepSeek Markdown / DeepSeek only / Direct free) */}
+        {plugin.id === 'core:web-fetch' && wf && (
+          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-5 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-zinc-800 dark:text-zinc-100">网页正文抓取引擎</span>
+              <span
+                className={`text-[11px] px-2 py-0.5 rounded-full ${
+                  wf.deepseekAvailable
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-500'
+                }`}
+              >
+                {wf.deepseekAvailable ? 'DeepSeek Fetch 可用（已复用密钥）' : '未配置 DeepSeek 密钥，当前使用本地直连'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2">
+              {[
+                {
+                  key: 'auto' as const,
+                  title: '自动模式（推荐）',
+                  desc: '优先调用 DeepSeek Fetch 获取高质量 Markdown 正文；失败或未配密钥时自动回退到本地直连抓取。',
+                },
+                {
+                  key: 'deepseek' as const,
+                  title: '仅 DeepSeek Fetch API',
+                  desc: '强制走 DeepSeek 官方抓取接口（5 元 / 1000 次成功请求），不消耗本机出口带宽。',
+                },
+                {
+                  key: 'direct' as const,
+                  title: '仅本地直连抓取（免费）',
+                  desc: '直接从本机/服务器发起 HTTP 请求并提取正文，零额外 API 费用。',
+                },
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleSaveWebFetch(opt.key)}
+                  className={`text-left rounded-xl border p-3 transition space-y-0.5 ${
+                    fetchMode === opt.key
+                      ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30'
+                      : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 hover:border-zinc-300 dark:hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="font-medium text-zinc-900 dark:text-zinc-100">{opt.title}</div>
+                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400">{opt.desc}</div>
+                </button>
+              ))}
             </div>
           </div>
         )}

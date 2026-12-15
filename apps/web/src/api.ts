@@ -178,10 +178,18 @@ export interface StructuredDiff {
 }
 
 export interface WebSearchPublicSettings {
-  provider: 'exa' | 'tavily' | 'custom';
+  provider: 'deepseek' | 'exa' | 'tavily' | 'custom';
   baseUrl: string;
   configured: boolean;
+  hasDedicatedKey?: boolean;
+  usingSharedDeepSeekKey?: boolean;
   keyHint?: string;
+}
+
+export interface WebFetchPublicSettings {
+  mode: 'auto' | 'deepseek' | 'direct';
+  deepseekAvailable: boolean;
+  deepseekBaseUrl: string;
 }
 
 export interface SubstratePluginInfo {
@@ -196,6 +204,7 @@ export interface SubstratePluginInfo {
   requiresConfig?: boolean;
   configured?: boolean;
   webSearchSettings?: WebSearchPublicSettings;
+  webFetchSettings?: WebFetchPublicSettings;
 }
 
 export interface McpServerStatusView {

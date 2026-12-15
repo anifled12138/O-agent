@@ -4,9 +4,15 @@ import {
   createWebSearchPlugin,
   createWorkspaceFsPlugin,
   createWorkspaceSearchPlugin,
+  DEEPSEEK_FETCH_URL,
+  DEEPSEEK_SEARCH_URL,
+  EXA_SEARCH_URL,
   executeWebSearch,
+  TAVILY_SEARCH_URL,
   type KernelPlugin,
   type Microkernel,
+  type WebFetchConfig,
+  type WebFetchMode,
   type WebSearchConfig,
   type WebSearchProviderKind,
 } from '@harness/kernel';
@@ -17,13 +23,26 @@ export interface WebSearchPublicSettings {
   provider: WebSearchProviderKind;
   baseUrl: string;
   configured: boolean;
+  hasDedicatedKey: boolean;
+  usingSharedDeepSeekKey: boolean;
   keyHint?: string;
+}
+
+export interface WebFetchPublicSettings {
+  mode: WebFetchMode;
+  deepseekAvailable: boolean;
+  deepseekBaseUrl: string;
 }
 
 interface StoredWebSearchConfig {
   provider: WebSearchProviderKind;
   baseUrl?: string;
   encryptedApiKey?: string;
+}
+
+interface StoredWebFetchConfig {
+  mode: WebFetchMode;
+  deepseekBaseUrl?: string;
 }
 
 export interface SubstratePluginInfo {
@@ -38,6 +57,7 @@ export interface SubstratePluginInfo {
   requiresConfig?: boolean;
   configured?: boolean;
   webSearchSettings?: WebSearchPublicSettings;
+  webFetchSettings?: WebFetchPublicSettings;
 }
 
 interface RegisteredPluginSpec {
@@ -106,7 +126,7 @@ export class PluginCenter {
     this.registerSpec({
       id: 'core:web-search',
       name: '联网搜索',
-      description: '通过 Exa Search（可切换 Tavily 或自定义端点）搜索公开互联网并附带引用摘要。密钥加密保存在本地。',
+      description: '支持 DeepSeek 官方搜索（自动复用 DeepSeek API Key）、Exa Search、Tavily 或自定义端点，返回带引用摘要的实时结果。',
       category: 'web',
       defaultEnabled: false,
       tools: ['web_search'],
@@ -118,11 +138,12 @@ export class PluginCenter {
     this.registerSpec({
       id: 'core:web-fetch',
       name: '网页正文抓取',
-      description: '抓取公开网页或 JSON 接口正文并提取干净文本，内置内网/私网 SSRF 防护与 2 MiB 体积限制。',
+      description: '抓取公开网页并返回干净 Markdown / 文本（支持 DeepSeek Fetch 引擎与本地直连自动回退，内置内网 SSRF 防护）。',
       category: 'web',
       defaultEnabled: true,
       tools: ['web_fetch'],
-      factory: () => createWebFetchPlugin(),
+      configurable: true,
+      factory: () => createWebFetchPlugin(() => this.resolveWebFetchConfig()),
     });
 
     this.registerSpec({
@@ -212,6 +233,7 @@ export class PluginCenter {
 
   listPlugins(): SubstratePluginInfo[] {
     const wsPublic = this.getWebSearchPublicSettings();
+    const wfPublic = this.getWebFetchPublicSettings();
     return Array.from(this.specs.values()).map((spec) => ({
       id: spec.id,
       name: spec.name,
@@ -224,6 +246,7 @@ export class PluginCenter {
       requiresConfig: spec.requiresConfig,
       configured: spec.id === 'core:web-search' ? wsPublic.configured : true,
       webSearchSettings: spec.id === 'core:web-search' ? wsPublic : undefined,
+      webFetchSettings: spec.id === 'core:web-fetch' ? wfPublic : undefined,
     }));
   }
 
@@ -247,17 +270,53 @@ export class PluginCenter {
     return this.listPlugins().find((p) => p.id === pluginId)!;
   }
 
-  private resolveWebSearchConfig(): WebSearchConfig {
+  private findSharedDeepSeekKey(): string {
+    const providers = this.store.listProviders();
+    const ds = providers.find(
+      (p) =>
+        p.encryptedApiKey &&
+        (p.kind === 'deepseek' || p.baseUrl.toLowerCase().includes('api.deepseek.com')),
+    );
+    if (!ds?.encryptedApiKey) return '';
+    try {
+      return this.vault.decrypt(ds.encryptedApiKey).trim();
+    } catch {
+      return '';
+    }
+  }
+
+  private defaultUrlForSearchProvider(provider: WebSearchProviderKind): string {
+    if (provider === 'deepseek') return DEEPSEEK_SEARCH_URL;
+    if (provider === 'tavily') return TAVILY_SEARCH_URL;
+    return EXA_SEARCH_URL;
+  }
+
+  private resolveWebSearchConfig(): WebSearchConfig & {
+    hasDedicatedKey: boolean;
+    usingSharedDeepSeekKey: boolean;
+  } {
     const saved = this.store.getSetting<StoredWebSearchConfig | null>('plugin_web_search_config', null);
+    const sharedDsKey = this.findSharedDeepSeekKey();
     const provider: WebSearchProviderKind =
-      saved?.provider === 'tavily' || saved?.provider === 'custom' ? saved.provider : 'exa';
-    const apiKey = saved?.encryptedApiKey ? this.vault.decrypt(saved.encryptedApiKey) : '';
-    const defaultUrl =
-      provider === 'tavily' ? 'https://api.tavily.com/search' : 'https://api.exa.ai/search';
+      saved?.provider === 'deepseek' ||
+      saved?.provider === 'exa' ||
+      saved?.provider === 'tavily' ||
+      saved?.provider === 'custom'
+        ? saved.provider
+        : sharedDsKey
+          ? 'deepseek'
+          : 'exa';
+
+    const dedicatedKey = saved?.encryptedApiKey ? this.vault.decrypt(saved.encryptedApiKey).trim() : '';
+    const usingSharedDeepSeekKey = provider === 'deepseek' && !dedicatedKey && Boolean(sharedDsKey);
+    const apiKey = dedicatedKey || (usingSharedDeepSeekKey ? sharedDsKey : '');
+
     return {
       provider,
       apiKey,
-      baseUrl: saved?.baseUrl?.trim() || defaultUrl,
+      baseUrl: saved?.baseUrl?.trim() || this.defaultUrlForSearchProvider(provider),
+      hasDedicatedKey: Boolean(dedicatedKey),
+      usingSharedDeepSeekKey,
     };
   }
 
@@ -265,10 +324,57 @@ export class PluginCenter {
     const cfg = this.resolveWebSearchConfig();
     return {
       provider: cfg.provider,
-      baseUrl: cfg.baseUrl ?? 'https://api.exa.ai/search',
+      baseUrl: cfg.baseUrl ?? this.defaultUrlForSearchProvider(cfg.provider),
       configured: Boolean(cfg.apiKey),
+      hasDedicatedKey: cfg.hasDedicatedKey,
+      usingSharedDeepSeekKey: cfg.usingSharedDeepSeekKey,
       keyHint: maskKeyHint(cfg.apiKey),
     };
+  }
+
+  private resolveWebFetchConfig(): WebFetchConfig {
+    const saved = this.store.getSetting<StoredWebFetchConfig | null>('plugin_web_fetch_config', null);
+    const searchSaved = this.store.getSetting<StoredWebSearchConfig | null>('plugin_web_search_config', null);
+    const dedicatedDs =
+      searchSaved?.provider === 'deepseek' && searchSaved.encryptedApiKey
+        ? this.vault.decrypt(searchSaved.encryptedApiKey).trim()
+        : '';
+    const deepseekApiKey = dedicatedDs || this.findSharedDeepSeekKey();
+    const mode: WebFetchMode =
+      saved?.mode === 'deepseek' || saved?.mode === 'direct' || saved?.mode === 'auto'
+        ? saved.mode
+        : 'auto';
+    return {
+      mode,
+      deepseekApiKey: deepseekApiKey || undefined,
+      deepseekBaseUrl: saved?.deepseekBaseUrl?.trim() || DEEPSEEK_FETCH_URL,
+    };
+  }
+
+  getWebFetchPublicSettings(): WebFetchPublicSettings {
+    const cfg = this.resolveWebFetchConfig();
+    return {
+      mode: cfg.mode,
+      deepseekAvailable: Boolean(cfg.deepseekApiKey),
+      deepseekBaseUrl: cfg.deepseekBaseUrl || DEEPSEEK_FETCH_URL,
+    };
+  }
+
+  updateWebFetchSettings(input: { mode?: WebFetchMode; deepseekBaseUrl?: string }): WebFetchPublicSettings {
+    const prev = this.store.getSetting<StoredWebFetchConfig | null>('plugin_web_fetch_config', null);
+    const mode: WebFetchMode =
+      input.mode === 'auto' || input.mode === 'deepseek' || input.mode === 'direct'
+        ? input.mode
+        : prev?.mode ?? 'auto';
+    const deepseekBaseUrl =
+      input.deepseekBaseUrl !== undefined
+        ? input.deepseekBaseUrl.trim() || DEEPSEEK_FETCH_URL
+        : prev?.deepseekBaseUrl || DEEPSEEK_FETCH_URL;
+    this.store.setSetting('plugin_web_fetch_config', {
+      mode,
+      deepseekBaseUrl,
+    } satisfies StoredWebFetchConfig);
+    return this.getWebFetchPublicSettings();
   }
 
   updateWebSearchSettings(input: {
@@ -278,11 +384,13 @@ export class PluginCenter {
   }): WebSearchPublicSettings {
     const prev = this.store.getSetting<StoredWebSearchConfig | null>('plugin_web_search_config', null);
     const provider: WebSearchProviderKind =
-      input.provider === 'exa' || input.provider === 'tavily' || input.provider === 'custom'
+      input.provider === 'deepseek' ||
+      input.provider === 'exa' ||
+      input.provider === 'tavily' ||
+      input.provider === 'custom'
         ? input.provider
-        : prev?.provider ?? 'exa';
-    const defaultUrl =
-      provider === 'tavily' ? 'https://api.tavily.com/search' : 'https://api.exa.ai/search';
+        : prev?.provider ?? 'deepseek';
+    const defaultUrl = this.defaultUrlForSearchProvider(provider);
     const baseUrl =
       input.baseUrl !== undefined
         ? input.baseUrl.trim() || defaultUrl
@@ -309,7 +417,7 @@ export class PluginCenter {
     }
     const prev = this.store.getSetting<StoredWebSearchConfig | null>('plugin_web_search_config', null);
     this.store.setSetting('plugin_web_search_config', {
-      provider: prev?.provider ?? 'exa',
+      provider: prev?.provider ?? 'deepseek',
       baseUrl: prev?.baseUrl,
       encryptedApiKey: undefined,
     } satisfies StoredWebSearchConfig);
@@ -322,10 +430,19 @@ export class PluginCenter {
     baseUrl?: string;
   }): Promise<{ ok: true; provider: string; resultCount: number; latencyMs: number; sampleTitle?: string }> {
     const current = this.resolveWebSearchConfig();
+    const provider = override?.provider ?? current.provider;
+    let apiKey = override?.apiKey?.trim() || '';
+    if (!apiKey) {
+      if (provider === current.provider) {
+        apiKey = current.apiKey;
+      } else if (provider === 'deepseek') {
+        apiKey = this.findSharedDeepSeekKey();
+      }
+    }
     const cfg: WebSearchConfig = {
-      provider: override?.provider ?? current.provider,
-      apiKey: override?.apiKey?.trim() || current.apiKey,
-      baseUrl: override?.baseUrl?.trim() || current.baseUrl,
+      provider,
+      apiKey,
+      baseUrl: override?.baseUrl?.trim() || (provider === current.provider ? current.baseUrl : this.defaultUrlForSearchProvider(provider)),
     };
     const started = performance.now();
     const res = await executeWebSearch(cfg, 'Model Context Protocol specification', 3);
