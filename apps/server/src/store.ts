@@ -47,6 +47,7 @@ export interface ChatSession {
   compactedUpToMessageId?: string;
   status: 'idle' | 'running' | 'error';
   planSteps: PlanStep[];
+  messageCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -274,14 +275,22 @@ export class HarnessStore {
   }
 
   getSession(id: string): ChatSession | undefined {
-    const row = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    const row = this.db
+      .prepare(
+        `SELECT s.*, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count
+         FROM sessions s WHERE s.id = ?`,
+      )
+      .get(id) as Record<string, unknown> | undefined;
     return row ? this.mapSession(row) : undefined;
   }
 
   listSessions(): ChatSession[] {
-    const rows = this.db.prepare('SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 100').all() as Array<
-      Record<string, unknown>
-    >;
+    const rows = this.db
+      .prepare(
+        `SELECT s.*, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count
+         FROM sessions s ORDER BY s.updated_at DESC LIMIT 100`,
+      )
+      .all() as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapSession(r));
   }
 
@@ -307,6 +316,7 @@ export class HarnessStore {
       compactedUpToMessageId: r.compacted_up_to_msg_id ? String(r.compacted_up_to_msg_id) : undefined,
       status: String(r.status) as ChatSession['status'],
       planSteps: JSON.parse(String(r.plan_steps_json || '[]')) as PlanStep[],
+      messageCount: r.message_count !== undefined ? Number(r.message_count) : undefined,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };

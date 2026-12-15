@@ -102,6 +102,7 @@ export default function App() {
 
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const creatingSessionRef = useRef<Promise<ChatSession> | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -198,29 +199,68 @@ export default function App() {
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
-  async function createNewSession(): Promise<ChatSession> {
-    const res = await apiFetch<{ session: ChatSession }>('/api/v2/sessions', {
-      method: 'POST',
-      body: JSON.stringify({
-        providerId: selectedProviderId || undefined,
-        model: selectedModel || undefined,
-      }),
-    });
-    let created = res.session;
-    if (defaultPermission !== 'workspace_auto') {
-      const patched = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${created.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ permissionProfile: defaultPermission }),
-      });
-      created = patched.session;
+  /**
+   * Enter the single clean "New Chat" view without creating empty duplicate sessions.
+   * Reuses an existing 0-message empty draft if present; otherwise shows the blank welcome view
+   * and lazily creates the DB session only when the user sends a message or attaches a file.
+   */
+  function handleNewChat() {
+    if (streaming) {
+      showToast('当前回复正在生成中，请先停止或等待完成');
+      return;
     }
-    setSessions((prev) => [created, ...prev]);
-    setActiveSessionId(created.id);
+    const existingEmpty = sessions.find(
+      (s) => (s.messageCount ?? 0) === 0 && s.planSteps.length === 0 && s.title === '新对话',
+    );
+    if (existingEmpty) {
+      setActiveSessionId(existingEmpty.id);
+      setPage('chat');
+      return;
+    }
+    setActiveSessionId(null);
     setMessages([]);
     setAttachments([]);
     setPendingApprovals([]);
+    setContextStats(null);
+    setRightOpen(false);
     setPage('chat');
-    return created;
+  }
+
+  async function createNewSession(initialTitle?: string): Promise<ChatSession> {
+    if (creatingSessionRef.current) {
+      return creatingSessionRef.current;
+    }
+    const task = (async () => {
+      const cleanTitle = initialTitle?.replace(/\s+/g, ' ').trim().slice(0, 32) || undefined;
+      const res = await apiFetch<{ session: ChatSession }>('/api/v2/sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: cleanTitle,
+          providerId: selectedProviderId || undefined,
+          model: selectedModel || undefined,
+        }),
+      });
+      let created = res.session;
+      if (defaultPermission !== 'workspace_auto') {
+        const patched = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${created.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ permissionProfile: defaultPermission }),
+        });
+        created = patched.session;
+      }
+      setSessions((prev) => [created, ...prev]);
+      setActiveSessionId(created.id);
+      setMessages([]);
+      setPendingApprovals([]);
+      setPage('chat');
+      return created;
+    })();
+    creatingSessionRef.current = task;
+    try {
+      return await task;
+    } finally {
+      creatingSessionRef.current = null;
+    }
   }
 
   async function handleAddFiles(files: File[]) {
@@ -331,7 +371,7 @@ export default function App() {
     setStreaming(true);
 
     try {
-      const session = overrideSession ?? activeSession ?? (await createNewSession());
+      const session = overrideSession ?? activeSession ?? (await createNewSession(text));
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       const onEvent = createStreamDispatcher(session.id);
@@ -647,7 +687,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => void createNewSession()}
+              onClick={handleNewChat}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 transition shadow-2xs"
             >
               <Plus className="w-3.5 h-3.5" />

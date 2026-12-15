@@ -169,6 +169,7 @@ export interface ChatSession {
   compactedSummary?: string;
   status: 'idle' | 'running' | 'error';
   planSteps: PlanStep[];
+  messageCount?: number;
   createdAt: string;
   updatedAt: string;
 }
