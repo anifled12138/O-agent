@@ -288,6 +288,45 @@ function buildUpdatePlanContract(): CapabilityContract {
   };
 }
 
+function buildRenderUiContract(): CapabilityContract {
+  const now = new Date().toISOString();
+  return {
+    id: 'core.render_ui',
+    name: 'render_ui',
+    version: '2.2.0',
+    tier: 'BUILTIN',
+    digest: computeDigest({ id: 'core.render_ui', v: '2.2.0' }),
+    runtimeScope: 'portable',
+    effectClass: 'read_only',
+    description:
+      '在对话中渲染一个受控沙箱交互式 HTML/CSS/SVG/JS 视图卡片（适合实验数据图表、交互式对比表格、架构可视化或小型交互工具）。HTML 必须自包含、无需外链 CDN、自动适配明暗主题变量（--fg/--bg/--muted/--border/--accent）。',
+    tags: ['core', 'ui', 'artifact'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: '视图卡片标题' },
+        html: { type: 'string', description: '完整自包含的 HTML/CSS/JS 片段（禁止依赖外部 CDN）' },
+        height: { type: 'integer', description: '可选：建议渲染高度（px，默认 340，范围 160~720）' },
+      },
+      required: ['title', 'html'],
+    },
+    outputSchema: { type: 'object' },
+    permissions: {
+      fsReadPaths: [],
+      fsWritePaths: [],
+      netHttpsHosts: [],
+      secretNames: [],
+      trustedCommands: [],
+      maxMemoryMb: 32,
+      timeoutMs: 3000,
+    },
+    status: 'active',
+    evidenceCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 function buildAskUserContract(): CapabilityContract {
   const now = new Date().toISOString();
   return {
@@ -395,6 +434,7 @@ export async function runRealAgentTurn(params: {
   interactionEnabled?: boolean;
   subagentEnabled?: boolean;
   bootstrapEnabled?: boolean;
+  uiArtifactsEnabled?: boolean;
   globalDataDir?: string;
   store: HarnessStore;
   signal: AbortSignal;
@@ -415,6 +455,7 @@ export async function runRealAgentTurn(params: {
     interactionEnabled,
     subagentEnabled,
     bootstrapEnabled,
+    uiArtifactsEnabled,
     globalDataDir,
     store,
     signal,
@@ -521,6 +562,18 @@ export async function runRealAgentTurn(params: {
   const bootstrapContracts = buildBootstrapMetaContracts();
   const askUserContract = buildAskUserContract();
   const spawnSubagentContract = buildSpawnSubagentContract();
+  const renderUiContract = buildRenderUiContract();
+
+  kernel.events.append({
+    taskId: session.id,
+    nodeId: session.executionNodeId,
+    kind: 'task.created',
+    payload: {
+      model: modelClient.config.model,
+      permissionProfile: session.permissionProfile,
+      promptChars: userContent.length,
+    },
+  });
 
   try {
     for (let step = 0; step < MAX_AGENT_STEPS; step++) {
@@ -539,6 +592,7 @@ export async function runRealAgentTurn(params: {
           ...(bootstrapEnabled !== false ? bootstrapContracts : []),
           ...(interactionBroker && interactionEnabled !== false ? [askUserContract] : []),
           ...(subagentEnabled !== false ? [spawnSubagentContract] : []),
+          ...(uiArtifactsEnabled !== false ? [renderUiContract] : []),
         ];
 
         pruneStaleToolOutputs(llmMessages);
@@ -779,6 +833,17 @@ export async function runRealAgentTurn(params: {
               summary = newlyDoneCheckpointId
                 ? `更新任务步骤（${nextSteps.length} 步，已自动保存工作区检查点）`
                 : `更新任务计划（${nextSteps.length} 步）`;
+            } else if (tc.name === 'render_ui') {
+              const title = String(tc.arguments.title ?? '交互式视图').trim() || '交互式视图';
+              const html = String(tc.arguments.html ?? '').trim();
+              if (!html) throw new Error('render_ui 需要提供 html 内容');
+              if (html.length > 200_000) throw new Error('render_ui HTML 大小不能超过 200 KB');
+              const height = Math.min(Math.max(Number(tc.arguments.height ?? 340), 160), 720);
+              resultObj = {
+                ok: true,
+                uiArtifact: { title, html, height },
+              };
+              summary = `渲染交互式视图：${title}`;
             } else if (tc.name === 'spawn_subagent') {
               const role = String(tc.arguments.role ?? '代码调研子代理').trim() || '调研子代理';
               const task = String(tc.arguments.task ?? '').trim();
@@ -878,6 +943,18 @@ export async function runRealAgentTurn(params: {
             trace.durationMs = Math.round(performance.now() - started);
             emit({ type: 'tool_result', tool: trace });
 
+            kernel.events.append({
+              taskId: session.id,
+              nodeId: session.executionNodeId,
+              kind: 'turn.tool.result',
+              payload: {
+                toolName: tc.name,
+                status: 'done',
+                durationMs: trace.durationMs,
+                summary,
+              },
+            });
+
             const serialized = JSON.stringify(resultObj);
             llmMessages.push({
               role: 'tool',
@@ -921,6 +998,17 @@ export async function runRealAgentTurn(params: {
     session.status = 'idle';
     session.updatedAt = new Date().toISOString();
     store.saveSession(session);
+
+    kernel.events.append({
+      taskId: session.id,
+      nodeId: session.executionNodeId,
+      kind: 'task.completed',
+      payload: {
+        messageId: assistantMsg.id,
+        toolCalls: allToolTraces.length,
+        usage: totalUsage,
+      },
+    });
 
     emit({ type: 'done', message: assistantMsg });
     return assistantMsg;

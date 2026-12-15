@@ -1,12 +1,15 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import type {
-  CapabilityTier,
-  JsonSchema,
-  MessageAttachment,
-  ModelUsage,
-  PermissionManifest,
+import {
+  computeDigest,
+  type CapabilityTier,
+  type EventEnvelope,
+  type EventKind,
+  type JsonSchema,
+  type MessageAttachment,
+  type ModelUsage,
+  type PermissionManifest,
 } from '@harness/protocol';
 import { inferModelDefaults, type ModelOption, type ProviderConfig } from '@harness/provider';
 import type { PermissionProfile } from './approval.js';
@@ -256,6 +259,21 @@ export class HarnessStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS events (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        parent_event_id TEXT,
+        node_id TEXT,
+        seq INTEGER NOT NULL,
+        timestamp TEXT NOT NULL,
+        origin_runtime_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        prefix_hash TEXT NOT NULL,
+        digest TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
     `);
 
     this.ensureColumn('sessions', 'model', 'TEXT');
@@ -787,6 +805,127 @@ export class HarnessStore {
 
   deleteScheduledJob(id: string): void {
     this.db.prepare('DELETE FROM scheduled_jobs WHERE id = ?').run(id);
+  }
+
+  saveEvent(evt: EventEnvelope): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO events (
+           id, task_id, parent_event_id, node_id, seq, timestamp,
+           origin_runtime_id, kind, payload_json, prefix_hash, digest
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        evt.id,
+        evt.taskId,
+        evt.parentEventId ?? null,
+        evt.nodeId ?? null,
+        evt.seq,
+        evt.timestamp,
+        evt.originRuntimeId,
+        evt.kind,
+        JSON.stringify(evt.payload),
+        evt.prefixHash,
+        evt.digest,
+      );
+  }
+
+  listEvents(filters?: { taskId?: string; kind?: string; limit?: number }): EventEnvelope[] {
+    const limit = Math.min(Math.max(Number(filters?.limit ?? 200), 1), 1000);
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+    if (filters?.taskId) {
+      clauses.push('task_id = ?');
+      args.push(filters.taskId);
+    }
+    if (filters?.kind) {
+      clauses.push('kind = ?');
+      args.push(filters.kind);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    args.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM events ${where} ORDER BY rowid DESC LIMIT ?`)
+      .all(...args) as Array<Record<string, unknown>>;
+    return rows.reverse().map((r) => ({
+      id: String(r.id),
+      taskId: String(r.task_id),
+      parentEventId: r.parent_event_id ? String(r.parent_event_id) : null,
+      nodeId: r.node_id ? String(r.node_id) : undefined,
+      seq: Number(r.seq),
+      timestamp: String(r.timestamp),
+      originRuntimeId: String(r.origin_runtime_id),
+      kind: String(r.kind) as EventKind,
+      payload: JSON.parse(String(r.payload_json || '{}')) as Record<string, unknown>,
+      prefixHash: String(r.prefix_hash),
+      digest: String(r.digest),
+    }));
+  }
+
+  verifyEventChain(): { totalEvents: number; valid: boolean; brokenEventId?: string } {
+    const rows = this.db.prepare('SELECT * FROM events ORDER BY rowid ASC').all() as Array<
+      Record<string, unknown>
+    >;
+    for (const r of rows) {
+      const baseRecord = {
+        id: String(r.id),
+        taskId: String(r.task_id),
+        parentEventId: r.parent_event_id ? String(r.parent_event_id) : null,
+        nodeId: r.node_id ? String(r.node_id) : undefined,
+        seq: Number(r.seq),
+        timestamp: String(r.timestamp),
+        originRuntimeId: String(r.origin_runtime_id),
+        kind: String(r.kind) as EventKind,
+        payload: JSON.parse(String(r.payload_json || '{}')) as Record<string, unknown>,
+        prefixHash: String(r.prefix_hash),
+      };
+      if (computeDigest(baseRecord) !== String(r.digest)) {
+        return { totalEvents: rows.length, valid: false, brokenEventId: baseRecord.id };
+      }
+    }
+    return { totalEvents: rows.length, valid: true };
+  }
+
+  getUsageStats(): {
+    totalSessions: number;
+    totalMessages: number;
+    totalPromptTokens: number;
+    totalCompletionTokens: number;
+    totalCachedPromptTokens: number;
+    totalTokens: number;
+    cacheHitRate: number;
+    totalEvents: number;
+  } {
+    const sessCount = (this.db.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c;
+    const evtCount = (this.db.prepare('SELECT COUNT(*) AS c FROM events').get() as { c: number }).c;
+    const rows = this.db.prepare('SELECT usage_json FROM messages').all() as Array<{ usage_json: string | null }>;
+    let prompt = 0;
+    let completion = 0;
+    let cached = 0;
+    let total = 0;
+    for (const r of rows) {
+      if (!r.usage_json) continue;
+      try {
+        const u = JSON.parse(r.usage_json) as ModelUsage;
+        prompt += Number(u.promptTokens ?? 0);
+        completion += Number(u.completionTokens ?? 0);
+        cached += Number(u.cachedPromptTokens ?? 0);
+        total += Number(u.totalTokens ?? 0);
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      totalSessions: sessCount,
+      totalMessages: rows.length,
+      totalPromptTokens: prompt,
+      totalCompletionTokens: completion,
+      totalCachedPromptTokens: cached,
+      totalTokens: total,
+      cacheHitRate: prompt > 0 ? Number((cached / prompt).toFixed(4)) : 0,
+      totalEvents: evtCount,
+    };
   }
 
   private mapScheduledJob(r: Record<string, unknown>): ScheduledJob {

@@ -32,6 +32,7 @@ const READ_ONLY_TOOLS = new Set([
   'ask_user',
   'spawn_subagent',
   'inspect_tool',
+  'render_ui',
 ]);
 
 /**

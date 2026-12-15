@@ -18,8 +18,9 @@ import {
   FileText,
   Image as ImageIcon,
 } from 'lucide-react';
-import type { ChatMessageItem, StructuredDiff, ToolCallTrace } from '../api';
+import type { ChatMessageItem, StructuredDiff, ToolCallTrace, UiArtifactPayload } from '../api';
 import { DiffViewer } from './DiffViewer';
+import { UiArtifactCard } from './UiArtifactCard';
 
 function toolFriendlyLabel(name: string): string {
   const map: Record<string, string> = {
@@ -36,6 +37,7 @@ function toolFriendlyLabel(name: string): string {
     web_search: '联网搜索',
     web_fetch: '抓取网页正文',
     ask_user: '向用户确认选项',
+    render_ui: '渲染交互式视图卡片',
     spawn_subagent: '派生只读调研子代理',
     update_plan: '更新任务步骤',
     create_tool: '现场自举并挂载新工具',
@@ -83,9 +85,21 @@ function ActionIconButton({
   );
 }
 
+function extractUiArtifact(output: unknown): UiArtifactPayload | null {
+  if (!output || typeof output !== 'object') return null;
+  const candidate = (output as { uiArtifact?: unknown }).uiArtifact;
+  if (!candidate || typeof candidate !== 'object') return null;
+  const a = candidate as Partial<UiArtifactPayload>;
+  if (typeof a.title === 'string' && typeof a.html === 'string') {
+    return { title: a.title, html: a.html, height: Number(a.height) || 340 };
+  }
+  return null;
+}
+
 function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
   const diff = extractDiff(tool.output);
-  const [open, setOpen] = useState(Boolean(diff));
+  const uiArtifact = extractUiArtifact(tool.output);
+  const [open, setOpen] = useState(Boolean(diff || uiArtifact));
 
   return (
     <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 overflow-hidden text-xs">
@@ -122,7 +136,8 @@ function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
       {open && (
         <div className="border-t border-zinc-200 dark:border-zinc-800 px-3 py-2.5 space-y-2.5 bg-white dark:bg-zinc-950/70">
           {diff && <DiffViewer diff={diff} />}
-          {!diff && (
+          {uiArtifact && <UiArtifactCard artifact={uiArtifact} />}
+          {!diff && !uiArtifact && (
             <div>
               <div className="text-[11px] text-zinc-400 mb-1">参数</div>
               <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
@@ -133,7 +148,7 @@ function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
           {tool.error && (
             <div className="text-rose-600 dark:text-rose-400 text-[11px] font-mono">{tool.error}</div>
           )}
-          {!diff && tool.output !== undefined && (
+          {!diff && !uiArtifact && tool.output !== undefined && (
             <div>
               <div className="text-[11px] text-zinc-400 mb-1">返回结果</div>
               <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-56 whitespace-pre-wrap">

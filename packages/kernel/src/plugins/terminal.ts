@@ -1,15 +1,25 @@
-import { exec, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { newId } from '@harness/protocol';
 import type { KernelPlugin } from '../microkernel.js';
 import { makeCoreContract } from './shared.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+export type TerminalSandboxMode = 'auto' | 'bwrap' | 'host';
+
+export interface TerminalSandboxConfig {
+  sandboxMode: TerminalSandboxMode;
+  networkIsolated: boolean;
+  failClosed: boolean;
+}
 
 interface ManagedBgProcess {
   id: string;
   command: string;
   cwd: string;
+  sandboxBackend: 'bwrap' | 'host';
   child: ChildProcess;
   outputBuffer: string;
   status: 'running' | 'exited';
@@ -19,12 +29,95 @@ interface ManagedBgProcess {
 
 const MAX_BUFFER_CHARS = 32_768;
 
+let cachedBwrapAvailable: boolean | null = null;
+
+export function detectBwrapAvailable(forceRefresh = false): boolean {
+  if (process.platform !== 'linux') return false;
+  if (!forceRefresh && cachedBwrapAvailable !== null) return cachedBwrapAvailable;
+  try {
+    execFileSync('bwrap', ['--version'], { stdio: 'ignore', timeout: 2000 });
+    cachedBwrapAvailable = true;
+  } catch {
+    cachedBwrapAvailable = false;
+  }
+  return cachedBwrapAvailable;
+}
+
+/**
+ * Builds strict Linux bubblewrap (bwrap) confinement arguments:
+ * - Read-only OS runtime trees (/usr, /bin, /sbin, /lib, /lib64, /etc)
+ * - Fresh private /tmp tmpfs
+ * - Read-write bind ONLY for the active session workspaceDir
+ * - Isolated PID namespace + automatic child cleanup (--die-with-parent)
+ * - Optional full network isolation (--unshare-net)
+ */
+export function buildBwrapArgs(command: string, workspaceDir: string, networkIsolated: boolean): string[] {
+  const args: string[] = ['--die-with-parent', '--unshare-pid', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp'];
+  for (const sysDir of ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/usr/local']) {
+    if (existsSync(sysDir)) {
+      args.push('--ro-bind', sysDir, sysDir);
+    }
+  }
+  if (networkIsolated) {
+    args.push('--unshare-net');
+  }
+  args.push('--bind', workspaceDir, workspaceDir, '--chdir', workspaceDir, '--', '/bin/bash', '-lc', command);
+  return args;
+}
+
+function resolveTerminalExecution(
+  command: string,
+  workspaceDir: string,
+  cfg: TerminalSandboxConfig,
+): { file: string; args: string[]; backend: 'bwrap' | 'host' } {
+  const bwrapOk = detectBwrapAvailable();
+  if (cfg.sandboxMode === 'bwrap') {
+    if (!bwrapOk) {
+      throw new Error(
+        'SANDBOX_UNAVAILABLE: 当前已要求使用 Linux bubblewrap (bwrap) OS 级沙箱，但本机未检测到 bwrap（已按 Fail-Closed 策略拒绝降级裸跑）',
+      );
+    }
+    return {
+      file: 'bwrap',
+      args: buildBwrapArgs(command, workspaceDir, cfg.networkIsolated),
+      backend: 'bwrap',
+    };
+  }
+  if (cfg.sandboxMode === 'auto') {
+    if (bwrapOk) {
+      return {
+        file: 'bwrap',
+        args: buildBwrapArgs(command, workspaceDir, cfg.networkIsolated),
+        backend: 'bwrap',
+      };
+    }
+    if (cfg.failClosed) {
+      throw new Error(
+        'SANDBOX_UNAVAILABLE: 已开启 Fail-Closed 严格隔离模式且当前系统不支持 bwrap 沙箱，已拒绝执行命令',
+      );
+    }
+  }
+  // Host shell execution
+  if (process.platform === 'win32') {
+    return {
+      file: 'powershell.exe',
+      args: ['-NoProfile', '-Command', command],
+      backend: 'host',
+    };
+  }
+  return {
+    file: '/bin/bash',
+    args: ['-lc', command],
+    backend: 'host',
+  };
+}
+
 /**
  * Built-in Replaceable Substrate Plugin: `core:terminal`
- * Provides `run_command` + background process lifecycle (`start_background_command`,
- * `read_background_output`, `stop_background_command`), with automatic Scope cleanup on unmount.
+ * Provides `run_command` + background process lifecycle with pluggable OS-level bwrap sandbox
+ * (Fail-Closed capable) and automatic Cordis Scope cleanup on unmount.
  */
-export function createTerminalPlugin(): KernelPlugin {
+export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): KernelPlugin {
   const pluginId = 'core:terminal';
   return {
     id: pluginId,
@@ -32,7 +125,6 @@ export function createTerminalPlugin(): KernelPlugin {
     setup(kernel, scope) {
       const processes = new Map<string, ManagedBgProcess>();
 
-      // Cordis-style spatio-temporal cleanup: killing all managed processes when plugin unmounts!
       scope.effect('kill-all-managed-processes', () => {
         for (const p of processes.values()) {
           if (p.status === 'running') {
@@ -46,7 +138,10 @@ export function createTerminalPlugin(): KernelPlugin {
         processes.clear();
       });
 
-      // 1. run_command (foreground command with timeout)
+      const readCfg = (): TerminalSandboxConfig =>
+        getConfig?.() ?? { sandboxMode: 'auto', networkIsolated: false, failClosed: false };
+
+      // 1. run_command
       kernel.registerScopedCapability(
         scope,
         makeCoreContract({
@@ -54,7 +149,8 @@ export function createTerminalPlugin(): KernelPlugin {
           name: 'run_command',
           pluginId,
           effectClass: 'idempotent',
-          description: '在当前工作区目录中执行前台终端命令（用于运行脚本、测试、构建或查看系统状态）。',
+          description:
+            '在当前工作区目录中执行前台终端命令（Linux 下支持 bubblewrap OS 级文件系统/网络隔离沙箱）。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -69,32 +165,35 @@ export function createTerminalPlugin(): KernelPlugin {
           const command = String(args.command ?? '').trim();
           if (!command) throw new Error('command 不能为空');
           const timeout = Math.min(Math.max(Number(args.timeoutMs ?? 20000), 1000), 60000);
+          const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, readCfg());
+
           try {
-            const { stdout, stderr } = await execAsync(command, {
+            const { stdout, stderr } = await execFileAsync(execSpec.file, execSpec.args, {
               cwd: ctx.workspaceDir,
               timeout,
               maxBuffer: 1024 * 1024,
-              shell: process.platform === 'win32' ? 'powershell.exe' : '/bin/bash',
             });
             return {
               output: {
                 command,
+                sandboxBackend: execSpec.backend,
                 exitCode: 0,
                 stdout: stdout.slice(0, 16384),
                 stderr: stderr.slice(0, 8192),
               },
-              summary: `执行命令成功：${command.slice(0, 60)}`,
+              summary: `执行命令成功 [${execSpec.backend}]：${command.slice(0, 56)}`,
             };
           } catch (err) {
             const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
             return {
               output: {
                 command,
+                sandboxBackend: execSpec.backend,
                 exitCode: typeof e.code === 'number' ? e.code : 1,
                 stdout: String(e.stdout ?? '').slice(0, 12000),
                 stderr: String(e.stderr ?? e.message ?? '').slice(0, 8192),
               },
-              summary: `命令退出码 ${e.code ?? 1}：${command.slice(0, 60)}`,
+              summary: `命令退出码 ${e.code ?? 1} [${execSpec.backend}]：${command.slice(0, 56)}`,
             };
           }
         },
@@ -108,7 +207,8 @@ export function createTerminalPlugin(): KernelPlugin {
           name: 'start_background_command',
           pluginId,
           effectClass: 'irreversible',
-          description: '在工作区启动一个后台长驻进程（如 dev server、监听脚本、长耗时训练），返回 processId 供后续读取日志或停止。',
+          description:
+            '在工作区启动一个后台长驻进程（如 dev server、监听脚本、长耗时训练），遵循当前终端沙箱策略，返回 processId 供后续读取日志或停止。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -121,7 +221,6 @@ export function createTerminalPlugin(): KernelPlugin {
           const command = String(args.command ?? '').trim();
           if (!command) throw new Error('command 不能为空');
           if (processes.size >= 8) {
-            // Prune exited processes first
             for (const [k, v] of processes.entries()) {
               if (v.status === 'exited') processes.delete(k);
             }
@@ -130,14 +229,17 @@ export function createTerminalPlugin(): KernelPlugin {
             }
           }
 
-          const shell = process.platform === 'win32' ? 'powershell.exe' : '/bin/bash';
-          const shellArgs = process.platform === 'win32' ? ['-NoProfile', '-Command', command] : ['-c', command];
-          const child = spawn(shell, shellArgs, { cwd: ctx.workspaceDir, stdio: ['ignore', 'pipe', 'pipe'] });
+          const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, readCfg());
+          const child = spawn(execSpec.file, execSpec.args, {
+            cwd: ctx.workspaceDir,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
           const id = newId('proc');
           const entry: ManagedBgProcess = {
             id,
             command,
             cwd: ctx.workspaceDir,
+            sandboxBackend: execSpec.backend,
             child,
             outputBuffer: '',
             status: 'running',
@@ -158,18 +260,18 @@ export function createTerminalPlugin(): KernelPlugin {
           });
           processes.set(id, entry);
 
-          // Wait briefly to capture initial startup banner or immediate crash
           await new Promise((r) => setTimeout(r, 400));
 
           return {
             output: {
               processId: id,
               pid: child.pid ?? null,
+              sandboxBackend: execSpec.backend,
               status: entry.status,
               exitCode: entry.exitCode,
               initialOutput: entry.outputBuffer.slice(-4096),
             },
-            summary: `已启动后台进程 ${id}：${command.slice(0, 50)}`,
+            summary: `已启动后台进程 ${id} [${execSpec.backend}]：${command.slice(0, 48)}`,
           };
         },
       );
@@ -201,6 +303,7 @@ export function createTerminalPlugin(): KernelPlugin {
             output: {
               processId: entry.id,
               command: entry.command,
+              sandboxBackend: entry.sandboxBackend,
               status: entry.status,
               exitCode: entry.exitCode,
               output: entry.outputBuffer.slice(-tail),

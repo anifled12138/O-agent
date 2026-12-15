@@ -6,11 +6,14 @@ import {
   createWorkspaceSearchPlugin,
   DEEPSEEK_FETCH_URL,
   DEEPSEEK_SEARCH_URL,
+  detectBwrapAvailable,
   EXA_SEARCH_URL,
   executeWebSearch,
   TAVILY_SEARCH_URL,
   type KernelPlugin,
   type Microkernel,
+  type TerminalSandboxConfig,
+  type TerminalSandboxMode,
   type WebFetchConfig,
   type WebFetchMode,
   type WebSearchConfig,
@@ -32,6 +35,14 @@ export interface WebFetchPublicSettings {
   mode: WebFetchMode;
   deepseekAvailable: boolean;
   deepseekBaseUrl: string;
+}
+
+export interface TerminalPublicSettings {
+  sandboxMode: TerminalSandboxMode;
+  networkIsolated: boolean;
+  failClosed: boolean;
+  bwrapAvailable: boolean;
+  platform: string;
 }
 
 interface StoredWebSearchConfig {
@@ -58,6 +69,7 @@ export interface SubstratePluginInfo {
   configured?: boolean;
   webSearchSettings?: WebSearchPublicSettings;
   webFetchSettings?: WebFetchPublicSettings;
+  terminalSettings?: TerminalPublicSettings;
 }
 
 interface RegisteredPluginSpec {
@@ -116,11 +128,13 @@ export class PluginCenter {
     this.registerSpec({
       id: 'core:terminal',
       name: '受控终端与后台进程',
-      description: '执行前台命令（run_command）及管理后台长驻进程（启动、查看日志、停止；卸载插件自动清理子进程）。',
+      description:
+        '执行前台命令与管理后台长驻进程；Linux 云端支持 bubblewrap (bwrap) OS 级文件系统/网络硬隔离与 Fail-Closed 安全策略。',
       category: 'terminal',
       defaultEnabled: true,
+      configurable: true,
       tools: ['run_command', 'start_background_command', 'read_background_output', 'stop_background_command'],
-      factory: () => createTerminalPlugin(),
+      factory: () => createTerminalPlugin(() => this.resolveTerminalConfig()),
     });
 
     this.registerSpec({
@@ -194,6 +208,23 @@ export class PluginCenter {
         },
       }),
     });
+
+    this.registerSpec({
+      id: 'core:ui-artifacts',
+      name: '交互式视图自举 (UI Artifact)',
+      description:
+        '允许助手在对话中现场生成受控沙箱 HTML/SVG/JS 交互式卡片（实验图表、数据筛选表、架构图等），无需改宿主机前端代码。',
+      category: 'interaction',
+      defaultEnabled: true,
+      tools: ['render_ui'],
+      factory: () => ({
+        id: 'core:ui-artifacts',
+        name: '交互式视图自举',
+        setup() {
+          // Handled via render_ui in agent-runner when plugin is active
+        },
+      }),
+    });
   }
 
   registerSpec(spec: RegisteredPluginSpec): void {
@@ -251,6 +282,7 @@ export class PluginCenter {
   listPlugins(): SubstratePluginInfo[] {
     const wsPublic = this.getWebSearchPublicSettings();
     const wfPublic = this.getWebFetchPublicSettings();
+    const termPublic = this.getTerminalPublicSettings();
     return Array.from(this.specs.values()).map((spec) => ({
       id: spec.id,
       name: spec.name,
@@ -264,6 +296,7 @@ export class PluginCenter {
       configured: spec.id === 'core:web-search' ? wsPublic.configured : true,
       webSearchSettings: spec.id === 'core:web-search' ? wsPublic : undefined,
       webFetchSettings: spec.id === 'core:web-fetch' ? wfPublic : undefined,
+      terminalSettings: spec.id === 'core:terminal' ? termPublic : undefined,
     }));
   }
 
@@ -347,6 +380,43 @@ export class PluginCenter {
       usingSharedDeepSeekKey: cfg.usingSharedDeepSeekKey,
       keyHint: maskKeyHint(cfg.apiKey),
     };
+  }
+
+  private resolveTerminalConfig(): TerminalSandboxConfig {
+    const saved = this.store.getSetting<Partial<TerminalSandboxConfig> | null>('plugin_terminal_config', null);
+    const sandboxMode: TerminalSandboxMode =
+      saved?.sandboxMode === 'bwrap' || saved?.sandboxMode === 'host' || saved?.sandboxMode === 'auto'
+        ? saved.sandboxMode
+        : 'auto';
+    return {
+      sandboxMode,
+      networkIsolated: Boolean(saved?.networkIsolated),
+      failClosed: Boolean(saved?.failClosed),
+    };
+  }
+
+  getTerminalPublicSettings(): TerminalPublicSettings {
+    const cfg = this.resolveTerminalConfig();
+    return {
+      ...cfg,
+      bwrapAvailable: detectBwrapAvailable(),
+      platform: process.platform,
+    };
+  }
+
+  updateTerminalSettings(input: Partial<TerminalSandboxConfig>): TerminalPublicSettings {
+    const prev = this.resolveTerminalConfig();
+    const next: TerminalSandboxConfig = {
+      sandboxMode:
+        input.sandboxMode === 'bwrap' || input.sandboxMode === 'host' || input.sandboxMode === 'auto'
+          ? input.sandboxMode
+          : prev.sandboxMode,
+      networkIsolated:
+        input.networkIsolated !== undefined ? Boolean(input.networkIsolated) : prev.networkIsolated,
+      failClosed: input.failClosed !== undefined ? Boolean(input.failClosed) : prev.failClosed,
+    };
+    this.store.setSetting('plugin_terminal_config', next);
+    return this.getTerminalPublicSettings();
   }
 
   private resolveWebFetchConfig(): WebFetchConfig {

@@ -14,7 +14,12 @@ import {
   type RuntimeNodeInfo,
   type WsControlMessage,
 } from '@harness/protocol';
-import { Microkernel, type WebFetchMode, type WebSearchProviderKind } from '@harness/kernel';
+import {
+  Microkernel,
+  type TerminalSandboxMode,
+  type WebFetchMode,
+  type WebSearchProviderKind,
+} from '@harness/kernel';
 import {
   createModelClient,
   fetchProviderModels,
@@ -48,6 +53,11 @@ import { PluginCenter } from './plugin-center.js';
 import { McpManager, type McpServerConfigInput } from './mcp-manager.js';
 import { CronScheduler } from './scheduler.js';
 import { loadWorkspaceProjectContext } from './workspace-context.js';
+import {
+  exportDeclarativeProfile,
+  importDeclarativeProfile,
+  type DeclarativeOAgentProfile,
+} from './profile.js';
 import { InteractionBroker } from './interaction.js';
 import { ActiveRunManager } from './run-manager.js';
 import { CloudLinkClient, normalizeCloudHttpUrl, type CloudLinkConfig } from './cloud-link.js';
@@ -123,6 +133,14 @@ export class HarnessServerApp {
       config.dataDir === ':memory:' ? ':memory:' : path.join(config.dataDir, 'harness.db'),
     );
     this.kernel = new Microkernel(config.runtimeId);
+    // Persist every append-only kernel/agent event into SQLite with SHA-256 digest & prefixHash
+    this.kernel.events.subscribe((evt) => {
+      try {
+        this.store.saveEvent(evt);
+      } catch {
+        // Non-fatal
+      }
+    });
     this.bootstrap = new BootstrapEngine(this.kernel);
     this.pluginCenter = new PluginCenter(this.kernel, this.store, this.vault);
     this.mcpManager = new McpManager(this.kernel, this.store, this.vault);
@@ -193,6 +211,7 @@ export class HarnessServerApp {
           interactionEnabled: false, // Unattended scheduled runs never block waiting for interactive UI prompt
           subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
           bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
+          uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
           globalDataDir: this.config.dataDir,
           store: this.store,
           signal,
@@ -503,6 +522,10 @@ export class HarnessServerApp {
       importedToolCount,
       verified: restored.verified,
     };
+  }
+
+  public resolveModelClientForCli(providerId?: string | null, modelOverride?: string | null) {
+    return this.resolveModelClient(providerId, modelOverride);
   }
 
   private resolveModelClient(providerId?: string | null, modelOverride?: string | null) {
@@ -1087,6 +1110,7 @@ export class HarnessServerApp {
             interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
             subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
             bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
+            uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
             globalDataDir: this.config.dataDir,
             store: this.store,
             signal,
@@ -1346,6 +1370,7 @@ export class HarnessServerApp {
             interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
             subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
             bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
+            uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
             globalDataDir: this.config.dataDir,
             store: this.store,
             signal,
@@ -1824,6 +1849,59 @@ export class HarnessServerApp {
         };
         const settings = this.pluginCenter.updateWebFetchSettings(body);
         return c.json({ ok: true, settings });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.put('/api/v2/plugins/terminal/settings', async (c) => {
+      try {
+        const body = (await c.req.json()) as {
+          sandboxMode?: TerminalSandboxMode;
+          networkIsolated?: boolean;
+          failClosed?: boolean;
+        };
+        const settings = this.pluginCenter.updateTerminalSettings(body);
+        return c.json({ ok: true, settings });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    // Append-only Event Audit Log & Real Token/Cache Stats
+    this.app.get('/api/v2/events', (c) => {
+      const taskId = c.req.query('taskId') || undefined;
+      const kind = c.req.query('kind') || undefined;
+      const limit = Number(c.req.query('limit') ?? 100) || 100;
+      return c.json({
+        events: this.store.listEvents({ taskId, kind, limit }),
+        chain: this.store.verifyEventChain(),
+        stats: this.store.getUsageStats(),
+      });
+    });
+
+    // Declarative Profile Export / Import (zero secrets)
+    this.app.get('/api/v2/profile/export', (c) => {
+      const profile = exportDeclarativeProfile({
+        runtimeName: this.config.runtimeName,
+        store: this.store,
+        pluginCenter: this.pluginCenter,
+        mcpManager: this.mcpManager,
+      });
+      return c.json({ ok: true, profile });
+    });
+
+    this.app.post('/api/v2/profile/import', async (c) => {
+      try {
+        const body = (await c.req.json()) as { profile: DeclarativeOAgentProfile };
+        const res = await importDeclarativeProfile({
+          profile: body.profile,
+          store: this.store,
+          pluginCenter: this.pluginCenter,
+          toolManager: this.toolManager,
+          scheduler: this.scheduler,
+        });
+        return c.json({ ok: true, ...res });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }

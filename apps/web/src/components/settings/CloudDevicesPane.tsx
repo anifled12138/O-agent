@@ -6,6 +6,8 @@ import {
   Unlink,
   ExternalLink,
   Download,
+  Upload,
+  ShieldCheck,
   RefreshCw,
   CheckCircle2,
   AlertCircle,
@@ -36,6 +38,57 @@ export function CloudDevicesPane({
   const [remoteSessions, setRemoteSessions] = useState<ChatSession[]>([]);
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [pullingId, setPullingId] = useState<string | null>(null);
+  const [auditInfo, setAuditInfo] = useState<{
+    chain: { totalEvents: number; valid: boolean };
+    stats: { totalTokens: number; totalCachedPromptTokens: number; cacheHitRate: number; totalEvents: number };
+  } | null>(null);
+
+  useEffect(() => {
+    void apiFetch<{
+      chain: { totalEvents: number; valid: boolean };
+      stats: { totalTokens: number; totalCachedPromptTokens: number; cacheHitRate: number; totalEvents: number };
+    }>('/api/v2/events?limit=1')
+      .then((res) => setAuditInfo({ chain: res.chain, stats: res.stats }))
+      .catch(() => {});
+  }, []);
+
+  async function handleExportProfile() {
+    try {
+      const res = await apiFetch<{ profile: unknown }>('/api/v2/profile/export');
+      const blob = new Blob([JSON.stringify(res.profile, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `o-agent-profile-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      onToast('已导出不含密钥的声明式 Profile 配置包');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function handleImportProfile(file: File) {
+    try {
+      const raw = await file.text();
+      const profile = JSON.parse(raw) as unknown;
+      const res = await apiFetch<{
+        appliedPlugins: number;
+        importedTools: number;
+        importedNotes: number;
+        importedAutomations: number;
+      }>('/api/v2/profile/import', {
+        method: 'POST',
+        body: JSON.stringify({ profile }),
+      });
+      await onRefresh();
+      onToast(
+        `已导入 Profile（应用 ${res.appliedPlugins} 个插件、${res.importedTools} 个工具、${res.importedNotes} 条笔记、${res.importedAutomations} 个定时任务）`,
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
 
   useEffect(() => {
     if (cloudLink) {
@@ -337,6 +390,74 @@ export function CloudDevicesPane({
             </div>
           ))}
         </div>
+      </section>
+
+      {/* Audit Event Log Chain + Token Cache Stats + Declarative Profile Portability */}
+      <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              事件链审计与声明式 Profile
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+              所有内核与对话事件均按 SHA-256 链式哈希落盘；支持一键导出/导入不含密钥的完整插件与工具配置包。
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleExportProfile()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+              导出 Profile
+            </button>
+            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 cursor-pointer transition">
+              <Upload className="w-3.5 h-3.5" />
+              导入 Profile
+              <input
+                type="file"
+                accept="application/json,.json"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void handleImportProfile(f);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+        </div>
+
+        {auditInfo && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3">
+              <div className="text-zinc-400">累计 Token 消耗</div>
+              <div className="font-mono text-sm font-semibold text-zinc-900 dark:text-zinc-100 mt-1">
+                {auditInfo.stats.totalTokens.toLocaleString()}
+              </div>
+            </div>
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3">
+              <div className="text-zinc-400">前缀缓存命中率</div>
+              <div className="font-mono text-sm font-semibold text-emerald-600 dark:text-emerald-400 mt-1">
+                {(auditInfo.stats.cacheHitRate * 100).toFixed(1)}%
+              </div>
+            </div>
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3">
+              <div className="text-zinc-400">落盘审计事件</div>
+              <div className="font-mono text-sm font-semibold text-zinc-900 dark:text-zinc-100 mt-1">
+                {auditInfo.chain.totalEvents} 条
+              </div>
+            </div>
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3">
+              <div className="text-zinc-400">哈希链完整性</div>
+              <div className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400 mt-1">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                {auditInfo.chain.valid ? '校验通过' : '异常'}
+              </div>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

@@ -50,13 +50,17 @@ export function SubstratePluginPane({
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
 
-  // Web search specific config state
+  // Web search / fetch / terminal specific config state
   const ws = plugin.webSearchSettings;
   const wf = plugin.webFetchSettings;
+  const term = plugin.terminalSettings;
   const [provider, setProvider] = useState<SearchProviderKey>(ws?.provider ?? 'deepseek');
   const [baseUrl, setBaseUrl] = useState(ws?.baseUrl ?? PROVIDER_DEFAULTS.deepseek.url);
   const [apiKey, setApiKey] = useState('');
   const [fetchMode, setFetchMode] = useState<'auto' | 'deepseek' | 'direct'>(wf?.mode ?? 'auto');
+  const [termMode, setTermMode] = useState<'auto' | 'bwrap' | 'host'>(term?.sandboxMode ?? 'auto');
+  const [termNetIso, setTermNetIso] = useState(Boolean(term?.networkIsolated));
+  const [termFailClosed, setTermFailClosed] = useState(Boolean(term?.failClosed));
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     message: string;
@@ -70,9 +74,40 @@ export function SubstratePluginPane({
     if (wf) {
       setFetchMode(wf.mode);
     }
+    if (term) {
+      setTermMode(term.sandboxMode);
+      setTermNetIso(term.networkIsolated);
+      setTermFailClosed(term.failClosed);
+    }
     setApiKey('');
     setTestResult(null);
-  }, [plugin.id, ws?.provider, ws?.baseUrl, ws?.configured, wf?.mode]);
+  }, [plugin.id, ws?.provider, ws?.baseUrl, ws?.configured, wf?.mode, term?.sandboxMode, term?.networkIsolated, term?.failClosed]);
+
+  async function handleSaveTerminal(patch: {
+    sandboxMode?: 'auto' | 'bwrap' | 'host';
+    networkIsolated?: boolean;
+    failClosed?: boolean;
+  }) {
+    const nextMode = patch.sandboxMode ?? termMode;
+    const nextNet = patch.networkIsolated ?? termNetIso;
+    const nextFc = patch.failClosed ?? termFailClosed;
+    setTermMode(nextMode);
+    setTermNetIso(nextNet);
+    setTermFailClosed(nextFc);
+    setBusy(true);
+    try {
+      await apiFetch('/api/v2/plugins/terminal/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ sandboxMode: nextMode, networkIsolated: nextNet, failClosed: nextFc }),
+      });
+      await onRefresh();
+      onToast('已更新终端 OS 级沙箱安全策略');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleSaveWebFetch(nextMode: 'auto' | 'deepseek' | 'direct') {
     setFetchMode(nextMode);
@@ -413,6 +448,67 @@ export function SubstratePluginPane({
                   <div className="text-[11px] text-zinc-500 dark:text-zinc-400">{opt.desc}</div>
                 </button>
               ))}
+            </div>
+          </div>
+        )}
+        {/* Terminal OS-Level Sandbox Card (Linux bubblewrap + Fail-Closed) */}
+        {plugin.id === 'core:terminal' && term && (
+          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-5 space-y-3.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-zinc-800 dark:text-zinc-100">OS 级命令隔离沙箱 (bubblewrap)</span>
+              <span
+                className={`text-[11px] px-2 py-0.5 rounded-full ${
+                  term.bwrapAvailable
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-500'
+                }`}
+              >
+                {term.bwrapAvailable
+                  ? 'Linux bwrap 已就绪'
+                  : `当前系统 (${term.platform}) 未启用 bwrap`}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {[
+                { key: 'auto' as const, title: '自动隔离（推荐）', desc: 'Linux 有 bwrap 时自动隔离；否则走宿主审批' },
+                { key: 'bwrap' as const, title: '强制 bwrap', desc: '仅允许 bwrap 沙箱，缺失即拒绝执行 (Fail-Closed)' },
+                { key: 'host' as const, title: '宿主机模式', desc: '直接使用本机 Shell（遵循对话权限档位审批）' },
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleSaveTerminal({ sandboxMode: opt.key })}
+                  className={`text-left rounded-xl border p-3 transition space-y-1 ${
+                    termMode === opt.key
+                      ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30'
+                      : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950'
+                  }`}
+                >
+                  <div className="font-medium text-zinc-900 dark:text-zinc-100">{opt.title}</div>
+                  <div className="text-[11px] text-zinc-500 leading-snug">{opt.desc}</div>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 pt-1">
+              <label className="inline-flex items-center gap-2 cursor-pointer text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={termNetIso}
+                  onChange={(e) => void handleSaveTerminal({ networkIsolated: e.target.checked })}
+                />
+                bwrap 断网隔离（`--unshare-net`）
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={termFailClosed}
+                  onChange={(e) => void handleSaveTerminal({ failClosed: e.target.checked })}
+                />
+                严格 Fail-Closed（无沙箱时拒绝降级）
+              </label>
             </div>
           </div>
         )}

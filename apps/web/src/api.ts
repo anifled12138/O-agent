@@ -177,6 +177,20 @@ export interface StructuredDiff {
   lines: DiffLine[];
 }
 
+export interface UiArtifactPayload {
+  title: string;
+  html: string;
+  height: number;
+}
+
+export interface TerminalPublicSettings {
+  sandboxMode: 'auto' | 'bwrap' | 'host';
+  networkIsolated: boolean;
+  failClosed: boolean;
+  bwrapAvailable: boolean;
+  platform: string;
+}
+
 export interface WebSearchPublicSettings {
   provider: 'deepseek' | 'exa' | 'tavily' | 'custom';
   baseUrl: string;
@@ -205,6 +219,7 @@ export interface SubstratePluginInfo {
   configured?: boolean;
   webSearchSettings?: WebSearchPublicSettings;
   webFetchSettings?: WebFetchPublicSettings;
+  terminalSettings?: TerminalPublicSettings;
 }
 
 export interface McpServerStatusView {
