@@ -39,10 +39,35 @@ import {
   HarnessStore,
   type ChatSession,
   type ExperienceNote,
+  type StoredCustomTool,
   type StoredMessage,
 } from './store.js';
 import { runRealAgentTurn, type StreamEvent } from './agent-runner.js';
 import { ToolWorkshopManager } from './tool-manager.js';
+import { CloudLinkClient, normalizeCloudHttpUrl, type CloudLinkConfig } from './cloud-link.js';
+
+export interface SessionTransferBundle {
+  bundleVersion: 2;
+  sourceNodeId: string;
+  sourceNodeName: string;
+  exportedAt: string;
+  session: Pick<
+    ChatSession,
+    'title' | 'planSteps' | 'permissionProfile' | 'compactedSummary' | 'model'
+  >;
+  messages: StoredMessage[];
+  workspaceTreeHash: string;
+  workspaceFiles: Record<string, string>;
+  customTools: StoredCustomTool[];
+  notes: ExperienceNote[];
+}
+
+interface StoredCloudLinkSetting {
+  enabled: boolean;
+  cloudUrl: string;
+  encryptedToken?: string;
+  deviceName?: string;
+}
 
 export interface ServerConfig {
   dataDir: string;
@@ -74,6 +99,7 @@ export class HarnessServerApp {
   public readonly kernel: Microkernel;
   public readonly bootstrap: BootstrapEngine;
   public readonly toolManager: ToolWorkshopManager;
+  public readonly cloudLink: CloudLinkClient;
   public readonly approvalBroker: ApprovalBroker;
   public readonly store: HarnessStore;
   public readonly vault: SecretVault;
@@ -94,6 +120,19 @@ export class HarnessServerApp {
       this.store,
       path.join(this.getDefaultWorkspacesRoot(), '_tool_sandbox'),
     );
+    const savedLink = this.store.getSetting<StoredCloudLinkSetting | null>('cloud_link_config', null);
+    const initialLink: CloudLinkConfig = {
+      enabled: Boolean(savedLink?.enabled),
+      cloudUrl: savedLink?.cloudUrl ?? '',
+      token: savedLink?.encryptedToken ? this.vault.decrypt(savedLink.encryptedToken) : '',
+      deviceName: savedLink?.deviceName || config.runtimeName,
+    };
+    this.cloudLink = new CloudLinkClient(
+      initialLink,
+      () => this.getSelfNodeInfo(),
+      this.kernel,
+      this.getDefaultWorkspacesRoot(),
+    );
     this.approvalBroker = new ApprovalBroker();
     this.app = new Hono();
     this.setupRoutes();
@@ -102,6 +141,9 @@ export class HarnessServerApp {
   async init(): Promise<void> {
     await this.kernel.mountPlugin(createCoreToolsPlugin());
     await this.toolManager.hydrateFromStore();
+    if (this.config.runtimeKind === 'local') {
+      this.cloudLink.start();
+    }
 
     // Auto-import API keys from environment variables if user has none configured yet
     if (this.store.listProviders().length === 0) {
@@ -191,7 +233,7 @@ export class HarnessServerApp {
           ws,
           pendingRequests: new Map(),
         });
-        ws.send(JSON.stringify({ type: 'node.registered', ok: true }));
+        ws.send(JSON.stringify({ type: 'node.registered', ok: true, cloudNode: this.getSelfNodeInfo() }));
         return;
       }
       if (!registeredNodeId) return;
@@ -217,9 +259,172 @@ export class HarnessServerApp {
         const entry = this.localNodes.get(registeredNodeId);
         if (entry && entry.ws === ws) {
           entry.info.status = 'offline';
+          for (const [, p] of entry.pendingRequests) {
+            p.reject(new Error('远程本地设备已断开连接'));
+          }
+          entry.pendingRequests.clear();
         }
       }
     });
+  }
+
+  private dispatchToLocalNode<T>(
+    nodeId: string,
+    payload:
+      | {
+          type: 'remote.exec_tool';
+          sessionId: string;
+          toolName: string;
+          args: Record<string, unknown>;
+          workspaceDir?: string;
+        }
+      | {
+          type: 'remote.fs_list';
+          workspaceDir?: string;
+        }
+      | {
+          type: 'remote.fs_read';
+          relPath: string;
+          workspaceDir?: string;
+        },
+    timeoutMs = 30_000,
+  ): Promise<T> {
+    const entry = this.localNodes.get(nodeId);
+    if (!entry || entry.info.status === 'offline' || entry.ws.readyState !== 1) {
+      return Promise.reject(new Error(`目标设备 "${nodeId}" 当前离线，请确认本地桌面端已连接云端`));
+    }
+    const requestId = newId('req');
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        entry.pendingRequests.delete(requestId);
+        reject(new Error(`远程设备执行超时 (${timeoutMs}ms)`));
+      }, timeoutMs);
+      entry.pendingRequests.set(requestId, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      entry.ws.send(JSON.stringify({ ...payload, requestId }));
+    });
+  }
+
+  private buildRemoteToolExecutor(session: ChatSession) {
+    if (session.executionNodeId === this.config.runtimeId) return undefined;
+    return async (toolName: string, args: Record<string, unknown>) => {
+      return this.dispatchToLocalNode<{ output: unknown; summary?: string }>(
+        session.executionNodeId,
+        {
+          type: 'remote.exec_tool',
+          sessionId: session.id,
+          toolName,
+          args,
+          workspaceDir: session.workspaceDir,
+        },
+        60_000,
+      );
+    };
+  }
+
+  async exportSessionBundle(sessionId: string): Promise<SessionTransferBundle> {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new Error('会话不存在');
+    const snap = await captureWorkspaceSnapshot(session.workspaceDir);
+    return {
+      bundleVersion: 2,
+      sourceNodeId: this.config.runtimeId,
+      sourceNodeName: this.config.runtimeName,
+      exportedAt: new Date().toISOString(),
+      session: {
+        title: session.title,
+        planSteps: session.planSteps,
+        permissionProfile: session.permissionProfile,
+        compactedSummary: session.compactedSummary,
+        model: session.model,
+      },
+      messages: this.store.listMessages(session.id),
+      workspaceTreeHash: snap.workspaceTreeHash,
+      workspaceFiles: snap.workspaceSnapshot,
+      customTools: this.store.listCustomTools(),
+      notes: this.store.listNotes().filter((n) => n.enabled),
+    };
+  }
+
+  async importSessionBundle(
+    bundle: SessionTransferBundle,
+    titleSuffix?: string,
+  ): Promise<{
+    session: ChatSession;
+    fileCount: number;
+    messageCount: number;
+    importedToolCount: number;
+    verified: boolean;
+  }> {
+    const newSessionId = newId('sess');
+    const newWsDir = path.join(this.getDefaultWorkspacesRoot(), newSessionId);
+    await fs.mkdir(newWsDir, { recursive: true });
+    const restored = await restoreWorkspaceSnapshot(
+      newWsDir,
+      bundle.workspaceFiles ?? {},
+      bundle.workspaceTreeHash,
+    );
+
+    const defaultProv = this.store.listProviders()[0];
+    const now = new Date().toISOString();
+    const baseTitle = bundle.session?.title || '接管会话';
+    const handedSession: ChatSession = {
+      id: newSessionId,
+      title: titleSuffix ? `${baseTitle}${titleSuffix}` : baseTitle,
+      providerId: defaultProv?.id ?? null,
+      model: defaultProv?.model ?? bundle.session?.model ?? null,
+      executionNodeId: this.config.runtimeId,
+      workspaceDir: newWsDir,
+      permissionProfile: bundle.session?.permissionProfile ?? 'workspace_auto',
+      compactedSummary: bundle.session?.compactedSummary,
+      status: 'idle',
+      planSteps: Array.isArray(bundle.session?.planSteps) ? bundle.session.planSteps : [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.saveSession(handedSession);
+
+    const msgs = Array.isArray(bundle.messages) ? bundle.messages : [];
+    for (const m of msgs) {
+      this.store.saveMessage({ ...m, id: newId('msg'), sessionId: newSessionId });
+    }
+
+    // Import any missing portable custom tools so the target node inherits agent capabilities!
+    let importedToolCount = 0;
+    for (const t of bundle.customTools ?? []) {
+      if (!t?.name || !t?.sourceCode) continue;
+      if (this.store.getCustomTool(t.name)) continue;
+      try {
+        await this.toolManager.createTool({
+          name: t.name,
+          description: t.description,
+          sourceCode: t.sourceCode,
+          sampleInput: t.sampleInput,
+          tier: t.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT',
+          permissions: t.permissions,
+          workspaceDir: newWsDir,
+        });
+        importedToolCount += 1;
+      } catch {
+        // Skip tools that fail audit or require host-specific paths
+      }
+    }
+
+    return {
+      session: handedSession,
+      fileCount: Object.keys(bundle.workspaceFiles ?? {}).length,
+      messageCount: msgs.length,
+      importedToolCount,
+      verified: restored.verified,
+    };
   }
 
   private resolveModelClient(providerId?: string | null, modelOverride?: string | null) {
@@ -270,11 +475,86 @@ export class HarnessServerApp {
       });
     });
 
-    // 2. Runtime Nodes
+    // 2. Runtime Nodes & Built-in Cloud Link (Desktop <-> Cloud Tunnel)
     this.app.get('/api/v2/nodes', (c) => {
       return c.json({
         nodes: [this.getSelfNodeInfo(), ...Array.from(this.localNodes.values()).map((n) => n.info)],
       });
+    });
+
+    this.app.get('/api/v2/cloud-link', (c) => {
+      return c.json({ status: this.cloudLink.getStatus() });
+    });
+
+    this.app.put('/api/v2/cloud-link', async (c) => {
+      const body = (await c.req.json()) as {
+        enabled?: boolean;
+        cloudUrl?: string;
+        token?: string;
+        deviceName?: string;
+      };
+      const prev = this.cloudLink.getConfig();
+      const cloudUrl =
+        body.cloudUrl !== undefined ? normalizeCloudHttpUrl(body.cloudUrl) : prev.cloudUrl;
+      const enabled = body.enabled !== undefined ? Boolean(body.enabled) : prev.enabled;
+      const token = body.token !== undefined ? body.token.trim() : prev.token;
+      const deviceName =
+        body.deviceName !== undefined ? body.deviceName.trim() || this.config.runtimeName : prev.deviceName;
+
+      if (enabled && !cloudUrl) {
+        return c.json({ error: '请先填写云端服务器地址（例如 http://1.15.153.41:8787）' }, 400);
+      }
+
+      const stored: StoredCloudLinkSetting = {
+        enabled,
+        cloudUrl,
+        encryptedToken: token ? this.vault.encrypt(token) : undefined,
+        deviceName,
+      };
+      this.store.setSetting('cloud_link_config', stored);
+      this.cloudLink.updateConfig({ enabled, cloudUrl, token, deviceName });
+      return c.json({ ok: true, status: this.cloudLink.getStatus() });
+    });
+
+    this.app.get('/api/v2/cloud-link/remote-sessions', async (c) => {
+      const cfg = this.cloudLink.getConfig();
+      if (!cfg.cloudUrl) return c.json({ error: '尚未配置云端服务器地址' }, 400);
+      try {
+        const headers: Record<string, string> = {};
+        if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+        const res = await fetch(`${cfg.cloudUrl}/api/v2/sessions`, { headers });
+        const data = (await res.json().catch(() => ({}))) as { sessions?: ChatSession[]; error?: string };
+        if (!res.ok) return c.json({ error: data.error ?? `云端请求失败 (${res.status})` }, 400);
+        return c.json({ sessions: data.sessions ?? [] });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/cloud-link/pull-session', async (c) => {
+      const cfg = this.cloudLink.getConfig();
+      if (!cfg.cloudUrl) return c.json({ error: '尚未配置云端服务器地址' }, 400);
+      const { remoteSessionId } = (await c.req.json()) as { remoteSessionId: string };
+      if (!remoteSessionId) return c.json({ error: '缺少 remoteSessionId' }, 400);
+      try {
+        const headers: Record<string, string> = {};
+        if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+        const res = await fetch(
+          `${cfg.cloudUrl}/api/v2/sessions/${encodeURIComponent(remoteSessionId)}/export-bundle`,
+          { headers },
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          bundle?: SessionTransferBundle;
+          error?: string;
+        };
+        if (!res.ok || !data.bundle) {
+          return c.json({ error: data.error ?? `拉取云端会话失败 (${res.status})` }, 400);
+        }
+        const imported = await this.importSessionBundle(data.bundle, '（来自云端）');
+        return c.json({ ok: true, ...imported });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
     });
 
     // 3. Providers (CRUD + Live Model Fetch + Global Enabled Model Order + Test)
@@ -582,11 +862,23 @@ export class HarnessServerApp {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
       const body = (await c.req.json()) as Partial<
-        Pick<ChatSession, 'title' | 'providerId' | 'model' | 'workspaceDir' | 'permissionProfile'>
+        Pick<
+          ChatSession,
+          'title' | 'providerId' | 'model' | 'workspaceDir' | 'permissionProfile' | 'executionNodeId'
+        >
       >;
       if (body.title !== undefined) session.title = body.title.trim() || session.title;
       if (body.providerId !== undefined) session.providerId = body.providerId;
       if (body.model !== undefined) session.model = body.model;
+      if (body.executionNodeId !== undefined && body.executionNodeId.trim()) {
+        session.executionNodeId = body.executionNodeId.trim();
+        if (session.executionNodeId !== this.config.runtimeId && body.workspaceDir === undefined) {
+          const remote = this.localNodes.get(session.executionNodeId);
+          if (remote?.info.workspaceRoot) {
+            session.workspaceDir = remote.info.workspaceRoot;
+          }
+        }
+      }
       if (
         body.permissionProfile &&
         ['readonly', 'workspace_auto', 'ask_every_time'].includes(body.permissionProfile)
@@ -594,8 +886,12 @@ export class HarnessServerApp {
         session.permissionProfile = body.permissionProfile as PermissionProfile;
       }
       if (body.workspaceDir !== undefined && body.workspaceDir.trim()) {
-        session.workspaceDir = path.resolve(body.workspaceDir.trim());
-        await fs.mkdir(session.workspaceDir, { recursive: true });
+        if (session.executionNodeId === this.config.runtimeId) {
+          session.workspaceDir = path.resolve(body.workspaceDir.trim());
+          await fs.mkdir(session.workspaceDir, { recursive: true });
+        } else {
+          session.workspaceDir = body.workspaceDir.trim();
+        }
       }
       session.updatedAt = new Date().toISOString();
       this.store.saveSession(session);
@@ -662,6 +958,7 @@ export class HarnessServerApp {
             kernel: this.kernel,
             bootstrap: this.bootstrap,
             toolManager: this.toolManager,
+            remoteToolExecutor: this.buildRemoteToolExecutor(session),
             approvalBroker: this.approvalBroker,
             store: this.store,
             signal: abort.signal,
@@ -854,6 +1151,7 @@ export class HarnessServerApp {
             kernel: this.kernel,
             bootstrap: this.bootstrap,
             toolManager: this.toolManager,
+            remoteToolExecutor: this.buildRemoteToolExecutor(session),
             approvalBroker: this.approvalBroker,
             store: this.store,
             signal: abort.signal,
@@ -913,50 +1211,118 @@ export class HarnessServerApp {
       return c.json({ ok: true, restoredFiles, messages: remaining });
     });
 
-    // 7. Real Cloud <-> Local Context Handoff (clones/transfers conversation + workspace + custom tools)
+    // 7. Real Cloud <-> Local Context Handoff (export, import, push to cloud, or local clone)
+    this.app.get('/api/v2/sessions/:id/export-bundle', async (c) => {
+      try {
+        const bundle = await this.exportSessionBundle(c.req.param('id'));
+        return c.json({ ok: true, bundle });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 404);
+      }
+    });
+
+    this.app.post('/api/v2/handoff/import', async (c) => {
+      try {
+        const body = (await c.req.json()) as { bundle: SessionTransferBundle; titleSuffix?: string };
+        if (!body.bundle) return c.json({ error: '缺少 bundle 数据' }, 400);
+        const imported = await this.importSessionBundle(
+          body.bundle,
+          body.titleSuffix ?? `（接管自 ${body.bundle.sourceNodeName || '远程设备'}）`,
+        );
+        return c.json({ ok: true, ...imported });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
     this.app.post('/api/v2/sessions/:id/handoff', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
-      const { targetNodeId } = (await c.req.json().catch(() => ({}))) as { targetNodeId?: string };
-      const destNodeId = targetNodeId ?? this.config.runtimeId;
-
-      const snap = await captureWorkspaceSnapshot(session.workspaceDir);
-      const newSessionId = newId('sess');
-      const newWsDir = path.join(this.getDefaultWorkspacesRoot(), newSessionId);
-      await fs.mkdir(newWsDir, { recursive: true });
-      await restoreWorkspaceSnapshot(newWsDir, snap.workspaceSnapshot, snap.workspaceTreeHash);
-
-      const now = new Date().toISOString();
-      const handedSession: ChatSession = {
-        ...session,
-        id: newSessionId,
-        title: `${session.title}（已接管）`,
-        executionNodeId: destNodeId,
-        workspaceDir: newWsDir,
-        status: 'idle',
-        createdAt: now,
-        updatedAt: now,
+      const body = (await c.req.json().catch(() => ({}))) as {
+        mode?: 'local_clone' | 'push_to_cloud';
+        targetNodeId?: string;
+        cloudUrl?: string;
+        token?: string;
       };
-      this.store.saveSession(handedSession);
 
-      const oldMessages = this.store.listMessages(session.id);
-      for (const m of oldMessages) {
-        const copied: StoredMessage = { ...m, id: newId('msg'), sessionId: newSessionId };
-        this.store.saveMessage(copied);
+      const linkCfg = this.cloudLink.getConfig();
+      const targetCloudUrl = normalizeCloudHttpUrl(body.cloudUrl ?? linkCfg.cloudUrl);
+      const shouldPushCloud =
+        body.mode === 'push_to_cloud' ||
+        (!body.mode && this.config.runtimeKind === 'local' && this.cloudLink.getStatus().state === 'connected');
+
+      if (shouldPushCloud) {
+        if (!targetCloudUrl) {
+          return c.json({ error: '尚未配置云端服务器地址，请在「设置与设备」中连接云端' }, 400);
+        }
+        try {
+          const bundle = await this.exportSessionBundle(session.id);
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          const token = body.token?.trim() || linkCfg.token;
+          if (token) headers.Authorization = `Bearer ${token}`;
+
+          const res = await fetch(`${targetCloudUrl}/api/v2/handoff/import`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ bundle }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            session?: ChatSession;
+            fileCount?: number;
+            messageCount?: number;
+            importedToolCount?: number;
+            error?: string;
+          };
+          if (!res.ok || !data.session) {
+            return c.json({ error: data.error ?? `推送到云端失败 (${res.status})` }, 400);
+          }
+          return c.json({
+            ok: true,
+            mode: 'push_to_cloud',
+            remoteUrl: targetCloudUrl,
+            remoteSessionId: data.session.id,
+            session: data.session,
+            fileCount: data.fileCount ?? 0,
+            messageCount: data.messageCount ?? 0,
+            importedToolCount: data.importedToolCount ?? 0,
+          });
+        } catch (err) {
+          return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
       }
 
+      const bundle = await this.exportSessionBundle(session.id);
+      const cloned = await this.importSessionBundle(bundle, '（已接管）');
+      if (body.targetNodeId && body.targetNodeId !== this.config.runtimeId) {
+        cloned.session.executionNodeId = body.targetNodeId;
+        this.store.saveSession(cloned.session);
+      }
       return c.json({
         ok: true,
-        session: handedSession,
-        fileCount: Object.keys(snap.workspaceSnapshot).length,
-        messageCount: oldMessages.length,
+        mode: 'local_clone',
+        ...cloned,
       });
     });
 
-    // 8. Real Workspace File Browser & Preview
+    // 8. Real Workspace File Browser & Preview (supports both local and connected remote nodes!)
     this.app.get('/api/v2/sessions/:id/files', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
+      if (session.executionNodeId !== this.config.runtimeId) {
+        try {
+          const remote = await this.dispatchToLocalNode<{
+            workspaceDir: string;
+            files: Array<{ path: string; size: number; modifiedAt: string }>;
+          }>(session.executionNodeId, {
+            type: 'remote.fs_list',
+            workspaceDir: session.workspaceDir,
+          });
+          return c.json(remote);
+        } catch (err) {
+          return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
+      }
       const root = path.resolve(session.workspaceDir);
       const files: Array<{ path: string; size: number; modifiedAt: string }> = [];
 
@@ -991,6 +1357,21 @@ export class HarnessServerApp {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
       const rel = c.req.query('path') ?? '';
+      if (session.executionNodeId !== this.config.runtimeId) {
+        try {
+          const remote = await this.dispatchToLocalNode<{ path: string; content: string }>(
+            session.executionNodeId,
+            {
+              type: 'remote.fs_read',
+              relPath: rel,
+              workspaceDir: session.workspaceDir,
+            },
+          );
+          return c.json(remote);
+        } catch (err) {
+          return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
+      }
       const root = path.resolve(session.workspaceDir);
       const abs = path.resolve(root, rel);
       if (abs !== root && !abs.startsWith(root + path.sep)) {

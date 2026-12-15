@@ -26,6 +26,7 @@ import {
   type ChatMessageItem,
   type ChatSession,
   type ChatStreamEvent,
+  type CloudLinkStatus,
   type ContextStats,
   type ExperienceNote,
   type HealthInfo,
@@ -69,6 +70,7 @@ export default function App() {
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [nodes, setNodes] = useState<RuntimeNodeInfo[]>([]);
+  const [cloudLink, setCloudLink] = useState<CloudLinkStatus | null>(null);
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const [modelOrder, setModelOrder] = useState<string[]>([]);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -108,9 +110,10 @@ export default function App() {
 
   const refreshGlobal = useCallback(async () => {
     try {
-      const [h, n, p, s, t, no] = await Promise.all([
+      const [h, n, cl, p, s, t, no] = await Promise.all([
         apiFetch<HealthInfo>('/api/v2/health'),
         apiFetch<{ nodes: RuntimeNodeInfo[] }>('/api/v2/nodes'),
+        apiFetch<{ status: CloudLinkStatus }>('/api/v2/cloud-link').catch(() => ({ status: null })),
         apiFetch<{ providers: ProviderItem[]; modelOrder?: string[] }>('/api/v2/providers'),
         apiFetch<{ sessions: ChatSession[] }>('/api/v2/sessions'),
         apiFetch<{ tools: ToolItem[] }>('/api/v2/tools'),
@@ -119,6 +122,7 @@ export default function App() {
       const nextOrder = p.modelOrder ?? [];
       setHealth(h);
       setNodes(n.nodes);
+      setCloudLink(cl.status);
       setProviders(p.providers);
       setModelOrder(nextOrder);
       setSessions(s.sessions);
@@ -495,17 +499,51 @@ export default function App() {
     }
   }
 
+  async function handleSwitchNode(targetNodeId: string) {
+    if (!activeSession || targetNodeId === activeSession.executionNodeId) return;
+    try {
+      const res = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${activeSession.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ executionNodeId: targetNodeId }),
+      });
+      setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      const targetName = nodes.find((n) => n.nodeId === targetNodeId)?.name ?? targetNodeId;
+      showToast(`已切换执行设备为：${targetName}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
   async function handleHandoff() {
     if (!activeSession) return;
     try {
+      const pushCloud =
+        health?.runtime.kind === 'local' && cloudLink?.state === 'connected';
       const target = nodes.find((n) => n.nodeId !== activeSession.executionNodeId) ?? nodes[0];
-      const res = await apiFetch<{ session: ChatSession; fileCount: number }>(
-        `/api/v2/sessions/${activeSession.id}/handoff`,
-        { method: 'POST', body: JSON.stringify({ targetNodeId: target?.nodeId }) },
-      );
-      await refreshGlobal();
-      setActiveSessionId(res.session.id);
-      showToast(`已将对话与 ${res.fileCount} 个工作区文件完整接管到新会话`);
+      const res = await apiFetch<{
+        mode?: 'push_to_cloud' | 'local_clone';
+        session: ChatSession;
+        remoteUrl?: string;
+        fileCount: number;
+        messageCount?: number;
+        importedToolCount?: number;
+      }>(`/api/v2/sessions/${activeSession.id}/handoff`, {
+        method: 'POST',
+        body: JSON.stringify(
+          pushCloud ? { mode: 'push_to_cloud' } : { mode: 'local_clone', targetNodeId: target?.nodeId },
+        ),
+      });
+      if (res.mode === 'push_to_cloud') {
+        showToast(
+          `已将对话、${res.fileCount} 个工作区文件${
+            res.importedToolCount ? `与 ${res.importedToolCount} 个自定义工具` : ''
+          }同步到云端，打开 ${res.remoteUrl} 即可继续！`,
+        );
+      } else {
+        await refreshGlobal();
+        setActiveSessionId(res.session.id);
+        showToast(`已将对话与 ${res.fileCount} 个工作区文件完整接管到新会话`);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -732,14 +770,40 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-100 dark:bg-zinc-900 text-xs text-zinc-600 dark:text-zinc-300">
-              {activeNode?.kind === 'cloud' ? (
-                <Cloud className="w-3.5 h-3.5 text-sky-500" />
-              ) : (
-                <Laptop className="w-3.5 h-3.5 text-emerald-500" />
-              )}
-              <span>{activeNode?.name ?? '本地运行'}</span>
-            </div>
+            {activeSession && nodes.length > 1 ? (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-100 dark:bg-zinc-900 text-xs text-zinc-700 dark:text-zinc-200 border border-zinc-200/80 dark:border-zinc-800">
+                {activeNode?.kind === 'cloud' ? (
+                  <Cloud className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                ) : (
+                  <Laptop className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                )}
+                <select
+                  value={activeSession.executionNodeId}
+                  onChange={(e) => void handleSwitchNode(e.target.value)}
+                  className="bg-transparent text-xs focus:outline-none cursor-pointer pr-1"
+                  title="切换当前会话的工具执行设备（云端或已连接的远程本地电脑）"
+                >
+                  {nodes.map((n) => (
+                    <option key={n.nodeId} value={n.nodeId} disabled={n.status === 'offline'}>
+                      {n.name}
+                      {n.status === 'offline' ? ' (离线)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-100 dark:bg-zinc-900 text-xs text-zinc-600 dark:text-zinc-300">
+                {activeNode?.kind === 'cloud' ? (
+                  <Cloud className="w-3.5 h-3.5 text-sky-500" />
+                ) : (
+                  <Laptop className="w-3.5 h-3.5 text-emerald-500" />
+                )}
+                <span>{activeNode?.name ?? '本地运行'}</span>
+                {health?.runtime.kind === 'local' && cloudLink?.state === 'connected' && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-500" title="已连接云端服务器" />
+                )}
+              </div>
+            )}
 
             {page === 'chat' && activeSession && (
               <>
@@ -747,10 +811,16 @@ export default function App() {
                   type="button"
                   onClick={handleHandoff}
                   className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-                  title="复制当前上下文与工作区文件并移交继续运行"
+                  title={
+                    health?.runtime.kind === 'local' && cloudLink?.state === 'connected'
+                      ? '将当前对话、工作区文件与自举工具完整推送到云端服务器继续执行'
+                      : '复制当前上下文与工作区文件并移交继续运行'
+                  }
                 >
                   <CloudUpload className="w-3.5 h-3.5" />
-                  接管继续
+                  {health?.runtime.kind === 'local' && cloudLink?.state === 'connected'
+                    ? '推送到云端'
+                    : '接管继续'}
                 </button>
                 <button
                   type="button"
@@ -794,7 +864,13 @@ export default function App() {
                 providers={providers}
                 modelOrder={modelOrder}
                 nodes={nodes}
+                runtimeKind={health?.runtime.kind ?? 'local'}
+                cloudLink={cloudLink}
                 onOrderChanged={setModelOrder}
+                onPulledSession={(sid) => {
+                  setActiveSessionId(sid);
+                  setPage('chat');
+                }}
                 onRefresh={refreshGlobal}
                 onToast={showToast}
               />

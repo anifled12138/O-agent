@@ -246,6 +246,17 @@ export interface WorkspaceFile {
   modifiedAt: string;
 }
 
+export interface CloudLinkStatus {
+  enabled: boolean;
+  cloudUrl: string;
+  hasToken: boolean;
+  deviceName: string;
+  state: 'disconnected' | 'connecting' | 'connected' | 'error';
+  cloudNodeName?: string;
+  lastConnectedAt?: string;
+  lastError?: string;
+}
+
 export interface HealthInfo {
   ok: boolean;
   runtime: RuntimeNodeInfo;

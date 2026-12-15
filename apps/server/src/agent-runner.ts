@@ -211,6 +211,10 @@ export async function runRealAgentTurn(params: {
   kernel: Microkernel;
   bootstrap: BootstrapEngine;
   toolManager?: ToolWorkshopManager;
+  remoteToolExecutor?: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ output: unknown; summary?: string }>;
   approvalBroker: ApprovalBroker;
   store: HarnessStore;
   signal: AbortSignal;
@@ -224,6 +228,7 @@ export async function runRealAgentTurn(params: {
     kernel,
     bootstrap,
     toolManager,
+    remoteToolExecutor,
     approvalBroker,
     store,
     signal,
@@ -256,17 +261,20 @@ export async function runRealAgentTurn(params: {
   session.updatedAt = new Date().toISOString();
   store.saveSession(session);
 
-  // 2. Capture real pre-turn workspace checkpoint for surgical rewind
-  const snap = await captureWorkspaceSnapshot(session.workspaceDir);
-  const checkpointId = newId('ckpt');
-  store.saveCheckpoint({
-    id: checkpointId,
-    sessionId: session.id,
-    workspaceTreeHash: snap.workspaceTreeHash,
-    snapshot: snap.workspaceSnapshot,
-    createdAt: new Date().toISOString(),
-  });
-  emit({ type: 'checkpoint', checkpointId });
+  // 2. Capture real pre-turn workspace checkpoint for surgical rewind (local execution only)
+  let checkpointId: string | undefined;
+  if (!remoteToolExecutor) {
+    const snap = await captureWorkspaceSnapshot(session.workspaceDir);
+    checkpointId = newId('ckpt');
+    store.saveCheckpoint({
+      id: checkpointId,
+      sessionId: session.id,
+      workspaceTreeHash: snap.workspaceTreeHash,
+      snapshot: snap.workspaceSnapshot,
+      createdAt: new Date().toISOString(),
+    });
+    emit({ type: 'checkpoint', checkpointId });
+  }
 
   // 3. Automatic context compaction when approaching model contextWindow (72% threshold)
   const allMessagesNow = [...priorMessages, userMsg];
@@ -453,7 +461,7 @@ export async function runRealAgentTurn(params: {
                 const prev = prevById.get(sid);
                 return String(s.status) === 'done' && prev?.status !== 'done';
               });
-              if (hasNewlyDone) {
+              if (hasNewlyDone && !remoteToolExecutor) {
                 const stepSnap = await captureWorkspaceSnapshot(session.workspaceDir);
                 newlyDoneCheckpointId = newId('ckpt');
                 store.saveCheckpoint({
@@ -552,6 +560,10 @@ export async function runRealAgentTurn(params: {
                 };
                 summary = `自举并挂载新工具：${forged.contract.name}`;
               }
+            } else if (remoteToolExecutor) {
+              const execRes = await remoteToolExecutor(tc.name, tc.arguments);
+              resultObj = execRes.output;
+              summary = execRes.summary ?? `远程执行 ${tc.name}`;
             } else {
               const execRes = await lease.invoke(tc.name, tc.arguments, {
                 taskId: session.id,

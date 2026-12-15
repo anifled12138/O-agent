@@ -46,9 +46,28 @@ export interface HandoffBundle {
 
 export type WsControlMessage =
   | { type: 'node.register'; token: string; node: RuntimeNodeInfo }
-  | { type: 'node.registered'; ok: boolean; error?: string }
+  | { type: 'node.registered'; ok: boolean; error?: string; cloudNode?: RuntimeNodeInfo }
   | { type: 'node.heartbeat'; nodeId: string; activeTaskIds: string[]; capabilityEpoch: number; timestamp: string }
   | { type: 'remote.dispatch_task'; requestId: string; taskId: string; goal: string; options?: Record<string, unknown> }
+  | {
+      type: 'remote.exec_tool';
+      requestId: string;
+      sessionId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+      workspaceDir?: string;
+    }
+  | {
+      type: 'remote.fs_list';
+      requestId: string;
+      workspaceDir?: string;
+    }
+  | {
+      type: 'remote.fs_read';
+      requestId: string;
+      relPath: string;
+      workspaceDir?: string;
+    }
   | { type: 'remote.control_action'; requestId: string; taskId: string; action: 'pause' | 'resume' | 'cancel' | 'rewrite_node' | 'rollback_node' | 'approve_effect'; payload?: Record<string, unknown> }
   | { type: 'remote.ack'; requestId: string; ok: boolean; result?: unknown; error?: string }
   | { type: 'stream.event'; event: EventEnvelope }
