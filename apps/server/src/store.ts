@@ -156,7 +156,7 @@ export class HarnessStore {
       mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
@@ -991,6 +991,13 @@ export class HarnessStore {
            updated_at = excluded.updated_at`,
       )
       .run(key, JSON.stringify(value), new Date().toISOString());
+  }
+
+  resetRunningSessionsOnBoot(): number {
+    const res = this.db
+      .prepare("UPDATE sessions SET status = 'idle' WHERE status = 'running'")
+      .run();
+    return Number(res.changes ?? 0);
   }
 
   close(): void {

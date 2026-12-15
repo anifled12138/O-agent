@@ -1,4 +1,3 @@
-import vm from 'node:vm';
 import { Worker } from 'node:worker_threads';
 import type { JsonSchema } from '@harness/protocol';
 import { auditCapabilitySource } from './auditor.js';
@@ -112,8 +111,18 @@ export async function runPureFragment(params: {
   const maxMemoryMb = Math.min(params.maxMemoryMb ?? 64, 256);
 
   const rawOutput = await new Promise<unknown>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      void worker.terminate();
+      fn();
+    };
+
     const worker = new Worker(PURE_WORKER_BOOTSTRAP, {
       eval: true,
+      env: {},
       workerData: {
         sourceCode: params.sourceCode,
         inputJson: JSON.stringify(params.input),
@@ -126,28 +135,31 @@ export async function runPureFragment(params: {
     });
 
     const timer = setTimeout(() => {
-      void worker.terminate();
-      reject(new Error(`L1 fragment timed out after ${timeoutMs}ms`));
+      finish(() => reject(new Error(`L1 fragment timed out after ${timeoutMs}ms`)));
     }, timeoutMs + 200);
 
     worker.on('message', (msg: { ok: boolean; resultJson?: string; error?: string }) => {
-      clearTimeout(timer);
-      void worker.terminate();
-      if (!msg.ok) {
-        reject(new Error(`L1 fragment runtime error: ${msg.error}`));
-        return;
-      }
-      try {
-        resolve(JSON.parse(msg.resultJson ?? 'null'));
-      } catch (e) {
-        reject(new Error(`L1 fragment produced non-JSON output: ${String(e)}`));
-      }
+      finish(() => {
+        if (!msg.ok) {
+          reject(new Error(`L1 fragment runtime error: ${msg.error}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(msg.resultJson ?? 'null'));
+        } catch (e) {
+          reject(new Error(`L1 fragment produced non-JSON output: ${String(e)}`));
+        }
+      });
     });
 
     worker.on('error', (err) => {
-      clearTimeout(timer);
-      void worker.terminate();
-      reject(err);
+      finish(() => reject(err));
+    });
+
+    worker.on('exit', (code) => {
+      if (!settled) {
+        finish(() => reject(new Error(`L1 fragment worker exited unexpectedly (code=${code})`)));
+      }
     });
   });
 
@@ -165,10 +177,87 @@ export async function runPureFragment(params: {
   return { output, durationMs: Math.round(performance.now() - started) };
 }
 
+const BROKERED_WORKER_BOOTSTRAP = `
+const { parentPort, workerData } = require('node:worker_threads');
+const vm = require('node:vm');
+
+let rpcSeq = 0;
+const pendingRpc = new Map();
+
+parentPort.on('message', (msg) => {
+  if (!msg || msg.type !== 'rpc_res') return;
+  const entry = pendingRpc.get(msg.id);
+  if (!entry) return;
+  pendingRpc.delete(msg.id);
+  if (msg.ok) entry.resolve(msg.value);
+  else entry.reject(new Error(msg.error || 'Broker RPC failed'));
+});
+
+function callBroker(method, args) {
+  return new Promise((resolve, reject) => {
+    const id = ++rpcSeq;
+    pendingRpc.set(id, { resolve, reject });
+    parentPort.postMessage({ type: 'rpc', id, method, args });
+  });
+}
+
+(async () => {
+  try {
+    const frozenBroker = Object.freeze({
+      fs: Object.freeze({
+        read: (p) => callBroker('fs.read', [String(p)]),
+        write: (p, c) => callBroker('fs.write', [String(p), String(c)]),
+      }),
+      http: Object.freeze({
+        fetch: (url, init) => callBroker('http.fetch', [String(url), init ?? undefined]),
+      }),
+      secret: Object.freeze({
+        get: (name) => {
+          const key = String(name);
+          if (Object.prototype.hasOwnProperty.call(workerData.allowedSecrets, key)) {
+            return workerData.allowedSecrets[key];
+          }
+          parentPort.postMessage({ type: 'secret_denied', name: key });
+          throw new Error('[BrokerDenied:secret.get] Secret "' + key + '" is not declared in manifest secretNames');
+        },
+      }),
+    });
+
+    const sandbox = Object.create(null);
+    sandbox.JSON = JSON;
+    sandbox.Math = Math;
+    sandbox.Array = Array;
+    sandbox.Object = Object;
+    sandbox.String = String;
+    sandbox.Number = Number;
+    sandbox.Boolean = Boolean;
+    sandbox.RegExp = RegExp;
+    sandbox.Map = Map;
+    sandbox.Set = Set;
+    sandbox.Promise = Promise;
+    sandbox.Error = Error;
+    sandbox.input = JSON.parse(workerData.inputJson);
+    sandbox.broker = frozenBroker;
+
+    const ctx = vm.createContext(sandbox, {
+      codeGeneration: { strings: false, wasm: false },
+    });
+    const fn = vm.runInContext('"use strict";\\n(' + workerData.sourceCode + ')', ctx, { timeout: 1000 });
+    if (typeof fn !== 'function') {
+      throw new Error('Capability source must evaluate to a function (input, broker) => output');
+    }
+    const result = await Promise.resolve(fn(sandbox.input, frozenBroker));
+    parentPort.postMessage({ type: 'done', ok: true, resultJson: JSON.stringify(result ?? null) });
+  } catch (err) {
+    parentPort.postMessage({ type: 'done', ok: false, error: err && err.message ? err.message : String(err) });
+  }
+})();
+`;
+
 /**
  * L3 Brokered Capability Runner:
- * Runs audited JS capability code inside a strict VM context whose ONLY external I/O
- * surface is the Zero-Trust HostResourceBroker (fs / https / secret).
+ * Runs audited JS capability code inside an ephemeral Worker Thread (with empty env, hard memory cap,
+ * and preemptive timeout termination) communicating with HostResourceBroker solely via serialized JSON-RPC.
  */
 export async function runBrokeredCapability(params: {
   sourceCode: string;
@@ -177,6 +266,7 @@ export async function runBrokeredCapability(params: {
   inputSchema?: JsonSchema;
   outputSchema?: JsonSchema;
   timeoutMs?: number;
+  maxMemoryMb?: number;
 }): Promise<{ output: Record<string, unknown>; durationMs: number }> {
   const audit = auditCapabilitySource(params.sourceCode, 'L3_RELEASE');
   if (!audit.passed) {
@@ -193,55 +283,119 @@ export async function runBrokeredCapability(params: {
 
   const started = performance.now();
   const timeoutMs = Math.min(params.timeoutMs ?? 10000, 30000);
-  const frozenBroker = Object.freeze({
-    fs: Object.freeze({
-      read: (p: string) => params.broker.readFile(p),
-      write: (p: string, c: string) => params.broker.writeFile(p, c),
-    }),
-    http: Object.freeze({
-      fetch: (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) =>
-        params.broker.httpsFetch(url, init),
-    }),
-    secret: Object.freeze({
-      get: (name: string) => params.broker.getSecret(name),
-    }),
+  const maxMemoryMb = Math.min(params.maxMemoryMb ?? 128, 256);
+
+  const rawOutput = await new Promise<unknown>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      void worker.terminate();
+      fn();
+    };
+
+    const worker = new Worker(BROKERED_WORKER_BOOTSTRAP, {
+      eval: true,
+      env: {},
+      workerData: {
+        sourceCode: params.sourceCode,
+        inputJson: JSON.stringify(params.input),
+        allowedSecrets: params.broker.getDeclaredSecretsSnapshot(),
+      },
+      resourceLimits: {
+        maxOldGenerationSizeMb: maxMemoryMb,
+        maxYoungGenerationSizeMb: Math.max(8, Math.floor(maxMemoryMb / 4)),
+      },
+    });
+
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error(`L3 capability timed out after ${timeoutMs}ms`)));
+    }, timeoutMs);
+
+    worker.on('message', async (msg: {
+      type: 'rpc' | 'done' | 'secret_denied';
+      id?: number;
+      method?: string;
+      args?: unknown[];
+      name?: string;
+      ok?: boolean;
+      resultJson?: string;
+      error?: string;
+    }) => {
+      if (settled) return;
+      if (msg.type === 'secret_denied') {
+        try {
+          params.broker.getSecret(String(msg.name ?? ''));
+        } catch {
+          // Recorded as violation inside HostResourceBroker
+        }
+        return;
+      }
+      if (msg.type === 'rpc' && typeof msg.id === 'number') {
+        try {
+          let value: unknown;
+          const a = msg.args ?? [];
+          if (msg.method === 'fs.read') {
+            value = await params.broker.readFile(String(a[0] ?? ''));
+          } else if (msg.method === 'fs.write') {
+            value = await params.broker.writeFile(String(a[0] ?? ''), String(a[1] ?? ''));
+          } else if (msg.method === 'http.fetch') {
+            value = await params.broker.httpsFetch(
+              String(a[0] ?? ''),
+              a[1] as { method?: string; headers?: Record<string, string>; body?: string } | undefined,
+            );
+          } else if (msg.method === 'secret.get') {
+            value = params.broker.getSecret(String(a[0] ?? ''));
+          } else {
+            throw new Error(`Unknown broker RPC method: ${String(msg.method)}`);
+          }
+          if (!settled) {
+            worker.postMessage({ type: 'rpc_res', id: msg.id, ok: true, value });
+          }
+        } catch (err) {
+          if (!settled) {
+            worker.postMessage({
+              type: 'rpc_res',
+              id: msg.id,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'done') {
+        finish(() => {
+          if (!msg.ok) {
+            reject(new Error(msg.error || 'L3 capability runtime error'));
+            return;
+          }
+          try {
+            resolve(JSON.parse(msg.resultJson ?? 'null'));
+          } catch (e) {
+            reject(new Error(`L3 capability produced non-JSON output: ${String(e)}`));
+          }
+        });
+      }
+    });
+
+    worker.on('error', (err) => {
+      finish(() => reject(err));
+    });
+
+    worker.on('exit', (code) => {
+      if (!settled) {
+        finish(() => reject(new Error(`L3 capability worker exited unexpectedly (code=${code})`)));
+      }
+    });
   });
 
-  const sandbox = Object.create(null) as Record<string, unknown>;
-  sandbox.JSON = JSON;
-  sandbox.Math = Math;
-  sandbox.Array = Array;
-  sandbox.Object = Object;
-  sandbox.String = String;
-  sandbox.Number = Number;
-  sandbox.Boolean = Boolean;
-  sandbox.RegExp = RegExp;
-  sandbox.Map = Map;
-  sandbox.Set = Set;
-  sandbox.Promise = Promise;
-  sandbox.Error = Error;
-  sandbox.input = JSON.parse(JSON.stringify(params.input));
-  sandbox.broker = frozenBroker;
-
-  const ctx = vm.createContext(sandbox, {
-    codeGeneration: { strings: false, wasm: false },
-  });
-  const fn = vm.runInContext(`"use strict";\n(${params.sourceCode})`, ctx, { timeout: 1000 });
-  if (typeof fn !== 'function') {
-    throw new Error('Capability source must evaluate to a function (input, broker) => output');
-  }
-
-  const result = await Promise.race([
-    Promise.resolve((fn as (i: unknown, b: unknown) => Promise<unknown>)(sandbox.input, frozenBroker)),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error(`L3 capability timed out after ${timeoutMs}ms`)), timeoutMs),
-    ),
-  ]);
-
-  if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+  if (typeof rawOutput !== 'object' || rawOutput === null || Array.isArray(rawOutput)) {
     throw new Error('L3 capability must return a JSON object');
   }
-  const output = JSON.parse(JSON.stringify(result)) as Record<string, unknown>;
+  const output = rawOutput as Record<string, unknown>;
   if (params.outputSchema) {
     const errs = validateJsonSchema(output, params.outputSchema, 'output');
     if (errs.length > 0) {

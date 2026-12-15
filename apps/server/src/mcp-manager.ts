@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { computeDigest, newId, type CapabilityContract, type JsonSchema } from '@harness/protocol';
-import type { KernelPlugin, Microkernel } from '@harness/kernel';
+import { buildSanitizedEnv, type KernelPlugin, type Microkernel } from '@harness/kernel';
 import type { SecretVault } from '@harness/provider';
 import type { HarnessStore } from './store.js';
 
@@ -73,12 +73,15 @@ function createStdioMcpClient(
   env: Record<string, string>,
 ): McpRpcClient {
   const child: ChildProcessWithoutNullStreams = spawn(command, args, {
-    env: { ...process.env, ...env },
+    env: { ...buildSanitizedEnv(), ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
   let nextId = 1;
   let buffer = '';
+  let stderrTail = '';
+  const MAX_STDOUT_BUFFER = 4 * 1024 * 1024;
+  const MAX_STDERR_TAIL = 8192;
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 
   const rejectAll = (err: Error) => {
@@ -89,8 +92,26 @@ function createStdioMcpClient(
     pending.clear();
   };
 
+  // Always drain stderr so verbose MCP servers never deadlock on a full 64KB pipe buffer
+  child.stderr.on('data', (chunk: Buffer) => {
+    stderrTail += chunk.toString('utf8');
+    if (stderrTail.length > MAX_STDERR_TAIL) {
+      stderrTail = stderrTail.slice(-MAX_STDERR_TAIL);
+    }
+  });
+
+  // Prevent unhandled EPIPE error events if child exits before stdin flush
+  child.stdin.on('error', (err) => {
+    rejectAll(err);
+  });
+
   child.stdout.on('data', (chunk: Buffer) => {
     buffer += chunk.toString('utf8');
+    if (buffer.length > MAX_STDOUT_BUFFER) {
+      buffer = '';
+      rejectAll(new Error('MCP stdio 输出缓冲区超过 4 MiB 上限'));
+      return;
+    }
     let nlIdx = buffer.indexOf('\n');
     while (nlIdx >= 0) {
       const line = buffer.slice(0, nlIdx).trim();
@@ -115,7 +136,10 @@ function createStdioMcpClient(
   });
 
   child.on('error', (err) => rejectAll(err));
-  child.on('exit', (code) => rejectAll(new Error(`MCP stdio 进程已退出 (code=${code ?? -1})`)));
+  child.on('exit', (code) => {
+    const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-240)}` : '';
+    rejectAll(new Error(`MCP stdio 进程已退出 (code=${code ?? -1})${detail}`));
+  });
 
   return {
     request(method, params) {
@@ -131,18 +155,41 @@ function createStdioMcpClient(
         }, 20_000);
         pending.set(id, { resolve, reject, timer });
         const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params: params ?? {} });
-        child.stdin.write(`${frame}\n`);
+        child.stdin.write(`${frame}\n`, (writeErr) => {
+          if (writeErr) {
+            const entry = pending.get(id);
+            if (entry) {
+              pending.delete(id);
+              clearTimeout(entry.timer);
+              entry.reject(writeErr);
+            }
+          }
+        });
       });
     },
     notify(method, params) {
       if (child.killed || child.exitCode !== null) return;
       const frame = JSON.stringify({ jsonrpc: '2.0', method, params: params ?? {} });
-      child.stdin.write(`${frame}\n`);
+      try {
+        child.stdin.write(`${frame}\n`);
+      } catch {
+        // ignore write failure on dying child
+      }
     },
     close() {
       rejectAll(new Error('MCP 客户端已关闭'));
       try {
-        child.kill();
+        child.kill('SIGTERM');
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null && !child.killed) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+          }
+        }, 2000);
+        killTimer.unref?.();
       } catch {
         // ignore
       }

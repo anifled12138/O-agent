@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
@@ -16,6 +17,7 @@ import {
 } from '@harness/protocol';
 import {
   Microkernel,
+  safeResolveReal,
   type TerminalSandboxMode,
   type WebFetchMode,
   type WebSearchProviderKind,
@@ -93,6 +95,7 @@ export interface ServerConfig {
   runtimeKind: 'cloud' | 'local';
   authToken?: string;
   masterSecret: string;
+  fallbackMasterSecrets?: string[];
 }
 
 interface ConnectedLocalNode {
@@ -128,7 +131,7 @@ export class HarnessServerApp {
   private readonly localNodes = new Map<string, ConnectedLocalNode>();
 
   constructor(public readonly config: ServerConfig) {
-    this.vault = new SecretVault(config.masterSecret);
+    this.vault = new SecretVault(config.masterSecret, config.fallbackMasterSecrets ?? []);
     this.store = new HarnessStore(
       config.dataDir === ':memory:' ? ':memory:' : path.join(config.dataDir, 'harness.db'),
     );
@@ -197,29 +200,42 @@ export class HarnessServerApp {
       }
       const modelClient = this.resolveModelClient(session.providerId, session.model);
       let finalReply = '';
+      let runError: unknown = null;
       const activeRun = this.runManager.startRun(session.id, async ({ signal, emit }) => {
-        const msg = await runRealAgentTurn({
-          session: session!,
-          userContent: job.prompt,
-          modelClient,
-          kernel: this.kernel,
-          bootstrap: this.bootstrap,
-          toolManager: this.toolManager,
-          scheduler: this.scheduler,
-          approvalBroker: this.approvalBroker,
-          interactionBroker: this.interactionBroker,
-          interactionEnabled: false, // Unattended scheduled runs never block waiting for interactive UI prompt
-          subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
-          bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
-          uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
-          globalDataDir: this.config.dataDir,
-          store: this.store,
-          signal,
-          emit,
-        });
-        finalReply = msg.content;
+        try {
+          const msg = await runRealAgentTurn({
+            session: session!,
+            userContent: job.prompt,
+            modelClient,
+            kernel: this.kernel,
+            bootstrap: this.bootstrap,
+            toolManager: this.toolManager,
+            scheduler: this.scheduler,
+            approvalBroker: this.approvalBroker,
+            interactionBroker: this.interactionBroker,
+            interactionEnabled: false, // Unattended scheduled runs never block waiting for interactive UI prompt
+            subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
+            bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
+            uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
+            globalDataDir: this.config.dataDir,
+            store: this.store,
+            signal,
+            emit: (ev) => {
+              if (ev.type === 'approval_required') {
+                // Unattended cron jobs auto-deny dangerous/privileged approval gates instead of hanging forever
+                this.approvalBroker.resolve(ev.approval.id, 'deny', session!.id);
+              }
+              emit(ev);
+            },
+          });
+          finalReply = msg.content;
+        } catch (err) {
+          runError = err;
+          throw err;
+        }
       });
       await activeRun.promise;
+      if (runError) throw runError;
       return { sessionId: session.id, summary: finalReply || '定时任务已执行完毕' };
     });
     this.app = new Hono();
@@ -227,6 +243,7 @@ export class HarnessServerApp {
   }
 
   async init(): Promise<void> {
+    this.store.resetRunningSessionsOnBoot();
     await this.pluginCenter.init();
     await this.mcpManager.init();
     await this.toolManager.hydrateFromStore();
@@ -302,8 +319,50 @@ export class HarnessServerApp {
       : path.join(this.config.dataDir, 'workspaces');
   }
 
+  async shutdown(): Promise<void> {
+    this.scheduler.stop();
+    this.cloudLink.stop();
+    for (const [, entry] of this.localNodes.entries()) {
+      for (const [, p] of entry.pendingRequests) {
+        p.reject(new Error('服务正在关闭'));
+      }
+      entry.pendingRequests.clear();
+      try {
+        entry.ws.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.localNodes.clear();
+    await this.kernel.shutdown();
+    this.store.close();
+  }
+
+  private isValidAuthToken(candidate?: string | null): boolean {
+    if (!this.config.authToken) return true;
+    if (!candidate) return false;
+    const expected = Buffer.from(this.config.authToken, 'utf8');
+    const provided = Buffer.from(candidate, 'utf8');
+    if (expected.length !== provided.length) return false;
+    return timingSafeEqual(expected, provided);
+  }
+
   handleLocalNodeSocket(ws: WebSocket): void {
     let registeredNodeId: string | null = null;
+    ws.on('error', () => {
+      // Prevent unhandled ws errors from crashing server
+    });
+    const authTimer = setTimeout(() => {
+      if (!registeredNodeId) {
+        try {
+          ws.close(1008, 'Registration timeout');
+        } catch {
+          // ignore
+        }
+      }
+    }, 10_000);
+    authTimer.unref?.();
+
     ws.on('message', (raw) => {
       let msg: WsControlMessage;
       try {
@@ -312,12 +371,25 @@ export class HarnessServerApp {
         return;
       }
       if (msg.type === 'node.register') {
-        if (this.config.authToken && msg.token !== this.config.authToken) {
+        if (!this.isValidAuthToken(msg.token)) {
           ws.send(JSON.stringify({ type: 'node.registered', ok: false, error: 'Unauthorized' }));
           ws.close(1008, 'Unauthorized');
           return;
         }
+        clearTimeout(authTimer);
         registeredNodeId = msg.node.nodeId;
+        const prev = this.localNodes.get(registeredNodeId);
+        if (prev && prev.ws !== ws) {
+          for (const [, p] of prev.pendingRequests) {
+            p.reject(new Error('设备已重新连接，旧请求已取消'));
+          }
+          prev.pendingRequests.clear();
+          try {
+            prev.ws.close(1000, 'Replaced by newer connection');
+          } catch {
+            // ignore
+          }
+        }
         this.localNodes.set(registeredNodeId, {
           info: { ...msg.node, status: 'online', lastHeartbeatAt: new Date().toISOString() },
           ws,
@@ -550,14 +622,30 @@ export class HarnessServerApp {
   }
 
   private setupRoutes(): void {
-    this.app.use('/api/*', cors({ origin: '*', allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] }));
+    const extraOrigins = (process.env.HARNESS_CORS_ORIGINS ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    this.app.use(
+      '/api/*',
+      cors({
+        origin: (origin) => {
+          if (!origin) return origin;
+          if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return origin;
+          if (extraOrigins.includes(origin)) return origin;
+          return '';
+        },
+        allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowHeaders: ['Content-Type', 'Authorization'],
+      }),
+    );
 
     this.app.use('/api/v2/*', async (c, next) => {
       if (c.req.path === '/api/v2/health') return next();
       if (!this.config.authToken) return next();
       const auth = c.req.header('authorization')?.replace(/^Bearer\s+/i, '').trim();
       const q = c.req.query('token');
-      if (auth !== this.config.authToken && q !== this.config.authToken) {
+      if (!this.isValidAuthToken(auth) && !this.isValidAuthToken(q)) {
         return c.json({ error: 'Unauthorized' }, 401);
       }
       return next();
@@ -566,13 +654,15 @@ export class HarnessServerApp {
     // 1. Health
     this.app.get('/api/v2/health', (c) => {
       const mem = process.memoryUsage();
+      const authHeader = c.req.header('authorization')?.replace(/^Bearer\s+/i, '').trim();
+      const alreadyAuthed = Boolean(this.config.authToken) && this.isValidAuthToken(authHeader);
       return c.json({
         ok: true,
         runtime: this.getSelfNodeInfo(),
         epochSnapshot: this.kernel.getEpochSnapshot(),
         memoryMb: { rss: Math.round(mem.rss / 1024 / 1024), heapUsed: Math.round(mem.heapUsed / 1024 / 1024) },
         hasConfiguredProvider: this.store.listProviders().some((p) => p.kind === 'mock' || p.hasApiKey),
-        authRequired: Boolean(this.config.authToken),
+        authRequired: Boolean(this.config.authToken) && !alreadyAuthed,
       });
     });
 
@@ -748,7 +838,10 @@ export class HarnessServerApp {
         if (existing) {
           kind = kind ?? existing.kind;
           baseUrl = baseUrl || existing.baseUrl;
-          if (!apiKey && existing.encryptedApiKey) {
+          // Only attach stored secret when baseUrl matches the saved provider endpoint (prevents key exfiltration)
+          const sameBase =
+            baseUrl.trim().replace(/\/+$/, '') === existing.baseUrl.trim().replace(/\/+$/, '');
+          if (!apiKey && sameBase && existing.encryptedApiKey) {
             apiKey = this.vault.decrypt(existing.encryptedApiKey);
           }
         }
@@ -918,16 +1011,19 @@ export class HarnessServerApp {
       try {
         const body = (await c.req.json()) as Partial<ProviderConfig> & { providerId?: string };
         let client;
-        if (body.providerId && !body.apiKey?.trim()) {
+        if (body.providerId && !body.apiKey?.trim() && !body.baseUrl?.trim()) {
           client = this.resolveModelClient(body.providerId, body.model);
         } else {
           const existing = body.providerId ? this.store.getProvider(body.providerId) : undefined;
           const kind = body.kind ?? existing?.kind;
           const baseUrl = body.baseUrl || existing?.baseUrl || 'https://api.deepseek.com/v1';
           const model = body.model?.trim() || existing?.model;
+          const sameBase =
+            existing &&
+            baseUrl.trim().replace(/\/+$/, '') === existing.baseUrl.trim().replace(/\/+$/, '');
           const apiKey =
             body.apiKey?.trim() ||
-            (existing?.encryptedApiKey ? this.vault.decrypt(existing.encryptedApiKey) : undefined);
+            (sameBase && existing?.encryptedApiKey ? this.vault.decrypt(existing.encryptedApiKey) : undefined);
           if (!kind || !model) return c.json({ error: '请选择或填写要测试的模型名称' }, 400);
           client = createModelClient({
             id: 'test_conn',
@@ -1184,25 +1280,27 @@ export class HarnessServerApp {
       });
     });
 
-    // Resolve an in-flight tool approval card
+    // Resolve an in-flight tool approval card (scoped strictly to session :id)
     this.app.post('/api/v2/sessions/:id/approvals/:approvalId', async (c) => {
+      const sessionId = c.req.param('id');
       const approvalId = c.req.param('approvalId');
       const body = (await c.req.json()) as { decision: ApprovalDecision };
       if (!['allow', 'allow_auto', 'deny'].includes(body.decision)) {
         return c.json({ error: '无效的审批决定' }, 400);
       }
-      const ok = this.approvalBroker.resolve(approvalId, body.decision);
+      const ok = this.approvalBroker.resolve(approvalId, body.decision, sessionId);
       if (!ok) return c.json({ error: '该审批请求已过期或已处理' }, 404);
       return c.json({ ok: true });
     });
 
-    // Resolve an in-flight structured question card (ask_user plugin)
+    // Resolve an in-flight structured question card (ask_user plugin, scoped strictly to session :id)
     this.app.post('/api/v2/sessions/:id/questions/:questionId', async (c) => {
+      const sessionId = c.req.param('id');
       const questionId = c.req.param('questionId');
       const body = (await c.req.json()) as { answer: string };
       const answer = String(body.answer ?? '').trim();
       if (!answer) return c.json({ error: '回答不能为空' }, 400);
-      const ok = this.interactionBroker.answer(questionId, answer);
+      const ok = this.interactionBroker.answer(questionId, answer, sessionId);
       if (!ok) return c.json({ error: '该反问卡片已过期或已回复' }, 404);
       return c.json({ ok: true });
     });
@@ -1667,15 +1765,16 @@ export class HarnessServerApp {
           return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
         }
       }
-      const root = path.resolve(session.workspaceDir);
-      const abs = path.resolve(root, rel);
-      if (abs !== root && !abs.startsWith(root + path.sep)) {
-        return c.json({ error: '路径越界' }, 400);
-      }
       try {
+        const abs = await safeResolveReal(session.workspaceDir, rel);
+        const st = await fs.stat(abs);
+        if (!st.isFile()) return c.json({ error: '目标不是常规文件' }, 400);
+        if (st.size > 4 * 1024 * 1024) return c.json({ error: '文件过大，超过预览上限' }, 400);
         const content = await fs.readFile(abs, 'utf8');
         return c.json({ path: rel, content: content.slice(0, 100_000) });
-      } catch {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('越界')) return c.json({ error: msg }, 400);
         return c.json({ error: '无法读取文件' }, 404);
       }
     });

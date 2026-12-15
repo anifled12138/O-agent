@@ -170,7 +170,9 @@ export class CronScheduler {
         if (matchesCron(job.cronExpression, now)) {
           this.lastFiredMinute.set(job.id, minuteKey);
           triggered.push(job.id);
-          void this.runJob(job.id);
+          void this.runJob(job.id).catch(() => {
+            // Failure is already persisted to scheduled_jobs.last_status='error'; never crash server
+          });
         }
       } catch {
         // Ignore malformed cron

@@ -15,22 +15,65 @@ export const DEEPSEEK_FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CHARS = 16_000;
 
-function isPrivateIp(ip: string): boolean {
-  if (ip === '::1' || ip === '::' || ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) {
-    return true;
-  }
+function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some(Number.isNaN)) return false;
+  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
   const [a, b] = parts;
   if (a === 10 || a === 127 || a === 0) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true; // Multicast / reserved
   return false;
 }
 
-async function assertPublicUrl(rawUrl: string): Promise<URL> {
+export function isPrivateIp(rawIp: string): boolean {
+  const ip = rawIp.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (net.isIPv4(ip)) return isPrivateIpv4(ip);
+  if (net.isIPv6(ip)) {
+    if (ip === '::1' || ip === '::' || ip.startsWith('fc') || ip.startsWith('fd')) return true;
+    // fe80::/10 (fe80..febf)
+    if (/^fe[89ab][0-9a-f]:/.test(ip)) return true;
+    // IPv4-mapped IPv6 dotted form ::ffff:a.b.c.d
+    const dottedMapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (dottedMapped) return isPrivateIpv4(dottedMapped[1]);
+    // IPv4-mapped IPv6 hex form ::ffff:7f00:1
+    const hexMapped = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMapped) {
+      const hi = parseInt(hexMapped[1], 16);
+      const lo = parseInt(hexMapped[2], 16);
+      return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+    }
+    return false;
+  }
+  return true;
+}
+
+async function readBodyCapped(res: Response, maxBytes: number): Promise<Buffer> {
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`网页响应体积超过 ${Math.round(maxBytes / (1024 * 1024))} MiB 安全上限`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+
+export async function assertPublicUrl(rawUrl: string): Promise<URL> {
   if (rawUrl.length > 8192) {
     throw new Error('URL 长度不能超过 8192 字符');
   }
@@ -46,7 +89,7 @@ async function assertPublicUrl(rawUrl: string): Promise<URL> {
   if (parsed.username || parsed.password) {
     throw new Error('URL 中不允许包含认证凭据');
   }
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
     throw new Error(`安全拦截：禁止访问本地/内网主机 ${host}`);
   }
@@ -54,15 +97,19 @@ async function assertPublicUrl(rawUrl: string): Promise<URL> {
     if (isPrivateIp(host)) throw new Error(`安全拦截：禁止访问内网 IP ${host}`);
     return parsed;
   }
+  let addrs: Array<{ address: string }>;
   try {
-    const addrs = await dns.lookup(host, { all: true });
-    for (const a of addrs) {
-      if (isPrivateIp(a.address)) {
-        throw new Error(`安全拦截：域名 ${host} 解析到私有地址 ${a.address}`);
-      }
+    addrs = await dns.lookup(host, { all: true });
+  } catch {
+    throw new Error(`安全拦截：无法解析目标域名 ${host}`);
+  }
+  if (addrs.length === 0) {
+    throw new Error(`安全拦截：目标域名 ${host} 无可用解析记录`);
+  }
+  for (const a of addrs) {
+    if (isPrivateIp(a.address)) {
+      throw new Error(`安全拦截：域名 ${host} 解析到私有地址 ${a.address}`);
     }
-  } catch (err) {
-    if (err instanceof Error && err.message.startsWith('安全拦截')) throw err;
   }
   return parsed;
 }
@@ -110,10 +157,7 @@ async function fetchViaDeepSeek(
       body: JSON.stringify({ url: targetUrl }),
       signal: ctrl.signal,
     });
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > MAX_BODY_BYTES) {
-      throw new Error('DeepSeek Fetch 响应体积超过 2 MiB 上限');
-    }
+    const buf = await readBodyCapped(res, MAX_BODY_BYTES);
     if (!res.ok) {
       let detail = '';
       try {
@@ -147,22 +191,36 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
   const onAbort = () => ctrl.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    const res = await fetch(parsed.toString(), {
-      method: 'GET',
-      headers: {
-        Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.8',
-        'User-Agent': 'O-Agent/2.1 (+https://github.com/anifled12138/O-agent)',
-      },
-      redirect: 'follow',
-      signal: ctrl.signal,
-    });
+    let currentUrl = parsed;
+    let res: Response | null = null;
+    for (let hop = 0; hop < 6; hop++) {
+      res = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        headers: {
+          Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.8',
+          'User-Agent': 'O-Agent/2.1 (+https://github.com/anifled12138/O-agent)',
+        },
+        redirect: 'manual',
+        signal: ctrl.signal,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (!loc) break;
+        await res.body?.cancel().catch(() => {});
+        const nextUrl = new URL(loc, currentUrl);
+        currentUrl = await assertPublicUrl(nextUrl.toString());
+        continue;
+      }
+      break;
+    }
+    if (!res) throw new Error('网页请求未能完成');
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error('网页重定向次数超过 5 次上限');
+    }
     if (!res.ok) {
       throw new Error(`网页请求返回 HTTP ${res.status}`);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > MAX_BODY_BYTES) {
-      throw new Error('网页响应体积超过 2 MiB 安全上限');
-    }
+    const buf = await readBodyCapped(res, MAX_BODY_BYTES);
     const contentType = res.headers.get('content-type') ?? '';
     const rawText = buf.toString('utf8');
     let title = '';
@@ -173,7 +231,7 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
       content = extracted.text;
     }
     return {
-      url: res.url || parsed.toString(),
+      url: currentUrl.toString(),
       status: res.status,
       provider: 'Direct Fetch',
       contentType,

@@ -29,6 +29,51 @@ interface ManagedBgProcess {
 
 const MAX_BUFFER_CHARS = 32_768;
 
+const SENSITIVE_ENV_RE = /(HARNESS_AUTH_TOKEN|HARNESS_MASTER_SECRET|_API_KEY$|_SECRET$|_TOKEN$|PASSWORD$)/i;
+
+export function buildSanitizedEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (v === undefined) continue;
+    if (SENSITIVE_ENV_RE.test(k)) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (!pid) {
+    try {
+      child.kill();
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      execFile('taskkill', ['/pid', String(pid), '/t', '/f'], () => {});
+    } catch {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+}
+
 let cachedBwrapAvailable: boolean | null = null;
 
 export function detectBwrapAvailable(forceRefresh = false): boolean {
@@ -52,7 +97,32 @@ export function detectBwrapAvailable(forceRefresh = false): boolean {
  * - Optional full network isolation (--unshare-net)
  */
 export function buildBwrapArgs(command: string, workspaceDir: string, networkIsolated: boolean): string[] {
-  const args: string[] = ['--die-with-parent', '--unshare-pid', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp'];
+  const args: string[] = [
+    '--die-with-parent',
+    '--unshare-pid',
+    '--unshare-ipc',
+    '--unshare-uts',
+    '--new-session',
+    '--clearenv',
+    '--setenv',
+    'PATH',
+    process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    '--setenv',
+    'HOME',
+    '/tmp',
+    '--setenv',
+    'LANG',
+    process.env.LANG || 'C.UTF-8',
+    '--setenv',
+    'TERM',
+    'xterm-256color',
+    '--proc',
+    '/proc',
+    '--dev',
+    '/dev',
+    '--tmpfs',
+    '/tmp',
+  ];
   for (const sysDir of ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/usr/local']) {
     if (existsSync(sysDir)) {
       args.push('--ro-bind', sysDir, sysDir);
@@ -128,11 +198,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
       scope.effect('kill-all-managed-processes', () => {
         for (const p of processes.values()) {
           if (p.status === 'running') {
-            try {
-              p.child.kill();
-            } catch {
-              // ignore
-            }
+            killProcessTree(p.child);
           }
         }
         processes.clear();
@@ -170,6 +236,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           try {
             const { stdout, stderr } = await execFileAsync(execSpec.file, execSpec.args, {
               cwd: ctx.workspaceDir,
+              env: buildSanitizedEnv(),
               timeout,
               maxBuffer: 1024 * 1024,
             });
@@ -232,7 +299,9 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, readCfg());
           const child = spawn(execSpec.file, execSpec.args, {
             cwd: ctx.workspaceDir,
+            env: buildSanitizedEnv(),
             stdio: ['ignore', 'pipe', 'pipe'],
+            detached: process.platform !== 'win32',
           });
           const id = newId('proc');
           const entry: ManagedBgProcess = {
@@ -254,6 +323,11 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           };
           child.stdout?.on('data', appendChunk);
           child.stderr?.on('data', appendChunk);
+          child.on('error', (err) => {
+            entry.status = 'exited';
+            entry.exitCode = 1;
+            entry.outputBuffer += `\n[spawn error] ${err.message}`;
+          });
           child.on('exit', (code) => {
             entry.status = 'exited';
             entry.exitCode = code ?? 0;
@@ -335,11 +409,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           const entry = processes.get(id);
           if (!entry) throw new Error(`后台进程不存在: ${id}`);
           if (entry.status === 'running') {
-            try {
-              entry.child.kill();
-            } catch {
-              // ignore
-            }
+            killProcessTree(entry.child);
             entry.status = 'exited';
           }
           return {

@@ -3,7 +3,8 @@ import { Code2, Download, Maximize2, Minimize2, Sparkles } from 'lucide-react';
 import type { UiArtifactPayload } from '../api';
 
 function buildSandboxedSrcDoc(rawHtml: string, isDark: boolean): string {
-  const themeStyle = `<style>
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none';" />`;
+  const themeStyle = `${cspMeta}<style>
     :root {
       --bg: ${isDark ? '#111114' : '#ffffff'};
       --fg: ${isDark ? '#f4f4f5' : '#18181b'};
@@ -27,8 +28,11 @@ function buildSandboxedSrcDoc(rawHtml: string, isDark: boolean): string {
     th { background: var(--surface); }
   </style>`;
 
-  if (/<html[\s>]/i.test(rawHtml)) {
+  if (/<head([^>]*)>/i.test(rawHtml)) {
     return rawHtml.replace(/<head([^>]*)>/i, `<head$1>${themeStyle}`);
+  }
+  if (/<html([^>]*)>/i.test(rawHtml)) {
+    return rawHtml.replace(/<html([^>]*)>/i, `<html$1><head><meta charset="utf-8" />${themeStyle}</head>`);
   }
   return `<!doctype html><html><head><meta charset="utf-8" />${themeStyle}</head><body>${rawHtml}</body></html>`;
 }
@@ -98,6 +102,7 @@ export function UiArtifactCard({ artifact }: { artifact: UiArtifactPayload }) {
         <iframe
           title={artifact.title}
           sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
           srcDoc={srcDoc}
           style={{ height: `${height}px` }}
           className="w-full border-0 bg-white dark:bg-[#111114] transition-all"

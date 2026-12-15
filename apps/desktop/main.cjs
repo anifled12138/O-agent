@@ -1,9 +1,10 @@
-const { app, BrowserWindow, Tray, Menu, dialog, ipcMain, shell, nativeImage } = require('electron');
+const { app, BrowserWindow, Tray, Menu, dialog, ipcMain, shell, nativeImage, session } = require('electron');
+const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 
 // Avoid Chromium GPU/AppContainer sandbox crashes on restricted Windows environments
 app.disableHardwareAcceleration();
@@ -16,13 +17,15 @@ let mainWindow = null;
 let tray = null;
 let backendChild = null;
 let backendPort = 8787;
+const backendToken = crypto.randomBytes(32).toString('hex');
 let isQuitting = false;
 let restartAttempts = 0;
+let lastHealthyAt = 0;
 
-// Enforce single desktop instance
+// Enforce single desktop instance — exit immediately if another instance holds the lock
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
-  app.quit();
+  app.exit(0);
 } else {
   app.on('second-instance', () => {
     if (mainWindow) {
@@ -112,6 +115,7 @@ function startManagedBackend(port) {
       ELECTRON_RUN_AS_NODE: '1',
       HARNESS_HOST: '127.0.0.1',
       HARNESS_PORT: String(port),
+      HARNESS_AUTH_TOKEN: backendToken,
       HARNESS_DATA_DIR: dataDir,
       HARNESS_WEB_DIST: webDistDir,
       HARNESS_RUNTIME_KIND: 'local',
@@ -132,13 +136,26 @@ function startManagedBackend(port) {
   child.on('exit', (code) => {
     backendChild = null;
     if (!isQuitting) {
+      if (Date.now() - lastHealthyAt > 60_000) {
+        restartAttempts = 0;
+      }
       restartAttempts++;
+      if (restartAttempts > 5) {
+        dialog.showErrorBox(
+          'O-Agent 后台服务异常',
+          `本地后台服务连续重启失败（退出码 ${code}），请检查数据目录或重新启动应用。`,
+        );
+        return;
+      }
       const delay = Math.min(1000 * restartAttempts, 8000);
       console.error(`[O-Agent Desktop] 后台服务意外退出 (code=${code})，${delay}ms 后自动重启...`);
       setTimeout(() => {
         if (!isQuitting) {
           try {
             backendChild = startManagedBackend(port);
+            void waitForHealth(port, 10000).then((ok) => {
+              if (ok) lastHealthyAt = Date.now();
+            });
           } catch (err) {
             console.error('[O-Agent Desktop] 重启失败:', err);
           }
@@ -152,12 +169,17 @@ function startManagedBackend(port) {
 
 function stopManagedBackend() {
   if (!backendChild) return;
+  const child = backendChild;
+  backendChild = null;
   try {
-    backendChild.kill();
+    if (process.platform === 'win32' && child.pid) {
+      execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], () => {});
+    } else {
+      child.kill('SIGTERM');
+    }
   } catch {
     // ignore
   }
-  backendChild = null;
 }
 
 function createTray() {
@@ -250,6 +272,7 @@ function createWindow(port) {
   });
 
   // Open external links in system browser instead of navigating inside Electron
+  const localOrigin = `http://127.0.0.1:${port}`;
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {
       void shell.openExternal(url);
@@ -257,12 +280,34 @@ function createWindow(port) {
     return { action: 'deny' };
   });
 
-  void mainWindow.loadURL(`http://127.0.0.1:${port}`);
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (url.startsWith(localOrigin)) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+  });
+
+  // Transparently attach per-launch Bearer token to local backend requests (100% seamless UX)
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: [`http://127.0.0.1:${port}/*`] },
+    (details, callback) => {
+      details.requestHeaders.Authorization = `Bearer ${backendToken}`;
+      callback({ requestHeaders: details.requestHeaders });
+    },
+  );
+
+  void mainWindow.loadURL(localOrigin);
+}
+
+function isTrustedIpcSender(event) {
+  const senderUrl = event?.senderFrame?.url || '';
+  return senderUrl.startsWith(`http://127.0.0.1:${backendPort}`);
 }
 
 function registerIpcHandlers() {
-  ipcMain.handle('desktop:pick-directory', async () => {
-    if (!mainWindow) return null;
+  ipcMain.handle('desktop:pick-directory', async (event) => {
+    if (!isTrustedIpcSender(event) || !mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择 O-Agent 工作区文件夹',
       properties: ['openDirectory', 'createDirectory'],
@@ -271,13 +316,24 @@ function registerIpcHandlers() {
     return res.filePaths[0];
   });
 
-  ipcMain.handle('desktop:open-path', async (_event, targetPath) => {
+  ipcMain.handle('desktop:open-path', async (event, targetPath) => {
+    if (!isTrustedIpcSender(event)) return false;
     if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
-    await shell.openPath(targetPath);
-    return true;
+    // Block remote UNC paths (\\server\share) and only open existing local directories
+    if (targetPath.startsWith('\\\\') || targetPath.startsWith('//')) return false;
+    const resolved = path.resolve(targetPath.trim());
+    try {
+      const stat = fs.statSync(resolved);
+      if (!stat.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+    const err = await shell.openPath(resolved);
+    return !err;
   });
 
-  ipcMain.handle('desktop:open-external', async (_event, url) => {
+  ipcMain.handle('desktop:open-external', async (event, url) => {
+    if (!isTrustedIpcSender(event)) return false;
     if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
       await shell.openExternal(url);
       return true;
@@ -285,35 +341,41 @@ function registerIpcHandlers() {
     return false;
   });
 
-  ipcMain.handle('desktop:info', () => ({
-    isDesktop: true,
-    platform: process.platform,
-    dataDir: getDataDir(),
-    port: backendPort,
-  }));
+  ipcMain.handle('desktop:info', (event) => {
+    if (!isTrustedIpcSender(event)) return null;
+    return {
+      isDesktop: true,
+      platform: process.platform,
+      dataDir: getDataDir(),
+      port: backendPort,
+    };
+  });
 }
 
-app.whenReady().then(async () => {
-  try {
-    registerIpcHandlers();
-    backendPort = await pickAvailablePort(8787);
-    backendChild = startManagedBackend(backendPort);
-    const healthy = await waitForHealth(backendPort, 15000);
-    if (!healthy) {
-      throw new Error(`本地服务在 15 秒内未就绪 (port ${backendPort})`);
+if (gotLock) {
+  app.whenReady().then(async () => {
+    try {
+      registerIpcHandlers();
+      backendPort = await pickAvailablePort(8787);
+      backendChild = startManagedBackend(backendPort);
+      const healthy = await waitForHealth(backendPort, 15000);
+      if (!healthy) {
+        throw new Error(`本地服务在 15 秒内未就绪 (port ${backendPort})`);
+      }
+      lastHealthyAt = Date.now();
+      createTray();
+      createWindow(backendPort);
+    } catch (err) {
+      dialog.showErrorBox(
+        'O-Agent 启动失败',
+        err instanceof Error ? err.message : String(err),
+      );
+      isQuitting = true;
+      stopManagedBackend();
+      app.quit();
     }
-    createTray();
-    createWindow(backendPort);
-  } catch (err) {
-    dialog.showErrorBox(
-      'O-Agent 启动失败',
-      err instanceof Error ? err.message : String(err),
-    );
-    isQuitting = true;
-    stopManagedBackend();
-    app.quit();
-  }
-});
+  });
+}
 
 app.on('before-quit', () => {
   isQuitting = true;

@@ -8,7 +8,7 @@ import {
   type MessageAttachment,
   type ModelUsage,
 } from '@harness/protocol';
-import type { Microkernel } from '@harness/kernel';
+import { safeResolveReal, type Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
 import type { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot } from '@harness/dag';
@@ -388,10 +388,11 @@ async function hydrateMessageForModel(
       let dataUrl = att.dataUrl;
       if (!dataUrl && att.relPath) {
         try {
-          const buf = await fs.readFile(path.resolve(workspaceDir, att.relPath));
+          const safePath = await safeResolveReal(workspaceDir, att.relPath);
+          const buf = await fs.readFile(safePath);
           dataUrl = `data:${att.mimeType};base64,${buf.toString('base64')}`;
         } catch {
-          // ignore unreadable image
+          // ignore unreadable or out-of-workspace image
         }
       }
       if (dataUrl) {

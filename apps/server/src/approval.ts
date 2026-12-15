@@ -151,9 +151,10 @@ export class ApprovalBroker {
     return { approval, promise };
   }
 
-  resolve(approvalId: string, decision: ApprovalDecision): boolean {
+  resolve(approvalId: string, decision: ApprovalDecision, expectedSessionId?: string): boolean {
     const entry = this.pending.get(approvalId);
     if (!entry) return false;
+    if (expectedSessionId && entry.info.sessionId !== expectedSessionId) return false;
     entry.resolve(decision);
     return true;
   }

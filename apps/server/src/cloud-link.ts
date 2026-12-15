@@ -2,7 +2,7 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import WebSocket from 'ws';
 import type { RuntimeNodeInfo, WsControlMessage } from '@harness/protocol';
-import type { Microkernel } from '@harness/kernel';
+import { safeResolveReal, type Microkernel } from '@harness/kernel';
 
 export interface CloudLinkConfig {
   enabled: boolean;
@@ -126,13 +126,21 @@ export class CloudLinkClient {
       this.heartbeatTimer = null;
     }
     if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
       try {
-        this.ws.removeAllListeners();
-        this.ws.close();
+        sock.removeAllListeners();
+        sock.on('error', () => {
+          // Suppress errors emitted while tearing down connecting sockets
+        });
+        if (sock.readyState === WebSocket.CONNECTING) {
+          sock.terminate();
+        } else {
+          sock.close();
+        }
       } catch {
         // ignore
       }
-      this.ws = null;
     }
   }
 
@@ -333,10 +341,7 @@ export class CloudLinkClient {
         const root = msg.workspaceDir?.trim()
           ? path.resolve(msg.workspaceDir.trim())
           : this.defaultWorkspacesRoot;
-        const abs = path.resolve(root, msg.relPath);
-        if (abs !== root && !abs.startsWith(root + path.sep)) {
-          throw new Error('路径越界');
-        }
+        const abs = await safeResolveReal(root, msg.relPath);
         const content = await fs.readFile(abs, 'utf8');
         const ack: WsControlMessage = {
           type: 'remote.ack',

@@ -73,9 +73,10 @@ export class InteractionBroker {
     return { question, promise };
   }
 
-  answer(questionId: string, answerText: string): boolean {
+  answer(questionId: string, answerText: string, expectedSessionId?: string): boolean {
     const entry = this.pending.get(questionId);
     if (!entry) return false;
+    if (expectedSessionId && entry.question.sessionId !== expectedSessionId) return false;
     entry.resolve(answerText);
     return true;
   }

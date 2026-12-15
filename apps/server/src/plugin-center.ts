@@ -518,8 +518,14 @@ export class PluginCenter {
   }): Promise<{ ok: true; provider: string; resultCount: number; latencyMs: number; sampleTitle?: string }> {
     const current = this.resolveWebSearchConfig();
     const provider = override?.provider ?? current.provider;
+    const savedBase =
+      provider === current.provider ? current.baseUrl : this.defaultUrlForSearchProvider(provider);
+    const targetBase = override?.baseUrl?.trim() || savedBase;
+    const sameBase =
+      !override?.baseUrl?.trim() ||
+      override.baseUrl.trim().replace(/\/+$/, '') === (savedBase || '').replace(/\/+$/, '');
     let apiKey = override?.apiKey?.trim() || '';
-    if (!apiKey) {
+    if (!apiKey && sameBase) {
       if (provider === current.provider) {
         apiKey = current.apiKey;
       } else if (provider === 'deepseek') {
@@ -529,7 +535,7 @@ export class PluginCenter {
     const cfg: WebSearchConfig = {
       provider,
       apiKey,
-      baseUrl: override?.baseUrl?.trim() || (provider === current.provider ? current.baseUrl : this.defaultUrlForSearchProvider(provider)),
+      baseUrl: targetBase,
     };
     const started = performance.now();
     const res = await executeWebSearch(cfg, 'Model Context Protocol specification', 3);

@@ -1,15 +1,66 @@
+import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { computeDigest, type CapabilityContract } from '@harness/protocol';
 
-export const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', '.next', '.cache', '.o-attachments']);
+export const IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  'release',
+  '.next',
+  '.cache',
+  '.venv',
+  '__pycache__',
+  '.o-attachments',
+]);
+
+function isContainedPath(root: string, candidate: string): boolean {
+  const normRoot = process.platform === 'win32' ? root.toLowerCase() : root;
+  const normCandidate = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  const rootWithSep = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+  return normCandidate === normRoot || normCandidate.startsWith(rootWithSep);
+}
 
 export function safeResolve(workspaceDir: string, relativePath: string): string {
   const resolvedRoot = path.resolve(workspaceDir);
   const resolvedTarget = path.resolve(resolvedRoot, relativePath || '.');
-  if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+  if (!isContainedPath(resolvedRoot, resolvedTarget)) {
     throw new Error(`路径越界被拒绝: "${relativePath}" 超出当前工作区`);
   }
   return resolvedTarget;
+}
+
+/**
+ * Symlink-safe workspace path resolver:
+ * Verifies both lexical containment and `fs.realpath` containment (walking up to the deepest
+ * existing ancestor for files not yet created), preventing symlink traversal escapes.
+ */
+export async function safeResolveReal(workspaceDir: string, relativePath: string): Promise<string> {
+  const lexicalTarget = safeResolve(workspaceDir, relativePath);
+  const resolvedRoot = path.resolve(workspaceDir);
+  const realRoot = await fs.realpath(resolvedRoot).catch(() => resolvedRoot);
+
+  // Walk up from lexicalTarget until an existing path is found, then re-append the non-existent tail
+  const missingTail: string[] = [];
+  let cursor = lexicalTarget;
+  let realAnchor: string | null = null;
+  while (true) {
+    try {
+      realAnchor = await fs.realpath(cursor);
+      break;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      missingTail.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+  const realTarget = realAnchor ? path.join(realAnchor, ...missingTail) : lexicalTarget;
+  if (!isContainedPath(realRoot, realTarget)) {
+    throw new Error(`符号链接越界被拒绝: "${relativePath}" 指向当前工作区之外`);
+  }
+  return realTarget;
 }
 
 export function makeCoreContract(params: {

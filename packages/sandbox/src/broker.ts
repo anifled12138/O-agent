@@ -12,29 +12,36 @@ export interface BrokerViolationEvent {
   timestamp: string;
 }
 
-export function isPrivateIp(ip: string): boolean {
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
+  const [a, b] = parts;
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+export function isPrivateIp(rawIp: string): boolean {
+  const ip = rawIp.trim().replace(/^\[|\]$/g, '').toLowerCase();
   if (net.isIPv4(ip)) {
-    const parts = ip.split('.').map(Number);
-    if (parts[0] === 10) return true;
-    if (parts[0] === 127) return true;
-    if (parts[0] === 169 && parts[1] === 254) return true;
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    if (parts[0] === 192 && parts[1] === 168) return true;
-    if (parts[0] === 0) return true;
-    return false;
+    return isPrivateIpv4(ip);
   }
   if (net.isIPv6(ip)) {
-    const norm = ip.toLowerCase();
-    return (
-      norm === '::1' ||
-      norm === '::' ||
-      norm.startsWith('fc') ||
-      norm.startsWith('fd') ||
-      norm.startsWith('fe80:') ||
-      norm.startsWith('::ffff:127.') ||
-      norm.startsWith('::ffff:10.') ||
-      norm.startsWith('::ffff:192.168.')
-    );
+    if (ip === '::1' || ip === '::' || ip.startsWith('fc') || ip.startsWith('fd')) return true;
+    if (/^fe[89ab][0-9a-f]:/.test(ip)) return true;
+    const dottedMapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (dottedMapped) return isPrivateIpv4(dottedMapped[1]);
+    const hexMapped = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMapped) {
+      const hi = parseInt(hexMapped[1], 16);
+      const lo = parseInt(hexMapped[2], 16);
+      return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+    }
+    return false;
   }
   return true;
 }
@@ -142,7 +149,7 @@ export class HostResourceBroker {
     if (parsed.protocol !== 'https:') {
       this.deny('http.fetch', rawUrl, 'Only HTTPS protocol is allowed by broker policy');
     }
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     if (!this.manifest.netHttpsHosts.map((h) => h.toLowerCase()).includes(host)) {
       this.deny('http.fetch', rawUrl, `Host "${host}" is not in manifest netHttpsHosts allowlist`);
     }
@@ -166,8 +173,46 @@ export class HostResourceBroker {
       redirect: 'error',
       signal: AbortSignal.timeout(Math.min(this.manifest.timeoutMs || 10000, 30000)),
     });
-    const text = (await res.text()).slice(0, 512 * 1024);
+    const maxBytes = 512 * 1024;
+    let text = '';
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          const remain = maxBytes - total;
+          if (remain <= 0) {
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          chunks.push(value.byteLength > remain ? value.subarray(0, remain) : value);
+          total += Math.min(value.byteLength, remain);
+          if (total >= maxBytes) {
+            await reader.cancel().catch(() => {});
+            break;
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      text = Buffer.concat(chunks).toString('utf8');
+    }
     return { status: res.status, body: text };
+  }
+
+  getDeclaredSecretsSnapshot(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const name of this.manifest.secretNames) {
+      const value = this.secrets.get(name);
+      if (value !== undefined) {
+        out[name] = value;
+      }
+    }
+    return out;
   }
 
   getSecret(name: string): string {

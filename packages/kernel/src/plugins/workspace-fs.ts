@@ -2,7 +2,9 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '@harness/protocol';
 import type { KernelPlugin } from '../microkernel.js';
-import { computeStructuredDiff, IGNORED_DIRS, makeCoreContract, safeResolve } from './shared.js';
+import { computeStructuredDiff, IGNORED_DIRS, makeCoreContract, safeResolveReal } from './shared.js';
+
+const MAX_READ_BYTES = 10 * 1024 * 1024;
 
 /**
  * Built-in Replaceable Substrate Plugin: `core:workspace-fs`
@@ -34,8 +36,8 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         async (args, ctx) => {
           const rel = String(args.path ?? '.');
           const maxDepth = Math.min(Math.max(Number(args.depth ?? 2), 1), 4);
-          const root = path.resolve(ctx.workspaceDir);
-          const startDir = safeResolve(ctx.workspaceDir, rel);
+          const root = await fs.realpath(path.resolve(ctx.workspaceDir)).catch(() => path.resolve(ctx.workspaceDir));
+          const startDir = await safeResolveReal(ctx.workspaceDir, rel);
           const items: Array<{ path: string; type: 'file' | 'dir'; size?: number }> = [];
 
           async function walk(dir: string, d: number) {
@@ -84,7 +86,12 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         }),
         async (args, ctx) => {
           const rel = String(args.path ?? '');
-          const target = safeResolve(ctx.workspaceDir, rel);
+          const target = await safeResolveReal(ctx.workspaceDir, rel);
+          const st = await fs.stat(target);
+          if (!st.isFile()) throw new Error(`"${rel}" 不是常规文件`);
+          if (st.size > MAX_READ_BYTES) {
+            throw new Error(`文件 "${rel}" 体积超过 10 MiB 读取上限 (${st.size} bytes)`);
+          }
           const content = await fs.readFile(target, 'utf8');
           const lines = content.split(/\r?\n/);
           const start = Math.max(1, Number(args.startLine ?? 1));
@@ -108,15 +115,18 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
       const writeHandler = async (args: Record<string, unknown>, ctx: { workspaceDir: string }) => {
         const rel = String(args.path ?? '');
         const content = String(args.content ?? '');
-        const target = safeResolve(ctx.workspaceDir, rel);
+        const target = await safeResolveReal(ctx.workspaceDir, rel);
         let prevBase64: string | null = null;
         let prevDigest: string | null = null;
         let prevStr = '';
         try {
-          const existing = await fs.readFile(target);
-          prevBase64 = existing.toString('base64');
-          prevDigest = `sha256:${sha256Hex(existing)}`;
-          prevStr = existing.toString('utf8');
+          const st = await fs.stat(target);
+          if (st.size <= MAX_READ_BYTES) {
+            const existing = await fs.readFile(target);
+            prevBase64 = existing.toString('base64');
+            prevDigest = `sha256:${sha256Hex(existing)}`;
+            prevStr = existing.toString('utf8');
+          }
         } catch {
           // New file
         }
@@ -202,13 +212,21 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           const rel = String(args.path ?? '');
           const targetText = String(args.target ?? '');
           const replacement = String(args.replacement ?? '');
-          const fullPath = safeResolve(ctx.workspaceDir, rel);
+          if (!targetText) {
+            throw new Error('target 不能为空字符串');
+          }
+          const fullPath = await safeResolveReal(ctx.workspaceDir, rel);
+          const st = await fs.stat(fullPath);
+          if (st.size > MAX_READ_BYTES) {
+            throw new Error(`文件 "${rel}" 体积超过 10 MiB 编辑上限`);
+          }
           const existingBuf = await fs.readFile(fullPath);
           const existingStr = existingBuf.toString('utf8');
           if (!existingStr.includes(targetText)) {
             throw new Error(`在 ${rel} 中未找到待替换的目标文本`);
           }
-          const updated = existingStr.replace(targetText, replacement);
+          // Use callback replacement so `$&`, `$$`, `$'` sequences in code are preserved literally
+          const updated = existingStr.replace(targetText, () => replacement);
           await fs.writeFile(fullPath, updated, 'utf8');
           const diff = computeStructuredDiff(rel, existingStr, updated);
           return {

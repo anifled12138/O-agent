@@ -2,6 +2,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { newId } from '@harness/protocol';
+import { loadOrCreateMasterSecret } from '@harness/provider';
 import { HarnessServerApp } from './app.js';
 import { runRealAgentTurn } from './agent-runner.js';
 import { exportDeclarativeProfile, importDeclarativeProfile, type DeclarativeOAgentProfile } from './profile.js';
@@ -41,12 +42,17 @@ Usage:
     return;
   }
 
+  const { masterSecret, fallbackSecrets } = loadOrCreateMasterSecret(
+    dataDir,
+    process.env.HARNESS_MASTER_SECRET,
+  );
   const harness = new HarnessServerApp({
     dataDir,
     runtimeId: 'cli_headless',
     runtimeName: 'O-Agent CLI',
     runtimeKind: 'local',
-    masterSecret: process.env.HARNESS_MASTER_SECRET ?? 'dev-harness-v2-master-secret-change-in-prod',
+    masterSecret,
+    fallbackMasterSecrets: fallbackSecrets,
   });
   await harness.init();
   harness.scheduler.stop();

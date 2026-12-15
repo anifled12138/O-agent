@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { KernelPlugin } from '../microkernel.js';
-import { IGNORED_DIRS, makeCoreContract, safeResolve } from './shared.js';
+import { IGNORED_DIRS, makeCoreContract, safeResolveReal } from './shared.js';
 
 function globToRegExp(pattern: string): RegExp {
   const normalized = pattern.trim().replace(/\\/g, '/');
@@ -75,8 +75,8 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           if (!pattern) throw new Error('pattern 不能为空');
           const relRoot = String(args.path ?? '.');
           const maxResults = Math.min(Math.max(Number(args.maxResults ?? 80), 1), 200);
-          const wsRoot = path.resolve(ctx.workspaceDir);
-          const startDir = safeResolve(ctx.workspaceDir, relRoot);
+          const wsRoot = await fs.realpath(path.resolve(ctx.workspaceDir)).catch(() => path.resolve(ctx.workspaceDir));
+          const startDir = await safeResolveReal(ctx.workspaceDir, relRoot);
           const regex = globToRegExp(pattern.includes('/') ? pattern : `**/${pattern}`);
           const baseRegex = globToRegExp(pattern);
           const matches: Array<{ path: string; size: number }> = [];
@@ -147,8 +147,8 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
             throw new Error(`无效的正则表达式: ${err instanceof Error ? err.message : String(err)}`);
           }
 
-          const wsRoot = path.resolve(ctx.workspaceDir);
-          const target = safeResolve(ctx.workspaceDir, relStart);
+          const wsRoot = await fs.realpath(path.resolve(ctx.workspaceDir)).catch(() => path.resolve(ctx.workspaceDir));
+          const target = await safeResolveReal(ctx.workspaceDir, relStart);
           const matches: Array<{ path: string; line: number; text: string }> = [];
           let scannedFiles = 0;
 
