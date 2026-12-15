@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Copy, RefreshCw, Square, X } from 'lucide-react';
 import { API, ArtifactShareLink, continueLocalTaskInCloud, createArtifactShareLink, ExecutionTask, HandoffEffectResolution, HandoffExternalEffect, importLocalTaskProjectDelta, listArtifactShareLinks, previewLocalTaskContinuation, Project, request, requestSafeTaskHandoff, revokeArtifactShareLink } from './api';
 import { useDialogA11y } from './useDialogA11y';
-import type { RoutedExecutionTask } from './executionRouting';
+import { readExecutionTasks, type RoutedExecutionTask } from './executionRouting';
 
 type CloudTask = ExecutionTask;
 type RecoveryEvidenceArtifact = { id: string; role: string; fileName: string; byteSize: number };
@@ -40,8 +40,7 @@ export default function CloudTaskCenter({ onClose, onOpenConversation, focusedTa
   const ref = useDialogA11y(onClose);
   const refresh = useCallback(async () => {
     try {
-      const latest = await request<CloudTask[]>('/tasks');
-      if (!Array.isArray(latest)) throw new Error('任务列表格式无效。');
+      const latest = readExecutionTasks(await request<unknown>('/tasks'));
       setTasks([...latest].sort((a, b) => Number(b.id === focusedTaskId) - Number(a.id === focusedTaskId)));
       setImportedProjects(Object.fromEntries(latest.filter((task) => task.importedProject).map((task) => [task.id, task.importedProject as Project])));
       setContinuedConversations(Object.fromEntries(latest.filter((task) => task.continuedConversation).map((task) => [task.id, task.continuedConversation as NonNullable<ExecutionTask['continuedConversation']>])));

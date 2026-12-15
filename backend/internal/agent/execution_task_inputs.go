@@ -58,6 +58,11 @@ func (s *Service) stageExecutionTaskInputs(ctx context.Context, userID, taskID, 
 }
 
 func (s *Service) stageExecutionTaskInput(ctx context.Context, userID, taskID, workspace string, manifest storage.Artifact) (string, error) {
+	return s.stageWorkspaceInput(ctx, userID, taskID, workspace, s.workspaceRoot, manifest)
+}
+
+// allowedRoot is resolved from backend-owned conversation/project configuration.
+func (s *Service) stageWorkspaceInput(ctx context.Context, userID, taskID, workspace, allowedRoot string, manifest storage.Artifact) (string, error) {
 	if manifest.ID == "" || manifest.ByteSize < 0 || !validGitObjectID(strings.ToLower(manifest.SHA256)) || strings.TrimSpace(manifest.FileName) == "" {
 		return "", fmt.Errorf("task input artifact manifest is invalid: %w", domain.ErrConflict)
 	}
@@ -65,8 +70,8 @@ func (s *Service) stageExecutionTaskInput(ctx context.Context, userID, taskID, w
 	if err != nil {
 		return "", fmt.Errorf("resolve isolated task workspace for inputs: %w", err)
 	}
-	workspaceRoot, err := filepath.EvalSymlinks(filepath.Clean(s.workspaceRoot))
-	if err != nil || !pathWithin(workspaceRoot, root) {
+	workspaceRoot, err := filepath.EvalSymlinks(filepath.Clean(allowedRoot))
+	if err != nil || (filepath.Clean(workspaceRoot) != filepath.Clean(root) && !pathWithin(workspaceRoot, root)) {
 		return "", fmt.Errorf("task input workspace is outside its resolved root: %w", domain.ErrConflict)
 	}
 	parent := filepath.Join(root, ".o-task-inputs")

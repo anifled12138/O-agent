@@ -2590,6 +2590,9 @@ func (s *Service) continueTurn(ctx context.Context, userID, turnID, instruction,
 	continuation := &runContinuation{checkpoint: checkpoint, sourceTurnID: turnID, idempotencyKey: idempotencyKey, stepBudget: stepBudget, modelCallBudget: modelCallBudget}
 	go func() {
 		runCtx := s.hostCtx
+		if key := storage.SharedSubmissionKey(ctx); key != "" {
+			runCtx = storage.WithSharedSubmission(runCtx, key)
+		}
 		if executionTaskID != "" {
 			runCtx = context.WithValue(runCtx, executionTaskContextKey{}, executionTaskID)
 		}
@@ -3033,6 +3036,7 @@ func (s *Service) continuationRuntimeFingerprint(ctx context.Context, userID str
 	scope.permissionProfile = turn.PermissionProfile
 	projectWorkspaceEnabled := s.plugins == nil || s.plugins.IsProjectWorkspaceEnabled()
 	projectBinding := domain.Project{}
+
 	if projectWorkspaceEnabled && detail.ProjectID != "" {
 		projectBinding, err = s.store.Project(ctx, userID, detail.ProjectID)
 		if err != nil {
@@ -3041,6 +3045,22 @@ func (s *Service) continuationRuntimeFingerprint(ctx context.Context, userID str
 		if projectBinding.Workdir != "" {
 			scope.setWorkspaceRoot(projectBinding.Workdir, projectBinding.RemoteRepoURL)
 		}
+	}
+	if workdir, shared, err := s.sharedWorkspace(ctx, userID, detail.ID); err != nil {
+		return "", errors.Join(err, scope.Close())
+	} else if shared {
+		record, e := s.store.SharedConversation(ctx, userID, detail.ID)
+		if e != nil {
+			return "", errors.Join(e, scope.Close())
+		}
+		if projectWorkspaceEnabled {
+			projectBinding, e = s.sharedProjectContext(ctx, record, detail.ProjectID)
+			if e != nil {
+				return "", errors.Join(e, scope.Close())
+			}
+		}
+
+		scope.setWorkspaceRoot(workdir, "")
 	}
 	providerConfig, _, _, err := s.store.ProviderSecret(ctx, userID, detail.ProviderID)
 	if err != nil {
@@ -3125,6 +3145,20 @@ func (s *Service) ForkConversation(ctx context.Context, userID, turnID string) (
 		BranchFromMessageID:   answer.ID,
 		CreatedAt:             now,
 		UpdatedAt:             now,
+	}
+	if key := storage.SharedForkKey(ctx); key != "" {
+		digest := sha256.Sum256([]byte(userID + "\x00" + turnID + "\x00" + key))
+		branch.ID = fmt.Sprintf("conv_shared_fork_%x", digest[:16])
+		existing, e := s.store.Conversation(ctx, userID, branch.ID)
+		if e == nil {
+			if existing.ParentConversationID != source.ID || existing.BranchFromMessageID != answer.ID {
+				return domain.ConversationDetail{}, domain.ErrConflict
+			}
+			return existing, nil
+		}
+		if !errors.Is(e, domain.ErrNotFound) {
+			return domain.ConversationDetail{}, e
+		}
 	}
 	if err := s.store.ForkCompletedConversation(ctx, userID, turn.ID, branch); err != nil {
 		return domain.ConversationDetail{}, err
@@ -4440,8 +4474,21 @@ func (s *Service) runTurnWithContinuation(ctx context.Context, userID, conversat
 	extraPrompt := ""
 	projectWorkspaceEnabled := s.plugins == nil || s.plugins.IsProjectWorkspaceEnabled()
 	projectBinding := domain.Project{}
+	sharedBinding, sharedErr := s.store.SharedConversation(ctx, userID, conversationID)
+	if sharedErr != nil && !errors.Is(sharedErr, domain.ErrNotFound) {
+		cleanupErr := scope.Close()
+		return domain.Message{}, s.failTurn(ctx, userID, turn.ID, conversationID, errors.Join(sharedErr, cleanupErr), "shared_workspace_unavailable")
+	}
 	executionTaskID, _ := ctx.Value(executionTaskContextKey{}).(string)
-	if executionTaskID != "" {
+	if sharedErr == nil && sharedBinding.Role == "owner" {
+		if projectWorkspaceEnabled {
+			projectBinding, err = s.sharedProjectContext(ctx, sharedBinding, detail.ProjectID)
+			if err != nil {
+				return domain.Message{}, s.failTurn(ctx, userID, turn.ID, conversationID, errors.Join(err, scope.Close()), "shared_project_context_unavailable")
+			}
+		}
+		scope.setWorkspaceRoot(sharedBinding.Workdir, "")
+	} else if executionTaskID != "" {
 		if projectWorkspaceEnabled && detail.ProjectID != "" {
 			projectBinding, err = s.store.Project(ctx, userID, detail.ProjectID)
 			if err != nil {
@@ -4516,6 +4563,26 @@ func (s *Service) runTurnWithContinuation(ctx context.Context, userID, conversat
 			projPrompt.WriteString("（当前对话属于此项目，请在交互与代码实现中严格遵守上述项目约定）\n")
 		}
 		extraPrompt += projPrompt.String()
+	}
+	if sharedErr == nil && sharedBinding.Role == "owner" && projectWorkspaceEnabled && projectBinding.ID != "" {
+		extraPrompt += "\n\n## 当前所属项目: " + projectBinding.Name + "\n- 云端工作目录: `" + sharedBinding.Workdir + "`\n"
+		if projectBinding.RemoteRepoURL != "" {
+			extraPrompt += "- 关联远程仓库: `" + projectBinding.RemoteRepoURL + "`\n"
+		}
+		if projectBinding.InstructionsEnabled && strings.TrimSpace(projectBinding.Instructions) != "" {
+			extraPrompt += "### 项目全局设定与约定 (Project Instructions):\n" + strings.TrimSpace(projectBinding.Instructions) + "\n"
+		}
+	}
+	if sharedErr == nil && sharedBinding.Role == "owner" && len(sharedBinding.Transfer) > 0 {
+		var source struct {
+			SourceWorkdir string `json:"sourceWorkdir"`
+		}
+		if err = json.Unmarshal(sharedBinding.Transfer, &source); err != nil {
+			return domain.Message{}, s.failTurn(ctx, userID, turn.ID, conversationID, errors.Join(err, scope.Close()), "shared_source_context_invalid")
+		}
+		if source.SourceWorkdir != "" {
+			extraPrompt += "\n历史会话的原工作区为 `" + source.SourceWorkdir + "`，其普通文件和附件已映射到当前云端工作区 `" + sharedBinding.Workdir + "`。历史中的原绝对路径请按同样的相对路径在当前工作区读取，不要尝试访问另一台电脑的路径。\n"
+		}
 	}
 	contextTokens := 131072
 	providerConfig, _, _, pErr := s.store.ProviderSecret(ctx, userID, detail.ProviderID)

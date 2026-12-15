@@ -4,7 +4,7 @@ import test from 'node:test';
 
 const moduleURL = new URL('../app/executionRouting.ts', import.meta.url).href;
 function evaluate(code) {
-  return JSON.parse(execFileSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `import { conversationTaskBarrier, requireExecutionNode } from ${JSON.stringify(moduleURL)}; ${code}`], { encoding: 'utf8' }));
+  return JSON.parse(execFileSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `import { conversationTaskBarrier, requireExecutionNode, readExecutionTasks } from ${JSON.stringify(moduleURL)}; ${code}`], { encoding: 'utf8' }));
 }
 
 test('reload reconstructs local handoff barriers from durable tasks even after transcript archival or continuation import', () => {
@@ -46,4 +46,19 @@ test('offline, revoked, full, or missing selected computers never fall back to a
   assert.deepEqual(result.dispatched, []);
   assert.equal(result.errors.length, 4);
   assert.equal(result.valid, 'other');
+});
+
+
+test('v0.2.4 null empty list permits routing, malformed task data remains fail closed', () => {
+  const result = evaluate(`
+    const errors = [];
+    for (const value of [undefined, {}, '[]', [null], [{ id: 'missing-status' }]]) {
+      try { readExecutionTasks(value); } catch (error) { errors.push(error.message); }
+    }
+    console.log(JSON.stringify({ empty: readExecutionTasks(null), errors, task: conversationTaskBarrier(readExecutionTasks([{ id: 'running', status: 'running', payload: { conversationId: 'source' } }]), 'source')?.id }));
+  `);
+  assert.deepEqual(result.empty, []);
+  assert.equal(result.errors.length, 5);
+  assert(result.errors.every((message) => message.includes('/tasks')));
+  assert.equal(result.task, 'running');
 });

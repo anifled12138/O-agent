@@ -1,7 +1,8 @@
- 'use client';
+'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { UserRound, X } from 'lucide-react';
 import { APIError, request } from './api';
 import { useDialogA11y } from './useDialogA11y';
@@ -51,7 +52,7 @@ export default function DeviceAccount() {
       title={error ? '账户状态读取失败' : account?.user ? `${account.user.email} · ${labels[account.state] ?? account.state}` : '登录账户，连接云端'}>
       <UserRound size={17} aria-hidden="true" />
     </button>
-    {open && <AccountDialog account={account} error={error} onState={observeMutation} onClose={close} />}
+    {open && createPortal(<AccountDialog account={account} error={error} onState={observeMutation} onClose={close} />, document.body)}
   </>;
 }
 
@@ -59,6 +60,7 @@ function AccountDialog({ account, error, onState, onClose }: {
   account: Account | null; error: string; onState: (a: Account) => void; onClose: () => void;
 }) {
   const ref = useDialogA11y(onClose);
+  const serverRef = useRef<HTMLInputElement>(null), nameRef = useRef<HTMLInputElement>(null);
   const [server, setServer] = useState(account?.serverUrl ?? '');
   const [name, setName] = useState(account?.deviceName ?? '');
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState('');
@@ -66,7 +68,10 @@ function AccountDialog({ account, error, onState, onClose }: {
     if (window.oDesktop?.openExternal) await window.oDesktop.openExternal(url);
   }
   async function login(event: FormEvent) {
-    event.preventDefault(); setBusy(true); setFailure('');
+    event.preventDefault(); setFailure('');
+    if (!server.trim()) { setFailure('请输入服务器地址，例如 https://anifled.icu'); serverRef.current?.focus(); return; }
+    if (!name.trim()) { setFailure('请输入这台电脑的名称'); nameRef.current?.focus(); return; }
+    setBusy(true);
     try {
       const state = await request<Account>('/account/login', { method: 'POST', body: JSON.stringify({ serverUrl: server, deviceName: name }) });
       onState(state);
@@ -98,10 +103,10 @@ function AccountDialog({ account, error, onState, onClose }: {
         <strong>{account.user.displayName} · {account.user.email}</strong>
         <p>{account.serverUrl}<br />{account.deviceName}</p>
         <button type="button" className="upc-btn-secondary" disabled={busy} onClick={() => void logout()}>退出账户并断开远程连接</button>
-      </> : <form onSubmit={login}>
-        <label>服务器地址<input type="url" autoComplete="url" placeholder="https://your-server.example" value={server}
+      </> : <form onSubmit={login} noValidate>
+        <label>服务器地址<input ref={serverRef} type="url" autoComplete="url" placeholder="https://your-server.example" value={server}
           onChange={event => setServer(event.target.value)} required disabled={busy || Boolean(account?.verificationUrl)} /></label>
-        <label>这台电脑的名称<input value={name} onChange={event => setName(event.target.value)} required disabled={busy || Boolean(account?.verificationUrl)} /></label>
+        <label>这台电脑的名称<input ref={nameRef} value={name} onChange={event => setName(event.target.value)} required disabled={busy || Boolean(account?.verificationUrl)} /></label>
         <button type="submit" className="auth-primary" disabled={busy || Boolean(account?.verificationUrl) || account?.state === 'unavailable'}>
           {busy ? '正在连接…' : '登录账户'}
         </button>

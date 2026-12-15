@@ -14,8 +14,11 @@ import DeviceAccount,{DeviceApproval} from './DeviceAccount';
 import CloudTaskCenter from './CloudTaskCenter';
 import ExecutionNodesModal from './ExecutionNodesModal';
 import ExecutionLocation from './ExecutionLocation';
-import { conversationTaskBarrier, requireExecutionNode, type ExecutionTarget, type RoutedExecutionTask } from './executionRouting';
-import { API_V2, request, UnifiedPlugin, getUnifiedPlugins, updateConversationTitle, generateConversationTitle, deleteConversation as deleteConversationRequest, getDeletedConversations, restoreConversation as restoreConversationRequest, DeletedConversation, Project, getProjects, updateConversationProject, updateConversationPermissionProfile, ConversationPermissionProfile, ApprovalRequest, getConversationApprovals, resolveAgentApproval, ExecutionNode, getExecutionNodes, submitLocalAgentTask, uploadArtifactFile, UserArtifact } from './api';
+import ShareConversationDialog from './ShareConversationDialog';
+import { useSharedConversations, sharedStateLabel, sharedStateShortLabel } from './sharedConversations';
+import { archiveFolder } from './folderArchive';
+import { conversationTaskBarrier, requireExecutionNode, readExecutionTasks, type ExecutionTarget, type RoutedExecutionTask } from './executionRouting';
+import { API, API_V2, request, UnifiedPlugin, getUnifiedPlugins, updateConversationTitle, generateConversationTitle, deleteConversation as deleteConversationRequest, getDeletedConversations, restoreConversation as restoreConversationRequest, DeletedConversation, Project, getProjects, updateConversationProject, updateConversationPermissionProfile, ConversationPermissionProfile, ApprovalRequest, getConversationApprovals, resolveAgentApproval, ExecutionNode, getExecutionNodes, submitLocalAgentTask, uploadArtifactFile, UserArtifact } from './api';
 
 export type Provider = { id: string; name: string; kind: string; baseUrl: string; model: string; contextWindow: number; supportsVision?: boolean | null; hasApiKey: boolean };
 type Conversation = { id: string; title: string; providerId: string; agentGenerationId?: string; agentDefinitionDigest?: string; projectId?: string; permissionProfile: ConversationPermissionProfile; parentConversationId?: string; branchFromMessageId?: string; executionPaused: boolean; updatedAt: string };
@@ -27,7 +30,7 @@ type RunStateFact = { id: string; kind: string; statement?: string; status: stri
 type RunStateAction = { sequence: number; toolCallId: string; toolName: string; effect?: string; status: string; sourceRef?: string; sourceHash?: string; sourceAvailability: 'available' | 'missing' | 'not_applicable' };
 type AgentRunState = { version: number; completeness: 'complete' | 'degraded'; completenessNote?: string; currentRequest?: RunStateFact; actions?: RunStateAction[]; pendingActions?: RunStateAction[]; assistantResponse?: RunStateFact };
 type CompletionAssessment = { status: 'unassessed' | 'unverified' | 'verified_completed'; assistantSourceRef?: string; evidenceRefs?: string[] };
-type AgentTurn = { id: string; conversationId: string; inputMessageId: string; retryOfTurnId?: string; continuedFromTurnId?: string; continuationChainId?: string; cumulativeMetrics?: RunMetrics; continuationAvailable?: boolean; continuationUnavailableReason?: string; runState: AgentRunState; completionAssessment: CompletionAssessment; resultMessageId?: string; providerId: string; permissionProfile?: ConversationPermissionProfile; status: string; stopReason?: string; recoveryClass?: string; reconciliationNote?: string; cancelRequested: boolean; lastSequence: number; startedAt: string; completedAt?: string };
+type AgentTurn = { archived?: boolean; id: string; conversationId: string; inputMessageId: string; retryOfTurnId?: string; continuedFromTurnId?: string; continuationChainId?: string; cumulativeMetrics?: RunMetrics; continuationAvailable?: boolean; continuationUnavailableReason?: string; runState: AgentRunState; completionAssessment: CompletionAssessment; resultMessageId?: string; providerId: string; permissionProfile?: ConversationPermissionProfile; status: string; stopReason?: string; recoveryClass?: string; reconciliationNote?: string; cancelRequested: boolean; lastSequence: number; startedAt: string; completedAt?: string };
 type TurnReceipt = { turnId: string; conversationId: string; inputMessageId: string; status: string; continuedFromTurnId?: string; continuationChainId?: string };
 type InboxInput = { id: string; conversationId: string; content: string; status: string; turnId?: string; createdAt: string };
 type CloudExecutionTask = { id: string; nodeId: string; status: string; cancelRequested: boolean; error?: string; result?: Record<string, string> };
@@ -107,13 +110,25 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
   const [sidebarResizing, setSidebarResizing] = useState(false);
   const sidebarResizeRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
   const [providers, setProviders] = useState<Provider[]>([]);
-  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const shared = useSharedConversations<ConversationDetail, AgentTurn, TraceEvent>();
+  const [storedConversations, setConversations] = useState<Conversation[]>([]);
+  const conversations = useMemo(() => {
+    const known = new Map(storedConversations.map(item => [item.id, item]));
+    for (const record of Object.values(shared.records)) {
+      const snapshot = shared.snapshots[record.conversationId];
+      if (snapshot) known.set(record.conversationId, snapshot.conversation);
+      else if (!known.has(record.conversationId)) known.set(record.conversationId, record.conversation);
+    }
+    return [...known.values()];
+  }, [storedConversations, shared.records, shared.snapshots]);
   const [recoverableConversations, setRecoverableConversations] = useState<DeletedConversation[]>([]);
   const hasRecoverableConversations = useMemo(
     () => recoverableConversations.some((item) => Date.parse(item.recoverUntil) > Date.now()),
     [recoverableConversations]
   );
-  const [active, setActive] = useState<ConversationDetail | null>(null);
+  const [storedActive, setActive] = useState<ConversationDetail | null>(null);
+  const activeSharedSnapshot = storedActive ? shared.snapshots[storedActive.id] : undefined;
+  const active = activeSharedSnapshot?.conversation ?? storedActive;
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [observabilityOpen, setObservabilityOpen] = useState(false);
@@ -291,7 +306,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
   const observeTurnRef = useRef<(turnId: string, conversationId: string) => Promise<void>>(async () => {});
 
   const [notice, setNoticeMessage] = useState('');
-  const [executionTarget, setExecutionTarget] = useState<ExecutionTarget>('current');
+  const [executionTarget, setExecutionTarget] = useState<ExecutionTarget>(onLogout ? 'cloud' : 'current');
   const [executionTasks, setExecutionTasks] = useState<RoutedExecutionTask[]>([]);
   const [executionReadError, setExecutionReadError] = useState('正在读取执行状态…');
   const [routingBusy, setRoutingBusy] = useState(false);
@@ -307,10 +322,53 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
     setNoticeMessage(message);
     setNoticeTone(tone);
   }, []);
+  const activeSharedRecord = active ? shared.records[active.id] : undefined;
+  const sharedBlocked = Boolean(activeSharedRecord && activeSharedSnapshot?.state !== 'ready');
+  const [cloudProviders, setCloudProviders] = useState<Provider[]>([]);
+  const [cloudProviderId, setCloudProviderId] = useState('');
+  const [sharingConversation, setSharingConversation] = useState<Conversation | null>(null);
+  const newCloudKey = useRef('');
+  const sharedSendKeys = useRef(new Map<string, { content: string; key: string }>());
+  function sharedAttempt(id: string, signature: string) {
+    const storageKey = `o.shared-draft-attempt.${id}`;
+    let attempt = sharedSendKeys.current.get(id);
+    if (!attempt) {
+      try { const raw = localStorage.getItem(storageKey); if (raw) { const saved = JSON.parse(raw); if (typeof saved.content === 'string' && typeof saved.key === 'string') attempt = saved; } }
+      catch { /* A draft cache failure must not prevent normal use. */ }
+    }
+    if (!attempt || attempt.content !== signature) attempt = { content: signature, key: crypto.randomUUID() };
+    sharedSendKeys.current.set(id, attempt);
+    try { localStorage.setItem(storageKey, JSON.stringify(attempt)); } catch { /* The backend still journals every acceptance. */ }
+    return attempt;
+  }
+  function clearSharedAttempt(id: string) {
+    sharedSendKeys.current.delete(id);
+    try { localStorage.removeItem(`o.shared-draft-attempt.${id}`); } catch { /* Stale matching keys safely read back the old receipt. */ }
+  }
+  const sharedConversationId = activeSharedRecord?.conversationId;
+  const loadCloudCatalog = shared.catalog;
+  useEffect(() => {
+    if (!sharedConversationId && executionTarget !== 'cloud') return;
+    let current = true;
+    const refresh = () => void loadCloudCatalog().then(items => { if (current) { setCloudProviders(items); if (!items.some(item => item.id === cloudProviderId)) setCloudProviderId(''); } })
+      .catch(error => { if (current) { setCloudProviders([]); setNotice(error instanceof Error ? error.message : '云端模型读取失败', 'error'); } });
+    refresh(); const timer = setInterval(refresh, 15000);
+    return () => { current = false; clearInterval(timer); };
+  }, [sharedConversationId, executionTarget, loadCloudCatalog, setNotice, cloudProviderId]);
+  async function showCloudSharing(id: string) {
+    setRoutingBusy(true);
+    try {
+      const items = await shared.catalog(); setCloudProviders(items);
+      if (!items.length) throw new Error('请先在云端配置模型，再同步这条会话。');
+      const detail = await request<ConversationDetail>(`/conversations/${encodeURIComponent(id)}`);
+      setSharingConversation(detail);
+    } catch (error) { setNotice(error instanceof Error ? error.message : '无法读取云端配置', 'error'); }
+    finally { setRoutingBusy(false); }
+  }
   const refreshExecutionState = useCallback(async () => {
-    const [nodes, tasks] = await Promise.all([getExecutionNodes(), request<RoutedExecutionTask[]>('/tasks')]);
-    if (!Array.isArray(tasks) || !Array.isArray(nodes)) throw new Error('执行状态格式无效，请重试。');
-    return { nodes, tasks };
+    const [nodes, rawTasks] = await Promise.all([getExecutionNodes(), request<unknown>('/tasks')]);
+    if (!Array.isArray(nodes)) throw new Error('设备状态接口 /nodes 返回了无效数据，请重试。');
+    return { nodes, tasks: readExecutionTasks(rawTasks) };
   }, []);
   useEffect(() => {
     let mounted = true;
@@ -354,9 +412,18 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
     const sourceId = activeRef.current?.id;
     setRoutingBusy(true);
     try {
+      const conversationId = activeRef.current?.id;
+      if (conversationId && shared.records[conversationId]) {
+        if (target !== 'cloud') throw new Error('这条会话正在云端统一执行。可以继续在本地查看，或新建其他电脑的会话。');
+        return;
+      }
+      if (target === 'cloud') {
+        if (conversationId) { await showCloudSharing(conversationId); return; }
+        const items = await shared.catalog(); if (!items.length) throw new Error('请先在云端配置模型');
+        setCloudProviders(items); setCloudProviderId(''); setExecutionTarget('cloud'); setSelectedExecutionNodeId(''); setNotice('请选择云端模型，首条消息将创建共享会话。'); return;
+      }
       const state = await refreshExecutionState();
       setExecutionNodes(state.nodes); setExecutionTasks(state.tasks); setExecutionReadError('');
-      const conversationId = activeRef.current?.id;
       if (conversationId !== sourceId) throw new Error('会话已切换，请重新选择执行位置。');
       const barrier = conversationTaskBarrier(state.tasks, conversationId);
       if (barrier) {
@@ -374,8 +441,10 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
       setNotice(cause instanceof Error ? cause.message : '执行位置切换失败', 'error');
     } finally { executionMutationRef.current = false; setRoutingBusy(false); }
   }
-  const [trace, setTrace] = useState<TraceEvent[]>([]);
-  const [turns, setTurns] = useState<AgentTurn[]>([]);
+  const [storedTrace, setTrace] = useState<TraceEvent[]>([]);
+  const [storedTurns, setTurns] = useState<AgentTurn[]>([]);
+  const trace = activeSharedSnapshot?.trace ?? storedTrace;
+  const turns = activeSharedSnapshot?.turns ?? storedTurns;
   const [queuedInputs, setQueuedInputs] = useState<Record<string, InboxInput[]>>({});
   const activeIdRef = useRef('');
   const activeRef = useRef<ConversationDetail | null>(null);
@@ -409,6 +478,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
     let receipt;
     try {
       receipt = await deleteConversationRequest(target.id);
+      if (shared.records[target.id]) await shared.refreshIndex();
       if (receipt.conversationId !== target.id || !Number.isFinite(Date.parse(receipt.recoverUntil))) {
         throw new Error('删除接口返回的回收信息无效，请刷新对话列表确认状态。');
       }
@@ -544,6 +614,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
       setConversations((items) => items.map((c) => (c.id === convoId ? { ...c, title: cleaned } : c)));
 
       const updated = await updateConversationTitle<ConversationDetail>(convoId, cleaned);
+      if (shared.records[convoId]) await shared.synchronize(convoId);
       const serverCleaned = cleanTitleString(updated.title) || cleaned;
       if (activeRef.current?.id === convoId) {
         setActive((prev) => (prev && prev.id === convoId ? { ...prev, title: serverCleaned } : prev));
@@ -673,6 +744,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
 
   async function refreshConversation(id: string): Promise<ConversationDetail | null> {
     try {
+    if (shared.records[id]) { const snapshot = await shared.synchronize(id); return snapshot?.conversation ?? null; }
     const [detail, events, conversationTurns, inbox] = await Promise.all([
       request<ConversationDetail>(`/conversations/${id}`),
       request<TraceEvent[]>(`/conversations/${id}/trace`),
@@ -721,7 +793,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
     return () => window.clearInterval(timer);
   }, [active?.id, queuedInputs]);
 
-  async function openConversation(id: string) {
+  async function openConversation(id: string, sharedBinding = Boolean(shared.records[id])) {
     setEditingTitle(false);
     activeIdRef.current = id;
     const [detail, events, turns, inbox] = await Promise.all([
@@ -747,6 +819,8 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
       void autoUpdateTitle(id, detail.providerId || selectedProviderId);
     }
 
+    if (sharedBinding) { setExecutionTarget('cloud'); void shared.synchronize(id).catch(error => setNotice(error instanceof Error ? error.message : '同步失败', 'error')); return; }
+    setExecutionTarget('current');
     const running = turns.find((turn) => turn.status === 'running' || turn.status === 'cancelling' || turn.status === 'awaiting_approval');
     if (running) {
       void observeTurn(running.id, id);
@@ -756,6 +830,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
   const handleMoveConversation = useCallback(async (conversationId: string, projectId: string) => {
     try {
       await updateConversationProject(conversationId, projectId);
+      if (shared.records[conversationId]) await shared.synchronize(conversationId);
       setConversations((items) =>
         items.map((c) => (c.id === conversationId ? { ...c, projectId: projectId || undefined } : c))
       );
@@ -767,7 +842,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '转移项目失败', 'error');
     }
-  }, [projects, setNotice]);
+  }, [projects, setNotice, shared]);
 
   async function handleNewInProject(projectId: string) {
     if (executionTarget !== 'local' && !providers.length) {
@@ -798,6 +873,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
     setActive(null);
     setTrace([]);
     setTurns([]);
+    setExecutionTarget(onLogout ? 'cloud' : 'current'); setSelectedProviderId(providers[0]?.id ?? ''); newCloudKey.current = '';
     setNotice('');
     setTimeout(() => {
       composerInputRef.current?.focus();
@@ -810,6 +886,27 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
     const sourceId = activeRef.current?.id;
     setRoutingBusy(true);
     try {
+      if ((sourceId && shared.records[sourceId]) || executionTarget === 'cloud') {
+        try {
+          let snapshot = sourceId ? shared.snapshots[sourceId] : undefined;
+          if (sourceId && !shared.records[sourceId]) { await showCloudSharing(sourceId); return false; }
+          if (!sourceId) {
+            if (!cloudProviderId || !cloudProviders.some(item => item.id === cloudProviderId)) throw new Error('请明确选择云端可用的模型');
+            if (!newCloudKey.current) newCloudKey.current = crypto.randomUUID();
+            snapshot = await shared.create(cloudProviderId, 'workspace_autonomous', newCloudKey.current);
+            const created = snapshot.conversation; activeIdRef.current = created.id; activeRef.current = created; setActive(created);
+            setConversations(items => [created, ...items.filter(item => item.id !== created.id)]); newCloudKey.current = '';
+          }
+          if (!snapshot || snapshot.state !== 'ready') throw new Error('本地会话和产物尚未同步完成，消息未发送');
+          const id = snapshot.conversation.id;
+          const signature = JSON.stringify({ content, artifactIds: inputArtifacts.map(item => item.id) });
+          const attempt = sharedAttempt(id, signature);
+          await shared.send(snapshot, content, inputArtifacts, attempt.key);
+          clearSharedAttempt(id); setNotice('');
+          void shared.synchronize(id).catch(error => setNotice(error instanceof Error ? error.message : '同步失败', 'error'));
+          return true;
+        } catch (error) { setNotice(error instanceof Error ? error.message : '云端发送失败', 'error'); return false; }
+      }
       try {
         const state = await refreshExecutionState();
         setExecutionNodes(state.nodes); setExecutionTasks(state.tasks); setExecutionReadError('');
@@ -821,9 +918,9 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
         setNotice(cause instanceof Error ? cause.message : '执行状态核验失败，消息未发送', 'error');
         return false;
       }
-      if (executionTarget !== 'cloud' && active && runningConvosRef.current[active.id]) {
+      if (active && runningConvosRef.current[active.id]) {
         if (inputArtifacts.length > 0) {
-          setNotice('附件任务需要创建独立的云端或本地执行任务；请等当前回合结束后再提交附件。', 'error');
+          setNotice('请等当前回合结束后再发送附件；已选择的文件会保留。', 'error');
           return false;
         }
         try {
@@ -867,20 +964,6 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
         }
         const pending: Message = { id: `pending-${Date.now()}`, role: 'user', content, createdAt: new Date().toISOString() };
         if (executionTarget !== 'local') setActive({ ...target, messages: [...target.messages, pending] });
-        if (executionTarget === 'cloud') {
-          const key = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-          const submitted = await request<{ task: CloudExecutionTask; created: boolean }>(`/conversations/${encodeURIComponent(target.id)}/tasks/cloud`, {
-            method: 'POST',
-            headers: { 'Idempotency-Key': key },
-            body: JSON.stringify({ content, artifactIds: inputArtifacts.map((artifact) => artifact.id) }),
-          });
-          if (submitted.task.status !== 'queued' || !submitted.task.id) throw new Error('云端任务没有读回为已排队状态。');
-          setActiveCloudTaskId(submitted.task.id);
-          setCloudTaskConversationId(target.id);
-          setNotice(`任务 ${submitted.task.id} 已持久进入云端队列。`);
-          void monitorCloudTask(submitted.task.id, target.id);
-          return true;
-        }
         if (executionTarget === 'local') {
           const node = requireExecutionNode(await getExecutionNodes(), selectedExecutionNodeId);
           const nodeProviderId = selectedNodeProviderId || node.catalog?.models[0]?.id;
@@ -896,7 +979,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
         }
         const receipt = await request<TurnReceipt>(`${API_V2}/agent/conversations/${target.id}/turns`, {
           method: 'POST',
-          body: JSON.stringify({ content }),
+          body: JSON.stringify({ content, ...(inputArtifacts.length ? { artifactIds: inputArtifacts.map((artifact) => artifact.id) } : {}) }),
         });
         if (receipt.status === 'queued') {
           setNotice('运行容量已满，消息已安全加入队列，空闲时会自动开始。');
@@ -916,6 +999,11 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
 
   async function cancelTurn() {
     if (!active) return;
+    if (shared.records[active.id]) {
+      try { await request(`/shared/conversations/${encodeURIComponent(active.id)}/cancel`, { method: 'POST', body: '{}' }); await shared.synchronize(active.id); }
+      catch (error) { setNotice(error instanceof Error ? error.message : '云端停止请求失败', 'error'); }
+      return;
+    }
     const taskToCancel = taskBarrier && !['reported_succeeded', 'needs_reconciliation'].includes(taskBarrier.status) ? taskBarrier.id : cloudTaskConversationId === active.id ? activeCloudTaskId : '';
     if (taskToCancel) {
       try {
@@ -991,6 +1079,14 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
   async function retryTurn(turnId: string, editedContent?: string): Promise<boolean> {
     const conversationId = activeRef.current?.id;
     if (!conversationId) return false;
+    if (shared.records[conversationId]) {
+      try {
+        const signature = JSON.stringify(['retry', turnId, editedContent]);
+        const attempt = sharedAttempt(conversationId, signature);
+        await shared.operation(conversationId, { operation: 'retry', turnId, content: editedContent, revision: shared.snapshots[conversationId]?.revision }, attempt.key);
+        clearSharedAttempt(conversationId); setNotice(''); return true;
+      } catch (error) { setNotice(error instanceof Error ? error.message : '云端重试失败', 'error'); return false; }
+    }
     const inputMessageId = turns.find((turn) => turn.id === turnId)?.inputMessageId;
     const prior = activeRef.current;
     if (editedContent !== undefined && prior && inputMessageId) {
@@ -1017,10 +1113,11 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
 
   async function reconcileTurn(turnId: string, outcome: 'no_effect_applied' | 'effect_applied' | 'still_unknown', note: string): Promise<boolean> {
     try {
-      const response = await request<{ reconciliation: { turnId: string; decision: string; note: string }; turn: AgentTurn; history: { decision: string; note: string }[] }>(`${API_V2}/agent/turns/${encodeURIComponent(turnId)}/reconcile`, {
-        method: 'POST',
-        body: JSON.stringify({ outcome, note }),
-      });
+      type ReconciliationResponse = { reconciliation: { turnId: string; decision: string; note: string }; turn: AgentTurn; history: { decision: string; note: string }[] };
+      const conversationId = activeRef.current?.id;
+      const response = conversationId && shared.records[conversationId]
+        ? await shared.operation<ReconciliationResponse>(conversationId, { operation: 'reconcile', turnId, outcome, note }, crypto.randomUUID())
+        : await request<ReconciliationResponse>(`${API_V2}/agent/turns/${encodeURIComponent(turnId)}/reconcile`, { method: 'POST', body: JSON.stringify({ outcome, note }) });
       const expected = outcome === 'no_effect_applied'
         ? { recoveryClass: 'safe_to_retry', status: 'interrupted' }
         : outcome === 'effect_applied'
@@ -1044,7 +1141,10 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
 
   async function forkTurn(turnId: string): Promise<boolean> {
     try {
-      const created = await request<ConversationDetail>(`${API_V2}/agent/turns/${encodeURIComponent(turnId)}/fork`, { method: 'POST' });
+      const conversationId = activeRef.current?.id;
+      const created = conversationId && shared.records[conversationId]
+        ? await shared.operation<ConversationDetail>(conversationId, { operation: 'fork', turnId }, crypto.randomUUID())
+        : await request<ConversationDetail>(`${API_V2}/agent/turns/${encodeURIComponent(turnId)}/fork`, { method: 'POST' });
       const readback = await request<ConversationDetail>(`/conversations/${encodeURIComponent(created.id)}`);
       if (readback.id !== created.id || !readback.parentConversationId || !readback.branchFromMessageId || !readback.messages.length || readback.messages[readback.messages.length - 1].role !== 'assistant') {
         throw new Error('分支会话读回与源回答不一致');
@@ -1054,7 +1154,7 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
         throw new Error('会话列表尚未读到新分支');
       }
       setConversations(conversationsReadback);
-      await openConversation(readback.id);
+      await openConversation(readback.id, Boolean(conversationId && shared.records[conversationId]));
       setNotice('');
       return true;
     } catch (error) {
@@ -1063,8 +1163,8 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
     }
   }
 
-  const isCurrentSending = active ? !!runningConvos[active.id] || (activeCloudTaskId !== '' && cloudTaskConversationId === active.id) || !!(taskBarrier && !['reported_succeeded', 'needs_reconciliation'].includes(taskBarrier.status)) : false;
-  const currentTurn = active ? turns.find((turn) => turn.id === runningConvos[active.id]?.turnId) : undefined;
+  const isCurrentSending = active ? activeSharedSnapshot?.state === 'running' || !!runningConvos[active.id] || (activeCloudTaskId !== '' && cloudTaskConversationId === active.id) || !!(taskBarrier && !['reported_succeeded', 'needs_reconciliation'].includes(taskBarrier.status)) : false;
+  const currentTurn = active ? turns.find((turn) => turn.id === runningConvos[active.id]?.turnId || (activeSharedRecord && ['running','awaiting_approval','cancelling'].includes(turn.status))) : undefined;
   const currentTrace = active ? (runningConvos[active.id]?.trace ?? trace) : [];
   const backgroundRunningCount = useMemo(() => {
     return Object.keys(runningConvos).filter((id) => id !== active?.id).length;
@@ -1092,9 +1192,14 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
  {!onLogout && <DeviceAccount/>}
  {onLogout && <button type="button" className="sidebar-toggle-button" disabled={logoutBusy} onClick={() => void logout()} title="退出登录" aria-label="退出登录"><LogOut size={17} aria-hidden="true" /></button>}
       </div>
+      {sharingConversation && <ShareConversationDialog title={sharingConversation.title} providers={cloudProviders} onClose={() => setSharingConversation(null)} onPublish={async providerId => {
+        const id = sharingConversation.id; setRoutingBusy(true);
+        try { const saved = await shared.publish(id, providerId); await openConversation(id, true); setActive(saved.conversation); setExecutionTarget('cloud'); }
+        finally { setRoutingBusy(false); }
+      }} />}
       {mobileViewport && !sidebarCollapsed && <div className="mobile-sidebar-backdrop" onClick={() => setSidebarCollapsed(true)} aria-hidden="true" />}
       <Sidebar
-        executionLocation={<ExecutionLocation target={taskBarrier ? (taskBarrier.payload?.sourceConversationId ? 'local' : 'cloud') : executionTarget} nodeId={taskBarrier?.payload?.sourceConversationId ? taskBarrier.nodeId : selectedExecutionNodeId} nodes={executionNodes} barrier={taskBarrier} error={executionReadError} busy={routingBusy} onChange={(target, nodeId) => void changeExecutionTarget(target, nodeId)} onDevices={() => { if (mobileViewport) setSidebarCollapsed(true); setExecutionNodesOpen(true); }} onTasks={() => openTaskHandoff()} />}
+        executionLocation={<ExecutionLocation target={taskBarrier ? (taskBarrier.payload?.sourceConversationId ? 'local' : 'cloud') : activeSharedRecord ? 'cloud' : executionTarget} nodeId={taskBarrier?.payload?.sourceConversationId ? taskBarrier.nodeId : selectedExecutionNodeId} nodes={executionNodes} barrier={taskBarrier} error={executionReadError} busy={routingBusy} onChange={(target, nodeId) => void changeExecutionTarget(target, nodeId)} onDevices={() => { if (mobileViewport) setSidebarCollapsed(true); setExecutionNodesOpen(true); }} onTasks={() => openTaskHandoff()} />}
         collapsed={sidebarCollapsed}
         mobileNavigation={mobileViewport}
         onCloseMobile={() => setSidebarCollapsed(true)}
@@ -1111,6 +1216,8 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
         onCreateProject={() => { if (mobileViewport) setSidebarCollapsed(true); setEditingProject(null); }}
         onEditProject={(proj) => { if (mobileViewport) setSidebarCollapsed(true); setEditingProject(proj); }}
         onMoveConversation={handleMoveConversation}
+        onShareConversation={(id) => { void showCloudSharing(id); }}
+        sharedConversationIds={Object.keys(shared.records)}
         onDeleteConversation={(id) => { if (mobileViewport) setSidebarCollapsed(true); requestConversationDeletion(id); }}
         hasRecentlyDeleted={hasRecoverableConversations}
         onOpenRecentlyDeleted={() => { if (mobileViewport) setSidebarCollapsed(true); setRecentlyDeletedOpen(true); }}
@@ -1355,18 +1462,29 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
             ) : (
               <span className="status-pill" aria-live="polite">
                 <i className="status-dot" aria-hidden="true" />
-                <span>就绪</span>
+                <span>{activeSharedRecord ? sharedStateShortLabel(activeSharedSnapshot?.state || activeSharedRecord.state) : '就绪'}</span>
               </span>
             )}
           </div>
         </header>
+        {shared.directoryError && !activeSharedRecord && <div className="shared-conversation-status" role="alert"><span>云端会话目录读取失败：{shared.directoryError}</span><button type="button" onClick={() => void shared.refreshIndex().catch(error => setNotice(error instanceof Error ? error.message : '连接失败', 'error'))}>重试</button></div>}
+        {activeSharedRecord && <div className="shared-conversation-status" role="status" aria-live="polite">
+          <span>{sharedStateLabel(activeSharedSnapshot?.state ?? activeSharedRecord.state)}</span>
+          {activeSharedSnapshot?.error && <span>{activeSharedSnapshot.error}</span>}
+          <button type="button" onClick={() => void shared.synchronize(activeSharedRecord.conversationId).catch(error => setNotice(error instanceof Error ? error.message : '同步失败', 'error'))}>重新同步</button>
+          {!!activeSharedSnapshot?.files.length && <details><summary>共享产物 · {activeSharedSnapshot.files.length}</summary><ul>{activeSharedSnapshot.files.map(file => <li key={file.path}><a href={`${API}/shared/conversations/${encodeURIComponent(activeSharedRecord.conversationId)}/files/${encodeURIComponent(file.artifactId)}`} download>{file.path}</a></li>)}</ul></details>}
+        </div>}
         <div className="workspace-grid">
           <Chat
             composerInputRef={composerInputRef}
             active={active}
-            providers={providers}
-            selectedProviderId={selectedProviderId}
+            providers={activeSharedRecord || executionTarget === 'cloud' ? cloudProviders : providers}
+            selectedProviderId={activeSharedRecord ? active?.providerId ?? '' : executionTarget === 'cloud' ? cloudProviderId : selectedProviderId}
             onSelectProvider={(id) => {
+              if (activeSharedSnapshot) {
+                void shared.settings(activeSharedSnapshot, { providerId: id }).catch(error => setNotice(error instanceof Error ? error.message : '云端模型修改失败', 'error')); return;
+              }
+              if (executionTarget === 'cloud') { setCloudProviderId(id); return; }
               setSelectedProviderId(id);
               if (active) {
                 setActive((prev) => prev ? { ...prev, providerId: id } : null);
@@ -1381,6 +1499,16 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
             turns={turns}
             onPermissionProfileChange={async (profile) => {
               try {
+                if (activeSharedSnapshot) {
+                  const saved = await shared.settings(activeSharedSnapshot, { profile });
+                  if (saved.conversation.permissionProfile !== profile) throw new Error('云端权限未能读回');
+                  setActive(saved.conversation); return true;
+                }
+                if (executionTarget === 'cloud' && !active) {
+                  if (!cloudProviderId) throw new Error('请先选择云端模型');
+                  const saved = await shared.create(cloudProviderId, profile, crypto.randomUUID());
+                  activeIdRef.current = saved.conversation.id; setActive(saved.conversation); return true;
+                }
                 if (active) {
                   const saved = await updateConversationPermissionProfile<ConversationDetail>(active.id, profile);
                   if (saved.id !== active.id || saved.permissionProfile !== profile) {
@@ -1415,8 +1543,10 @@ function WorkspaceApp({onLogout}: {onLogout?: () => Promise<void>}) {
             unifiedPlugins={unifiedPlugins}
             onNotice={setNotice}
             onSend={send}
-            executionTarget={executionTarget}
+            executionTarget={activeSharedRecord ? 'cloud' : executionTarget}
             routingBusy={routingBusy}
+            sharedConversation={Boolean(activeSharedRecord)}
+            synchronizationBlocked={sharedBlocked}
             executionNodes={executionNodes}
             selectedExecutionNodeId={selectedExecutionNodeId}
             selectedNodeProviderId={selectedNodeProvider?.id??''}
@@ -1640,6 +1770,8 @@ function Sidebar({
   onEditProject,
   onMoveConversation,
   onDeleteConversation,
+  onShareConversation,
+  sharedConversationIds,
   hasRecentlyDeleted,
   onOpenRecentlyDeleted,
 }: {
@@ -1661,6 +1793,8 @@ function Sidebar({
   onEditProject: (project: Project) => void;
   onMoveConversation: (conversationId: string, projectId: string) => void;
   onDeleteConversation: (conversationId: string) => void;
+  onShareConversation: (conversationId: string) => void;
+  sharedConversationIds: string[];
   hasRecentlyDeleted: boolean;
   onOpenRecentlyDeleted: () => void;
 }) {
@@ -1857,7 +1991,8 @@ function Sidebar({
                                     {isProjectPluginEnabled && (
                                       <>
                                         <div className="sidebar-popover-divider" />
-                                        <button
+                                        {!sharedConversationIds.includes(item.id) && <button type="button" className="sidebar-popover-item" onClick={() => { onShareConversation(item.id); setPopoverConvoId(null); }}>在云端继续</button>}
+                                    <button
                                           type="button"
                                           className="sidebar-popover-item"
                                           onClick={() => {
@@ -1990,6 +2125,7 @@ function Sidebar({
                         </>
                       )}
                       {isProjectPluginEnabled && <div className="sidebar-popover-divider" />}
+                      {!sharedConversationIds.includes(item.id) && <button type="button" className="sidebar-popover-item" onClick={() => { onShareConversation(item.id); setPopoverConvoId(null); }}>在云端继续</button>}
                       <button
                         type="button"
                         className="sidebar-popover-item danger"
@@ -2275,6 +2411,8 @@ function Chat({
   onSend,
   executionTarget,
   routingBusy,
+  sharedConversation,
+  synchronizationBlocked,
   executionNodes,
   selectedExecutionNodeId,
   selectedNodeProviderId,
@@ -2307,6 +2445,8 @@ function Chat({
   queuedInputs: InboxInput[];
   onSend: (content: string, inputArtifacts?: UserArtifact[]) => Promise<boolean>;
   executionTarget: 'current' | 'cloud' | 'local';
+  sharedConversation: boolean;
+  synchronizationBlocked: boolean;
   routingBusy: boolean;
   executionNodes: ExecutionNode[];
   selectedExecutionNodeId: string;
@@ -2347,6 +2487,7 @@ function Chat({
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const permissionMenuRef = useRef<HTMLDivElement>(null);
   const taskFileInputRef = useRef<HTMLInputElement>(null);
+  const taskFolderInputRef = useRef<HTMLInputElement>(null);
   const fallbackComposerInputRef = useRef<HTMLTextAreaElement>(null);
   const composerInputRef = externalComposerInputRef ?? fallbackComposerInputRef;
 
@@ -2413,7 +2554,7 @@ function Chat({
       const p = providers.find((item) => item.id === selectedProviderId);
       if (p) return p;
     }
-    return providers[0] || null;
+    return executionTarget === 'cloud' ? null : providers[0] || null;
   }, [active, selectedProviderId, providers, executionTarget, selectableProviders, selectedNodeProviderId]);
   const sessionId = active?.id || '__new__';
   const pendingApprovalEvents = liveTrace.filter((event) => event.kind.startsWith('approval.') || event.kind === 'tool.authorization_denied');
@@ -2433,7 +2574,7 @@ function Chat({
     if (!conversationId) return;
     let current = true;
     const revision = ++approvalLoadRevision.current;
-    void getConversationApprovals(conversationId).then((approvals) => {
+    void (sharedConversation ? request<ApprovalRequest[]>(`/shared/conversations/${encodeURIComponent(conversationId)}/approvals`) : getConversationApprovals(conversationId)).then((approvals) => {
       if (!current || revision !== approvalLoadRevision.current) return;
       setPendingApproval(approvals.find((approval) => approval.status === 'pending') ?? null);
       setApprovalLoadedConversationId(conversationId);
@@ -2443,13 +2584,32 @@ function Chat({
       setApprovalLoadedConversationId(conversationId);
     });
     return () => { current = false; };
-  }, [active?.id, approvalRefreshKey]);
+  }, [active?.id, approvalRefreshKey, sharedConversation]);
 
   const [draftsMap, setDraftsMap] = useState<Record<string, ConversationDraft>>(() => loadStoredDrafts());
   const draftsMapRef = useRef(draftsMap);
   const [taskFilesBySession, setTaskFilesBySession] = useState<Record<string, { id: string; file: File }[]>>({});
   const [uploadProgress, setUploadProgress] = useState('');
   const uploadAbortRef = useRef<AbortController | null>(null);
+  const submissionSessionRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    // The first send creates a durable conversation before dispatch. Keep its
+    // draft/files visible on failure instead of stranding them under __new__.
+    if (submissionSessionRef.current !== '__new__' || sessionId === '__new__') return;
+    submissionSessionRef.current = sessionId;
+    setDraftsMap((previous) => {
+      if (!previous.__new__) return previous;
+      const next = { ...previous, [sessionId]: previous.__new__ };
+      delete next.__new__;
+      return next;
+    });
+    setTaskFilesBySession((previous) => {
+      if (!previous.__new__) return previous;
+      const next = { ...previous, [sessionId]: previous.__new__ };
+      delete next.__new__;
+      return next;
+    });
+  }, [sessionId]);
 
   useEffect(() => {
     draftsMapRef.current = draftsMap;
@@ -2539,10 +2699,17 @@ function Chat({
   }, []);
 
   const clearCurrentDraft = useCallback(() => {
+    const submittedSessionId = submissionSessionRef.current ?? sessionId;
     setDraftsMap((prev) => {
-      if (!prev[sessionId]) return prev;
+      if (!prev[submittedSessionId]) return prev;
       const next = { ...prev };
-      delete next[sessionId];
+      delete next[submittedSessionId];
+      return next;
+    });
+    setTaskFilesBySession((prev) => {
+      if (!prev[submittedSessionId]) return prev;
+      const next = { ...prev };
+      delete next[submittedSessionId];
       return next;
     });
   }, [sessionId]);
@@ -2597,12 +2764,8 @@ function Chat({
     const files = e.dataTransfer?.files;
     if (!files) return;
     const targetSessionId = sessionId;
-    if (executionTarget !== 'current') {
-      const generalFiles = Array.from(files).filter((file) => !file.type.startsWith('image/'));
-      if (generalFiles.length > 0) {
-        void addTaskFiles(generalFiles);
-      }
-    }
+    const generalFiles = Array.from(files).filter((file) => !file.type.startsWith('image/'));
+    if (generalFiles.length > 0) void addTaskFiles(generalFiles);
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       if (file.type.startsWith('image/')) {
@@ -2641,20 +2804,21 @@ function Chat({
   const [submitting, setSubmitting] = useState(false);
   const submit = async () => {
     const textValue = draft.trim();
-    if (!submitting && !routingBusy && !permissionSaving && (textValue || attachments.length > 0 || taskFiles.length > 0)) {
+    if (!submitting && !routingBusy && !synchronizationBlocked && !permissionSaving && currentProvider && (textValue || attachments.length > 0 || taskFiles.length > 0)) {
       let fullContent = textValue;
       const taskInputMode = executionTarget !== 'current';
       if (attachments.length > 0 && !taskInputMode) {
         const imgPart = attachments.map((a) => '![' + a.name + '](' + a.dataUrl + ')').join('\n\n');
         fullContent = fullContent ? fullContent + '\n\n' + imgPart : imgPart;
       }
+      submissionSessionRef.current = sessionId;
       setSubmitting(true);
       try {
-        if (taskInputMode && (taskFiles.length > 0 || attachments.length > 0)) {
+        if (taskFiles.length > 0 || (taskInputMode && attachments.length > 0)) {
           const abort = new AbortController();
           uploadAbortRef.current = abort;
           const files = [...taskFiles];
-          for (const attachment of attachments) {
+          for (const attachment of taskInputMode ? attachments : []) {
             const response = await fetch(attachment.dataUrl);
             if (!response.ok) throw new Error(`读取图片 ${attachment.name} 失败。`);
             const blob = await response.blob();
@@ -2676,33 +2840,41 @@ function Chat({
             }
             uploaded.push(artifact);
           }
-          setUploadProgress('附件已校验并保存，正在创建任务…');
+          setUploadProgress('附件已校验并保存，正在发送…');
           const requestContent = fullContent || '请检查并处理我附加的文件。';
           if (await onSend(requestContent, uploaded)) {
             clearCurrentDraft();
-            setTaskFilesBySession((previous) => { const next = { ...previous }; delete next[sessionId]; return next; });
           }
         } else if (await onSend(fullContent)) clearCurrentDraft();
       } catch (error) {
         onNotice?.(error instanceof Error ? error.message : '附件上传失败', 'error');
       } finally {
         uploadAbortRef.current = null;
+        submissionSessionRef.current = null;
         setUploadProgress('');
         setSubmitting(false);
       }
     }
   };
 
+  async function addTaskFolder(files: File[]) {
+    if (!files.length) return;
+    try { await addTaskFiles([archiveFolder(files)]); }
+    catch (cause) { onNotice?.(cause instanceof Error ? cause.message : '添加文件夹失败', 'error'); }
+  }
+
   async function addTaskFiles(fileList: FileList | File[] | null) {
     if (!fileList?.length) return;
     const targetSessionId = sessionId;
-    const next = await Promise.all(Array.from(fileList, async (file) => {
-      const identity = new TextEncoder().encode(`${targetSessionId}\0${file.name}\0${file.size}\0${file.lastModified}`);
-      const digest = await crypto.subtle.digest('SHA-256', identity);
-      const id = [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, '0')).join('');
-      return { id, file };
-    }));
-    setTaskFilesBySession((previous) => ({ ...previous, [targetSessionId]: [...(previous[targetSessionId] ?? []).filter((item) => !next.some((candidate) => candidate.id === item.id)), ...next] }));
+    try {
+      const next = await Promise.all(Array.from(fileList, async (file) => {
+        const identity = new TextEncoder().encode(`${targetSessionId}\0${file.name}\0${file.size}\0${file.lastModified}`);
+        const digest = await crypto.subtle.digest('SHA-256', identity);
+        const id = [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, '0')).join('');
+        return { id, file };
+      }));
+      setTaskFilesBySession((previous) => ({ ...previous, [targetSessionId]: [...(previous[targetSessionId] ?? []).filter((item) => !next.some((candidate) => candidate.id === item.id)), ...next] }));
+    } catch (cause) { onNotice?.(cause instanceof Error ? cause.message : '添加文件失败', 'error'); }
   }
 
   return (
@@ -2756,7 +2928,7 @@ function Chat({
             const associatedTurns = turns.filter((turn) => message.role === 'assistant' ? turn.resultMessageId === message.id : turn.inputMessageId === message.id);
             const messageTurn = associatedTurns.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt))[0];
             const latestMessage = active.messages[active.messages.length - 1]?.id === message.id;
-            const retryable = !!messageTurn && latestMessage && message.role === 'user' &&
+            const retryable = !!messageTurn && !messageTurn.archived && latestMessage && message.role === 'user' &&
               ['failed', 'cancelled', 'interrupted', 'incomplete'].includes(messageTurn.status) &&
               messageTurn.recoveryClass !== 'unknown_external_effect' && messageTurn.recoveryClass !== 'external_effect_confirmed';
             const isEditingMessage = editingMessageId === message.id && retryable;
@@ -2820,7 +2992,7 @@ function Chat({
                       <Pencil size={14} strokeWidth={1.8} aria-hidden="true" />
                     </button>
                   )}
-                  {message.role === 'assistant' && messageTurn?.status === 'completed' && messageTurn.resultMessageId === message.id && conversationForkEnabled && (
+                  {message.role === 'assistant' && !messageTurn?.archived && messageTurn?.status === 'completed' && messageTurn.resultMessageId === message.id && conversationForkEnabled && (
                     <button
                       type="button"
                       className="message-action-icon"
@@ -2840,7 +3012,7 @@ function Chat({
             );
           })
         )}
-        {turns.filter((turn) => turn.status === 'needs_reconciliation' && turn.recoveryClass === 'unknown_external_effect').map((turn) => (
+        {turns.filter((turn) => !turn.archived && turn.status === 'needs_reconciliation' && turn.recoveryClass === 'unknown_external_effect').map((turn) => (
           <TurnReconciliationPanel key={turn.id} turn={turn} busy={messageActionBusy} onBusyChange={setMessageActionBusy} onSubmit={onReconcileTurn} />
         ))}
         {sending && (
@@ -2867,6 +3039,7 @@ function Chat({
           <PendingPermissionApproval
             key={visiblePendingApproval.id}
             approval={visiblePendingApproval}
+            sharedConversation={sharedConversation}
             onResolved={() => {
               approvalLoadRevision.current += 1;
               setPendingApproval((current) => current?.id === visiblePendingApproval.id ? null : current);
@@ -2885,6 +3058,7 @@ function Chat({
       )}
       <div className="composer-wrap" onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
         <input ref={taskFileInputRef} className="composer-file-input" type="file" multiple onChange={(event) => { void addTaskFiles(event.target.files); event.target.value = ''; }} aria-label="选择任务输入文件" />
+        <input ref={taskFolderInputRef} className="composer-file-input" type="file" multiple {...{ webkitdirectory: '', directory: '' }} onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; void addTaskFolder(files); }} aria-label="选择任务输入文件夹" />
         <div className="composer">
         {attachments.length > 0 && (
           <div className="composer-attachments">
@@ -2935,17 +3109,16 @@ function Chat({
               ? '可以先输入下一条消息，当前任务完成后发送…'
               : '描述目标、约束，或者下一步行动…'
           }
-          disabled={!selectableProviders.length || permissionSaving}
+          disabled={(executionTarget !== 'cloud' && !sharedConversation && !selectableProviders.length) || permissionSaving}
           aria-label="输入消息内容"
         />
         <div className="composer-row">
-          <button type="button" className="composer-icon-button composer-attach-button" onClick={() => taskFileInputRef.current?.click()} disabled={executionTarget === 'current' || submitting || sending} title={executionTarget === 'current' ? '附件任务请选择云端或本地执行' : '附加文件到云端或本地任务'} aria-label="附加任务文件"><Paperclip size={14} /></button>
           <div className="composer-more-anchor" ref={moreMenuRef}>
-            <button type="button" className="composer-icon-button" aria-label="附件与插件" aria-haspopup="dialog" aria-expanded={moreMenuOpen} onClick={() => { setPermissionMenuConversationId(''); setModelMenuOpen(false); setMoreMenuOpen(!moreMenuOpen); }}><Plus size={22} aria-hidden="true" /></button>
-            {moreMenuOpen && <div className="composer-more-menu" role="dialog" aria-label="附件与插件">
-              <button type="button" disabled={executionTarget === 'current' || submitting || sending || routingBusy} onClick={() => { setMoreMenuOpen(false); taskFileInputRef.current?.click(); }}><Paperclip size={18} aria-hidden="true" /><span>添加任务文件</span></button>
-              {executionTarget === 'current' && <p>在侧边栏选择云端或电脑后可附加文件</p>}
-              <button type="button" onClick={() => { setMoreMenuOpen(false); onOpenPlugins('all'); }}><Layers size={18} aria-hidden="true" /><span>插件与能力</span><small>{activeExtensionCount}</small></button>
+            <button type="button" className="composer-icon-button composer-attach-button" onClick={() => { setPermissionMenuConversationId(''); setModelMenuOpen(false); setMoreMenuOpen(!moreMenuOpen); }} disabled={submitting || sending || routingBusy} title="添加文件或文件夹" aria-label="附加任务文件" aria-haspopup="dialog" aria-expanded={moreMenuOpen}><Paperclip size={14} /></button>
+            <button type="button" className="composer-icon-button composer-mobile-attach-trigger" aria-label="添加附件" aria-haspopup="dialog" aria-expanded={moreMenuOpen} onClick={() => { setPermissionMenuConversationId(''); setModelMenuOpen(false); setMoreMenuOpen(!moreMenuOpen); }}><Plus size={22} aria-hidden="true" /></button>
+            {moreMenuOpen && <div className="composer-more-menu" role="dialog" aria-label="添加附件">
+              <button type="button" disabled={submitting || sending || routingBusy} onClick={() => { setMoreMenuOpen(false); taskFileInputRef.current?.click(); }}><Paperclip size={18} aria-hidden="true" /><span>添加任务文件</span></button>
+              <button type="button" disabled={submitting || sending || routingBusy} onClick={() => { setMoreMenuOpen(false); taskFolderInputRef.current?.click(); }}><FolderPlus size={18} aria-hidden="true" /><span>添加文件夹</span></button>
             </div>}
           </div>
           <div className="composer-capability-bar" role="toolbar" aria-label="扩展能力入口">
@@ -3107,7 +3280,7 @@ function Chat({
                 type="button"
                 className="composer-icon-button send-btn"
                 onClick={() => void submit()}
-                disabled={(!draft.trim() && attachments.length === 0 && taskFiles.length === 0) || !selectableProviders.length || submitting || permissionSaving || routingBusy}
+                disabled={(!draft.trim() && attachments.length === 0 && taskFiles.length === 0) || !selectableProviders.length || submitting || permissionSaving || routingBusy || synchronizationBlocked || !currentProvider}
                 title={active?.executionPaused ? '会话已暂停；发送新消息后继续' : '发送'}
                 aria-label={active?.executionPaused ? '发送消息并继续已暂停的会话' : '发送'}
               >
@@ -3285,7 +3458,7 @@ function ActivityTrace({
   );
 }
 
-function PendingPermissionApproval({ approval, onResolved }: { approval: ApprovalRequest; onResolved: () => void }) {
+function PendingPermissionApproval({ approval, onResolved, sharedConversation }: { approval: ApprovalRequest; onResolved: () => void; sharedConversation: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -3294,7 +3467,7 @@ function PendingPermissionApproval({ approval, onResolved }: { approval: Approva
     setBusy(true);
     setError('');
     try {
-      const resolved = await resolveAgentApproval(approval.id, choice);
+      const resolved = sharedConversation ? await request<ApprovalRequest>(`/shared/conversations/${encodeURIComponent(approval.conversationId)}/approvals/${encodeURIComponent(approval.id)}`, { method: 'POST', body: JSON.stringify({ choice }) }) : await resolveAgentApproval(approval.id, choice);
       const expectedStatus = choice === 'approve' ? 'approved' : 'denied';
       if (resolved.id !== approval.id || resolved.status !== expectedStatus) {
         throw new Error('权限决定未能保存');
@@ -3533,6 +3706,7 @@ function turnStatusLabel(status: string) {
 function continuationUnavailableLabel(reason: string) {
   const labels: Record<string, string> = {
     continuation_checkpoint_missing: '没有可用的进度检查点',
+    source_checkpoint_not_transferred: '本地历史已归档；云端可以基于聊天与文件继续，不能恢复本地进程检查点',
     runtime_state_not_resumable: '本轮依赖无法跨轮恢复的运行时状态或临时文件',
     continuation_not_at_safe_boundary: '停止时仍有未完成的模型或工具调用',
     snapshot_encryption_failed: '加密保存进度失败',

@@ -3,6 +3,15 @@ import type { ExecutionNode, ExecutionTask } from './api';
 export type ExecutionTarget = 'current' | 'cloud' | 'local';
 export type RoutedExecutionTask = ExecutionTask & { payload?: { conversationId?: string; sourceConversationId?: string } };
 
+// v0.2.4 serializes an empty task list as null. Do not mask malformed records.
+export function readExecutionTasks(value: unknown): RoutedExecutionTask[] {
+  if (value === null) return [];
+  if (!Array.isArray(value) || value.some((task) => !task || typeof task !== 'object' || typeof task.id !== 'string' || !task.id || typeof task.status !== 'string' || !task.status)) {
+    throw new Error('任务状态接口 /tasks 返回了无效数据，消息未发送。');
+  }
+  return value as RoutedExecutionTask[];
+}
+
 // Reconstruct from durable task records after reload and before submission.
 // Archived local results must be imported before the source can be continued.
 export function conversationTaskBarrier(tasks: RoutedExecutionTask[], conversationId?: string): RoutedExecutionTask | undefined {

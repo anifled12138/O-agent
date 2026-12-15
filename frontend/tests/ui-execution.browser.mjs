@@ -13,7 +13,7 @@ const source = { id: 'source', title: '检查项目架构', providerId: 'p1', pr
   { id: 'u1', role: 'user', content: '请检查这个项目的架构。' },
   { id: 'a1', role: 'assistant', content: '会话和产物需要在执行前同步。\n\n手机上应为回答留出左右边距，让长段落阅读更舒服。我们保留清晰的层级，并将输入框的设置收进图标菜单。\n\n```js\nconst workspace = await synchronizeConversationAndArtifacts();\n```' }
 ] };
-let tasks = [];
+let tasks = null; // Released v0.2.4 empty-list response.
 let nodes = [{ id: 'node1', name: '书房电脑', platform: 'windows', connectivity: 'connected', resources: { maxConcurrentTasks: 1 }, catalog: { models: [{ id: 'local1', name: 'Local provider', model: 'local-model' }] } }];
 let taskReadFails = false;
 let continuationFails = false;
@@ -29,6 +29,7 @@ await page.route('**/api/**', async (route) => {
   if (request.method() !== 'GET') mutations.push({ path, body: request.postDataJSON() });
   let body = [];
   if (path === '/auth/status') body = { authenticationRequired: false };
+  else if (path === '/shared/catalog') { if (taskReadFails) return route.fulfill({status:503,json:{error:'task state unavailable'}}); body=[provider]; }
   else if (path === '/providers') body = [provider];
   else if (path === '/plugins') body = [{ id: 'core:conversation_title', type: 'core', status: 'disabled' }];
   else if (path === '/conversations') body = continuation ? [source, continuation] : [source];
@@ -53,20 +54,25 @@ await page.route('**/api/**', async (route) => {
     tasks = [{ ...tasks[0], continuedConversation: continuation, continuationTaskId: task.id, continuationTaskStatus: task.status }, task];
     body = { conversation: continuation, project: null, task };
   }
-  return route.fulfill({ json: body });
+  return route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
 });
 try {
   await page.goto(process.env.O_UI_TEST_URL || 'http://127.0.0.1:5187');
   await page.getByRole('textbox', { name: '输入消息内容' }).waitFor();
   const toolbar = await page.locator('.composer-row').boundingBox();
   const controls = [];
-  for (const name of ['附件与插件', '会话权限模式：工作区自动', '选择模型，当前 claude-opus', '发送']) controls.push(await page.getByRole('button', { name, exact: true }).boundingBox());
+  for (const name of ['添加附件', '会话权限模式：工作区自动', '选择模型，当前 claude-opus', '发送']) controls.push(await page.getByRole('button', { name, exact: true }).boundingBox());
   assert(controls.every((box) => box && box.width >= 44 && box.height >= 44 && Math.abs(box.y - controls[0].y) < 2));
   assert(toolbar.height < 64, 'mobile toolbar must fit on one row');
   assert(await page.locator('.composer-attach-button').isHidden());
   assert(await page.locator('.composer-plugin-trigger').isHidden());
-  await page.getByRole('button', { name: '附件与插件' }).click();
-  assert(await page.getByRole('button', { name: '插件与能力' }).isVisible());
+  await page.getByRole('button', { name: '添加附件' }).click();
+  const attachmentMenu = page.getByRole('dialog', { name: '添加附件' });
+  assert(await attachmentMenu.getByRole('button', { name: '添加任务文件' }).isVisible());
+  assert(await attachmentMenu.getByRole('button', { name: '添加文件夹' }).isVisible());
+  assert.equal(await attachmentMenu.getByRole('button').count(), 2);
+  assert.equal(await attachmentMenu.getByText('插件与能力', { exact: true }).count(), 0);
+  assert.equal(await attachmentMenu.getByText('文件夹将保留目录结构并作为归档上传', { exact: true }).count(), 0);
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: '选择模型，当前 claude-opus' }).click();
   const modelMenu = await page.getByRole('dialog', { name: '选择模型' }).boundingBox();
@@ -152,7 +158,7 @@ try {
   await page.getByRole('button', { name: '展开侧边栏' }).click();
   await page.getByRole('button', { name: '执行位置 当前服务节点' }).click();
   taskReadFails = true;
-  await page.getByRole('button', { name: '云端任务队列', exact: true }).click();
+  await page.getByRole('button', { name: '云端执行', exact: true }).click();
   await page.getByRole('button', { name: '关闭侧边栏' }).click();
   await page.getByText('task state unavailable').waitFor();
   await page.getByRole('button', { name: '展开侧边栏' }).click();

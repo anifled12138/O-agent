@@ -40,6 +40,9 @@ import (
 )
 
 type Server struct {
+	sharedMu                  sync.Mutex
+	sharedLocks               map[string]*sync.Mutex
+	sharedClient              *http.Client
 	deviceVault               *secure.Vault
 	deviceAccount             *deviceaccount.Service
 	deviceAccountStartupError error
@@ -107,6 +110,7 @@ func (s *Server) Handler() http.Handler {
 	s.authRoutes(mux)
 	s.deviceAuthorizationRoutes(mux)
 	s.deviceAccountRoutes(mux)
+	s.sharedConversationRoutes(mux)
 	s.executionNodeRoutes(mux)
 	s.artifactRoutes(mux)
 	mux.HandleFunc("GET /api/v1/health", s.health)
@@ -216,7 +220,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v2/agent/turns/{id}/branch", s.turnBranch)
 	mux.HandleFunc("POST /api/v2/agent/turns/{id}/fork", s.turnFork)
 	mux.HandleFunc("GET /api/v2/agent/turns/{id}/events", s.turnEvents)
-	return s.recoverer(s.cors(s.logging(s.requireAuthentication(mux))))
+	return s.recoverer(s.cors(s.logging(s.requireAuthentication(s.sharedExecutionGuard(mux)))))
 }
 
 func (s *Server) sandboxConfigurationGet(w http.ResponseWriter, r *http.Request) {
@@ -1135,12 +1139,21 @@ func (s *Server) conversationCancel(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) turnSubmit(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Content string `json:"content"`
+		Content     string   `json:"content"`
+		ArtifactIDs []string `json:"artifactIds,omitempty"`
 	}
 	if !decode(w, r, &in) {
 		return
 	}
-	receipt, err := s.agent.Submit(r.Context(), s.workspaceID, r.PathValue("id"), in.Content)
+	// Attachments are verified and staged in the actual conversation workspace
+	// before submission. Their paths and hashes become durable message content,
+	// including when the existing scheduler queues the turn for later execution.
+	content, err := s.agent.PrepareConversationInputs(r.Context(), s.workspaceID, r.PathValue("id"), in.Content, in.ArtifactIDs)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	receipt, err := s.agent.Submit(r.Context(), s.workspaceID, r.PathValue("id"), content)
 	if err != nil {
 		fail(w, err)
 		return

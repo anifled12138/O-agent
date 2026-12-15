@@ -2077,6 +2077,7 @@ button, input, textarea, select {
 .evolution-backdrop,
 .modal-backdrop,
 .forge-backdrop {
+  -webkit-app-region: no-drag;
   position: fixed;
   inset: 0;
   z-index: 120;
@@ -4292,8 +4293,9 @@ button, input, textarea, select {
 .execution-location-state svg { flex: 0 0 auto; margin-top: 3px; }
 .execution-location-state button { padding: 4px 0; border: 0; background: transparent; color: var(--text-main); text-decoration: underline; cursor: pointer; text-align: left; font-size: 11px; }
 .task-handoff-guidance { padding: 10px 12px; background: var(--bg-muted); border-radius: 8px; color: var(--text-muted); font-size: 13px; line-height: 1.7; }
-.composer-mobile-icon, .composer-more-anchor { display: none; }
-.composer-more-menu { padding: 6px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-card); box-shadow: 0 8px 28px #0002; z-index: 80; }
+.composer-mobile-icon, .composer-mobile-attach-trigger { display: none; }
+.composer-more-anchor { position: relative; display: flex; }
+.composer-more-menu { position: absolute; bottom: calc(100% + 8px); left: 0; width: 270px; max-height: 420px; overflow-y: auto; padding: 6px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-card); box-shadow: 0 8px 28px #0002; z-index: 80; }
 .composer-more-menu button { display: flex; gap: 12px; align-items: center; width: 100%; min-height: 44px; padding: 10px; border: 0; border-radius: 8px; background: transparent; color: var(--text-main); font-size: 14px; text-align: left; cursor: pointer; }
 .composer-more-menu button:hover { background: var(--bg-muted); }
 .composer-more-menu button:disabled { opacity: .5; cursor: default; }
@@ -4332,6 +4334,7 @@ button, input, textarea, select {
   .composer-capability-bar { gap: 8px; }
   .composer-actions-right { gap: 8px; }
   .composer-more-anchor { display: flex; }
+  .composer-mobile-attach-trigger { display: flex; }
   .composer-attach-button, .composer-plugin-trigger { display: none !important; }
   .permission-profile-trigger { width: 44px; padding: 0 !important; border-color: transparent !important; border-radius: 50% !important; background: transparent !important; justify-content: center; color: var(--text-main) !important; }
   .permission-profile-trigger > svg:first-child { width: 21px; height: 21px; }
@@ -4351,3 +4354,10 @@ button, input, textarea, select {
   .notice-wrap { padding-inline: 16px; }
 }
 @media (prefers-reduced-motion: reduce) { .model-dropdown-menu { animation: none; } }
+
+.shared-conversation-status { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:10px 24px; border-bottom:1px solid var(--border); font-size:14px; }
+.shared-conversation-status button { min-height:36px; padding:4px 10px; border:1px solid var(--border); border-radius:8px; background:var(--surface); cursor:pointer; }
+.shared-conversation-status details { max-width:100%; }
+.shared-conversation-status ul { max-height:180px; overflow:auto; padding-left:20px; overflow-wrap:anywhere; }
+.device-account-dialog select { width:100%; min-height:44px; padding:10px; margin:8px 0 18px; border:1px solid var(--border); border-radius:8px; background:var(--surface); color:inherit; }
+@media (max-width: 680px) { .shared-conversation-status { padding:8px 16px; gap:8px; } }

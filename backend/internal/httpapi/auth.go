@@ -314,7 +314,7 @@ func (s *Server) requireAuthentication(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if r.URL.Path == "/api/v1/nodes/self/revoke" || r.URL.Path == "/api/v1/nodes/heartbeat" || r.URL.Path == "/api/v1/nodes/connect" || strings.HasPrefix(r.URL.Path, "/api/v1/nodes/tasks/") {
+		if r.URL.Path == "/api/v1/nodes/self/revoke" || r.URL.Path == "/api/v1/nodes/heartbeat" || r.URL.Path == "/api/v1/nodes/connect" || strings.HasPrefix(r.URL.Path, "/api/v1/nodes/tasks/") || strings.HasPrefix(r.URL.Path, "/api/v1/nodes/shared/") {
 			provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			if provided == "" || provided == r.Header.Get("Authorization") {
 				write(w, http.StatusUnauthorized, map[string]string{"error": "node credential required"})
@@ -334,6 +334,10 @@ func (s *Server) requireAuthentication(next http.Handler) http.Handler {
 					}
 				}
 				write(w, http.StatusUnauthorized, map[string]string{"error": "node credential is invalid or revoked"})
+				return
+			}
+			if node.UserID != s.workspaceID {
+				fail(w, domain.ErrUnauthorized)
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), executionNodeContextKey{}, node.ID)))

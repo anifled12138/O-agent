@@ -101,6 +101,9 @@ func (s *Store) createExecutionTaskActivatingConversation(ctx context.Context, t
 		return ExecutionTask{}, false, err
 	}
 	defer tx.Rollback()
+	if err := sharedTaskFenceTx(ctx, tx, task.UserID, task.Payload); err != nil {
+		return ExecutionTask{}, false, err
+	}
 	existing, readErr := executionTaskByKey(ctx, tx, task.UserID, task.IdempotencyKey)
 	if readErr == nil {
 		if existing.NodeID != task.NodeID || string(existing.Payload) != string(task.Payload) || task.LogicalTaskID != "" && existing.LogicalTaskID != task.LogicalTaskID || task.ParentTaskID != "" && existing.ParentTaskID != task.ParentTaskID || task.SegmentIndex != 0 && existing.SegmentIndex != task.SegmentIndex {
@@ -1418,7 +1421,7 @@ func (s *Store) ExecutionTasks(ctx context.Context, userID string) ([]ExecutionT
 	if err != nil {
 		return nil, err
 	}
-	var tasks []ExecutionTask
+	tasks := make([]ExecutionTask, 0)
 	for rows.Next() {
 		task, err := scanExecutionTask(rows)
 		if err != nil {

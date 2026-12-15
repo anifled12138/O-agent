@@ -52,6 +52,9 @@ func (s *Store) StartBranchAgentTurn(ctx context.Context, userID, sourceConversa
 		return err
 	}
 	defer tx.Rollback()
+	if err := executionFenceTx(ctx, tx, userID, sourceConversationID); err != nil {
+		return err
+	}
 	if branch.ID == "" || branch.ParentConversationID != sourceConversationID || branch.BranchFromMessageID != sourceInputMessageID || turn.ConversationID != branch.ID || turn.InputMessageID != input.ID || input.ConversationID != branch.ID || input.Role != "user" {
 		return domain.ErrInvalid
 	}
@@ -171,6 +174,9 @@ func (s *Store) ForkCompletedConversation(ctx context.Context, userID, sourceTur
 		return err
 	}
 	defer tx.Rollback()
+	if err := executionFenceTx(ctx, tx, userID, branch.ParentConversationID); err != nil {
+		return err
+	}
 	if branch.ID == "" || branch.UserID != userID || branch.ParentConversationID == "" || branch.BranchFromMessageID == "" || !branch.PermissionProfile.Valid() {
 		return domain.ErrInvalid
 	}
@@ -251,6 +257,9 @@ SELECT ?,user_id,generation_id,definition_digest,? FROM conversation_agent_bindi
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=? AND user_id=?`, branch.UpdatedAt, branch.ID, userID); err != nil {
+		return err
+	}
+	if err := bindSharedForkTx(ctx, tx, userID, sourceConversationID, branch.ID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -409,6 +418,9 @@ func (s *Store) startAgentTurn(ctx context.Context, userID string, turn domain.A
 		return err
 	}
 	defer tx.Rollback()
+	if err := executionFenceTx(ctx, tx, userID, turn.ConversationID); err != nil {
+		return err
+	}
 	var wasPaused bool
 	if err := tx.QueryRowContext(ctx, `SELECT execution_paused FROM conversations WHERE id=? AND user_id=?`, turn.ConversationID, userID).Scan(&wasPaused); errors.Is(err, sql.ErrNoRows) {
 		return domain.ErrNotFound
@@ -544,6 +556,9 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,'running',1,?,?)`, turn.ID, turn.ConversationID, us
 		if _, err := tx.ExecContext(ctx, `INSERT INTO conversation_lifecycle_events(id,conversation_id,kind,details_json,created_at) VALUES(?,?,?,?,?)`, "conversation_resumed_"+turn.ID, turn.ConversationID, "conversation.resumed", resumeDetails, input.CreatedAt); err != nil {
 			return err
 		}
+	}
+	if err := persistSharedReceiptTx(ctx, tx, userID, turn.ConversationID, domain.TurnReceipt{TurnID: turn.ID, ConversationID: turn.ConversationID, InputMessageID: input.ID, Status: "running"}); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -1071,6 +1086,9 @@ func (s *Store) StartContinuationAgentTurn(ctx context.Context, userID, sourceTu
 		return domain.TurnReceipt{}, false, err
 	}
 	defer tx.Rollback()
+	if err := executionFenceTx(ctx, tx, userID, turn.ConversationID); err != nil {
+		return domain.TurnReceipt{}, false, err
+	}
 	var conversationID, status, snapshotStatus, snapshotKey, consumedTurnID string
 	var sourceProvider, sourceGeneration, sourceDigest, sourceProfile, sourceChainID string
 	var sourceSequence int
@@ -1192,6 +1210,9 @@ VALUES(?,?,?,?,?,?,?,?,'',?,?,?,?,'running',2,?,?)`, turn.ID, conversationID, us
 	}
 	if conversationCount != 1 {
 		return domain.TurnReceipt{}, false, domain.ErrNotFound
+	}
+	if err := persistSharedReceiptTx(ctx, tx, userID, conversationID, domain.TurnReceipt{TurnID: turn.ID, ConversationID: conversationID, InputMessageID: input.ID, Status: "running", ContinuedFromTurnID: sourceTurnID, ContinuationChainID: chainID}); err != nil {
+		return domain.TurnReceipt{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.TurnReceipt{}, false, err
@@ -1751,6 +1772,9 @@ func (s *Store) QueueAgentInput(ctx context.Context, userID string, input domain
 		return err
 	}
 	defer tx.Rollback()
+	if err := executionFenceTx(ctx, tx, userID, input.ConversationID); err != nil {
+		return err
+	}
 	var userQueuedCount int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE user_id=? AND status='queued'`, userID).Scan(&userQueuedCount); err != nil {
 		return err
@@ -1786,6 +1810,9 @@ SELECT ?,?,?,?,'queued',?,? FROM conversations WHERE id=? AND user_id=? AND exec
 		return domain.ErrNotFound
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=? AND user_id=?`, input.CreatedAt, input.ConversationID, userID); err != nil {
+		return err
+	}
+	if err := persistSharedReceiptTx(ctx, tx, userID, input.ConversationID, domain.TurnReceipt{ConversationID: input.ConversationID, Status: "queued"}); err != nil {
 		return err
 	}
 	return tx.Commit()

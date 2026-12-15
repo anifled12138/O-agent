@@ -42,6 +42,19 @@ try{
  const composer=page.getByRole('textbox',{name:'输入消息内容'});await composer.waitFor();assert(await composer.isEnabled());
  await page.getByRole('button',{name:'账户与远程连接',exact:true}).click();
  const dialog=page.getByRole('dialog',{name:'账户与远程连接'});
+ assert(await dialog.evaluate(el=>!el.closest('.window-titlebar')), 'account dialog must live outside the native draggable/inert titlebar');
+ assert.equal(await dialog.locator('..').evaluate(el=>getComputedStyle(el).webkitAppRegion),'no-drag','modal backdrop must exclude the native drag region');
+ await dialog.getByRole('button',{name:'登录账户',exact:true}).click();
+ await dialog.getByRole('alert').filter({hasText:'请输入服务器地址'}).waitFor();
+ assert.equal(s.mutations.length,0,'empty server must not send a login request');
+ assert(await dialog.getByLabel('服务器地址').evaluate(el=>el===document.activeElement));
+ // Desktop dialog must remain interactive even when mobile navigation makes the titlebar inert.
+ await page.locator('.window-titlebar').evaluate(el=>el.setAttribute('inert',''));
+ await dialog.getByLabel('服务器地址').click();
+ await dialog.getByLabel('服务器地址').pressSequentially('https://account.example.test');
+ assert.equal(await dialog.getByLabel('服务器地址').inputValue(),'https://account.example.test');
+ await page.locator('.window-titlebar').evaluate(el=>el.removeAttribute('inert'));
+
  await dialog.getByLabel('服务器地址').fill('https://account.example.test');await dialog.getByLabel('这台电脑的名称').fill('My PC');
  s.loginFails=true;await dialog.getByRole('button',{name:'登录账户',exact:true}).click();
  await dialog.getByRole('alert').filter({hasText:'login temporarily unavailable'}).waitFor();
@@ -69,7 +82,7 @@ try{
  a.s.approvePersists=true;await a.page.getByRole('button',{name:'确认连接',exact:true}).click();
  await a.page.getByRole('heading',{name:'设备已授权'}).waitFor();await a.page.screenshot({path:output+'/device-approval.png'});await a.context.close();
  const r=await fixture({cloud:true,remoteOnly:true});await r.page.goto(origin);
- await r.page.getByRole('button',{name:'执行位置 当前服务节点'}).click();await r.page.getByRole('button',{name:'My PC windows',exact:true}).click();
+ await r.page.getByRole('button',{name:'执行位置 云端执行'}).click();await r.page.getByRole('button',{name:'My PC windows',exact:true}).click();
  await r.page.getByRole('button',{name:'选择模型，当前 pc-model'}).waitFor();await r.page.getByRole('textbox',{name:'输入消息内容'}).fill('Use the PC model');
  await r.page.getByRole('button',{name:'发送',exact:true}).click();await r.page.getByRole('button',{name:'停止会话',exact:true}).waitFor();
  const c=r.s.mutations.find(x=>x.path==='/conversations'),d=r.s.mutations.find(x=>x.path==='/conversations/new/tasks/nodes');

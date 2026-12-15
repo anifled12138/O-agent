@@ -567,3 +567,14 @@ func (s *Service) cancelPending() {
 	}
 	s.data = d
 }
+
+// RemoteBinding returns a copy only to backend callers. Credentials never enter
+// the browser; every request is scoped to this signed-in server and device.
+func (s *Service) RemoteBinding() (Binding, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.data.Binding == nil || s.state == "login_required" {
+		return Binding{}, domain.ErrUnauthorized
+	}
+	return *s.data.Binding, nil
+}

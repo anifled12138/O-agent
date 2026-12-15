@@ -12,9 +12,9 @@ export default function ExecutionLocation({ target, nodeId, nodes, barrier, erro
 }) {
   const [expanded, setExpanded] = useState(false);
   const node = nodes.find((item) => item.id === nodeId);
-  const label = target === 'local' ? node?.name ?? '选择电脑' : target === 'cloud' ? '云端任务队列' : '当前服务节点';
+  const label = target === 'local' ? node?.name ?? '选择电脑' : target === 'cloud' ? '云端执行' : '当前服务节点';
   const Icon = target === 'local' ? Laptop : target === 'cloud' ? Cloud : Server;
-  const options = [{ target: 'current' as const, label: '当前服务节点', Icon: Server }, { target: 'cloud' as const, label: '云端任务队列', Icon: Cloud }];
+  const options = [{ target: 'current' as const, label: '当前服务节点', Icon: Server }, { target: 'cloud' as const, label: '云端执行', Icon: Cloud }];
   return <section className="execution-location" aria-label="执行位置" onKeyDown={(event) => { if (event.key === 'Escape') { setExpanded(false); event.stopPropagation(); } }}>
     <button type="button" className="execution-location-trigger" aria-expanded={expanded} aria-controls="execution-location-options" onClick={() => setExpanded(!expanded)}>
       <Icon size={18} aria-hidden="true" /><span><small>执行位置</small><strong>{label}</strong></span><ChevronDown size={15} aria-hidden="true" className={expanded ? 'open' : ''} />
