@@ -1,0 +1,427 @@
+import {
+  newId,
+  type CapabilityContract,
+  type CompensationSpec,
+  type HotSwapRecord,
+  type RegistryEpochSnapshot,
+} from '@harness/protocol';
+import { EventStore } from './event-store.js';
+import { Scope } from './scope.js';
+
+export interface CapabilityExecutionContext {
+  taskId: string;
+  nodeId: string;
+  toolCallId: string;
+  workspaceDir: string;
+  epoch: number;
+  runtimeId: string;
+  signal?: AbortSignal;
+}
+
+export interface CapabilityExecutionResult {
+  output: Record<string, unknown>;
+  compensation?: CompensationSpec;
+  summary?: string;
+}
+
+export type CapabilityHandler = (
+  args: Record<string, unknown>,
+  ctx: CapabilityExecutionContext,
+) => Promise<CapabilityExecutionResult>;
+
+export interface MountedCapability {
+  contract: CapabilityContract;
+  handler: CapabilityHandler;
+  scope: Scope;
+  healthCheck?: () => Promise<boolean>;
+}
+
+export interface KernelPlugin {
+  id: string;
+  name: string;
+  setup: (kernel: Microkernel, scope: Scope) => void | Promise<void>;
+}
+
+/**
+ * Per-Turn Release Lease pinning a fixed registry epoch.
+ * Guarantees 0 concurrent version-mixing during atomic hot-swaps.
+ */
+export class TurnLease {
+  private released = false;
+
+  constructor(
+    public readonly id: string,
+    public readonly epoch: number,
+    private readonly snapshot: ReadonlyMap<string, MountedCapability>,
+    private readonly onRelease: (lease: TurnLease) => Promise<void>,
+  ) {}
+
+  get isReleased(): boolean {
+    return this.released;
+  }
+
+  listContracts(): CapabilityContract[] {
+    return Array.from(this.snapshot.values()).map((entry) => entry.contract);
+  }
+
+  getCapability(nameOrId: string): MountedCapability | undefined {
+    const direct = this.snapshot.get(nameOrId);
+    if (direct) return direct;
+    for (const entry of this.snapshot.values()) {
+      if (entry.contract.name === nameOrId) return entry;
+    }
+    return undefined;
+  }
+
+  async invoke(
+    nameOrId: string,
+    args: Record<string, unknown>,
+    ctx: Omit<CapabilityExecutionContext, 'epoch'>,
+  ): Promise<CapabilityExecutionResult> {
+    if (this.released) {
+      throw new Error(`TurnLease ${this.id} already released`);
+    }
+    const mounted = this.getCapability(nameOrId);
+    if (!mounted) {
+      throw new Error(`Capability "${nameOrId}" not found in pinned epoch ${this.epoch}`);
+    }
+    return mounted.handler(args, { ...ctx, epoch: this.epoch });
+  }
+
+  async release(): Promise<void> {
+    if (this.released) return;
+    this.released = true;
+    await this.onRelease(this);
+  }
+}
+
+interface DrainingEntry {
+  mounted: MountedCapability;
+  pinnedUntilEpoch: number;
+}
+
+/**
+ * Spatio-Temporal Composable Microkernel (Patent 1 Core).
+ * - Everything-as-a-plugin with Scope/Disposer automatic side-effect reversal
+ * - Epoch-versioned immutable capability registry
+ * - 4-phase atomic hot-swap (prepare -> validate -> commit -> drain)
+ * - Per-Turn Release Lease with zero version tearing and O(1) rollback
+ */
+export class Microkernel {
+  public readonly rootScope: Scope;
+  public readonly events: EventStore;
+
+  private epoch = 0;
+  private activeMap = new Map<string, MountedCapability>();
+  private readonly historyBundles = new Map<string, Map<string, MountedCapability>>();
+  private readonly activeLeases = new Map<string, TurnLease>();
+  private readonly drainingQueue: DrainingEntry[] = [];
+  private readonly plugins = new Map<string, Scope>();
+  private readonly hotSwapHistory: HotSwapRecord[] = [];
+  private swapLock: Promise<void> = Promise.resolve();
+
+  constructor(public readonly runtimeId: string) {
+    this.rootScope = new Scope(`kernel:${runtimeId}`);
+    this.events = new EventStore(runtimeId);
+  }
+
+  get currentEpoch(): number {
+    return this.epoch;
+  }
+
+  get activeLeaseCount(): number {
+    return this.activeLeases.size;
+  }
+
+  getEpochSnapshot(): RegistryEpochSnapshot {
+    const digests: Record<string, string> = {};
+    for (const [id, entry] of this.activeMap.entries()) {
+      digests[id] = entry.contract.digest;
+    }
+    return {
+      epoch: this.epoch,
+      activeLeaseCount: this.activeLeases.size,
+      capabilityDigests: digests,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  getHotSwapHistory(): HotSwapRecord[] {
+    return [...this.hotSwapHistory];
+  }
+
+  listActiveCapabilities(): CapabilityContract[] {
+    return Array.from(this.activeMap.values()).map((m) => m.contract);
+  }
+
+  /** Acquire an immutable TurnLease pinned to the current registry epoch. */
+  acquireLease(): TurnLease {
+    const pinnedSnapshot = new Map(this.activeMap);
+    const lease = new TurnLease(
+      newId('lease'),
+      this.epoch,
+      pinnedSnapshot,
+      async (released) => {
+        this.activeLeases.delete(released.id);
+        await this.drainEligible();
+      },
+    );
+    this.activeLeases.set(lease.id, lease);
+    return lease;
+  }
+
+  /** Mount a kernel plugin inside its own disposable Scope. */
+  async mountPlugin(plugin: KernelPlugin): Promise<Scope> {
+    if (this.plugins.has(plugin.id)) {
+      throw new Error(`Plugin "${plugin.id}" is already mounted`);
+    }
+    const pluginScope = this.rootScope.fork(`plugin:${plugin.id}`);
+    try {
+      await plugin.setup(this, pluginScope);
+      this.plugins.set(plugin.id, pluginScope);
+      return pluginScope;
+    } catch (err) {
+      await pluginScope.dispose();
+      throw err;
+    }
+  }
+
+  /** Unmount a plugin and atomically dispose every side effect it registered. */
+  async unmountPlugin(pluginId: string): Promise<{ disposedCount: number; errors: string[] }> {
+    const scope = this.plugins.get(pluginId);
+    if (!scope) {
+      return { disposedCount: 0, errors: [] };
+    }
+    this.plugins.delete(pluginId);
+    return scope.dispose();
+  }
+
+  /**
+   * Direct capability registration bound to a caller's Scope (for built-ins & L1 ephemeral extensions).
+   * Automatically removes capability and advances epoch when scope disposes!
+   */
+  registerScopedCapability(
+    scope: Scope,
+    contract: CapabilityContract,
+    handler: CapabilityHandler,
+  ): void {
+    const mounted: MountedCapability = { contract, handler, scope };
+    const nextMap = new Map(this.activeMap);
+    nextMap.set(contract.id, mounted);
+    this.activeMap = nextMap;
+    this.epoch++;
+    this.recordHistoricalBundle(mounted);
+
+    scope.effect(`unregister-capability:${contract.id}`, () => {
+      const current = this.activeMap.get(contract.id);
+      if (current && current.contract.digest === contract.digest) {
+        const updated = new Map(this.activeMap);
+        updated.delete(contract.id);
+        this.activeMap = updated;
+        this.epoch++;
+      }
+    });
+  }
+
+  /**
+   * 4-Phase Atomic Hot-Swap (Prepare -> Validate -> Commit -> Drain).
+   * Serialized under swapLock to guarantee strict linearizability of epochs.
+   */
+  async hotSwapCapability(params: {
+    taskId?: string;
+    contract: CapabilityContract;
+    prepare: (candidateScope: Scope) => Promise<{
+      handler: CapabilityHandler;
+      healthCheck?: () => Promise<boolean>;
+    }>;
+  }): Promise<HotSwapRecord> {
+    let releaseLock!: () => void;
+    const prev = this.swapLock;
+    this.swapLock = new Promise<void>((res) => {
+      releaseLock = res;
+    });
+    await prev;
+
+    const fromEntry = this.activeMap.get(params.contract.id);
+    const fromEpoch = this.epoch;
+    const candidateScope = this.rootScope.fork(`cap:${params.contract.id}@${params.contract.version}`);
+
+    try {
+      // Phase 1: PREPARE
+      const prepared = await params.prepare(candidateScope);
+
+      // Phase 2: VALIDATE
+      if (!params.contract.id || !params.contract.name || !params.contract.digest) {
+        throw new Error('Invalid capability contract: missing id, name, or digest');
+      }
+      if (prepared.healthCheck) {
+        const healthy = await prepared.healthCheck();
+        if (!healthy) {
+          throw new Error(`Candidate capability "${params.contract.name}" failed health probe`);
+        }
+      }
+      // Check name collision with a different capability ID
+      for (const [existingId, existing] of this.activeMap.entries()) {
+        if (existingId !== params.contract.id && existing.contract.name === params.contract.name) {
+          throw new Error(
+            `Capability name collision: "${params.contract.name}" already owned by ${existingId}`,
+          );
+        }
+      }
+
+      // Phase 3: COMMIT (atomic pointer swap + epoch advance)
+      const commitStart = performance.now();
+      const activeContract: CapabilityContract = {
+        ...params.contract,
+        status: 'active',
+        updatedAt: new Date().toISOString(),
+      };
+      const mounted: MountedCapability = {
+        contract: activeContract,
+        handler: prepared.handler,
+        scope: candidateScope,
+        healthCheck: prepared.healthCheck,
+      };
+      const nextMap = new Map(this.activeMap);
+      nextMap.set(activeContract.id, mounted);
+      this.activeMap = nextMap;
+      this.epoch++;
+      this.recordHistoricalBundle(mounted);
+      const commitLatencyMs = Number((performance.now() - commitStart).toFixed(3));
+
+      // Phase 4: DRAIN old version once pinned leases finish
+      let activeLeasesDrained = 0;
+      if (fromEntry && fromEntry.scope !== candidateScope) {
+        const leasesPinningOld = Array.from(this.activeLeases.values()).filter(
+          (l) => l.epoch <= fromEpoch,
+        ).length;
+        activeLeasesDrained = leasesPinningOld;
+        if (leasesPinningOld === 0) {
+          await fromEntry.scope.dispose();
+        } else {
+          this.drainingQueue.push({
+            mounted: fromEntry,
+            pinnedUntilEpoch: fromEpoch,
+          });
+        }
+      }
+
+      const record: HotSwapRecord = {
+        id: newId('swap'),
+        capabilityId: activeContract.id,
+        fromDigest: fromEntry?.contract.digest ?? null,
+        toDigest: activeContract.digest,
+        fromEpoch,
+        toEpoch: this.epoch,
+        phase: 'completed',
+        commitLatencyMs,
+        activeLeasesDrained,
+        timestamp: new Date().toISOString(),
+      };
+      this.hotSwapHistory.push(record);
+
+      this.events.append({
+        taskId: params.taskId ?? 'system',
+        kind: 'capability.hotswapped',
+        payload: { ...record },
+      });
+
+      return record;
+    } catch (err) {
+      // Atomic failure recovery: dispose candidate scope, active registry untouched
+      await candidateScope.dispose();
+      const record: HotSwapRecord = {
+        id: newId('swap'),
+        capabilityId: params.contract.id,
+        fromDigest: fromEntry?.contract.digest ?? null,
+        toDigest: params.contract.digest,
+        fromEpoch,
+        toEpoch: fromEpoch,
+        phase: 'rolled_back',
+        commitLatencyMs: 0,
+        activeLeasesDrained: 0,
+        timestamp: new Date().toISOString(),
+        error: err instanceof Error ? err.message : String(err),
+      };
+      this.hotSwapHistory.push(record);
+      throw err;
+    } finally {
+      releaseLock();
+    }
+  }
+
+  /**
+   * O(1) Rollback by re-activating a previously verified immutable release bundle.
+   */
+  async rollbackCapability(params: {
+    taskId?: string;
+    capabilityId: string;
+    targetDigest: string;
+  }): Promise<HotSwapRecord> {
+    const versions = this.historyBundles.get(params.capabilityId);
+    const historical = versions?.get(params.targetDigest);
+    if (!historical) {
+      throw new Error(
+        `Historical bundle ${params.targetDigest} not found for capability ${params.capabilityId}`,
+      );
+    }
+    const record = await this.hotSwapCapability({
+      taskId: params.taskId,
+      contract: { ...historical.contract, status: 'active' },
+      prepare: async () => ({
+        handler: historical.handler,
+        healthCheck: historical.healthCheck,
+      }),
+    });
+    this.events.append({
+      taskId: params.taskId ?? 'system',
+      kind: 'capability.rolled_back',
+      payload: {
+        capabilityId: params.capabilityId,
+        targetDigest: params.targetDigest,
+        newEpoch: record.toEpoch,
+      },
+    });
+    return record;
+  }
+
+  /** Wait until all currently draining older capability versions are fully disposed. */
+  async drainEligible(): Promise<number> {
+    let drained = 0;
+    const minActiveEpoch =
+      this.activeLeases.size === 0
+        ? Infinity
+        : Math.min(...Array.from(this.activeLeases.values()).map((l) => l.epoch));
+
+    for (let i = this.drainingQueue.length - 1; i >= 0; i--) {
+      const entry = this.drainingQueue[i];
+      if (entry.pinnedUntilEpoch < minActiveEpoch) {
+        this.drainingQueue.splice(i, 1);
+        await entry.mounted.scope.dispose();
+        drained++;
+      }
+    }
+    return drained;
+  }
+
+  getDrainingCount(): number {
+    return this.drainingQueue.length;
+  }
+
+  async shutdown(): Promise<void> {
+    for (const lease of Array.from(this.activeLeases.values())) {
+      await lease.release();
+    }
+    await this.drainEligible();
+    await this.rootScope.dispose();
+  }
+
+  private recordHistoricalBundle(mounted: MountedCapability): void {
+    let versions = this.historyBundles.get(mounted.contract.id);
+    if (!versions) {
+      versions = new Map();
+      this.historyBundles.set(mounted.contract.id, versions);
+    }
+    versions.set(mounted.contract.digest, mounted);
+  }
+}

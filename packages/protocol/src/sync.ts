@@ -1,0 +1,56 @@
+import type { CapabilityContract } from './capability.js';
+import type { DAGGraph, EffectRecord } from './dag.js';
+import type { EventEnvelope } from './events.js';
+
+export interface RuntimeNodeInfo {
+  nodeId: string;
+  name: string;
+  kind: 'cloud' | 'local';
+  os: string;
+  arch: string;
+  status: 'online' | 'offline' | 'busy';
+  workspaceRoot: string;
+  activeTaskIds: string[];
+  capabilityEpoch: number;
+  lastHeartbeatAt: string;
+}
+
+export interface EffectReconciliationDecision {
+  effectId: string;
+  toolCallId: string;
+  decision: 'confirmed_applied' | 'confirmed_not_applied' | 'unknown';
+  note?: string;
+}
+
+export interface HandoffBundle {
+  handoffId: string;
+  logicalTaskId: string;
+  sourceSegmentId: string;
+  targetSegmentId: string;
+  segmentIndex: number;
+  sourceNodeId: string;
+  targetNodeId: string;
+  fromCheckpointId: string | null;
+  eventDelta: EventEnvelope[];
+  dagSnapshot: DAGGraph;
+  workspaceFiles: Record<string, string>;
+  workspaceTreeHash: string;
+  portableCapabilities: CapabilityContract[];
+  droppedLocalCapabilities: string[];
+  pendingEffectsForReconciliation: EffectRecord[];
+  reconciliationDecisions?: EffectReconciliationDecision[];
+  prefixHash: string;
+  createdAt: string;
+  bundleDigest: string;
+}
+
+export type WsControlMessage =
+  | { type: 'node.register'; token: string; node: RuntimeNodeInfo }
+  | { type: 'node.registered'; ok: boolean; error?: string }
+  | { type: 'node.heartbeat'; nodeId: string; activeTaskIds: string[]; capabilityEpoch: number; timestamp: string }
+  | { type: 'remote.dispatch_task'; requestId: string; taskId: string; goal: string; options?: Record<string, unknown> }
+  | { type: 'remote.control_action'; requestId: string; taskId: string; action: 'pause' | 'resume' | 'cancel' | 'rewrite_node' | 'rollback_node' | 'approve_effect'; payload?: Record<string, unknown> }
+  | { type: 'remote.ack'; requestId: string; ok: boolean; result?: unknown; error?: string }
+  | { type: 'stream.event'; event: EventEnvelope }
+  | { type: 'handoff.request_export'; requestId: string; taskId: string; targetNodeId: string }
+  | { type: 'handoff.bundle'; requestId: string; bundle: HandoffBundle };

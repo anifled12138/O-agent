@@ -1,0 +1,24 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "paths": {
+      "@harness/protocol": ["./packages/protocol/src/index.ts"],
+      "@harness/kernel": ["./packages/kernel/src/index.ts"],
+      "@harness/provider": ["./packages/provider/src/index.ts"],
+      "@harness/sandbox": ["./packages/sandbox/src/index.ts"],
+      "@harness/bootstrap": ["./packages/bootstrap/src/index.ts"],
+      "@harness/dag": ["./packages/dag/src/index.ts"],
+      "@harness/wiki": ["./packages/wiki/src/index.ts"],
+      "@harness/eval": ["./packages/eval/src/index.ts"],
+      "@harness/sync": ["./packages/sync/src/index.ts"]
+    }
+  },
+  "include": [
+    "packages/*/src/**/*.ts",
+    "packages/*/tests/**/*.ts",
+    "apps/server/src/**/*.ts",
+    "apps/server/tests/**/*.ts",
+    "apps/local-daemon/src/**/*.ts"
+  ]
+}

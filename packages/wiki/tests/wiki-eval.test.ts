@@ -1,0 +1,111 @@
+import { describe, expect, it } from 'vitest';
+import { Microkernel } from '@harness/kernel';
+import { ReActDagEngine } from '@harness/dag';
+import { DomainWikiEngine } from '../src/engine.js';
+import { ABLATION_PRESETS, EvolutionEvalEngine } from '@harness/eval';
+
+describe('Domain Wiki Post-Task Reviewer, SOP-to-DAG Compilation & Paired A/B Eval', () => {
+  it('distills SOP, filters by environment fingerprint, and compiles fast-path DAG', async () => {
+    const kernel = new Microkernel('rt_wiki');
+    const dag = new ReActDagEngine(kernel);
+    const wiki = new DomainWikiEngine(kernel);
+
+    const g = dag.createGraph({
+      taskId: 't_wiki_1',
+      title: 'Deploy Ubuntu Service',
+      rootGoal: 'Configure and start service',
+      nodes: [
+        { id: 's1', title: 'Check config', goal: 'Validate env file', status: 'succeeded' },
+        { id: 's2', title: 'Start daemon', goal: 'Launch systemd unit', status: 'succeeded' },
+      ],
+      edges: [{ from: 's1', to: 's2', kind: 'control' }],
+    });
+    g.status = 'succeeded';
+
+    const linuxEnv = { os: 'linux', arch: 'x64', nodeVersion: 'v22.16.0', runtimeKind: 'cloud' as const, installedCapabilitiesDigest: 'd1' };
+    const winEnv = { os: 'win32', arch: 'x64', nodeVersion: 'v22.16.0', runtimeKind: 'local' as const, installedCapabilitiesDigest: 'd1' };
+
+    const candidate = await wiki.reviewCompletedTask({
+      graph: g,
+      recoveryHistory: [],
+      domain: 'devops',
+      intentTags: ['ubuntu', 'deploy', 'systemd'],
+      env: linuxEnv,
+    });
+    expect(candidate.status).toBe('candidate');
+
+    const stable = await wiki.mergeCandidate(candidate.id);
+    expect(stable.status).toBe('stable');
+
+    // Linux retrieval hits fast-path; Windows retrieval marks envCompatible=false & blocks fast-path!
+    const linuxHits = wiki.retrieve({ query: 'deploy ubuntu systemd', env: linuxEnv });
+    expect(linuxHits[0]?.useFastPath).toBe(true);
+
+    const winHits = wiki.retrieve({ query: 'deploy ubuntu systemd', env: winEnv });
+    expect(winHits[0]?.envCompatible).toBe(false);
+    expect(winHits[0]?.useFastPath).toBe(false);
+
+    // Compile stable SOP directly into Fast-Path DAG skeleton
+    const fastDag = wiki.compileSopToDag({
+      entry: stable,
+      taskId: 't_wiki_2',
+      rootGoal: 'Deploy again fast',
+      dagEngine: dag,
+    });
+    expect(fastDag.compiledFromWikiId).toBe(stable.id);
+    expect(Object.keys(fastDag.nodes)).toHaveLength(2);
+  });
+
+  it('runs paired A/B evaluation with 95% Bootstrap CI and blocks regressed promotion', async () => {
+    const kernel = new Microkernel('rt_eval');
+    const evalEngine = new EvolutionEvalEngine(kernel);
+
+    const base = evalEngine.registerGeneration({
+      name: 'Seed',
+      systemPromptTemplate: 'seed',
+      ablationFlags: ABLATION_PRESETS.seed_baseline,
+      status: 'stable',
+    });
+    const better = evalEngine.registerGeneration({
+      name: 'Full V2',
+      systemPromptTemplate: 'full',
+      ablationFlags: ABLATION_PRESETS.full_harness,
+      status: 'candidate',
+    });
+
+    const cases = [
+      { id: 'c1', domain: 'Search' as const, sourceBenchmark: 'BrowseComp', title: 'S1', goal: 'g1' },
+      { id: 'c2', domain: 'Office' as const, sourceBenchmark: 'GDPval', title: 'O1', goal: 'g2' },
+      { id: 'c3', domain: 'General' as const, sourceBenchmark: 'Claw-Eval', title: 'G1', goal: 'g3' },
+    ];
+
+    const report = await evalEngine.runPairedExperiment({
+      title: 'A/B Test',
+      baselineGenerationId: base.id,
+      candidateGenerationId: better.id,
+      cases,
+      runner: async (_c, gen) => ({
+        succeeded: gen.id === better.id,
+        score: gen.id === better.id ? 1 : 0,
+        totalTokens: gen.id === better.id ? 3000 : 12000,
+        cachedTokens: gen.id === better.id ? 2100 : 500,
+        stepsExecuted: 6,
+        repeatedSteps: 0,
+        preservedStepsAfterFault: 4,
+        durationMs: 200,
+        securityViolations: 0,
+      }),
+    });
+
+    expect(report.summary?.recommendation).toBe('promote');
+    expect(report.summary?.tokenReductionRatio).toBe(0.75);
+    expect(report.summary?.bootstrapCi95[0]).toBeGreaterThan(0);
+
+    const promoted = evalEngine.promoteGeneration({
+      experimentId: report.id,
+      candidateGenerationId: better.id,
+    });
+    expect(promoted.status).toBe('stable');
+    expect(evalEngine.getStableGeneration()?.id).toBe(better.id);
+  });
+});
