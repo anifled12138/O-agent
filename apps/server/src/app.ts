@@ -136,6 +136,15 @@ export class HarnessServerApp {
       config.dataDir === ':memory:' ? ':memory:' : path.join(config.dataDir, 'harness.db'),
     );
     this.kernel = new Microkernel(config.runtimeId);
+    // Re-hydrate persisted event chain from SQLite BEFORE subscribing so seq & prefixHash continue seamlessly across restarts
+    try {
+      const persistedEvents = this.store.listEvents({ limit: 2000 });
+      if (persistedEvents.length > 0) {
+        this.kernel.events.importEvents(persistedEvents);
+      }
+    } catch {
+      // Non-fatal if legacy DB contains unreadable rows
+    }
     // Persist every append-only kernel/agent event into SQLite with SHA-256 digest & prefixHash
     this.kernel.events.subscribe((evt) => {
       try {

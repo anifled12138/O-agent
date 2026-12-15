@@ -42,6 +42,7 @@ export function evaluateToolApproval(
   profile: PermissionProfile,
   toolName: string,
   args: Record<string, unknown>,
+  existingToolTier?: string,
 ): { requiresApproval: boolean; reason?: string } {
   if (READ_ONLY_TOOLS.has(toolName)) {
     return { requiresApproval: false };
@@ -72,13 +73,19 @@ export function evaluateToolApproval(
       reason: `助手申请自举 L3 受控插件「${String(args.name ?? '')}」（读路径: ${reads || '无'} | 写路径: ${writes || '无'} | HTTPS 白名单: ${hosts || '无'}）`,
     };
   }
-  if (toolName === 'update_tool' && args.permissions && typeof args.permissions === 'object') {
+  if (
+    toolName === 'update_tool' &&
+    (existingToolTier === 'L3_RELEASE' || (args.permissions && typeof args.permissions === 'object'))
+  ) {
     return {
       requiresApproval: true,
-      reason: `助手申请修改自定义工具「${String(args.nameOrId ?? '')}」的 L3 权限清单，需要你的明确批准`,
+      reason: `助手申请修改 L3 受控插件「${String(args.nameOrId ?? '')}」的源码或权限清单，需要你的明确批准`,
     };
   }
-  if (toolName === 'promote_tool' && args.permissions && typeof args.permissions === 'object') {
+  if (
+    toolName === 'promote_tool' &&
+    (existingToolTier === 'L2_CAPSULE' || (args.permissions && typeof args.permissions === 'object'))
+  ) {
     return {
       requiresApproval: true,
       reason: `助手申请将工具「${String(args.nameOrId ?? '')}」升级为 L3 受控插件并授予文件系统/HTTPS 权限`,

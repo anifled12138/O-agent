@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import {
   computeDigest,
+  computePrefixHash,
   type CapabilityTier,
   type EventEnvelope,
   type EventKind,
@@ -867,22 +868,46 @@ export class HarnessStore {
     const rows = this.db.prepare('SELECT * FROM events ORDER BY rowid ASC').all() as Array<
       Record<string, unknown>
     >;
+    const prefixById = new Map<string, string>();
     for (const r of rows) {
+      const payload = JSON.parse(String(r.payload_json || '{}')) as Record<string, unknown>;
+      const parentEventId = r.parent_event_id ? String(r.parent_event_id) : null;
+      const nodeId = r.node_id ? String(r.node_id) : undefined;
+      const kind = String(r.kind) as EventKind;
+      const prefixHash = String(r.prefix_hash);
       const baseRecord = {
         id: String(r.id),
         taskId: String(r.task_id),
-        parentEventId: r.parent_event_id ? String(r.parent_event_id) : null,
-        nodeId: r.node_id ? String(r.node_id) : undefined,
+        parentEventId,
+        nodeId,
         seq: Number(r.seq),
         timestamp: String(r.timestamp),
         originRuntimeId: String(r.origin_runtime_id),
-        kind: String(r.kind) as EventKind,
-        payload: JSON.parse(String(r.payload_json || '{}')) as Record<string, unknown>,
-        prefixHash: String(r.prefix_hash),
+        kind,
+        payload,
+        prefixHash,
       };
+      // 1. Verify standalone content-addressed digest
       if (computeDigest(baseRecord) !== String(r.digest)) {
         return { totalEvents: rows.length, valid: false, brokenEventId: baseRecord.id };
       }
+      // 2. Verify cryptographic parent -> prefixHash chain continuity (detects deleted/reordered events)
+      let expectedParentPrefix: string | null = null;
+      if (parentEventId) {
+        if (!prefixById.has(parentEventId)) {
+          return { totalEvents: rows.length, valid: false, brokenEventId: baseRecord.id };
+        }
+        expectedParentPrefix = prefixById.get(parentEventId)!;
+      }
+      const recomputedPrefix = computePrefixHash(expectedParentPrefix, {
+        kind,
+        nodeId,
+        payload,
+      });
+      if (recomputedPrefix !== prefixHash) {
+        return { totalEvents: rows.length, valid: false, brokenEventId: baseRecord.id };
+      }
+      prefixById.set(baseRecord.id, prefixHash);
     }
     return { totalEvents: rows.length, valid: true };
   }

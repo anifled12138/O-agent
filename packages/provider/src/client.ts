@@ -128,6 +128,7 @@ function toOpenAIMessages(messages: ChatMessage[], supportsVision: boolean) {
       return {
         role: 'assistant',
         content: m.content || null,
+        ...(m.reasoning ? { reasoning_content: m.reasoning } : {}),
         tool_calls: m.toolCalls.map((tc) => ({
           id: tc.id,
           type: 'function',
@@ -162,9 +163,58 @@ function parseJsonArgs(raw: string): Record<string, unknown> {
     return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : { value: parsed };
-  } catch {
-    return { _raw: raw };
+  } catch (err) {
+    return {
+      _parseError: err instanceof Error ? err.message : 'Invalid JSON arguments',
+      _raw: raw.slice(0, 2000),
+    };
   }
+}
+
+const RETRYABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  outerSignal?: AbortSignal,
+  maxAttempts = 3,
+  timeoutMs = 120_000,
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (outerSignal?.aborted) {
+      throw outerSignal.reason instanceof Error ? outerSignal.reason : new Error('Aborted');
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error(`模型请求超时 (${timeoutMs}ms)`)), timeoutMs);
+    const onOuterAbort = () => ctrl.abort(outerSignal?.reason);
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+
+    try {
+      const res = await fetch(url, { ...init, signal: ctrl.signal });
+      if (!RETRYABLE_HTTP_STATUS.has(res.status) || attempt === maxAttempts - 1) {
+        return res;
+      }
+      const retryAfterHeader = res.headers.get('retry-after');
+      await res.body?.cancel().catch(() => {});
+      const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+      const delayMs = Number.isFinite(retryAfterSec)
+        ? Math.min(Math.max(retryAfterSec * 1000, 500), 15_000)
+        : Math.min(800 * Math.pow(2, attempt) + Math.floor(Math.random() * 300), 10_000);
+      await new Promise((r) => setTimeout(r, delayMs));
+    } catch (err) {
+      lastErr = err;
+      if (outerSignal?.aborted || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      const delayMs = Math.min(800 * Math.pow(2, attempt) + Math.floor(Math.random() * 300), 10_000);
+      await new Promise((r) => setTimeout(r, delayMs));
+    } finally {
+      clearTimeout(timer);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('模型请求失败');
 }
 
 /**
@@ -205,6 +255,7 @@ export class HttpModelClient implements ModelClient {
       messages: toOpenAIMessages(request.messages, Boolean(this.config.supportsVision)),
       temperature: request.temperature ?? this.config.temperature ?? 0.2,
       stream: true,
+      stream_options: { include_usage: true },
     };
     const tools = normalizeOpenAITools(request.tools);
     if (tools) body.tools = tools;
@@ -212,15 +263,29 @@ export class HttpModelClient implements ModelClient {
       body.max_tokens = request.maxTokens ?? this.config.maxTokens;
     }
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(this.config.apiKey ? { Authorization: `Bearer ${this.config.apiKey}` } : {}),
-      },
-      body: JSON.stringify(body),
-      signal: request.signal,
-    });
+    const reqHeaders = {
+      'Content-Type': 'application/json',
+      ...(this.config.apiKey ? { Authorization: `Bearer ${this.config.apiKey}` } : {}),
+    };
+    let res = await fetchWithRetry(
+      url,
+      { method: 'POST', headers: reqHeaders, body: JSON.stringify(body) },
+      request.signal,
+    );
+
+    if (res.status === 400) {
+      const errText = await res.text().catch(() => '');
+      if (/stream_options/i.test(errText)) {
+        delete body.stream_options;
+        res = await fetchWithRetry(
+          url,
+          { method: 'POST', headers: reqHeaders, body: JSON.stringify(body) },
+          request.signal,
+        );
+      } else {
+        throw new Error(`模型接口请求失败 (400): ${errText.slice(0, 400)}`);
+      }
+    }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -252,87 +317,100 @@ export class HttpModelClient implements ModelClient {
       totalTokens: 0,
     };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? '';
+    const processSseLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (payload === '[DONE]') return;
 
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || !line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (payload === '[DONE]') continue;
-
-        let chunk: {
-          model?: string;
-          choices?: Array<{
-            finish_reason?: string | null;
-            delta?: {
-              content?: string | null;
-              reasoning_content?: string | null;
-              tool_calls?: Array<{
-                index?: number;
-                id?: string;
-                function?: { name?: string; arguments?: string };
-              }>;
-            };
-          }>;
-          usage?: {
-            prompt_tokens?: number;
-            completion_tokens?: number;
-            total_tokens?: number;
-            prompt_cache_hit_tokens?: number;
-            prompt_tokens_details?: { cached_tokens?: number };
+      let chunk: {
+        model?: string;
+        choices?: Array<{
+          finish_reason?: string | null;
+          delta?: {
+            content?: string | null;
+            reasoning_content?: string | null;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
           };
+        }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+          prompt_cache_hit_tokens?: number;
+          prompt_tokens_details?: { cached_tokens?: number };
         };
-        try {
-          chunk = JSON.parse(payload);
-        } catch {
-          continue;
-        }
+      };
+      try {
+        chunk = JSON.parse(payload);
+      } catch {
+        return;
+      }
 
-        if (chunk.model) modelName = chunk.model;
-        if (chunk.usage) {
-          const promptTokens = chunk.usage.prompt_tokens ?? 0;
-          const completionTokens = chunk.usage.completion_tokens ?? 0;
-          usage = {
-            promptTokens,
-            completionTokens,
-            cachedPromptTokens:
-              chunk.usage.prompt_cache_hit_tokens ??
-              chunk.usage.prompt_tokens_details?.cached_tokens ??
-              0,
-            totalTokens: chunk.usage.total_tokens ?? promptTokens + completionTokens,
-          };
-        }
+      if (chunk.model) modelName = chunk.model;
+      if (chunk.usage) {
+        const promptTokens = chunk.usage.prompt_tokens ?? 0;
+        const completionTokens = chunk.usage.completion_tokens ?? 0;
+        usage = {
+          promptTokens,
+          completionTokens,
+          cachedPromptTokens:
+            chunk.usage.prompt_cache_hit_tokens ??
+            chunk.usage.prompt_tokens_details?.cached_tokens ??
+            0,
+          totalTokens: chunk.usage.total_tokens ?? promptTokens + completionTokens,
+        };
+      }
 
-        const choice = chunk.choices?.[0];
-        if (!choice) continue;
-        if (choice.finish_reason === 'length') finishReason = 'length';
-        if (choice.finish_reason === 'tool_calls') finishReason = 'tool_calls';
+      const choice = chunk.choices?.[0];
+      if (!choice) return;
+      if (choice.finish_reason === 'length') finishReason = 'length';
+      if (choice.finish_reason === 'tool_calls') finishReason = 'tool_calls';
 
-        const delta = choice.delta;
-        if (delta?.reasoning_content) {
-          reasoning += delta.reasoning_content;
-          callbacks.onReasoningDelta?.(delta.reasoning_content);
-        }
-        if (delta?.content) {
-          content += delta.content;
-          callbacks.onTextDelta?.(delta.content);
-        }
-        if (delta?.tool_calls) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0;
-            const prev = toolAcc.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: '', args: '' };
-            if (tc.id) prev.id = tc.id;
-            if (tc.function?.name) prev.name += tc.function.name;
-            if (tc.function?.arguments) prev.args += tc.function.arguments;
-            toolAcc.set(idx, prev);
-          }
+      const delta = choice.delta;
+      if (delta?.reasoning_content) {
+        reasoning += delta.reasoning_content;
+        callbacks.onReasoningDelta?.(delta.reasoning_content);
+      }
+      if (delta?.content) {
+        content += delta.content;
+        callbacks.onTextDelta?.(delta.content);
+      }
+      if (delta?.tool_calls) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index ?? 0;
+          const prev = toolAcc.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: '', args: '' };
+          if (tc.id) prev.id = tc.id;
+          if (tc.function?.name) prev.name += tc.function.name;
+          if (tc.function?.arguments) prev.args += tc.function.arguments;
+          toolAcc.set(idx, prev);
         }
       }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          processSseLine(rawLine);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const rawLine of buffer.split(/\r?\n/)) {
+          processSseLine(rawLine);
+        }
+      }
+    } finally {
+      reader.releaseLock();
     }
 
     const toolCalls: ToolCallRequest[] = Array.from(toolAcc.entries())
@@ -371,15 +449,18 @@ export class HttpModelClient implements ModelClient {
       body.max_tokens = request.maxTokens ?? this.config.maxTokens;
     }
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(this.config.apiKey ? { Authorization: `Bearer ${this.config.apiKey}` } : {}),
+    const res = await fetchWithRetry(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(this.config.apiKey ? { Authorization: `Bearer ${this.config.apiKey}` } : {}),
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-      signal: request.signal,
-    });
+      request.signal,
+    );
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       throw new Error(`Provider ${this.config.name} HTTP ${res.status}: ${errText.slice(0, 400)}`);
@@ -450,79 +531,91 @@ export class HttpModelClient implements ModelClient {
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
       .join('\n\n');
-    const nonSystem = request.messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => {
-        if (m.role === 'tool') {
-          return {
+    const nonSystem: Array<{ role: string; content: unknown }> = [];
+    for (const m of request.messages) {
+      if (m.role === 'system') continue;
+      if (m.role === 'tool') {
+        const block = {
+          type: 'tool_result',
+          tool_use_id: m.toolCallId ?? 'call_unknown',
+          content: m.content,
+        };
+        const prev = nonSystem[nonSystem.length - 1];
+        if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
+          prev.content.push(block);
+        } else {
+          nonSystem.push({ role: 'user', content: [block] });
+        }
+        continue;
+      }
+      if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+        nonSystem.push({
+          role: 'assistant',
+          content: [
+            ...(m.content ? [{ type: 'text', text: m.content }] : []),
+            ...m.toolCalls.map((tc) => ({
+              type: 'tool_use',
+              id: tc.id,
+              name: tc.name,
+              input: tc.arguments,
+            })),
+          ],
+        });
+        continue;
+      }
+      if (m.role === 'user' && this.config.supportsVision) {
+        const imgs = (m.attachments ?? []).filter((a) => a.kind === 'image' && a.dataUrl?.startsWith('data:'));
+        if (imgs.length > 0) {
+          nonSystem.push({
             role: 'user',
             content: [
-              {
-                type: 'tool_result',
-                tool_use_id: m.toolCallId ?? 'call_unknown',
-                content: m.content,
-              },
+              ...imgs.map((img) => {
+                const comma = img.dataUrl!.indexOf(',');
+                const base64 = comma >= 0 ? img.dataUrl!.slice(comma + 1) : '';
+                return {
+                  type: 'image',
+                  source: { type: 'base64', media_type: img.mimeType || 'image/png', data: base64 },
+                };
+              }),
+              { type: 'text', text: m.content || '请查看附带的图片。' },
             ],
-          };
+          });
+          continue;
         }
-        if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-          return {
-            role: 'assistant',
-            content: [
-              ...(m.content ? [{ type: 'text', text: m.content }] : []),
-              ...m.toolCalls.map((tc) => ({
-                type: 'tool_use',
-                id: tc.id,
-                name: tc.name,
-                input: tc.arguments,
-              })),
-            ],
-          };
-        }
-        if (m.role === 'user' && this.config.supportsVision) {
-          const imgs = (m.attachments ?? []).filter((a) => a.kind === 'image' && a.dataUrl?.startsWith('data:'));
-          if (imgs.length > 0) {
-            return {
-              role: 'user',
-              content: [
-                ...imgs.map((img) => {
-                  const comma = img.dataUrl!.indexOf(',');
-                  const base64 = comma >= 0 ? img.dataUrl!.slice(comma + 1) : '';
-                  return {
-                    type: 'image',
-                    source: { type: 'base64', media_type: img.mimeType || 'image/png', data: base64 },
-                  };
-                }),
-                { type: 'text', text: m.content || '请查看附带的图片。' },
-              ],
-            };
-          }
-        }
-        return { role: m.role, content: m.content };
-      });
+      }
+      nonSystem.push({ role: m.role, content: m.content });
+    }
+
+    const anthropicTools = request.tools?.map((cap, idx, arr) => ({
+      name: cap.name,
+      description: cap.description,
+      input_schema: cap.inputSchema,
+      ...(idx === arr.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
+    }));
 
     const body: Record<string, unknown> = {
       model: this.config.model,
       max_tokens: request.maxTokens ?? this.config.maxTokens ?? 4096,
-      system: systemMsg || undefined,
+      system: systemMsg
+        ? [{ type: 'text', text: systemMsg, cache_control: { type: 'ephemeral' } }]
+        : undefined,
       messages: nonSystem,
-      tools: request.tools?.map((cap) => ({
-        name: cap.name,
-        description: cap.description,
-        input_schema: cap.inputSchema,
-      })),
+      tools: anthropicTools,
     };
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01',
-        ...(this.config.apiKey ? { 'x-api-key': this.config.apiKey } : {}),
+    const res = await fetchWithRetry(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'anthropic-version': '2023-06-01',
+          ...(this.config.apiKey ? { 'x-api-key': this.config.apiKey } : {}),
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-      signal: request.signal,
-    });
+      request.signal,
+    );
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       throw new Error(`Anthropic ${this.config.name} HTTP ${res.status}: ${errText.slice(0, 400)}`);
@@ -559,7 +652,7 @@ export class HttpModelClient implements ModelClient {
         cachedPromptTokens,
         totalTokens: promptTokens + completionTokens,
       },
-      finishReason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
+      finishReason: toolCalls.length > 0 ? 'tool_calls' : data.stop_reason === 'max_tokens' ? 'length' : 'stop',
       model: data.model ?? this.config.model,
       latencyMs: Math.round(performance.now() - started),
     };

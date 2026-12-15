@@ -53,34 +53,27 @@ export type StreamEvent =
   | { type: 'done'; message: StoredMessage }
   | { type: 'error'; error: string };
 
-const MAX_AGENT_STEPS = 20;
-const PARALLEL_SAFE_TOOLS = new Set([
+const MAX_AGENT_STEPS = 30;
+const WORKSPACE_READ_ONLY_TOOLS = new Set([
   'list_files',
   'read_file',
   'grep_search',
   'glob_files',
+  'read_background_output',
+]);
+const PARALLEL_SAFE_TOOLS = new Set([
+  ...WORKSPACE_READ_ONLY_TOOLS,
   'web_search',
   'web_fetch',
-  'read_background_output',
 ]);
 
 /**
- * Trim bulky stale tool outputs from earlier steps while keeping the latest 4 tool outputs verbatim,
- * preventing context window exhaustion during long-horizon research/coding runs.
+ * Cap a single newly appended tool output once upon insertion (append-only!),
+ * preserving LLM Prompt/KV Cache prefix stability across all subsequent steps.
  */
-function pruneStaleToolOutputs(messages: ChatMessage[], keepRecentTools = 4, maxOldChars = 1400): void {
-  const toolIndices: number[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    if (messages[i].role === 'tool') toolIndices.push(i);
-  }
-  if (toolIndices.length <= keepRecentTools) return;
-  const toPrune = toolIndices.slice(0, toolIndices.length - keepRecentTools);
-  for (const idx of toPrune) {
-    const m = messages[idx];
-    if (m.content.length > maxOldChars) {
-      m.content = `${m.content.slice(0, maxOldChars)}\n...[早期工具输出已自动裁剪，原长 ${m.content.length} 字符，如需查看请重新读取]`;
-    }
-  }
+function capToolOutputForModel(raw: string, maxChars = 12_000): string {
+  if (raw.length <= maxChars) return raw;
+  return `${raw.slice(0, maxChars)}\n...[工具输出已截断，原长 ${raw.length} 字符，请缩小查询范围或分页读取]`;
 }
 
 function buildSpawnSubagentContract(): CapabilityContract {
@@ -132,7 +125,7 @@ async function runIsolatedSubagentTurn(params: {
     args: Record<string, unknown>,
   ) => Promise<{ output: unknown; summary?: string }>;
   signal: AbortSignal;
-}): Promise<{ role: string; summary: string; steps: number; toolCalls: number }> {
+}): Promise<{ role: string; summary: string; steps: number; toolCalls: number; usage: ModelUsage }> {
   const subMessages: ChatMessage[] = [
     {
       role: 'system',
@@ -142,66 +135,96 @@ async function runIsolatedSubagentTurn(params: {
     { role: 'user', content: params.task },
   ];
 
+  const subUsage: ModelUsage = {
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedPromptTokens: 0,
+    totalTokens: 0,
+  };
   let toolCallsCount = 0;
   let steps = 0;
   let finalReply = '';
 
-  for (let s = 0; s < 8; s++) {
-    if (params.signal.aborted) throw new Error('子代理已中止');
-    steps++;
-    const lease = params.kernel.acquireLease();
-    try {
-      const readOnlyContracts = lease
-        .listContracts()
-        .filter((c) => PARALLEL_SAFE_TOOLS.has(c.name));
-      pruneStaleToolOutputs(subMessages, 3, 1200);
-      const res = await params.modelClient.complete({
-        messages: subMessages,
-        tools: readOnlyContracts,
-        signal: params.signal,
-      });
-      if (res.content) finalReply = res.content;
-      if (res.toolCalls.length === 0) break;
+  // Enforce 90s wall-clock cap on subagents so they can never stall the parent turn
+  const subCtrl = new AbortController();
+  const subTimer = setTimeout(() => subCtrl.abort(new Error('子代理调研超时 (90s)')), 90_000);
+  const onParentAbort = () => subCtrl.abort(params.signal.reason);
+  params.signal.addEventListener('abort', onParentAbort, { once: true });
 
-      subMessages.push({ role: 'assistant', content: res.content, toolCalls: res.toolCalls });
-      const results = await Promise.all(
-        res.toolCalls.map(async (tc) => {
-          toolCallsCount++;
-          try {
-            const out = params.remoteToolExecutor
-              ? await params.remoteToolExecutor(tc.name, tc.arguments)
-              : await lease.invoke(tc.name, tc.arguments, {
-                  taskId: `${params.session.id}:sub`,
-                  nodeId: params.session.executionNodeId,
-                  toolCallId: tc.id,
-                  workspaceDir: params.session.workspaceDir,
-                  runtimeId: params.kernel.runtimeId,
-                  signal: params.signal,
-                });
-            const serialized = JSON.stringify(out.output);
-            return {
-              tc,
-              content: serialized.length > 8000 ? `${serialized.slice(0, 8000)}...(truncated)` : serialized,
-            };
-          } catch (err) {
-            return {
-              tc,
-              content: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
-            };
-          }
-        }),
-      );
-      for (const r of results) {
-        subMessages.push({
-          role: 'tool',
-          toolCallId: r.tc.id,
-          toolName: r.tc.name,
-          content: r.content,
+  const allowedSubTools =
+    params.session.permissionProfile === 'workspace_auto'
+      ? PARALLEL_SAFE_TOOLS
+      : WORKSPACE_READ_ONLY_TOOLS;
+
+  try {
+    for (let s = 0; s < 8; s++) {
+      if (subCtrl.signal.aborted) throw new Error('子代理已中止或超时');
+      steps++;
+      const lease = params.kernel.acquireLease();
+      try {
+        const readOnlyContracts = lease
+          .listContracts()
+          .filter((c) => allowedSubTools.has(c.name));
+        const res = await params.modelClient.complete({
+          messages: subMessages,
+          tools: readOnlyContracts,
+          signal: subCtrl.signal,
         });
+        subUsage.promptTokens += res.usage.promptTokens;
+        subUsage.completionTokens += res.usage.completionTokens;
+        subUsage.cachedPromptTokens += res.usage.cachedPromptTokens;
+        subUsage.totalTokens += res.usage.totalTokens;
+
+        if (res.content) finalReply = res.content;
+        if (res.toolCalls.length === 0) break;
+
+        subMessages.push({
+          role: 'assistant',
+          content: res.content,
+          reasoning: res.reasoning,
+          toolCalls: res.toolCalls,
+        });
+        const results = await Promise.all(
+          res.toolCalls.map(async (tc) => {
+            toolCallsCount++;
+            try {
+              const out = params.remoteToolExecutor
+                ? await params.remoteToolExecutor(tc.name, tc.arguments)
+                : await lease.invoke(tc.name, tc.arguments, {
+                    taskId: `${params.session.id}:sub`,
+                    nodeId: params.session.executionNodeId,
+                    toolCallId: tc.id,
+                    workspaceDir: params.session.workspaceDir,
+                    runtimeId: params.kernel.runtimeId,
+                    signal: subCtrl.signal,
+                  });
+              return {
+                tc,
+                content: capToolOutputForModel(JSON.stringify(out.output), 8000),
+              };
+            } catch (err) {
+              return {
+                tc,
+                content: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
+              };
+            }
+          }),
+        );
+        for (const r of results) {
+          subMessages.push({
+            role: 'tool',
+            toolCallId: r.tc.id,
+            toolName: r.tc.name,
+            content: r.content,
+          });
+        }
+      } finally {
+        await lease.release();
       }
-    } finally {
-      await lease.release();
     }
+  } finally {
+    clearTimeout(subTimer);
+    params.signal.removeEventListener('abort', onParentAbort);
   }
 
   return {
@@ -209,6 +232,7 @@ async function runIsolatedSubagentTurn(params: {
     summary: finalReply.trim() || '子代理已完成调研。',
     steps,
     toolCalls: toolCallsCount,
+    usage: subUsage,
   };
 }
 
@@ -550,8 +574,9 @@ export async function runRealAgentTurn(params: {
   }
 
   const allToolTraces: ToolCallTrace[] = [];
-  let finalText = '';
+  const textSegments: string[] = [];
   let combinedReasoning = '';
+  let hitMaxSteps = false;
   const totalUsage: ModelUsage = {
     promptTokens: 0,
     completionTokens: 0,
@@ -596,8 +621,8 @@ export async function runRealAgentTurn(params: {
           ...(uiArtifactsEnabled !== false ? [renderUiContract] : []),
         ];
 
-        pruneStaleToolOutputs(llmMessages);
-
+        // NOTE: Strictly append-only llmMessages inside the turn — never mutate earlier messages
+        // in-place so LLM Prompt/KV Cache stays warm across all tool-call steps!
         let stepText = '';
         let stepReasoning = '';
         const response = modelClient.streamComplete
@@ -635,17 +660,21 @@ export async function runRealAgentTurn(params: {
         if (stepReasoning) {
           combinedReasoning = combinedReasoning ? `${combinedReasoning}\n\n${stepReasoning}` : stepReasoning;
         }
-        if (stepText) {
-          finalText = finalText && response.toolCalls.length === 0 ? `${finalText}\n\n${stepText}` : stepText;
+        if (stepText.trim()) {
+          textSegments.push(stepText.trim());
         }
 
         if (response.toolCalls.length === 0) {
           break;
         }
+        if (step === MAX_AGENT_STEPS - 1) {
+          hitMaxSteps = true;
+        }
 
         llmMessages.push({
           role: 'assistant',
           content: response.content,
+          reasoning: response.reasoning,
           toolCalls: response.toolCalls,
         });
 
@@ -686,11 +715,20 @@ export async function runRealAgentTurn(params: {
                 trace.output = execRes.output;
                 trace.durationMs = Math.round(performance.now() - started);
                 emit({ type: 'tool_result', tool: trace });
-                const serialized = JSON.stringify(execRes.output);
+                kernel.events.append({
+                  taskId: session.id,
+                  nodeId: session.executionNodeId,
+                  kind: 'turn.tool.result',
+                  payload: {
+                    toolName: tc.name,
+                    status: 'done',
+                    durationMs: trace.durationMs,
+                    summary: trace.summary,
+                  },
+                });
                 return {
                   tc,
-                  content:
-                    serialized.length > 16000 ? `${serialized.slice(0, 16000)}...(truncated)` : serialized,
+                  content: capToolOutputForModel(JSON.stringify(execRes.output)),
                 };
               } catch (toolErr) {
                 const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
@@ -725,8 +763,34 @@ export async function runRealAgentTurn(params: {
           allToolTraces.push(trace);
           emit({ type: 'tool_start', tool: trace });
 
-          // Interactive Permission Gate
-          const check = evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments);
+          // Detect malformed streamed JSON tool arguments early and guide the model to retry
+          if (typeof tc.arguments._parseError === 'string') {
+            const errMsg = `工具参数 JSON 解析失败：${tc.arguments._parseError}，请重新输出合法的 JSON 参数`;
+            trace.status = 'error';
+            trace.error = errMsg;
+            trace.summary = `参数解析失败：${tc.name}`;
+            trace.durationMs = Math.round(performance.now() - started);
+            emit({ type: 'tool_result', tool: trace });
+            llmMessages.push({
+              role: 'tool',
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: JSON.stringify({ error: errMsg }),
+            });
+            continue;
+          }
+
+          // Interactive Permission Gate (including L3 source-code modification & L2->L3 promotion)
+          const existingTargetTool =
+            (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
+              ? store.getCustomTool(String(tc.arguments.nameOrId))
+              : undefined;
+          const check = evaluateToolApproval(
+            session.permissionProfile,
+            tc.name,
+            tc.arguments,
+            existingTargetTool?.tier,
+          );
           if (check.requiresApproval) {
             const { approval, promise } = approvalBroker.request(
               {
@@ -858,7 +922,16 @@ export async function runRealAgentTurn(params: {
                 remoteToolExecutor,
                 signal,
               });
-              resultObj = subRes;
+              totalUsage.promptTokens += subRes.usage.promptTokens;
+              totalUsage.completionTokens += subRes.usage.completionTokens;
+              totalUsage.cachedPromptTokens += subRes.usage.cachedPromptTokens;
+              totalUsage.totalTokens += subRes.usage.totalTokens;
+              resultObj = {
+                role: subRes.role,
+                summary: subRes.summary,
+                steps: subRes.steps,
+                toolCalls: subRes.toolCalls,
+              };
               summary = `子代理「${role}」完成调研（${subRes.steps} 轮 / ${subRes.toolCalls} 次工具调用）`;
             } else if (tc.name === 'ask_user' && interactionBroker) {
               const qText = String(tc.arguments.question ?? '').trim() || '请确认你的偏好';
@@ -956,12 +1029,27 @@ export async function runRealAgentTurn(params: {
               },
             });
 
-            const serialized = JSON.stringify(resultObj);
+            // For render_ui, keep full HTML in trace.output for the UI card, but send only a compact ack to the LLM
+            const llmResultObj =
+              tc.name === 'render_ui' &&
+              resultObj &&
+              typeof resultObj === 'object' &&
+              'uiArtifact' in resultObj
+                ? {
+                    ok: true,
+                    rendered: true,
+                    title: (resultObj as { uiArtifact: { title: string; html: string } }).uiArtifact.title,
+                    htmlBytes: Buffer.byteLength(
+                      (resultObj as { uiArtifact: { title: string; html: string } }).uiArtifact.html,
+                      'utf8',
+                    ),
+                  }
+                : resultObj;
             llmMessages.push({
               role: 'tool',
               toolCallId: tc.id,
               toolName: tc.name,
-              content: serialized.length > 16000 ? `${serialized.slice(0, 16000)}...(truncated)` : serialized,
+              content: capToolOutputForModel(JSON.stringify(llmResultObj)),
             });
           } catch (toolErr) {
             const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
@@ -984,11 +1072,16 @@ export async function runRealAgentTurn(params: {
       }
     }
 
+    const combinedText = textSegments.join('\n\n').trim();
+    const finalContent = hitMaxSteps
+      ? `${combinedText ? `${combinedText}\n\n` : ''}> ⚠️ 已达到单轮最大工具调用步数上限（${MAX_AGENT_STEPS} 步），如需继续执行请回复「继续」。`
+      : combinedText || '已完成上述操作。';
+
     const assistantMsg: StoredMessage = {
       id: newId('msg'),
       sessionId: session.id,
       role: 'assistant',
-      content: finalText.trim() || '已完成上述操作。',
+      content: finalContent,
       reasoning: combinedReasoning || undefined,
       toolCalls: allToolTraces,
       checkpointId,
@@ -1008,6 +1101,7 @@ export async function runRealAgentTurn(params: {
         messageId: assistantMsg.id,
         toolCalls: allToolTraces.length,
         usage: totalUsage,
+        hitMaxSteps,
       },
     });
 
@@ -1015,9 +1109,31 @@ export async function runRealAgentTurn(params: {
     return assistantMsg;
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
+    // Preserve partial progress when the user clicks Stop so refreshing never wipes completed tool calls
+    if (signal.aborted && (textSegments.length > 0 || allToolTraces.length > 0)) {
+      const partialMsg: StoredMessage = {
+        id: newId('msg'),
+        sessionId: session.id,
+        role: 'assistant',
+        content: `${textSegments.join('\n\n').trim()}${textSegments.length > 0 ? '\n\n' : ''}_（已由用户手动停止生成）_`,
+        reasoning: combinedReasoning || undefined,
+        toolCalls: allToolTraces,
+        checkpointId,
+        usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+        createdAt: new Date().toISOString(),
+      };
+      store.saveMessage(partialMsg);
+      emit({ type: 'done', message: partialMsg });
+    }
     session.status = signal.aborted ? 'idle' : 'error';
     session.updatedAt = new Date().toISOString();
     store.saveSession(session);
+    kernel.events.append({
+      taskId: session.id,
+      nodeId: session.executionNodeId,
+      kind: signal.aborted ? 'task.paused' : 'task.failed',
+      payload: { reason: errMsg, toolCalls: allToolTraces.length },
+    });
     emit({ type: 'error', error: errMsg });
     throw err;
   }

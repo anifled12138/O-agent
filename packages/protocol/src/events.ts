@@ -64,6 +64,7 @@ export interface MessageAttachment {
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  reasoning?: string;
   attachments?: MessageAttachment[];
   toolCallId?: string;
   toolName?: string;
