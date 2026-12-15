@@ -38,7 +38,12 @@ function toolFriendlyLabel(name: string): string {
     ask_user: '向用户确认选项',
     spawn_subagent: '派生只读调研子代理',
     update_plan: '更新任务步骤',
-    create_tool: '现场编写并挂载新工具',
+    create_tool: '现场自举并挂载新工具',
+    inspect_tool: '检查已有自举工具',
+    update_tool: '自主修复并热更新工具',
+    promote_tool: '固化升级自举工具',
+    save_skill: '沉淀可复用项目技能',
+    register_automation: '注册定时自动化任务',
   };
   return map[name] ?? `调用工具 ${name}`;
 }

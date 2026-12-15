@@ -20,6 +20,12 @@ import {
 import type { InteractionBroker, PendingQuestion } from './interaction.js';
 import { compactSessionContext, estimateSessionContextTokens } from './compaction.js';
 import { formatProjectContextForPrompt, loadWorkspaceProjectContext } from './workspace-context.js';
+import {
+  BOOTSTRAP_META_TOOL_NAMES,
+  buildBootstrapMetaContracts,
+  executeBootstrapMetaTool,
+} from './bootstrap-tools.js';
+import type { CronScheduler } from './scheduler.js';
 import type { ToolWorkshopManager } from './tool-manager.js';
 import type {
   ChatSession,
@@ -225,8 +231,8 @@ function buildSystemPrompt(
 
 工作原则：
 1. 尽量直接用工具验证事实和完成任务，不要凭空猜测文件内容或命令结果。
-2. 简单问题直接回答；涉及 3 步以上的复杂任务，先调用 update_plan 列出清晰步骤并随进度更新状态。
-3. 当任务需要反复进行复杂数据清洗、格式解析或计算，且现有工具不够用时，你可以调用 create_tool 现场编写一个纯 JS 函数工具（通过沙箱测试后会自动热挂载，下一轮就能直接调用它）。
+2. 简单问题直接回答；涉及 3 步以上的复杂任务，先调用 update_plan 列出清晰步骤（支持 dependsOn 依赖关系）并随进度更新状态。
+3. **能力自举优先**：遇到重复性数据处理、特定领域解析、外部 API 适配或项目自动化需求时，可先用 inspect_tool 查看已有自定义工具；没有则用 create_tool 现场编写（纯计算用 L1；需要工作区文件/HTTPS 时申请 L3 受控插件并由用户批准）；若已有工具遇边界错误，用 update_tool 自主修复并热更新；总结出的稳定方法论可用 save_skill 沉淀为可复用技能。
 4. 回答使用简洁清晰的中文和 Markdown 格式。${projectContextBlock}${summaryBlock}${notesBlock}`;
 }
 
@@ -325,46 +331,6 @@ function buildAskUserContract(): CapabilityContract {
   };
 }
 
-function buildCreateToolContract(): CapabilityContract {
-  const now = new Date().toISOString();
-  return {
-    id: 'session.create_tool',
-    name: 'create_tool',
-    version: '2.0.0',
-    tier: 'BUILTIN',
-    digest: computeDigest({ id: 'session.create_tool' }),
-    runtimeScope: 'portable',
-    effectClass: 'idempotent',
-    description:
-      '现场编写、在隔离沙箱中测试并热挂载一个可复用的纯 JavaScript 工具（形式为 (input) => ({ ... })，禁止使用 fs/net/env/Date/Math.random）。挂载成功后下一轮即可直接调用。',
-    tags: ['bootstrap', 'tool'],
-    inputSchema: {
-      type: 'object',
-      properties: {
-        name: { type: 'string', description: '工具英文标识符（如 parse_csv_metrics）' },
-        description: { type: 'string', description: '简洁说明该工具的功能' },
-        sourceCode: { type: 'string', description: '纯函数源码，如 (input) => ({ sum: input.a + input.b })' },
-        sampleInput: { type: 'object', description: '用于验证该工具的示例 JSON 输入对象' },
-      },
-      required: ['name', 'description', 'sourceCode', 'sampleInput'],
-    },
-    outputSchema: { type: 'object' },
-    permissions: {
-      fsReadPaths: [],
-      fsWritePaths: [],
-      netHttpsHosts: [],
-      secretNames: [],
-      trustedCommands: [],
-      maxMemoryMb: 64,
-      timeoutMs: 5000,
-    },
-    status: 'active',
-    evidenceCount: 0,
-    createdAt: now,
-    updatedAt: now,
-  };
-}
-
 async function hydrateMessageForModel(
   msg: StoredMessage,
   workspaceDir: string,
@@ -419,6 +385,7 @@ export async function runRealAgentTurn(params: {
   kernel: Microkernel;
   bootstrap: BootstrapEngine;
   toolManager?: ToolWorkshopManager;
+  scheduler?: CronScheduler;
   remoteToolExecutor?: (
     toolName: string,
     args: Record<string, unknown>,
@@ -427,6 +394,7 @@ export async function runRealAgentTurn(params: {
   interactionBroker?: InteractionBroker;
   interactionEnabled?: boolean;
   subagentEnabled?: boolean;
+  bootstrapEnabled?: boolean;
   globalDataDir?: string;
   store: HarnessStore;
   signal: AbortSignal;
@@ -440,11 +408,13 @@ export async function runRealAgentTurn(params: {
     kernel,
     bootstrap,
     toolManager,
+    scheduler,
     remoteToolExecutor,
     approvalBroker,
     interactionBroker,
     interactionEnabled,
     subagentEnabled,
+    bootstrapEnabled,
     globalDataDir,
     store,
     signal,
@@ -548,7 +518,7 @@ export async function runRealAgentTurn(params: {
   };
 
   const updatePlanContract = buildUpdatePlanContract();
-  const createToolContract = buildCreateToolContract();
+  const bootstrapContracts = buildBootstrapMetaContracts();
   const askUserContract = buildAskUserContract();
   const spawnSubagentContract = buildSpawnSubagentContract();
 
@@ -566,7 +536,7 @@ export async function runRealAgentTurn(params: {
         const exposedTools: CapabilityContract[] = [
           ...kernelTools,
           updatePlanContract,
-          createToolContract,
+          ...(bootstrapEnabled !== false ? bootstrapContracts : []),
           ...(interactionBroker && interactionEnabled !== false ? [askUserContract] : []),
           ...(subagentEnabled !== false ? [spawnSubagentContract] : []),
         ];
@@ -844,31 +814,27 @@ export async function runRealAgentTurn(params: {
               emit({ type: 'question_resolved', questionId: question.id, answer });
               resultObj = { question: qText, answer };
               summary = `用户已回复：${answer.slice(0, 48)}`;
-            } else if (tc.name === 'create_tool') {
-              const sampleInput =
-                (tc.arguments.sampleInput as Record<string, unknown>) &&
-                typeof tc.arguments.sampleInput === 'object'
-                  ? (tc.arguments.sampleInput as Record<string, unknown>)
-                  : {};
+            } else if (BOOTSTRAP_META_TOOL_NAMES.has(tc.name)) {
               if (toolManager) {
-                const created = await toolManager.createTool({
-                  name: String(tc.arguments.name ?? ''),
-                  description: String(tc.arguments.description ?? ''),
-                  sourceCode: String(tc.arguments.sourceCode ?? ''),
-                  sampleInput,
-                  workspaceDir: session.workspaceDir,
-                  taskId: session.id,
+                const res = await executeBootstrapMetaTool({
+                  toolName: tc.name,
+                  args: tc.arguments,
+                  session,
+                  toolManager,
+                  scheduler,
+                  globalDataDir,
+                  onCapabilityChanged: (contract) => {
+                    emit({ type: 'capability_created', capability: contract });
+                  },
                 });
-                emit({ type: 'capability_created', capability: created.contract });
-                resultObj = {
-                  ok: true,
-                  name: created.contract.name,
-                  version: created.contract.version,
-                  sampleOutput: created.sampleOutput,
-                  message: `工具 "${created.contract.name}" 已通过安全审计与沙箱测试并永久保存、热挂载，下一轮可直接调用。`,
-                };
-                summary = `自举并挂载新工具：${created.contract.name}`;
-              } else {
+                resultObj = res.output;
+                summary = res.summary;
+              } else if (tc.name === 'create_tool') {
+                const sampleInput =
+                  (tc.arguments.sampleInput as Record<string, unknown>) &&
+                  typeof tc.arguments.sampleInput === 'object'
+                    ? (tc.arguments.sampleInput as Record<string, unknown>)
+                    : {};
                 const forged = await bootstrap.forgeL1Fragment({
                   name: String(tc.arguments.name ?? ''),
                   description: String(tc.arguments.description ?? ''),
@@ -886,6 +852,8 @@ export async function runRealAgentTurn(params: {
                   message: `工具 "${forged.contract.name}" 已通过安全审计与沙箱测试并热挂载，下一轮可直接调用。`,
                 };
                 summary = `自举并挂载新工具：${forged.contract.name}`;
+              } else {
+                throw new Error(`工具工坊管理器未启用，无法执行 ${tc.name}`);
               }
             } else if (remoteToolExecutor) {
               const execRes = await remoteToolExecutor(tc.name, tc.arguments);

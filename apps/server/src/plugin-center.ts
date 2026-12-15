@@ -177,6 +177,23 @@ export class PluginCenter {
         },
       }),
     });
+
+    this.registerSpec({
+      id: 'core:bootstrap',
+      name: '能力自举引擎',
+      description:
+        '赋予助手现场编写 L1/L3 工具、自我检查与热修复源码、确定性回放固化升级、沉淀项目 Skill 与注册定时任务的完整自举闭环。',
+      category: 'runtime',
+      defaultEnabled: true,
+      tools: ['create_tool', 'inspect_tool', 'update_tool', 'promote_tool', 'save_skill', 'register_automation'],
+      factory: () => ({
+        id: 'core:bootstrap',
+        name: '能力自举引擎',
+        setup() {
+          // Handled via bootstrap-tools meta-suite in agent-runner when plugin is active
+        },
+      }),
+    });
   }
 
   registerSpec(spec: RegisteredPluginSpec): void {

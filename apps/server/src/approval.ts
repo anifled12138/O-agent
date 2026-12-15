@@ -31,6 +31,7 @@ const READ_ONLY_TOOLS = new Set([
   'update_plan',
   'ask_user',
   'spawn_subagent',
+  'inspect_tool',
 ]);
 
 /**
@@ -56,6 +57,36 @@ export function evaluateToolApproval(
     return {
       requiresApproval: true,
       reason: `当前为「每次确认」模式，调用 ${toolName} 前需要你批准`,
+    };
+  }
+
+  // High-privilege self-bootstrapping actions ALWAYS require explicit user approval regardless of profile
+  if (toolName === 'create_tool' && args.tier === 'L3_RELEASE') {
+    const perms = (args.permissions as Record<string, unknown> | undefined) ?? {};
+    const reads = Array.isArray(perms.fsReadPaths) ? perms.fsReadPaths.join(', ') : '无';
+    const writes = Array.isArray(perms.fsWritePaths) ? perms.fsWritePaths.join(', ') : '无';
+    const hosts = Array.isArray(perms.netHttpsHosts) ? perms.netHttpsHosts.join(', ') : '无';
+    return {
+      requiresApproval: true,
+      reason: `助手申请自举 L3 受控插件「${String(args.name ?? '')}」（读路径: ${reads || '无'} | 写路径: ${writes || '无'} | HTTPS 白名单: ${hosts || '无'}）`,
+    };
+  }
+  if (toolName === 'update_tool' && args.permissions && typeof args.permissions === 'object') {
+    return {
+      requiresApproval: true,
+      reason: `助手申请修改自定义工具「${String(args.nameOrId ?? '')}」的 L3 权限清单，需要你的明确批准`,
+    };
+  }
+  if (toolName === 'promote_tool' && args.permissions && typeof args.permissions === 'object') {
+    return {
+      requiresApproval: true,
+      reason: `助手申请将工具「${String(args.nameOrId ?? '')}」升级为 L3 受控插件并授予文件系统/HTTPS 权限`,
+    };
+  }
+  if (toolName === 'register_automation') {
+    return {
+      requiresApproval: true,
+      reason: `助手申请注册无人值守定时任务「${String(args.name ?? '')}」（Cron: ${String(args.cronExpression ?? '')}），需要你的确认`,
     };
   }
 
