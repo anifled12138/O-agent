@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
 import {
   Plus,
   MessageSquare,
@@ -7,8 +7,6 @@ import {
   Settings,
   PanelLeft,
   PanelRight,
-  Send,
-  Square,
   Trash2,
   Sun,
   Moon,
@@ -18,6 +16,7 @@ import {
   Cloud,
   KeyRound,
   Sparkles,
+  Upload,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -25,13 +24,19 @@ import {
   streamChatTurn,
   type ChatMessageItem,
   type ChatSession,
+  type ContextStats,
   type ExperienceNote,
   type HealthInfo,
+  type MessageAttachment,
+  type PendingApproval,
+  type PermissionProfile,
   type ProviderItem,
   type RuntimeNodeInfo,
   type ToolItem,
 } from './api';
 import { ChatMessageCard } from './components/ChatMessageCard';
+import { ChatComposer } from './components/ChatComposer';
+import { ApprovalCard } from './components/ApprovalCard';
 import { RightPanel } from './components/RightPanel';
 import { ToolsPage } from './views/ToolsPage';
 import { NotesPage } from './views/NotesPage';
@@ -44,6 +49,15 @@ const STARTER_PROMPTS = [
   '写一个统计 CSV 数据均值和异常值的工具并挂载，然后帮我测试它',
   '制定一个 4 步任务计划，在工作区里创建一个小型的 Node.js 工具脚本并跑通测试',
 ];
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error(`无法读取文件 ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
 
 export default function App() {
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('o_agent_theme') === 'dark');
@@ -58,12 +72,19 @@ export default function App() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
+  const [contextStats, setContextStats] = useState<ContextStats | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [tools, setTools] = useState<ToolItem[]>([]);
   const [notes, setNotes] = useState<ExperienceNote[]>([]);
 
   const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [draggingOver, setDraggingOver] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
   const [selectedModel, setSelectedModel] = useState<string>('');
+  const [defaultPermission, setDefaultPermission] = useState<PermissionProfile>('workspace_auto');
   const [streaming, setStreaming] = useState(false);
   const [streamingMsg, setStreamingMsg] = useState<ChatMessageItem | null>(null);
   const [editingWs, setEditingWs] = useState(false);
@@ -113,14 +134,21 @@ export default function App() {
         setSelectedModel('');
       }
     } catch {
-      // ignore network blips
+      // ignore transient errors
     }
   }, [selectedProviderId, selectedModel]);
 
   const loadSessionDetail = useCallback(async (id: string) => {
     try {
-      const res = await apiFetch<{ session: ChatSession; messages: ChatMessageItem[] }>(`/api/v2/sessions/${id}`);
+      const res = await apiFetch<{
+        session: ChatSession;
+        messages: ChatMessageItem[];
+        pendingApprovals?: PendingApproval[];
+        contextStats?: ContextStats;
+      }>(`/api/v2/sessions/${id}`);
       setMessages(res.messages);
+      setPendingApprovals(res.pendingApprovals ?? []);
+      setContextStats(res.contextStats ?? null);
       setSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
       if (res.session.providerId) setSelectedProviderId(res.session.providerId);
       if (res.session.model) setSelectedModel(res.session.model);
@@ -138,12 +166,14 @@ export default function App() {
       void loadSessionDetail(activeSessionId);
     } else {
       setMessages([]);
+      setPendingApprovals([]);
+      setContextStats(null);
     }
   }, [activeSessionId, loadSessionDetail]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, streamingMsg?.content, streamingMsg?.toolCalls.length]);
+  }, [messages.length, streamingMsg?.content, streamingMsg?.toolCalls.length, pendingApprovals.length]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
@@ -155,16 +185,57 @@ export default function App() {
         model: selectedModel || undefined,
       }),
     });
-    setSessions((prev) => [res.session, ...prev]);
-    setActiveSessionId(res.session.id);
+    let created = res.session;
+    if (defaultPermission !== 'workspace_auto') {
+      const patched = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${created.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ permissionProfile: defaultPermission }),
+      });
+      created = patched.session;
+    }
+    setSessions((prev) => [created, ...prev]);
+    setActiveSessionId(created.id);
     setMessages([]);
+    setAttachments([]);
+    setPendingApprovals([]);
     setPage('chat');
-    return res.session;
+    return created;
   }
 
-  async function handleSend(overrideText?: string) {
+  async function handleAddFiles(files: File[]) {
+    if (files.length === 0) return;
+    setUploadingFiles(true);
+    try {
+      const session = activeSession ?? (await createNewSession());
+      const uploaded: MessageAttachment[] = [];
+      for (const f of files) {
+        const dataUrl = await fileToBase64(f);
+        const res = await apiFetch<{ attachment: MessageAttachment }>(
+          `/api/v2/sessions/${session.id}/attachments`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              name: f.name || `paste-${Date.now()}.png`,
+              mimeType: f.type || 'application/octet-stream',
+              base64: dataUrl,
+            }),
+          },
+        );
+        uploaded.push(res.attachment);
+      }
+      setAttachments((prev) => [...prev, ...uploaded]);
+      showToast(`已附加 ${uploaded.length} 个文件`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setUploadingFiles(false);
+    }
+  }
+
+  async function handleSend(overrideText?: string, overrideSession?: ChatSession) {
     const text = (overrideText ?? input).trim();
-    if (!text || streaming) return;
+    const sendAttachments = overrideText ? [] : attachments;
+    if ((!text && sendAttachments.length === 0) || streaming) return;
 
     if (providers.length === 0) {
       showToast('请先配置一个大模型 API Key', true);
@@ -172,11 +243,14 @@ export default function App() {
       return;
     }
 
-    setInput('');
+    if (!overrideText) {
+      setInput('');
+      setAttachments([]);
+    }
     setStreaming(true);
 
     try {
-      const session = activeSession ?? (await createNewSession());
+      const session = overrideSession ?? activeSession ?? (await createNewSession());
       const ctrl = new AbortController();
       abortRef.current = ctrl;
 
@@ -195,18 +269,30 @@ export default function App() {
         session.id,
         {
           content: text,
+          attachments: sendAttachments.length > 0 ? sendAttachments : undefined,
           providerId: selectedProviderId || undefined,
           model: selectedModel || undefined,
         },
         (ev) => {
           if (ev.type === 'user_message') {
             setMessages((prev) => [...prev, ev.message]);
+          } else if (ev.type === 'context_compacted') {
+            showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} → ${ev.afterTokens} tokens）`);
           } else if (ev.type === 'reasoning_delta') {
             draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
             setStreamingMsg(draft);
           } else if (ev.type === 'text_delta') {
             draft = { ...draft, content: draft.content + ev.delta };
             setStreamingMsg(draft);
+          } else if (ev.type === 'approval_required') {
+            setPendingApprovals((prev) => [...prev, ev.approval]);
+          } else if (ev.type === 'approval_resolved') {
+            setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
+            if (ev.decision === 'allow_auto') {
+              setSessions((prev) =>
+                prev.map((s) => (s.id === session.id ? { ...s, permissionProfile: 'workspace_auto' } : s)),
+              );
+            }
           } else if (ev.type === 'tool_start') {
             draft = { ...draft, toolCalls: [...draft.toolCalls, ev.tool] };
             setStreamingMsg(draft);
@@ -242,7 +328,21 @@ export default function App() {
     } finally {
       setStreaming(false);
       setStreamingMsg(null);
+      setPendingApprovals([]);
       abortRef.current = null;
+    }
+  }
+
+  async function handleResolveApproval(approvalId: string, decision: 'allow' | 'allow_auto' | 'deny') {
+    if (!activeSessionId) return;
+    try {
+      await apiFetch(`/api/v2/sessions/${activeSessionId}/approvals/${approvalId}`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
     }
   }
 
@@ -261,7 +361,63 @@ export default function App() {
         { method: 'POST', body: JSON.stringify({ messageId }) },
       );
       setMessages(res.messages);
+      void loadSessionDetail(activeSessionId);
       showToast(res.restoredFiles ? '已撤回该轮对话并还原工作区文件快照' : '已撤回该轮对话');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function handleEditResend(messageId: string, newContent: string) {
+    if (!activeSession || streaming) return;
+    try {
+      const res = await apiFetch<{ messages: ChatMessageItem[] }>(
+        `/api/v2/sessions/${activeSession.id}/rewind`,
+        { method: 'POST', body: JSON.stringify({ messageId }) },
+      );
+      setMessages(res.messages);
+      await handleSend(newContent, activeSession);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function handleCompact() {
+    if (!activeSessionId || compacting) return;
+    setCompacting(true);
+    try {
+      const res = await apiFetch<{ compacted: boolean; beforeTokens: number; afterTokens: number }>(
+        `/api/v2/sessions/${activeSessionId}/compact`,
+        { method: 'POST' },
+      );
+      await loadSessionDetail(activeSessionId);
+      if (res.compacted) {
+        showToast(`已压缩早期对话（${res.beforeTokens} → ${res.afterTokens} tokens）`);
+      } else {
+        showToast('当前对话较短，暂无需压缩');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setCompacting(false);
+    }
+  }
+
+  async function handleChangePermission(profile: PermissionProfile) {
+    setDefaultPermission(profile);
+    if (!activeSession) return;
+    try {
+      const res = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${activeSession.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ permissionProfile: profile }),
+      });
+      setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      const labels: Record<PermissionProfile, string> = {
+        workspace_auto: '工作区自动（高危命令弹窗确认）',
+        readonly: '只读安全（写文件与命令均需确认）',
+        ask_every_time: '每次确认',
+      };
+      showToast(`已切换权限策略：${labels[profile]}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -314,9 +470,7 @@ export default function App() {
     if (!activeSession) return;
     if (window.oDesktop?.isDesktop) {
       const picked = await window.oDesktop.pickDirectory();
-      if (picked) {
-        await handleSaveWorkspace(picked);
-      }
+      if (picked) await handleSaveWorkspace(picked);
       return;
     }
     setWsInput(activeSession.workspaceDir);
@@ -332,7 +486,22 @@ export default function App() {
     }
   }
 
+  function handleDragOver(e: DragEvent<HTMLDivElement>) {
+    if (page !== 'chat') return;
+    e.preventDefault();
+    if (!draggingOver) setDraggingOver(true);
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    if (page !== 'chat') return;
+    e.preventDefault();
+    setDraggingOver(false);
+    const dropped = Array.from(e.dataTransfer?.files ?? []);
+    if (dropped.length > 0) void handleAddFiles(dropped);
+  }
+
   const activeNode = nodes.find((n) => n.nodeId === (activeSession?.executionNodeId ?? health?.runtime.nodeId));
+  const currentPermission: PermissionProfile = activeSession?.permissionProfile ?? defaultPermission;
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-white dark:bg-[#141417] text-zinc-900 dark:text-zinc-100">
@@ -360,7 +529,6 @@ export default function App() {
             </button>
           </div>
 
-          {/* Sessions List */}
           <div className="flex-1 overflow-y-auto px-2 py-2 space-y-0.5">
             {sessions.length === 0 ? (
               <div className="px-3 py-6 text-xs text-zinc-400">暂无历史对话</div>
@@ -400,7 +568,6 @@ export default function App() {
             )}
           </div>
 
-          {/* Bottom Clean Navigation */}
           <div className="p-2 border-t border-zinc-200 dark:border-zinc-800 space-y-0.5 text-xs">
             <button
               type="button"
@@ -460,7 +627,6 @@ export default function App() {
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Clean Minimal Header */}
         <header className="h-13 px-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -542,9 +708,24 @@ export default function App() {
           </div>
         </header>
 
-        {/* Body */}
         <div className="flex-1 flex min-h-0">
-          <div className="flex-1 overflow-y-auto flex flex-col min-w-0">
+          <div
+            className="relative flex-1 overflow-y-auto flex flex-col min-w-0"
+            onDragOver={handleDragOver}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target) setDraggingOver(false);
+            }}
+            onDrop={handleDrop}
+          >
+            {draggingOver && page === 'chat' && (
+              <div className="absolute inset-3 z-40 rounded-2xl border-2 border-dashed border-indigo-500 bg-indigo-50/90 dark:bg-indigo-950/85 backdrop-blur-xs flex flex-col items-center justify-center gap-2 pointer-events-none">
+                <Upload className="w-8 h-8 text-indigo-500" />
+                <div className="text-sm font-medium text-indigo-700 dark:text-indigo-200">
+                  释放文件或图片以添加到本次对话
+                </div>
+              </div>
+            )}
+
             {page === 'tools' && <ToolsPage tools={tools} onRefresh={refreshGlobal} onToast={showToast} />}
             {page === 'notes' && <NotesPage notes={notes} onRefresh={refreshGlobal} onToast={showToast} />}
             {page === 'settings' && (
@@ -560,9 +741,15 @@ export default function App() {
 
             {page === 'chat' && (
               <div className="flex-1 flex flex-col min-h-0">
-                {/* Chat Messages Stream */}
                 <div className="flex-1 overflow-y-auto px-4 py-6">
                   <div className="max-w-3xl mx-auto space-y-6">
+                    {activeSession?.compactedSummary && (
+                      <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 px-3.5 py-2.5 text-xs text-zinc-500 dark:text-zinc-400">
+                        <span className="font-medium text-zinc-700 dark:text-zinc-300">早期对话已自动摘要压缩：</span>
+                        <span className="ml-1">{activeSession.compactedSummary.slice(0, 140)}…</span>
+                      </div>
+                    )}
+
                     {messages.length === 0 && !streamingMsg ? (
                       <div className="pt-12 pb-6 space-y-8 text-center">
                         <div className="space-y-2">
@@ -573,7 +760,7 @@ export default function App() {
                             你好，今天想一起完成什么？
                           </h1>
                           <p className="text-sm text-zinc-500 dark:text-zinc-400">
-                            我可以直接读写工作区文件、运行命令、现场编写新工具，并在你需要时支持随时撤回或云端接管。
+                            支持读写工作区文件、受控终端审批、截图粘贴识别、现场编写工具与随时撤回文件。
                           </p>
                         </div>
 
@@ -615,100 +802,66 @@ export default function App() {
                           <ChatMessageCard
                             key={m.id}
                             message={m}
+                            onEditResend={handleEditResend}
                             onRewind={handleRewind}
                             onSaveNote={handleSummarizeNote}
                           />
                         ))}
                         {streamingMsg && <ChatMessageCard message={streamingMsg} isStreaming />}
+                        {pendingApprovals.map((appr) => (
+                          <ApprovalCard
+                            key={appr.id}
+                            approval={appr}
+                            onResolve={handleResolveApproval}
+                          />
+                        ))}
                       </>
                     )}
                     <div ref={bottomRef} />
                   </div>
                 </div>
 
-                {/* Clean Floating Composer */}
-                <div className="px-4 pb-5 pt-2 shrink-0">
-                  <div className="max-w-3xl mx-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm focus-within:border-zinc-400 dark:focus-within:border-zinc-600 transition p-3">
-                    <textarea
-                      value={input}
-                      onChange={(e) => setInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          void handleSend();
-                        }
-                      }}
-                      rows={2}
-                      placeholder="输入任务或问题，Enter 发送，Shift + Enter 换行..."
-                      className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none px-1"
-                    />
-                    <div className="flex items-center justify-between pt-2 mt-1 border-t border-zinc-100 dark:border-zinc-800/80">
-                      <div className="flex items-center gap-2">
-                        <select
-                          value={selectedProviderId && selectedModel ? `${selectedProviderId}::${selectedModel}` : ''}
-                          onChange={(e) => {
-                            const [provId, ...modelParts] = e.target.value.split('::');
-                            const modelId = modelParts.join('::');
-                            if (provId && modelId) {
-                              setSelectedProviderId(provId);
-                              setSelectedModel(modelId);
-                              if (activeSession) {
-                                void apiFetch(`/api/v2/sessions/${activeSession.id}`, {
-                                  method: 'PATCH',
-                                  body: JSON.stringify({ providerId: provId, model: modelId }),
-                                });
-                              }
-                            }
-                          }}
-                          className="text-xs bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 rounded-lg px-2.5 py-1.5 focus:outline-none max-w-[280px] truncate"
-                        >
-                          {(() => {
-                            const ordered = buildOrderedEnabledModels(providers, modelOrder);
-                            if (ordered.length === 0) return <option value="">未配置模型</option>;
-                            return ordered.map((entry) => (
-                              <option key={entry.key} value={entry.key}>
-                                {entry.model.displayName || entry.model.id} · {entry.providerName}
-                              </option>
-                            ));
-                          })()}
-                        </select>
-                      </div>
-
-                      {streaming ? (
-                        <button
-                          type="button"
-                          onClick={handleStop}
-                          className="w-8 h-8 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center hover:opacity-90 transition"
-                          title="停止生成"
-                        >
-                          <Square className="w-3.5 h-3.5 fill-current" />
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => void handleSend()}
-                          disabled={!input.trim()}
-                          className="w-8 h-8 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 disabled:opacity-30 flex items-center justify-center hover:opacity-90 transition"
-                          title="发送"
-                        >
-                          <Send className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
+                <ChatComposer
+                  input={input}
+                  onInputChange={setInput}
+                  attachments={attachments}
+                  uploading={uploadingFiles}
+                  onAddFiles={(fs) => void handleAddFiles(fs)}
+                  onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((a) => a.id !== id))}
+                  providers={providers}
+                  modelOrder={modelOrder}
+                  selectedProviderId={selectedProviderId}
+                  selectedModel={selectedModel}
+                  onSelectModel={(provId, modelId) => {
+                    setSelectedProviderId(provId);
+                    setSelectedModel(modelId);
+                    if (activeSession) {
+                      void apiFetch(`/api/v2/sessions/${activeSession.id}`, {
+                        method: 'PATCH',
+                        body: JSON.stringify({ providerId: provId, model: modelId }),
+                      });
+                    }
+                  }}
+                  permissionProfile={currentPermission}
+                  onChangePermission={(prof) => void handleChangePermission(prof)}
+                  contextStats={contextStats}
+                  canCompact={messages.length >= 6}
+                  compacting={compacting}
+                  onCompact={() => void handleCompact()}
+                  streaming={streaming}
+                  onSend={() => void handleSend()}
+                  onStop={() => void handleStop()}
+                />
               </div>
             )}
           </div>
 
-          {/* Right Collapsible Panel (Files & Plan Steps) */}
           {page === 'chat' && rightOpen && activeSession && (
             <RightPanel session={activeSession} onClose={() => setRightOpen(false)} />
           )}
         </div>
       </div>
 
-      {/* Toast */}
       {toast && (
         <div
           className={`fixed bottom-5 right-5 z-50 rounded-xl px-4 py-2.5 text-xs font-medium shadow-lg border ${

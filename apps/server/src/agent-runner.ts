@@ -1,14 +1,23 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import {
   computeDigest,
   newId,
   type CapabilityContract,
   type ChatMessage,
+  type MessageAttachment,
   type ModelUsage,
 } from '@harness/protocol';
 import type { Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
 import type { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot } from '@harness/dag';
+import {
+  evaluateToolApproval,
+  type ApprovalBroker,
+  type PendingApproval,
+} from './approval.js';
+import { compactSessionContext, estimateSessionContextTokens } from './compaction.js';
 import type {
   ChatSession,
   ExperienceNote,
@@ -21,9 +30,12 @@ import type {
 export type StreamEvent =
   | { type: 'user_message'; message: StoredMessage }
   | { type: 'checkpoint'; checkpointId: string }
+  | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'plan_update'; steps: PlanStep[] }
+  | { type: 'approval_required'; approval: PendingApproval }
+  | { type: 'approval_resolved'; approvalId: string; decision: string }
   | { type: 'tool_start'; tool: ToolCallTrace }
   | { type: 'tool_result'; tool: ToolCallTrace }
   | { type: 'capability_created'; capability: CapabilityContract }
@@ -38,6 +50,9 @@ function buildSystemPrompt(session: ChatSession, notes: ExperienceNote[]): strin
     activeNotes.length > 0
       ? `\n\n## 历史经验笔记（可直接参考）\n${activeNotes.map((n) => `### ${n.title}\n${n.content}`).join('\n\n')}`
       : '';
+  const summaryBlock = session.compactedSummary
+    ? `\n\n## 较早对话压缩摘要\n${session.compactedSummary}`
+    : '';
 
   return `你是一个高效、务实、可直接操作工作区和终端的智能助手（O-Agent）。
 当前工作区目录：${session.workspaceDir}
@@ -46,7 +61,7 @@ function buildSystemPrompt(session: ChatSession, notes: ExperienceNote[]): strin
 1. 尽量直接用工具验证事实和完成任务，不要凭空猜测文件内容或命令结果。
 2. 简单问题直接回答；涉及 3 步以上的复杂任务，先调用 update_plan 列出清晰步骤并随进度更新状态。
 3. 当任务需要反复进行复杂数据清洗、格式解析或计算，且现有工具不够用时，你可以调用 create_tool 现场编写一个纯 JS 函数工具（通过沙箱测试后会自动热挂载，下一轮就能直接调用它）。
-4. 回答使用简洁清晰的中文和 Markdown 格式。${notesBlock}`;
+4. 回答使用简洁清晰的中文和 Markdown 格式。${summaryBlock}${notesBlock}`;
 }
 
 function buildUpdatePlanContract(): CapabilityContract {
@@ -136,30 +151,90 @@ function buildCreateToolContract(): CapabilityContract {
   };
 }
 
+async function hydrateMessageForModel(
+  msg: StoredMessage,
+  workspaceDir: string,
+  supportsVision: boolean,
+): Promise<ChatMessage> {
+  const atts = msg.attachments ?? [];
+  if (atts.length === 0) {
+    return { role: msg.role, content: msg.content };
+  }
+
+  const hydratedAtts: MessageAttachment[] = [];
+  const fileHints: string[] = [];
+
+  for (const att of atts) {
+    if (att.kind === 'image' && supportsVision) {
+      let dataUrl = att.dataUrl;
+      if (!dataUrl && att.relPath) {
+        try {
+          const buf = await fs.readFile(path.resolve(workspaceDir, att.relPath));
+          dataUrl = `data:${att.mimeType};base64,${buf.toString('base64')}`;
+        } catch {
+          // ignore unreadable image
+        }
+      }
+      if (dataUrl) {
+        hydratedAtts.push({ ...att, dataUrl });
+        continue;
+      }
+    }
+    fileHints.push(
+      `[已附加${att.kind === 'image' ? '图片（当前模型不支持直接看图，路径如下）' : '工作区文件'}: ${att.relPath} (${att.name}, ${att.size} bytes)]`,
+    );
+  }
+
+  const combinedText =
+    fileHints.length > 0 ? `${msg.content}\n\n${fileHints.join('\n')}`.trim() : msg.content;
+  return {
+    role: msg.role,
+    content: combinedText,
+    attachments: hydratedAtts.length > 0 ? hydratedAtts : undefined,
+  };
+}
+
 /**
- * Real Streaming ReAct Agent Loop powered by Microkernel + BootstrapEngine + Workspace Checkpoints.
- * Zero fake data, zero mocked scripts: executes real LLM calls, real tools, and real self-bootstrapping.
+ * Real Streaming ReAct Agent Loop powered by Microkernel + BootstrapEngine + ApprovalBroker + Auto Compaction.
  */
 export async function runRealAgentTurn(params: {
   session: ChatSession;
   userContent: string;
+  attachments?: MessageAttachment[];
   modelClient: ModelClient;
   kernel: Microkernel;
   bootstrap: BootstrapEngine;
+  approvalBroker: ApprovalBroker;
   store: HarnessStore;
   signal: AbortSignal;
   emit: (event: StreamEvent) => void;
 }): Promise<StoredMessage> {
-  const { session, userContent, modelClient, kernel, bootstrap, store, signal, emit } = params;
+  const {
+    session,
+    userContent,
+    attachments,
+    modelClient,
+    kernel,
+    bootstrap,
+    approvalBroker,
+    store,
+    signal,
+    emit,
+  } = params;
   const now = new Date().toISOString();
 
-  // 1. Save user message & auto-title new sessions
+  // 1. Save user message (strip large dataUrl from DB when relPath exists on disk)
   const priorMessages = store.listMessages(session.id);
+  const storedAttachments = (attachments ?? []).map((a) => ({
+    ...a,
+    dataUrl: a.kind === 'image' && a.size <= 350_000 ? a.dataUrl : undefined,
+  }));
   const userMsg: StoredMessage = {
     id: newId('msg'),
     sessionId: session.id,
     role: 'user',
     content: userContent,
+    attachments: storedAttachments.length > 0 ? storedAttachments : undefined,
     toolCalls: [],
     createdAt: now,
   };
@@ -185,15 +260,45 @@ export async function runRealAgentTurn(params: {
   });
   emit({ type: 'checkpoint', checkpointId });
 
-  // 3. Build conversation messages for the LLM
+  // 3. Automatic context compaction when approaching model contextWindow (72% threshold)
+  const allMessagesNow = [...priorMessages, userMsg];
+  const ctxWindow = modelClient.config.contextWindow || 128000;
+  const { estimatedTokens, activeMessages } = estimateSessionContextTokens(session, allMessagesNow);
+  if (estimatedTokens >= ctxWindow * 0.72 && activeMessages.length > 6) {
+    try {
+      const compactRes = await compactSessionContext({
+        session,
+        messages: priorMessages,
+        modelClient,
+        keepRecentCount: 6,
+        signal,
+      });
+      if (compactRes.compacted) {
+        session.compactedSummary = compactRes.summary;
+        session.compactedUpToMessageId = compactRes.compactedUpToMessageId;
+        store.saveSession(session);
+        emit({
+          type: 'context_compacted',
+          beforeTokens: compactRes.beforeTokens,
+          afterTokens: compactRes.afterTokens,
+          summary: compactRes.summary,
+        });
+      }
+    } catch {
+      // Non-fatal: continue turn even if compaction failed
+    }
+  }
+
+  // 4. Build hydrated LLM conversation messages
+  const { activeMessages: messagesToSend } = estimateSessionContextTokens(session, allMessagesNow);
   const notes = store.listNotes();
+  const supportsVision = Boolean(modelClient.config.supportsVision);
   const llmMessages: ChatMessage[] = [
     { role: 'system', content: buildSystemPrompt(session, notes) },
   ];
-  for (const m of priorMessages.slice(-20)) {
-    llmMessages.push({ role: m.role, content: m.content });
+  for (const m of messagesToSend) {
+    llmMessages.push(await hydrateMessageForModel(m, session.workspaceDir, supportsVision));
   }
-  llmMessages.push({ role: 'user', content: userContent });
 
   const allToolTraces: ToolCallTrace[] = [];
   let finalText = '';
@@ -214,7 +319,6 @@ export async function runRealAgentTurn(params: {
         throw new Error('已停止生成');
       }
 
-      // Pin fresh capability epoch each step so newly bootstrapped tools become immediately callable!
       const lease = kernel.acquireLease();
       try {
         const kernelTools = lease
@@ -267,19 +371,16 @@ export async function runRealAgentTurn(params: {
           finalText = finalText && response.toolCalls.length === 0 ? `${finalText}\n\n${stepText}` : stepText;
         }
 
-        // Done when no tool calls requested
         if (response.toolCalls.length === 0) {
           break;
         }
 
-        // Append assistant tool-call intent message
         llmMessages.push({
           role: 'assistant',
           content: response.content,
           toolCalls: response.toolCalls,
         });
 
-        // Execute each requested tool call
         for (const tc of response.toolCalls) {
           const started = performance.now();
           const trace: ToolCallTrace = {
@@ -290,6 +391,42 @@ export async function runRealAgentTurn(params: {
           };
           allToolTraces.push(trace);
           emit({ type: 'tool_start', tool: trace });
+
+          // Interactive Permission Gate
+          const check = evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments);
+          if (check.requiresApproval) {
+            const { approval, promise } = approvalBroker.request(
+              {
+                sessionId: session.id,
+                toolCallId: tc.id,
+                toolName: tc.name,
+                args: tc.arguments,
+                reason: check.reason ?? '该操作需要你的确认',
+              },
+              signal,
+            );
+            emit({ type: 'approval_required', approval });
+            const decision = await promise;
+            emit({ type: 'approval_resolved', approvalId: approval.id, decision });
+
+            if (decision === 'allow_auto') {
+              session.permissionProfile = 'workspace_auto';
+              store.saveSession(session);
+            } else if (decision === 'deny') {
+              trace.status = 'error';
+              trace.error = '用户拒绝了该操作';
+              trace.summary = `已拒绝执行 ${tc.name}`;
+              trace.durationMs = Math.round(performance.now() - started);
+              emit({ type: 'tool_result', tool: trace });
+              llmMessages.push({
+                role: 'tool',
+                toolCallId: tc.id,
+                toolName: tc.name,
+                content: JSON.stringify({ error: '用户拒绝了此操作，请尊重决定并调整方案。' }),
+              });
+              continue;
+            }
+          }
 
           try {
             let resultObj: unknown;

@@ -9,6 +9,7 @@ import type { WebSocket } from 'ws';
 import {
   newId,
   type CapabilityContract,
+  type MessageAttachment,
   type RuntimeNodeInfo,
   type WsControlMessage,
 } from '@harness/protocol';
@@ -23,6 +24,12 @@ import {
 } from '@harness/provider';
 import { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
+import {
+  ApprovalBroker,
+  type ApprovalDecision,
+  type PermissionProfile,
+} from './approval.js';
+import { compactSessionContext, estimateSessionContextTokens } from './compaction.js';
 import {
   HarnessStore,
   type ChatSession,
@@ -60,6 +67,7 @@ export class HarnessServerApp {
   public readonly app: Hono;
   public readonly kernel: Microkernel;
   public readonly bootstrap: BootstrapEngine;
+  public readonly approvalBroker: ApprovalBroker;
   public readonly store: HarnessStore;
   public readonly vault: SecretVault;
 
@@ -73,6 +81,7 @@ export class HarnessServerApp {
     );
     this.kernel = new Microkernel(config.runtimeId);
     this.bootstrap = new BootstrapEngine(this.kernel);
+    this.approvalBroker = new ApprovalBroker();
     this.app = new Hono();
     this.setupRoutes();
   }
@@ -215,6 +224,7 @@ export class HarnessServerApp {
       ...picked,
       model: activeModel,
       contextWindow: matchedOpt?.contextWindow ?? picked.contextWindow,
+      supportsVision: Boolean(matchedOpt?.supportsVision),
       apiKey,
     });
   }
@@ -524,6 +534,7 @@ export class HarnessServerApp {
         model: body.model ?? defaultProv?.model ?? null,
         executionNodeId: body.executionNodeId ?? this.config.runtimeId,
         workspaceDir: wsDir,
+        permissionProfile: 'workspace_auto',
         status: 'idle',
         planSteps: [],
         createdAt: now,
@@ -537,16 +548,37 @@ export class HarnessServerApp {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
       const messages = this.store.listMessages(session.id);
-      return c.json({ session, messages });
+      const prov = session.providerId ? this.store.getProvider(session.providerId) : this.store.listProviders()[0];
+      const activeModelOpt = prov?.models.find((m) => m.id === (session.model || prov.model));
+      const contextWindow = activeModelOpt?.contextWindow ?? prov?.contextWindow ?? 128000;
+      const { estimatedTokens } = estimateSessionContextTokens(session, messages);
+      return c.json({
+        session,
+        messages,
+        pendingApprovals: this.approvalBroker.listBySession(session.id),
+        contextStats: {
+          estimatedTokens,
+          contextWindow,
+          compacted: Boolean(session.compactedSummary),
+        },
+      });
     });
 
     this.app.patch('/api/v2/sessions/:id', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
-      const body = (await c.req.json()) as Partial<Pick<ChatSession, 'title' | 'providerId' | 'model' | 'workspaceDir'>>;
+      const body = (await c.req.json()) as Partial<
+        Pick<ChatSession, 'title' | 'providerId' | 'model' | 'workspaceDir' | 'permissionProfile'>
+      >;
       if (body.title !== undefined) session.title = body.title.trim() || session.title;
       if (body.providerId !== undefined) session.providerId = body.providerId;
       if (body.model !== undefined) session.model = body.model;
+      if (
+        body.permissionProfile &&
+        ['readonly', 'workspace_auto', 'ask_every_time'].includes(body.permissionProfile)
+      ) {
+        session.permissionProfile = body.permissionProfile as PermissionProfile;
+      }
       if (body.workspaceDir !== undefined && body.workspaceDir.trim()) {
         session.workspaceDir = path.resolve(body.workspaceDir.trim());
         await fs.mkdir(session.workspaceDir, { recursive: true });
@@ -567,8 +599,15 @@ export class HarnessServerApp {
     this.app.post('/api/v2/sessions/:id/chat', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
-      const body = (await c.req.json()) as { content: string; providerId?: string; model?: string };
-      if (!body.content?.trim()) return c.json({ error: '消息不能为空' }, 400);
+      const body = (await c.req.json()) as {
+        content: string;
+        attachments?: MessageAttachment[];
+        providerId?: string;
+        model?: string;
+      };
+      if (!body.content?.trim() && (!body.attachments || body.attachments.length === 0)) {
+        return c.json({ error: '消息不能为空' }, 400);
+      }
 
       let modelClient;
       try {
@@ -603,10 +642,12 @@ export class HarnessServerApp {
         try {
           await runRealAgentTurn({
             session,
-            userContent: body.content.trim(),
+            userContent: body.content?.trim() || '请查看我发送的附件。',
+            attachments: body.attachments,
             modelClient,
             kernel: this.kernel,
             bootstrap: this.bootstrap,
+            approvalBroker: this.approvalBroker,
             store: this.store,
             signal: abort.signal,
             emit: send,
@@ -618,6 +659,83 @@ export class HarnessServerApp {
           this.activeAbortControllers.delete(session.id);
         }
       });
+    });
+
+    // Resolve an in-flight tool approval card
+    this.app.post('/api/v2/sessions/:id/approvals/:approvalId', async (c) => {
+      const approvalId = c.req.param('approvalId');
+      const body = (await c.req.json()) as { decision: ApprovalDecision };
+      if (!['allow', 'allow_auto', 'deny'].includes(body.decision)) {
+        return c.json({ error: '无效的审批决定' }, 400);
+      }
+      const ok = this.approvalBroker.resolve(approvalId, body.decision);
+      if (!ok) return c.json({ error: '该审批请求已过期或已处理' }, 404);
+      return c.json({ ok: true });
+    });
+
+    // Upload image or workspace file attachment (up to 10 MiB)
+    this.app.post('/api/v2/sessions/:id/attachments', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const body = (await c.req.json()) as {
+        name: string;
+        mimeType?: string;
+        base64: string;
+      };
+      if (!body.name || !body.base64) {
+        return c.json({ error: '缺少文件名或内容' }, 400);
+      }
+      const rawBase64 = body.base64.includes(',') ? body.base64.split(',').pop()! : body.base64;
+      const buf = Buffer.from(rawBase64, 'base64');
+      if (buf.length > 10 * 1024 * 1024) {
+        return c.json({ error: '单个附件不能超过 10 MB' }, 400);
+      }
+      const mimeType = body.mimeType || 'application/octet-stream';
+      const isImage = mimeType.startsWith('image/');
+      const safeName = path.basename(body.name).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_') || 'file';
+      const subDir = isImage ? '.o-attachments' : 'uploads';
+      const uniqueName = `${Date.now().toString(36)}_${safeName}`;
+      const relPath = `${subDir}/${uniqueName}`;
+      const absPath = path.resolve(session.workspaceDir, relPath);
+      await fs.mkdir(path.dirname(absPath), { recursive: true });
+      await fs.writeFile(absPath, buf);
+
+      const attachment: MessageAttachment = {
+        id: newId('att'),
+        name: safeName,
+        mimeType,
+        size: buf.length,
+        kind: isImage ? 'image' : 'file',
+        relPath,
+        dataUrl: isImage && buf.length <= 2 * 1024 * 1024 ? `data:${mimeType};base64,${rawBase64}` : undefined,
+      };
+      return c.json({ ok: true, attachment });
+    });
+
+    // Manual 1-click context compaction
+    this.app.post('/api/v2/sessions/:id/compact', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const messages = this.store.listMessages(session.id);
+      let modelClient;
+      try {
+        modelClient = this.resolveModelClient(session.providerId, session.model);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+      const res = await compactSessionContext({
+        session,
+        messages,
+        modelClient,
+        keepRecentCount: 4,
+      });
+      if (res.compacted) {
+        session.compactedSummary = res.summary;
+        session.compactedUpToMessageId = res.compactedUpToMessageId;
+        session.updatedAt = new Date().toISOString();
+        this.store.saveSession(session);
+      }
+      return c.json({ ok: true, ...res });
     });
 
     // Stop an active generation
@@ -652,9 +770,17 @@ export class HarnessServerApp {
       }
 
       this.store.deleteMessagesFrom(session.id, messageId);
+      const remaining = this.store.listMessages(session.id);
+      if (
+        session.compactedUpToMessageId &&
+        !remaining.some((m) => m.id === session.compactedUpToMessageId)
+      ) {
+        session.compactedSummary = undefined;
+        session.compactedUpToMessageId = undefined;
+      }
       session.updatedAt = new Date().toISOString();
       this.store.saveSession(session);
-      return c.json({ ok: true, restoredFiles, messages: this.store.listMessages(session.id) });
+      return c.json({ ok: true, restoredFiles, messages: remaining });
     });
 
     // 7. Real Cloud <-> Local Context Handoff (clones/transfers conversation + workspace + custom tools)

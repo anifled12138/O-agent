@@ -1,0 +1,259 @@
+import { useRef, type ClipboardEvent } from 'react';
+import {
+  Send,
+  Square,
+  Paperclip,
+  Shield,
+  X,
+  FileText,
+  Image as ImageIcon,
+  Minimize2,
+  Loader2,
+} from 'lucide-react';
+import {
+  buildOrderedEnabledModels,
+  type ContextStats,
+  type MessageAttachment,
+  type PermissionProfile,
+  type ProviderItem,
+} from '../api';
+
+function formatK(n: number): string {
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return String(n);
+}
+
+export function ChatComposer({
+  input,
+  onInputChange,
+  attachments,
+  uploading,
+  onAddFiles,
+  onRemoveAttachment,
+  providers,
+  modelOrder,
+  selectedProviderId,
+  selectedModel,
+  onSelectModel,
+  permissionProfile,
+  onChangePermission,
+  contextStats,
+  canCompact,
+  compacting,
+  onCompact,
+  streaming,
+  onSend,
+  onStop,
+}: {
+  input: string;
+  onInputChange: (val: string) => void;
+  attachments: MessageAttachment[];
+  uploading: boolean;
+  onAddFiles: (files: File[]) => void;
+  onRemoveAttachment: (id: string) => void;
+  providers: ProviderItem[];
+  modelOrder: string[];
+  selectedProviderId: string;
+  selectedModel: string;
+  onSelectModel: (providerId: string, modelId: string) => void;
+  permissionProfile: PermissionProfile;
+  onChangePermission: (profile: PermissionProfile) => void;
+  contextStats: ContextStats | null;
+  canCompact: boolean;
+  compacting: boolean;
+  onCompact: () => void;
+  streaming: boolean;
+  onSend: () => void;
+  onStop: () => void;
+}) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const orderedModels = buildOrderedEnabledModels(providers, modelOrder);
+
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const pastedFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      onAddFiles(pastedFiles);
+    }
+  }
+
+  const ratio = contextStats && contextStats.contextWindow > 0
+    ? Math.min(1, contextStats.estimatedTokens / contextStats.contextWindow)
+    : 0;
+
+  return (
+    <div className="px-4 pb-5 pt-2 shrink-0">
+      <div className="max-w-3xl mx-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-sm focus-within:border-zinc-400 dark:focus-within:border-zinc-600 transition p-3">
+        {/* Pending Attachments Preview Strip */}
+        {(attachments.length > 0 || uploading) && (
+          <div className="flex flex-wrap items-center gap-2 pb-2.5 mb-2 border-b border-zinc-100 dark:border-zinc-800/80">
+            {attachments.map((att) => (
+              <div
+                key={att.id}
+                className="relative group inline-flex items-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-xs"
+              >
+                {att.kind === 'image' && att.dataUrl ? (
+                  <img src={att.dataUrl} alt={att.name} className="w-7 h-7 rounded-md object-cover" />
+                ) : att.kind === 'image' ? (
+                  <ImageIcon className="w-4 h-4 text-sky-500 shrink-0" />
+                ) : (
+                  <FileText className="w-4 h-4 text-indigo-500 shrink-0" />
+                )}
+                <div className="min-w-0 max-w-[160px]">
+                  <div className="truncate text-zinc-800 dark:text-zinc-200 font-medium">{att.name}</div>
+                  <div className="text-[10px] text-zinc-400 font-mono">
+                    {att.size < 1024 ? `${att.size}B` : `${(att.size / 1024).toFixed(1)}KB`}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onRemoveAttachment(att.id)}
+                  className="p-0.5 rounded-full text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200 dark:hover:bg-zinc-800"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+            {uploading && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400 px-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                上传中...
+              </span>
+            )}
+          </div>
+        )}
+
+        <textarea
+          value={input}
+          onChange={(e) => onInputChange(e.target.value)}
+          onPaste={handlePaste}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              onSend();
+            }
+          }}
+          rows={2}
+          placeholder="输入任务或问题（支持粘贴截图 / 拖拽文件，Enter 发送，Shift + Enter 换行）..."
+          className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none px-1"
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-1 border-t border-zinc-100 dark:border-zinc-800/80">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Hidden File Input + Paperclip */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                if (picked.length > 0) onAddFiles(picked);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+              title="上传文件或图片（也支持直接粘贴截图或拖入窗口）"
+            >
+              <Paperclip className="w-4 h-4" />
+            </button>
+
+            {/* Ordered Model Picker */}
+            <select
+              value={selectedProviderId && selectedModel ? `${selectedProviderId}::${selectedModel}` : ''}
+              onChange={(e) => {
+                const [provId, ...modelParts] = e.target.value.split('::');
+                const modelId = modelParts.join('::');
+                if (provId && modelId) onSelectModel(provId, modelId);
+              }}
+              className="text-xs bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 rounded-lg px-2.5 py-1.5 focus:outline-none max-w-[230px] truncate"
+            >
+              {orderedModels.length === 0 ? (
+                <option value="">未配置模型</option>
+              ) : (
+                orderedModels.map((entry) => (
+                  <option key={entry.key} value={entry.key}>
+                    {entry.model.displayName || entry.model.id} · {entry.providerName}
+                  </option>
+                ))
+              )}
+            </select>
+
+            {/* Permission Profile Selector */}
+            <div className="inline-flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 rounded-lg px-2 py-1 text-xs text-zinc-600 dark:text-zinc-300">
+              <Shield className="w-3 h-3 text-zinc-400 shrink-0" />
+              <select
+                value={permissionProfile}
+                onChange={(e) => onChangePermission(e.target.value as PermissionProfile)}
+                className="bg-transparent focus:outline-none text-xs cursor-pointer"
+                title="切换工具执行权限策略"
+              >
+                <option value="workspace_auto" className="bg-white dark:bg-zinc-900">工作区自动</option>
+                <option value="readonly" className="bg-white dark:bg-zinc-900">只读安全</option>
+                <option value="ask_every_time" className="bg-white dark:bg-zinc-900">每次确认</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* Context Window Meter + 1-Click Compact */}
+            {contextStats && (
+              <button
+                type="button"
+                onClick={onCompact}
+                disabled={!canCompact || compacting || streaming}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-mono text-[11px] transition ${
+                  ratio >= 0.7
+                    ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : 'text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                } disabled:opacity-50`}
+                title={canCompact ? '点击压缩早期对话上下文，释放窗口额度' : '当前上下文估算占用'}
+              >
+                {compacting ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Minimize2 className="w-3 h-3" />
+                )}
+                <span>
+                  {formatK(contextStats.estimatedTokens)}/{formatK(contextStats.contextWindow)}
+                </span>
+              </button>
+            )}
+
+            {streaming ? (
+              <button
+                type="button"
+                onClick={onStop}
+                className="w-8 h-8 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center hover:opacity-90 transition"
+                title="停止生成"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onSend}
+                disabled={(!input.trim() && attachments.length === 0) || uploading}
+                className="w-8 h-8 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 disabled:opacity-30 flex items-center justify-center hover:opacity-90 transition"
+                title="发送"
+              >
+                <Send className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

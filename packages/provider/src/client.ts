@@ -69,6 +69,7 @@ export interface ProviderConfig {
   model: string;
   apiKey?: string;
   contextWindow: number;
+  supportsVision?: boolean;
   maxTokens?: number;
   temperature?: number;
 }
@@ -114,7 +115,7 @@ function normalizeOpenAITools(tools?: CapabilityContract[]) {
   }));
 }
 
-function toOpenAIMessages(messages: ChatMessage[]) {
+function toOpenAIMessages(messages: ChatMessage[], supportsVision: boolean) {
   return messages.map((m) => {
     if (m.role === 'tool') {
       return {
@@ -135,6 +136,19 @@ function toOpenAIMessages(messages: ChatMessage[]) {
             arguments: JSON.stringify(tc.arguments),
           },
         })),
+      };
+    }
+    const imageAtts = (m.attachments ?? []).filter((a) => a.kind === 'image' && a.dataUrl);
+    if (m.role === 'user' && supportsVision && imageAtts.length > 0) {
+      return {
+        role: 'user',
+        content: [
+          { type: 'text', text: m.content || '请查看附带的图片。' },
+          ...imageAtts.map((img) => ({
+            type: 'image_url',
+            image_url: { url: img.dataUrl! },
+          })),
+        ],
       };
     }
     return { role: m.role, content: m.content };
@@ -188,7 +202,7 @@ export class HttpModelClient implements ModelClient {
     const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
     const body: Record<string, unknown> = {
       model: this.config.model,
-      messages: toOpenAIMessages(request.messages),
+      messages: toOpenAIMessages(request.messages, Boolean(this.config.supportsVision)),
       temperature: request.temperature ?? this.config.temperature ?? 0.2,
       stream: true,
     };
@@ -348,7 +362,7 @@ export class HttpModelClient implements ModelClient {
     const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
     const body: Record<string, unknown> = {
       model: this.config.model,
-      messages: toOpenAIMessages(request.messages),
+      messages: toOpenAIMessages(request.messages, Boolean(this.config.supportsVision)),
       temperature: request.temperature ?? this.config.temperature ?? 0.2,
     };
     const tools = normalizeOpenAITools(request.tools);
@@ -464,6 +478,25 @@ export class HttpModelClient implements ModelClient {
               })),
             ],
           };
+        }
+        if (m.role === 'user' && this.config.supportsVision) {
+          const imgs = (m.attachments ?? []).filter((a) => a.kind === 'image' && a.dataUrl?.startsWith('data:'));
+          if (imgs.length > 0) {
+            return {
+              role: 'user',
+              content: [
+                ...imgs.map((img) => {
+                  const comma = img.dataUrl!.indexOf(',');
+                  const base64 = comma >= 0 ? img.dataUrl!.slice(comma + 1) : '';
+                  return {
+                    type: 'image',
+                    source: { type: 'base64', media_type: img.mimeType || 'image/png', data: base64 },
+                  };
+                }),
+                { type: 'text', text: m.content || '请查看附带的图片。' },
+              ],
+            };
+          }
         }
         return { role: m.role, content: m.content };
       });

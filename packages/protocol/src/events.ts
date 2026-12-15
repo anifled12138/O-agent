@@ -51,9 +51,20 @@ export interface EventEnvelope<T = Record<string, unknown>> {
   digest: string;
 }
 
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: 'image' | 'file';
+  relPath: string;
+  dataUrl?: string;
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  attachments?: MessageAttachment[];
   toolCallId?: string;
   toolName?: string;
   toolCalls?: ToolCallRequest[];

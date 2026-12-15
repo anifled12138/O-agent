@@ -123,6 +123,34 @@ export interface ToolCallTrace {
   durationMs?: number;
 }
 
+export type PermissionProfile = 'readonly' | 'workspace_auto' | 'ask_every_time';
+
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: 'image' | 'file';
+  relPath: string;
+  dataUrl?: string;
+}
+
+export interface PendingApproval {
+  id: string;
+  sessionId: string;
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  reason: string;
+  createdAt: string;
+}
+
+export interface ContextStats {
+  estimatedTokens: number;
+  contextWindow: number;
+  compacted: boolean;
+}
+
 export interface ChatSession {
   id: string;
   title: string;
@@ -130,6 +158,8 @@ export interface ChatSession {
   model: string | null;
   executionNodeId: string;
   workspaceDir: string;
+  permissionProfile: PermissionProfile;
+  compactedSummary?: string;
   status: 'idle' | 'running' | 'error';
   planSteps: PlanStep[];
   createdAt: string;
@@ -141,6 +171,7 @@ export interface ChatMessageItem {
   sessionId: string;
   role: 'user' | 'assistant';
   content: string;
+  attachments?: MessageAttachment[];
   reasoning?: string;
   toolCalls: ToolCallTrace[];
   checkpointId?: string;
@@ -193,9 +224,12 @@ export interface HealthInfo {
 export type ChatStreamEvent =
   | { type: 'user_message'; message: ChatMessageItem }
   | { type: 'checkpoint'; checkpointId: string }
+  | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'plan_update'; steps: PlanStep[] }
+  | { type: 'approval_required'; approval: PendingApproval }
+  | { type: 'approval_resolved'; approvalId: string; decision: string }
   | { type: 'tool_start'; tool: ToolCallTrace }
   | { type: 'tool_result'; tool: ToolCallTrace }
   | { type: 'capability_created'; capability: ToolItem }
@@ -227,7 +261,7 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export async function streamChatTurn(
   sessionId: string,
-  payload: { content: string; providerId?: string; model?: string },
+  payload: { content: string; attachments?: MessageAttachment[]; providerId?: string; model?: string },
   onEvent: (ev: ChatStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {

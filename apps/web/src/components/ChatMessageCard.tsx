@@ -13,6 +13,9 @@ import {
   BookmarkPlus,
   Wrench,
   Sparkles,
+  Pencil,
+  FileText,
+  Image as ImageIcon,
 } from 'lucide-react';
 import type { ChatMessageItem, ToolCallTrace } from '../api';
 
@@ -86,30 +89,127 @@ function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
 export function ChatMessageCard({
   message,
   isStreaming,
+  onEditResend,
   onRewind,
   onSaveNote,
 }: {
   message: ChatMessageItem;
   isStreaming?: boolean;
+  onEditResend?: (messageId: string, newContent: string) => void;
   onRewind?: (messageId: string) => void;
   onSaveNote?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [showThinking, setShowThinking] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editText, setEditText] = useState(message.content);
 
   if (message.role === 'user') {
+    const attachments = message.attachments ?? [];
     return (
-      <div className="flex justify-end">
-        <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 px-4 py-2.5 text-[14px] leading-relaxed shadow-sm whitespace-pre-wrap">
-          {message.content}
-        </div>
+      <div className="group flex flex-col items-end gap-1.5">
+        {editing ? (
+          <div className="w-full max-w-[85%] rounded-2xl border border-indigo-400 dark:border-indigo-500/60 bg-white dark:bg-zinc-900 p-3 space-y-2 shadow-sm">
+            <textarea
+              value={editText}
+              onChange={(e) => setEditText(e.target.value)}
+              rows={3}
+              autoFocus
+              className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none"
+            />
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[11px] text-zinc-400">重发将自动恢复此步之前的工作区文件快照</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditing(false);
+                    setEditText(message.content);
+                  }}
+                  className="px-2.5 py-1 rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={!editText.trim()}
+                  onClick={() => {
+                    setEditing(false);
+                    onEditResend?.(message.id, editText.trim());
+                  }}
+                  className="px-3 py-1 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
+                >
+                  保存并重发
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap justify-end gap-2 max-w-[82%]">
+                {attachments.map((att) =>
+                  att.kind === 'image' && att.dataUrl ? (
+                    <img
+                      key={att.id}
+                      src={att.dataUrl}
+                      alt={att.name}
+                      className="max-h-36 rounded-xl border border-zinc-200 dark:border-zinc-800 object-cover shadow-2xs"
+                    />
+                  ) : (
+                    <span
+                      key={att.id}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-600 dark:text-zinc-300"
+                    >
+                      {att.kind === 'image' ? (
+                        <ImageIcon className="w-3.5 h-3.5 text-sky-500" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5 text-indigo-500" />
+                      )}
+                      <span className="truncate max-w-[180px]">{att.name}</span>
+                    </span>
+                  ),
+                )}
+              </div>
+            )}
+            <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 px-4 py-2.5 text-[14px] leading-relaxed shadow-sm whitespace-pre-wrap">
+              {message.content}
+            </div>
+            <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity text-xs text-zinc-400">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(message.content);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1600);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200"
+              >
+                {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                {copied ? '已复制' : '复制'}
+              </button>
+              {onEditResend && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditText(message.content);
+                    setEditing(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200"
+                >
+                  <Pencil className="w-3 h-3" />
+                  编辑重发
+                </button>
+              )}
+            </div>
+          </>
+        )}
       </div>
     );
   }
 
   return (
     <div className="group flex flex-col gap-2.5">
-      {/* Optional DeepSeek Reasoning Block */}
       {message.reasoning && (
         <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/50 text-xs">
           <button
@@ -131,7 +231,6 @@ export function ChatMessageCard({
         </div>
       )}
 
-      {/* Inline Collapsible Tool Calls */}
       {message.toolCalls.length > 0 && (
         <div className="space-y-1.5">
           {message.toolCalls.map((tc) => (
@@ -140,7 +239,6 @@ export function ChatMessageCard({
         </div>
       )}
 
-      {/* Clean Markdown Response */}
       <div className="prose-chat text-[14.5px] text-zinc-800 dark:text-zinc-100 [&_pre]:bg-zinc-900 [&_pre]:text-zinc-100 dark:[&_pre]:bg-zinc-950 dark:[&_pre]:border dark:[&_pre]:border-zinc-800 [&_:not(pre)>code]:bg-zinc-100 dark:[&_:not(pre)>code]:bg-zinc-800">
         {message.content ? (
           <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
@@ -152,7 +250,6 @@ export function ChatMessageCard({
         ) : null}
       </div>
 
-      {/* Subtle Action Footer */}
       {!isStreaming && (
         <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs text-zinc-400">
           <button

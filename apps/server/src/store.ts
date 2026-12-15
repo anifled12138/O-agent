@@ -1,8 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import type { ModelUsage } from '@harness/protocol';
+import type { MessageAttachment, ModelUsage } from '@harness/protocol';
 import { inferModelDefaults, type ModelOption, type ProviderConfig } from '@harness/provider';
+import type { PermissionProfile } from './approval.js';
 
 export interface PlanStep {
   id: string;
@@ -28,6 +29,9 @@ export interface ChatSession {
   model: string | null;
   executionNodeId: string;
   workspaceDir: string;
+  permissionProfile: PermissionProfile;
+  compactedSummary?: string;
+  compactedUpToMessageId?: string;
   status: 'idle' | 'running' | 'error';
   planSteps: PlanStep[];
   createdAt: string;
@@ -39,6 +43,7 @@ export interface StoredMessage {
   sessionId: string;
   role: 'user' | 'assistant';
   content: string;
+  attachments?: MessageAttachment[];
   reasoning?: string;
   toolCalls: ToolCallTrace[];
   checkpointId?: string;
@@ -155,6 +160,10 @@ export class HarnessStore {
     `);
 
     this.ensureColumn('sessions', 'model', 'TEXT');
+    this.ensureColumn('sessions', 'permission_profile', "TEXT NOT NULL DEFAULT 'workspace_auto'");
+    this.ensureColumn('sessions', 'compacted_summary', 'TEXT');
+    this.ensureColumn('sessions', 'compacted_up_to_msg_id', 'TEXT');
+    this.ensureColumn('messages', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'models_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'enabled_models_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'available_models_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -170,14 +179,17 @@ export class HarnessStore {
   saveSession(s: ChatSession): void {
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, provider_id, model, execution_node_id, workspace_dir, status, plan_steps_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO sessions (id, title, provider_id, model, execution_node_id, workspace_dir, permission_profile, compacted_summary, compacted_up_to_msg_id, status, plan_steps_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            title = excluded.title,
            provider_id = excluded.provider_id,
            model = excluded.model,
            execution_node_id = excluded.execution_node_id,
            workspace_dir = excluded.workspace_dir,
+           permission_profile = excluded.permission_profile,
+           compacted_summary = excluded.compacted_summary,
+           compacted_up_to_msg_id = excluded.compacted_up_to_msg_id,
            status = excluded.status,
            plan_steps_json = excluded.plan_steps_json,
            updated_at = excluded.updated_at`,
@@ -189,6 +201,9 @@ export class HarnessStore {
         s.model,
         s.executionNodeId,
         s.workspaceDir,
+        s.permissionProfile ?? 'workspace_auto',
+        s.compactedSummary ?? null,
+        s.compactedUpToMessageId ?? null,
         s.status,
         JSON.stringify(s.planSteps),
         s.createdAt,
@@ -215,6 +230,9 @@ export class HarnessStore {
   }
 
   private mapSession(r: Record<string, unknown>): ChatSession {
+    const rawPerm = String(r.permission_profile || 'workspace_auto');
+    const permissionProfile: PermissionProfile =
+      rawPerm === 'readonly' || rawPerm === 'ask_every_time' ? rawPerm : 'workspace_auto';
     return {
       id: String(r.id),
       title: String(r.title),
@@ -222,6 +240,9 @@ export class HarnessStore {
       model: r.model ? String(r.model) : null,
       executionNodeId: String(r.execution_node_id),
       workspaceDir: String(r.workspace_dir),
+      permissionProfile,
+      compactedSummary: r.compacted_summary ? String(r.compacted_summary) : undefined,
+      compactedUpToMessageId: r.compacted_up_to_msg_id ? String(r.compacted_up_to_msg_id) : undefined,
       status: String(r.status) as ChatSession['status'],
       planSteps: JSON.parse(String(r.plan_steps_json || '[]')) as PlanStep[],
       createdAt: String(r.created_at),
@@ -232,10 +253,11 @@ export class HarnessStore {
   saveMessage(m: StoredMessage): void {
     this.db
       .prepare(
-        `INSERT INTO messages (id, session_id, role, content, reasoning, tool_calls_json, checkpoint_id, usage_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO messages (id, session_id, role, content, attachments_json, reasoning, tool_calls_json, checkpoint_id, usage_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            content = excluded.content,
+           attachments_json = excluded.attachments_json,
            reasoning = excluded.reasoning,
            tool_calls_json = excluded.tool_calls_json,
            checkpoint_id = excluded.checkpoint_id,
@@ -246,6 +268,7 @@ export class HarnessStore {
         m.sessionId,
         m.role,
         m.content,
+        JSON.stringify(m.attachments ?? []),
         m.reasoning ?? null,
         JSON.stringify(m.toolCalls),
         m.checkpointId ?? null,
@@ -258,17 +281,26 @@ export class HarnessStore {
     const rows = this.db
       .prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY rowid ASC')
       .all(sessionId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      sessionId: String(r.session_id),
-      role: String(r.role) as 'user' | 'assistant',
-      content: String(r.content),
-      reasoning: r.reasoning ? String(r.reasoning) : undefined,
-      toolCalls: JSON.parse(String(r.tool_calls_json || '[]')) as ToolCallTrace[],
-      checkpointId: r.checkpoint_id ? String(r.checkpoint_id) : undefined,
-      usage: r.usage_json ? (JSON.parse(String(r.usage_json)) as ModelUsage) : undefined,
-      createdAt: String(r.created_at),
-    }));
+    return rows.map((r) => {
+      let attachments: MessageAttachment[] = [];
+      try {
+        attachments = JSON.parse(String(r.attachments_json || '[]')) as MessageAttachment[];
+      } catch {
+        attachments = [];
+      }
+      return {
+        id: String(r.id),
+        sessionId: String(r.session_id),
+        role: String(r.role) as 'user' | 'assistant',
+        content: String(r.content),
+        attachments: attachments.length > 0 ? attachments : undefined,
+        reasoning: r.reasoning ? String(r.reasoning) : undefined,
+        toolCalls: JSON.parse(String(r.tool_calls_json || '[]')) as ToolCallTrace[],
+        checkpointId: r.checkpoint_id ? String(r.checkpoint_id) : undefined,
+        usage: r.usage_json ? (JSON.parse(String(r.usage_json)) as ModelUsage) : undefined,
+        createdAt: String(r.created_at),
+      };
+    });
   }
 
   deleteMessagesFrom(sessionId: string, fromMessageId: string): void {
