@@ -5,9 +5,11 @@ const net = require('node:net');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
 
-// Avoid Chromium GPU child-process crashes on Windows drivers / RDP / sandboxed shells
+// Avoid Chromium GPU/AppContainer sandbox crashes on restricted Windows environments
 app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('disable-gpu');
 app.commandLine.appendSwitch('disable-gpu-sandbox');
+app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('enable-smooth-scrolling');
 
 let mainWindow = null;
@@ -223,8 +225,16 @@ function createWindow(port) {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      sandbox: false,
     },
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    console.error('[O-Agent Desktop] Renderer gone:', details);
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    console.log('[O-Agent Desktop] Renderer loaded:', mainWindow?.webContents.getTitle());
   });
 
   mainWindow.once('ready-to-show', () => {
