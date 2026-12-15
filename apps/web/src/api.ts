@@ -152,6 +152,52 @@ export interface PendingApproval {
   createdAt: string;
 }
 
+export interface PendingQuestion {
+  id: string;
+  sessionId: string;
+  toolCallId: string;
+  question: string;
+  options: string[];
+  allowCustom: boolean;
+  createdAt: string;
+}
+
+export interface DiffLine {
+  type: 'context' | 'add' | 'remove';
+  oldLine?: number;
+  newLine?: number;
+  text: string;
+}
+
+export interface StructuredDiff {
+  path: string;
+  added: number;
+  removed: number;
+  truncated: boolean;
+  lines: DiffLine[];
+}
+
+export interface WebSearchPublicSettings {
+  provider: 'exa' | 'tavily' | 'custom';
+  baseUrl: string;
+  configured: boolean;
+  keyHint?: string;
+}
+
+export interface SubstratePluginInfo {
+  id: string;
+  name: string;
+  description: string;
+  category: 'workspace' | 'terminal' | 'web' | 'interaction';
+  enabled: boolean;
+  replaceable: true;
+  tools: string[];
+  configurable?: boolean;
+  requiresConfig?: boolean;
+  configured?: boolean;
+  webSearchSettings?: WebSearchPublicSettings;
+}
+
 export interface ContextStats {
   estimatedTokens: number;
   contextWindow: number;
@@ -275,6 +321,8 @@ export type ChatStreamEvent =
   | { type: 'plan_update'; steps: PlanStep[] }
   | { type: 'approval_required'; approval: PendingApproval }
   | { type: 'approval_resolved'; approvalId: string; decision: string }
+  | { type: 'question_required'; question: PendingQuestion }
+  | { type: 'question_resolved'; questionId: string; answer: string }
   | { type: 'tool_start'; tool: ToolCallTrace }
   | { type: 'tool_result'; tool: ToolCallTrace }
   | { type: 'capability_created'; capability: ToolItem }

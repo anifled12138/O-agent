@@ -17,6 +17,7 @@ import {
   type ApprovalBroker,
   type PendingApproval,
 } from './approval.js';
+import type { InteractionBroker, PendingQuestion } from './interaction.js';
 import { compactSessionContext, estimateSessionContextTokens } from './compaction.js';
 import type { ToolWorkshopManager } from './tool-manager.js';
 import type {
@@ -37,6 +38,8 @@ export type StreamEvent =
   | { type: 'plan_update'; steps: PlanStep[] }
   | { type: 'approval_required'; approval: PendingApproval }
   | { type: 'approval_resolved'; approvalId: string; decision: string }
+  | { type: 'question_required'; question: PendingQuestion }
+  | { type: 'question_resolved'; questionId: string; answer: string }
   | { type: 'tool_start'; tool: ToolCallTrace }
   | { type: 'tool_result'; tool: ToolCallTrace }
   | { type: 'capability_created'; capability: CapabilityContract }
@@ -109,6 +112,49 @@ function buildUpdatePlanContract(): CapabilityContract {
       trustedCommands: [],
       maxMemoryMb: 32,
       timeoutMs: 2000,
+    },
+    status: 'active',
+    evidenceCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function buildAskUserContract(): CapabilityContract {
+  const now = new Date().toISOString();
+  return {
+    id: 'core.ask_user',
+    name: 'ask_user',
+    version: '2.1.0',
+    tier: 'BUILTIN',
+    digest: computeDigest({ id: 'core.ask_user', v: '2.1.0' }),
+    runtimeScope: 'portable',
+    effectClass: 'read_only',
+    description:
+      '当任务需求存在关键歧义或需要用户二选一时，弹出结构化选项卡片请用户确认，避免盲目猜测。',
+    tags: ['core', 'interaction'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: '清晰简短的问题' },
+        options: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '2~5 个候选选项',
+        },
+        allowCustom: { type: 'boolean', description: '是否允许用户输入自定义回答，默认 true' },
+      },
+      required: ['question', 'options'],
+    },
+    outputSchema: { type: 'object' },
+    permissions: {
+      fsReadPaths: [],
+      fsWritePaths: [],
+      netHttpsHosts: [],
+      secretNames: [],
+      trustedCommands: [],
+      maxMemoryMb: 32,
+      timeoutMs: 300000,
     },
     status: 'active',
     evidenceCount: 0,
@@ -216,6 +262,8 @@ export async function runRealAgentTurn(params: {
     args: Record<string, unknown>,
   ) => Promise<{ output: unknown; summary?: string }>;
   approvalBroker: ApprovalBroker;
+  interactionBroker?: InteractionBroker;
+  interactionEnabled?: boolean;
   store: HarnessStore;
   signal: AbortSignal;
   emit: (event: StreamEvent) => void;
@@ -230,6 +278,8 @@ export async function runRealAgentTurn(params: {
     toolManager,
     remoteToolExecutor,
     approvalBroker,
+    interactionBroker,
+    interactionEnabled,
     store,
     signal,
     emit,
@@ -328,6 +378,7 @@ export async function runRealAgentTurn(params: {
 
   const updatePlanContract = buildUpdatePlanContract();
   const createToolContract = buildCreateToolContract();
+  const askUserContract = buildAskUserContract();
 
   try {
     for (let step = 0; step < MAX_AGENT_STEPS; step++) {
@@ -344,6 +395,7 @@ export async function runRealAgentTurn(params: {
           ...kernelTools,
           updatePlanContract,
           createToolContract,
+          ...(interactionBroker && interactionEnabled !== false ? [askUserContract] : []),
         ];
 
         let stepText = '';
@@ -517,6 +569,26 @@ export async function runRealAgentTurn(params: {
               summary = newlyDoneCheckpointId
                 ? `更新任务步骤（${nextSteps.length} 步，已自动保存工作区检查点）`
                 : `更新任务计划（${nextSteps.length} 步）`;
+            } else if (tc.name === 'ask_user' && interactionBroker) {
+              const qText = String(tc.arguments.question ?? '').trim() || '请确认你的偏好';
+              const rawOpts = Array.isArray(tc.arguments.options)
+                ? tc.arguments.options.map((x) => String(x).trim()).filter(Boolean).slice(0, 6)
+                : [];
+              const { question, promise } = interactionBroker.ask(
+                {
+                  sessionId: session.id,
+                  toolCallId: tc.id,
+                  question: qText,
+                  options: rawOpts,
+                  allowCustom: tc.arguments.allowCustom !== false,
+                },
+                signal,
+              );
+              emit({ type: 'question_required', question });
+              const answer = await promise;
+              emit({ type: 'question_resolved', questionId: question.id, answer });
+              resultObj = { question: qText, answer };
+              summary = `用户已回复：${answer.slice(0, 48)}`;
             } else if (tc.name === 'create_tool') {
               const sampleInput =
                 (tc.arguments.sampleInput as Record<string, unknown>) &&

@@ -35,14 +35,17 @@ import {
   type HealthInfo,
   type MessageAttachment,
   type PendingApproval,
+  type PendingQuestion,
   type PermissionProfile,
   type ProviderItem,
   type RuntimeNodeInfo,
+  type SubstratePluginInfo,
   type ToolItem,
 } from './api';
 import { ChatMessageCard } from './components/ChatMessageCard';
 import { ChatComposer } from './components/ChatComposer';
 import { ApprovalCard } from './components/ApprovalCard';
+import { AskUserCard } from './components/AskUserCard';
 import { RightPanel } from './components/RightPanel';
 import { AuthGate } from './components/AuthGate';
 import { ToolsPage } from './views/ToolsPage';
@@ -83,6 +86,8 @@ export default function App() {
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [contextStats, setContextStats] = useState<ContextStats | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([]);
+  const [plugins, setPlugins] = useState<SubstratePluginInfo[]>([]);
   const [tools, setTools] = useState<ToolItem[]>([]);
   const [notes, setNotes] = useState<ExperienceNote[]>([]);
 
@@ -123,11 +128,12 @@ export default function App() {
         return;
       }
 
-      const [n, cl, p, s, t, no] = await Promise.all([
+      const [n, cl, p, s, pl, t, no] = await Promise.all([
         apiFetch<{ nodes: RuntimeNodeInfo[] }>('/api/v2/nodes'),
         apiFetch<{ status: CloudLinkStatus }>('/api/v2/cloud-link').catch(() => ({ status: null })),
         apiFetch<{ providers: ProviderItem[]; modelOrder?: string[] }>('/api/v2/providers'),
         apiFetch<{ sessions: ChatSession[] }>('/api/v2/sessions'),
+        apiFetch<{ plugins: SubstratePluginInfo[] }>('/api/v2/plugins').catch(() => ({ plugins: [] })),
         apiFetch<{ tools: ToolItem[] }>('/api/v2/tools'),
         apiFetch<{ notes: ExperienceNote[] }>('/api/v2/notes'),
       ]);
@@ -138,6 +144,7 @@ export default function App() {
       setProviders(p.providers);
       setModelOrder(nextOrder);
       setSessions(s.sessions);
+      setPlugins(pl.plugins);
       setTools(t.tools);
       setNotes(no.notes);
       const ordered = buildOrderedEnabledModels(p.providers, nextOrder);
@@ -166,10 +173,12 @@ export default function App() {
         session: ChatSession;
         messages: ChatMessageItem[];
         pendingApprovals?: PendingApproval[];
+        pendingQuestions?: PendingQuestion[];
         contextStats?: ContextStats;
       }>(`/api/v2/sessions/${id}`);
       setMessages(res.messages);
       setPendingApprovals(res.pendingApprovals ?? []);
+      setPendingQuestions(res.pendingQuestions ?? []);
       setContextStats(res.contextStats ?? null);
       setSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
       if (res.session.providerId) setSelectedProviderId(res.session.providerId);
@@ -189,6 +198,7 @@ export default function App() {
     } else {
       setMessages([]);
       setPendingApprovals([]);
+      setPendingQuestions([]);
       setContextStats(null);
     }
   }, [activeSessionId, loadSessionDetail]);
@@ -325,6 +335,10 @@ export default function App() {
             prev.map((s) => (s.id === sessionId ? { ...s, permissionProfile: 'workspace_auto' } : s)),
           );
         }
+      } else if (ev.type === 'question_required') {
+        setPendingQuestions((prev) => [...prev, ev.question]);
+      } else if (ev.type === 'question_resolved') {
+        setPendingQuestions((prev) => prev.filter((q) => q.id !== ev.questionId));
       } else if (ev.type === 'tool_start') {
         draft = { ...draft, toolCalls: [...draft.toolCalls, ev.tool] };
         setStreamingMsg(draft);
@@ -395,6 +409,7 @@ export default function App() {
       setStreaming(false);
       setStreamingMsg(null);
       setPendingApprovals([]);
+      setPendingQuestions([]);
       abortRef.current = null;
     }
   }
@@ -427,6 +442,7 @@ export default function App() {
       setStreaming(false);
       setStreamingMsg(null);
       setPendingApprovals([]);
+      setPendingQuestions([]);
       abortRef.current = null;
     }
   }
@@ -461,6 +477,19 @@ export default function App() {
         body: JSON.stringify({ decision }),
       });
       setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function handleAnswerQuestion(questionId: string, answer: string) {
+    if (!activeSessionId) return;
+    try {
+      await apiFetch(`/api/v2/sessions/${activeSessionId}/questions/${questionId}`, {
+        method: 'POST',
+        body: JSON.stringify({ answer }),
+      });
+      setPendingQuestions((prev) => prev.filter((q) => q.id !== questionId));
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -937,7 +966,9 @@ export default function App() {
               </div>
             )}
 
-            {page === 'tools' && <ToolsPage tools={tools} onRefresh={refreshGlobal} onToast={showToast} />}
+            {page === 'tools' && (
+              <ToolsPage tools={tools} plugins={plugins} onRefresh={refreshGlobal} onToast={showToast} />
+            )}
             {page === 'notes' && <NotesPage notes={notes} onRefresh={refreshGlobal} onToast={showToast} />}
             {page === 'settings' && (
               <SettingsPage
@@ -1031,6 +1062,9 @@ export default function App() {
                             approval={appr}
                             onResolve={handleResolveApproval}
                           />
+                        ))}
+                        {pendingQuestions.map((q) => (
+                          <AskUserCard key={q.id} question={q} onAnswer={handleAnswerQuestion} />
                         ))}
                       </>
                     )}

@@ -22,7 +22,15 @@ const DANGEROUS_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\bnpm\s+(publish|unpublish)\b/i, reason: '包含包发布操作' },
 ];
 
-const READ_ONLY_TOOLS = new Set(['list_files', 'read_file', 'update_plan']);
+const READ_ONLY_TOOLS = new Set([
+  'list_files',
+  'read_file',
+  'grep_search',
+  'glob_files',
+  'read_background_output',
+  'update_plan',
+  'ask_user',
+]);
 
 /**
  * Evaluates whether a tool call requires explicit user approval under the session's permission profile.
@@ -51,7 +59,7 @@ export function evaluateToolApproval(
   }
 
   // workspace_auto: auto-allow local file edits/tools, gate dangerous/external shell commands
-  if (toolName === 'run_command') {
+  if (toolName === 'run_command' || toolName === 'start_background_command') {
     const cmd = String(args.command ?? '');
     for (const rule of DANGEROUS_COMMAND_PATTERNS) {
       if (rule.pattern.test(cmd)) {

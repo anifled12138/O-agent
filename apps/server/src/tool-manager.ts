@@ -16,18 +16,7 @@ import {
 } from '@harness/sandbox';
 import type { HarnessStore, StoredCustomTool, ToolVersionSnapshot } from './store.js';
 
-const RESERVED_TOOL_NAMES = new Set([
-  'list_files',
-  'read_file',
-  'write_file',
-  'edit_file',
-  'run_command',
-  'fs_write',
-  'update_plan',
-  'create_tool',
-  'cap_search',
-  'cap_forge_l1',
-]);
+const CORE_META_NAMES = new Set(['update_plan', 'create_tool', 'cap_search', 'cap_forge_l1', 'fs_write']);
 
 export const DEFAULT_L1_PERMS: PermissionManifest = {
   fsReadPaths: [],
@@ -199,8 +188,14 @@ export class ToolWorkshopManager {
     if (!/^[a-zA-Z_][a-zA-Z0-9_-]{1,48}$/.test(name)) {
       throw new Error('工具名仅支持字母、数字、下划线或连字符，且以字母或下划线开头（2~49字符）');
     }
-    if (RESERVED_TOOL_NAMES.has(name)) {
-      throw new Error(`工具名 "${name}" 为系统内置保留名称，请换一个名称`);
+    if (CORE_META_NAMES.has(name)) {
+      throw new Error(`工具名 "${name}" 为系统核心元工具保留名称，请换一个名称`);
+    }
+    const activeBuiltIn = this.kernel
+      .listActiveCapabilities()
+      .find((c) => c.tier === 'BUILTIN' && c.name === name);
+    if (activeBuiltIn) {
+      throw new Error(`基座插件已启用同名工具 "${name}"；如需替换，请先在「基座插件」中停用原插件`);
     }
     if (this.store.getCustomTool(name)) {
       throw new Error(`已存在同名工具 "${name}"，请直接编辑原工具或更换名称`);

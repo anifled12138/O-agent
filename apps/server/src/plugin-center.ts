@@ -1,0 +1,324 @@
+import {
+  createTerminalPlugin,
+  createWebFetchPlugin,
+  createWebSearchPlugin,
+  createWorkspaceFsPlugin,
+  createWorkspaceSearchPlugin,
+  executeWebSearch,
+  type KernelPlugin,
+  type Microkernel,
+  type WebSearchConfig,
+  type WebSearchProviderKind,
+} from '@harness/kernel';
+import type { SecretVault } from '@harness/provider';
+import type { HarnessStore } from './store.js';
+
+export interface WebSearchPublicSettings {
+  provider: WebSearchProviderKind;
+  baseUrl: string;
+  configured: boolean;
+  keyHint?: string;
+}
+
+interface StoredWebSearchConfig {
+  provider: WebSearchProviderKind;
+  baseUrl?: string;
+  encryptedApiKey?: string;
+}
+
+export interface SubstratePluginInfo {
+  id: string;
+  name: string;
+  description: string;
+  category: 'workspace' | 'terminal' | 'web' | 'interaction';
+  enabled: boolean;
+  replaceable: true;
+  tools: string[];
+  configurable?: boolean;
+  requiresConfig?: boolean;
+  configured?: boolean;
+  webSearchSettings?: WebSearchPublicSettings;
+}
+
+interface RegisteredPluginSpec {
+  id: string;
+  name: string;
+  description: string;
+  category: SubstratePluginInfo['category'];
+  defaultEnabled: boolean;
+  tools: string[];
+  configurable?: boolean;
+  requiresConfig?: boolean;
+  factory: () => KernelPlugin;
+}
+
+function maskKeyHint(key: string): string | undefined {
+  const clean = key.trim();
+  if (!clean) return undefined;
+  if (clean.length <= 8) return `${clean.slice(0, 2)}••••`;
+  return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+}
+
+/**
+ * Everything-as-a-Plugin Unified Registry.
+ * Every substrate capability family is mounted/unmounted dynamically on Microkernel via Scope/Disposer
+ * and can be toggled, configured, or hot-replaced without touching the agent loop.
+ */
+export class PluginCenter {
+  private readonly specs = new Map<string, RegisteredPluginSpec>();
+  private readonly mountedIds = new Set<string>();
+
+  constructor(
+    private readonly kernel: Microkernel,
+    private readonly store: HarnessStore,
+    private readonly vault: SecretVault,
+  ) {
+    this.registerSpec({
+      id: 'core:workspace-fs',
+      name: '工作区文件读写',
+      description: '提供工作区目录浏览、分页读取、写入与精确编辑（自动生成行级 Diff 与撤回快照）。',
+      category: 'workspace',
+      defaultEnabled: true,
+      tools: ['list_files', 'read_file', 'write_file', 'edit_file'],
+      factory: () => createWorkspaceFsPlugin({ includeLegacyAlias: true }),
+    });
+
+    this.registerSpec({
+      id: 'core:workspace-search',
+      name: '代码与文件检索',
+      description: '跨平台原生内容检索（grep_search）与通配符找文件（glob_files），Windows/Linux 行为完全一致。',
+      category: 'workspace',
+      defaultEnabled: true,
+      tools: ['grep_search', 'glob_files'],
+      factory: () => createWorkspaceSearchPlugin(),
+    });
+
+    this.registerSpec({
+      id: 'core:terminal',
+      name: '受控终端与后台进程',
+      description: '执行前台命令（run_command）及管理后台长驻进程（启动、查看日志、停止；卸载插件自动清理子进程）。',
+      category: 'terminal',
+      defaultEnabled: true,
+      tools: ['run_command', 'start_background_command', 'read_background_output', 'stop_background_command'],
+      factory: () => createTerminalPlugin(),
+    });
+
+    this.registerSpec({
+      id: 'core:web-search',
+      name: '联网搜索',
+      description: '通过 Exa Search（可切换 Tavily 或自定义端点）搜索公开互联网并附带引用摘要。密钥加密保存在本地。',
+      category: 'web',
+      defaultEnabled: false,
+      tools: ['web_search'],
+      configurable: true,
+      requiresConfig: true,
+      factory: () => createWebSearchPlugin(() => this.resolveWebSearchConfig()),
+    });
+
+    this.registerSpec({
+      id: 'core:web-fetch',
+      name: '网页正文抓取',
+      description: '抓取公开网页或 JSON 接口正文并提取干净文本，内置内网/私网 SSRF 防护与 2 MiB 体积限制。',
+      category: 'web',
+      defaultEnabled: true,
+      tools: ['web_fetch'],
+      factory: () => createWebFetchPlugin(),
+    });
+
+    this.registerSpec({
+      id: 'core:interaction',
+      name: '结构化用户反问',
+      description: '允许助手在需求不明确时通过选项卡片向你反问确认（ask_user），避免盲目猜测。',
+      category: 'interaction',
+      defaultEnabled: true,
+      tools: ['ask_user'],
+      factory: () => ({
+        id: 'core:interaction',
+        name: '结构化用户反问',
+        setup() {
+          // Handled via InteractionBroker in agent-runner when plugin is active
+        },
+      }),
+    });
+  }
+
+  registerSpec(spec: RegisteredPluginSpec): void {
+    this.specs.set(spec.id, spec);
+  }
+
+  /**
+   * Replace any substrate plugin's implementation cleanly at runtime (hot-swap plugin factory).
+   */
+  async replacePlugin(pluginId: string, newFactory: () => KernelPlugin, newTools?: string[]): Promise<void> {
+    const spec = this.specs.get(pluginId);
+    if (!spec) throw new Error(`插件不存在: ${pluginId}`);
+    const wasMounted = this.mountedIds.has(pluginId);
+    if (wasMounted) {
+      await this.kernel.unmountPlugin(pluginId);
+      this.mountedIds.delete(pluginId);
+    }
+    spec.factory = newFactory;
+    if (newTools) spec.tools = newTools;
+    if (wasMounted) {
+      await this.kernel.mountPlugin(spec.factory());
+      this.mountedIds.add(pluginId);
+    }
+  }
+
+  async init(): Promise<void> {
+    // Auto-import EXA_API_KEY env var if user hasn't configured web-search yet
+    const savedWeb = this.store.getSetting<StoredWebSearchConfig | null>('plugin_web_search_config', null);
+    if (!savedWeb?.encryptedApiKey && process.env.EXA_API_KEY?.trim()) {
+      this.store.setSetting('plugin_web_search_config', {
+        provider: 'exa',
+        baseUrl: 'https://api.exa.ai/search',
+        encryptedApiKey: this.vault.encrypt(process.env.EXA_API_KEY.trim()),
+      } satisfies StoredWebSearchConfig);
+    }
+
+    const enabledMap = this.store.getSetting<Record<string, boolean>>('substrate_plugins_enabled', {});
+    for (const spec of this.specs.values()) {
+      let shouldEnable =
+        enabledMap[spec.id] !== undefined ? Boolean(enabledMap[spec.id]) : spec.defaultEnabled;
+      if (spec.id === 'core:web-search' && !this.getWebSearchPublicSettings().configured) {
+        shouldEnable = false;
+      }
+      if (shouldEnable) {
+        await this.kernel.mountPlugin(spec.factory());
+        this.mountedIds.add(spec.id);
+      }
+    }
+  }
+
+  isEnabled(pluginId: string): boolean {
+    return this.mountedIds.has(pluginId);
+  }
+
+  listPlugins(): SubstratePluginInfo[] {
+    const wsPublic = this.getWebSearchPublicSettings();
+    return Array.from(this.specs.values()).map((spec) => ({
+      id: spec.id,
+      name: spec.name,
+      description: spec.description,
+      category: spec.category,
+      enabled: this.mountedIds.has(spec.id),
+      replaceable: true,
+      tools: [...spec.tools],
+      configurable: spec.configurable,
+      requiresConfig: spec.requiresConfig,
+      configured: spec.id === 'core:web-search' ? wsPublic.configured : true,
+      webSearchSettings: spec.id === 'core:web-search' ? wsPublic : undefined,
+    }));
+  }
+
+  async togglePlugin(pluginId: string, enabled: boolean): Promise<SubstratePluginInfo> {
+    const spec = this.specs.get(pluginId);
+    if (!spec) throw new Error(`插件不存在: ${pluginId}`);
+    if (enabled && pluginId === 'core:web-search' && !this.getWebSearchPublicSettings().configured) {
+      throw new Error('请先配置联网搜索 API Key，再启用该插件');
+    }
+
+    const enabledMap = this.store.getSetting<Record<string, boolean>>('substrate_plugins_enabled', {});
+    if (enabled && !this.mountedIds.has(pluginId)) {
+      await this.kernel.mountPlugin(spec.factory());
+      this.mountedIds.add(pluginId);
+    } else if (!enabled && this.mountedIds.has(pluginId)) {
+      await this.kernel.unmountPlugin(pluginId);
+      this.mountedIds.delete(pluginId);
+    }
+    enabledMap[pluginId] = enabled;
+    this.store.setSetting('substrate_plugins_enabled', enabledMap);
+    return this.listPlugins().find((p) => p.id === pluginId)!;
+  }
+
+  private resolveWebSearchConfig(): WebSearchConfig {
+    const saved = this.store.getSetting<StoredWebSearchConfig | null>('plugin_web_search_config', null);
+    const provider: WebSearchProviderKind =
+      saved?.provider === 'tavily' || saved?.provider === 'custom' ? saved.provider : 'exa';
+    const apiKey = saved?.encryptedApiKey ? this.vault.decrypt(saved.encryptedApiKey) : '';
+    const defaultUrl =
+      provider === 'tavily' ? 'https://api.tavily.com/search' : 'https://api.exa.ai/search';
+    return {
+      provider,
+      apiKey,
+      baseUrl: saved?.baseUrl?.trim() || defaultUrl,
+    };
+  }
+
+  getWebSearchPublicSettings(): WebSearchPublicSettings {
+    const cfg = this.resolveWebSearchConfig();
+    return {
+      provider: cfg.provider,
+      baseUrl: cfg.baseUrl ?? 'https://api.exa.ai/search',
+      configured: Boolean(cfg.apiKey),
+      keyHint: maskKeyHint(cfg.apiKey),
+    };
+  }
+
+  updateWebSearchSettings(input: {
+    provider?: WebSearchProviderKind;
+    apiKey?: string;
+    baseUrl?: string;
+  }): WebSearchPublicSettings {
+    const prev = this.store.getSetting<StoredWebSearchConfig | null>('plugin_web_search_config', null);
+    const provider: WebSearchProviderKind =
+      input.provider === 'exa' || input.provider === 'tavily' || input.provider === 'custom'
+        ? input.provider
+        : prev?.provider ?? 'exa';
+    const defaultUrl =
+      provider === 'tavily' ? 'https://api.tavily.com/search' : 'https://api.exa.ai/search';
+    const baseUrl =
+      input.baseUrl !== undefined
+        ? input.baseUrl.trim() || defaultUrl
+        : prev?.provider !== provider
+          ? defaultUrl
+          : prev?.baseUrl || defaultUrl;
+
+    let encryptedApiKey = prev?.encryptedApiKey;
+    if (input.apiKey !== undefined && input.apiKey.trim()) {
+      encryptedApiKey = this.vault.encrypt(input.apiKey.trim());
+    }
+
+    this.store.setSetting('plugin_web_search_config', {
+      provider,
+      baseUrl,
+      encryptedApiKey,
+    } satisfies StoredWebSearchConfig);
+    return this.getWebSearchPublicSettings();
+  }
+
+  async deleteWebSearchKey(): Promise<WebSearchPublicSettings> {
+    if (this.mountedIds.has('core:web-search')) {
+      throw new Error('请先停用「联网搜索」插件，再清除已保存的 API Key');
+    }
+    const prev = this.store.getSetting<StoredWebSearchConfig | null>('plugin_web_search_config', null);
+    this.store.setSetting('plugin_web_search_config', {
+      provider: prev?.provider ?? 'exa',
+      baseUrl: prev?.baseUrl,
+      encryptedApiKey: undefined,
+    } satisfies StoredWebSearchConfig);
+    return this.getWebSearchPublicSettings();
+  }
+
+  async testWebSearch(override?: {
+    provider?: WebSearchProviderKind;
+    apiKey?: string;
+    baseUrl?: string;
+  }): Promise<{ ok: true; provider: string; resultCount: number; latencyMs: number; sampleTitle?: string }> {
+    const current = this.resolveWebSearchConfig();
+    const cfg: WebSearchConfig = {
+      provider: override?.provider ?? current.provider,
+      apiKey: override?.apiKey?.trim() || current.apiKey,
+      baseUrl: override?.baseUrl?.trim() || current.baseUrl,
+    };
+    const started = performance.now();
+    const res = await executeWebSearch(cfg, 'Model Context Protocol specification', 3);
+    return {
+      ok: true,
+      provider: res.provider,
+      resultCount: res.results.length,
+      latencyMs: Math.round(performance.now() - started),
+      sampleTitle: res.results[0]?.title,
+    };
+  }
+}

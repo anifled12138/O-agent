@@ -17,7 +17,8 @@ import {
   FileText,
   Image as ImageIcon,
 } from 'lucide-react';
-import type { ChatMessageItem, ToolCallTrace } from '../api';
+import type { ChatMessageItem, StructuredDiff, ToolCallTrace } from '../api';
+import { DiffViewer } from './DiffViewer';
 
 function toolFriendlyLabel(name: string): string {
   const map: Record<string, string> = {
@@ -25,15 +26,35 @@ function toolFriendlyLabel(name: string): string {
     read_file: '读取文件',
     write_file: '写入文件',
     edit_file: '修改文件',
+    grep_search: '搜索代码内容',
+    glob_files: '查找工作区文件',
     run_command: '运行终端命令',
+    start_background_command: '启动后台进程',
+    read_background_output: '查看后台日志',
+    stop_background_command: '停止后台进程',
+    web_search: '联网搜索',
+    web_fetch: '抓取网页正文',
+    ask_user: '向用户确认选项',
     update_plan: '更新任务步骤',
     create_tool: '现场编写并挂载新工具',
   };
   return map[name] ?? `调用工具 ${name}`;
 }
 
+function extractDiff(output: unknown): StructuredDiff | null {
+  if (!output || typeof output !== 'object') return null;
+  const candidate = (output as { diff?: unknown }).diff;
+  if (!candidate || typeof candidate !== 'object') return null;
+  const d = candidate as Partial<StructuredDiff>;
+  if (typeof d.path === 'string' && Array.isArray(d.lines)) {
+    return d as StructuredDiff;
+  }
+  return null;
+}
+
 function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
-  const [open, setOpen] = useState(false);
+  const diff = extractDiff(tool.output);
+  const [open, setOpen] = useState(Boolean(diff));
 
   return (
     <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 overflow-hidden text-xs">
@@ -56,23 +77,32 @@ function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
           </span>
         </div>
         <div className="flex items-center gap-2 shrink-0 text-zinc-400">
+          {diff && (
+            <span className="font-mono text-[11px] flex items-center gap-1">
+              <span className="text-emerald-600 dark:text-emerald-400">+{diff.added}</span>
+              <span className="text-rose-600 dark:text-rose-400">-{diff.removed}</span>
+            </span>
+          )}
           {tool.durationMs !== undefined && <span className="font-mono text-[11px]">{tool.durationMs}ms</span>}
           {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
         </div>
       </button>
 
       {open && (
-        <div className="border-t border-zinc-200 dark:border-zinc-800 px-3 py-2.5 space-y-2 bg-white dark:bg-zinc-950/70">
-          <div>
-            <div className="text-[11px] text-zinc-400 mb-1">参数</div>
-            <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
-              {JSON.stringify(tool.args, null, 2)}
-            </pre>
-          </div>
+        <div className="border-t border-zinc-200 dark:border-zinc-800 px-3 py-2.5 space-y-2.5 bg-white dark:bg-zinc-950/70">
+          {diff && <DiffViewer diff={diff} />}
+          {!diff && (
+            <div>
+              <div className="text-[11px] text-zinc-400 mb-1">参数</div>
+              <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
+                {JSON.stringify(tool.args, null, 2)}
+              </pre>
+            </div>
+          )}
           {tool.error && (
             <div className="text-rose-600 dark:text-rose-400 text-[11px] font-mono">{tool.error}</div>
           )}
-          {tool.output !== undefined && (
+          {!diff && tool.output !== undefined && (
             <div>
               <div className="text-[11px] text-zinc-400 mb-1">返回结果</div>
               <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-56 whitespace-pre-wrap">

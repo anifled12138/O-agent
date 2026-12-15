@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Wrench, Plus, Search, Sparkles, ShieldCheck, X } from 'lucide-react';
-import { apiFetch, type ToolItem } from '../api';
+import { Blocks, Plus, Search, Sparkles, ShieldCheck, X } from 'lucide-react';
+import { apiFetch, type SubstratePluginInfo, type ToolItem } from '../api';
 import { ToolDetailPane, tierMeta } from '../components/ToolDetailPane';
+import { SubstratePluginPane } from '../components/SubstratePluginPane';
 
 const L1_TEMPLATE_CODE = `(input) => {
   const nums = Array.isArray(input.values) ? input.values.map(Number).filter(Number.isFinite) : [];
@@ -31,14 +32,17 @@ function parseList(text: string): string[] {
 
 export function ToolsPage({
   tools,
+  plugins,
   onRefresh,
   onToast,
 }: {
   tools: ToolItem[];
+  plugins: SubstratePluginInfo[];
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
   const [search, setSearch] = useState('');
+  const [selectedKind, setSelectedKind] = useState<'plugin' | 'tool'>('plugin');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -61,17 +65,36 @@ export function ToolsPage({
     );
   }, [tools, search]);
 
+  const filteredPlugins = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return plugins;
+    return plugins.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q) ||
+        p.tools.some((t) => t.toLowerCase().includes(q)),
+    );
+  }, [plugins, search]);
+
   const customTools = filteredTools.filter((t) => t.tier !== 'BUILTIN');
-  const builtInTools = filteredTools.filter((t) => t.tier === 'BUILTIN');
 
   useEffect(() => {
-    if (!creating && (!selectedId || !tools.some((t) => t.id === selectedId))) {
-      const firstCustom = tools.find((t) => t.tier !== 'BUILTIN');
-      setSelectedId(firstCustom?.id ?? tools[0]?.id ?? null);
+    if (creating) return;
+    if (selectedKind === 'tool' && selectedId && tools.some((t) => t.id === selectedId)) return;
+    if (selectedKind === 'plugin' && selectedId && plugins.some((p) => p.id === selectedId)) return;
+    const firstCustom = tools.find((t) => t.tier !== 'BUILTIN');
+    if (firstCustom) {
+      setSelectedKind('tool');
+      setSelectedId(firstCustom.id);
+    } else if (plugins.length > 0) {
+      setSelectedKind('plugin');
+      setSelectedId(plugins[0].id);
     }
-  }, [tools, selectedId, creating]);
+  }, [tools, plugins, selectedId, selectedKind, creating]);
 
-  const selectedTool = tools.find((t) => t.id === selectedId) ?? null;
+  const selectedTool = selectedKind === 'tool' ? tools.find((t) => t.id === selectedId) ?? null : null;
+  const selectedPlugin = selectedKind === 'plugin' ? plugins.find((p) => p.id === selectedId) ?? null : null;
 
   function applyTemplate(tier: 'L1_FRAGMENT' | 'L3_RELEASE') {
     setNewTier(tier);
@@ -115,6 +138,7 @@ export function ToolsPage({
       setName('');
       setDesc('');
       await onRefresh();
+      setSelectedKind('tool');
       setSelectedId(res.tool.id);
       onToast(`工具 "${res.tool.name}" 已通过沙箱测试并永久热挂载（${res.durationMs}ms）`);
     } catch (err) {
@@ -173,10 +197,11 @@ export function ToolsPage({
                     type="button"
                     onClick={() => {
                       setCreating(false);
+                      setSelectedKind('tool');
                       setSelectedId(t.id);
                     }}
                     className={`w-full text-left px-3 py-2.5 rounded-xl transition space-y-1 ${
-                      isSelected
+                      !creating && selectedKind === 'tool' && selectedId === t.id
                         ? 'bg-white dark:bg-zinc-900 shadow-2xs ring-1 ring-zinc-200 dark:ring-zinc-700'
                         : 'hover:bg-zinc-200/40 dark:hover:bg-zinc-900/60'
                     }`}
@@ -205,30 +230,46 @@ export function ToolsPage({
             )}
           </div>
 
-          {/* Built-in Core Tools */}
+          {/* Replaceable Substrate Plugins (Everything-as-a-Plugin) */}
           <div className="space-y-1">
             <div className="px-2 text-[11px] font-medium text-zinc-400 flex items-center justify-between">
-              <span>内置核心工具</span>
-              <span>{builtInTools.length}</span>
+              <span>基座插件（可启停 / 替换）</span>
+              <span>{filteredPlugins.length}</span>
             </div>
-            {builtInTools.map((t) => {
-              const isSelected = !creating && selectedId === t.id;
+            {filteredPlugins.map((p) => {
+              const isSelected = !creating && selectedKind === 'plugin' && selectedId === p.id;
               return (
                 <button
-                  key={t.id}
+                  key={p.id}
                   type="button"
                   onClick={() => {
                     setCreating(false);
-                    setSelectedId(t.id);
+                    setSelectedKind('plugin');
+                    setSelectedId(p.id);
                   }}
-                  className={`w-full text-left px-3 py-2 rounded-xl flex items-center gap-2 transition ${
+                  className={`w-full text-left px-3 py-2.5 rounded-xl transition space-y-1 ${
                     isSelected
                       ? 'bg-white dark:bg-zinc-900 shadow-2xs ring-1 ring-zinc-200 dark:ring-zinc-700 text-zinc-900 dark:text-zinc-100'
                       : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/40 dark:hover:bg-zinc-900/60'
                   }`}
                 >
-                  <Wrench className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                  <span className="font-mono text-xs truncate">{t.name}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          p.enabled ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
+                        }`}
+                      />
+                      <Blocks className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      <span className="text-xs font-medium truncate">{p.name}</span>
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                      {p.tools.length} 工具
+                    </span>
+                  </div>
+                  <div className="text-[10px] font-mono text-zinc-400 truncate pl-3">
+                    {p.tools.join(' · ')}
+                  </div>
                 </button>
               );
             })}
@@ -391,6 +432,8 @@ export function ToolsPage({
               </div>
             </div>
           </div>
+        ) : selectedPlugin ? (
+          <SubstratePluginPane plugin={selectedPlugin} onRefresh={onRefresh} onToast={onToast} />
         ) : selectedTool ? (
           <ToolDetailPane
             tool={selectedTool}

@@ -14,7 +14,7 @@ import {
   type RuntimeNodeInfo,
   type WsControlMessage,
 } from '@harness/protocol';
-import { createCoreToolsPlugin, Microkernel } from '@harness/kernel';
+import { Microkernel, type WebSearchProviderKind } from '@harness/kernel';
 import {
   createModelClient,
   fetchProviderModels,
@@ -44,6 +44,8 @@ import {
 } from './store.js';
 import { runRealAgentTurn, type StreamEvent } from './agent-runner.js';
 import { ToolWorkshopManager } from './tool-manager.js';
+import { PluginCenter } from './plugin-center.js';
+import { InteractionBroker } from './interaction.js';
 import { CloudLinkClient, normalizeCloudHttpUrl, type CloudLinkConfig } from './cloud-link.js';
 
 export interface SessionTransferBundle {
@@ -98,9 +100,11 @@ export class HarnessServerApp {
   public readonly app: Hono;
   public readonly kernel: Microkernel;
   public readonly bootstrap: BootstrapEngine;
+  public readonly pluginCenter: PluginCenter;
   public readonly toolManager: ToolWorkshopManager;
   public readonly cloudLink: CloudLinkClient;
   public readonly approvalBroker: ApprovalBroker;
+  public readonly interactionBroker: InteractionBroker;
   public readonly store: HarnessStore;
   public readonly vault: SecretVault;
 
@@ -114,6 +118,7 @@ export class HarnessServerApp {
     );
     this.kernel = new Microkernel(config.runtimeId);
     this.bootstrap = new BootstrapEngine(this.kernel);
+    this.pluginCenter = new PluginCenter(this.kernel, this.store, this.vault);
     this.toolManager = new ToolWorkshopManager(
       this.kernel,
       this.bootstrap,
@@ -134,12 +139,13 @@ export class HarnessServerApp {
       this.getDefaultWorkspacesRoot(),
     );
     this.approvalBroker = new ApprovalBroker();
+    this.interactionBroker = new InteractionBroker();
     this.app = new Hono();
     this.setupRoutes();
   }
 
   async init(): Promise<void> {
-    await this.kernel.mountPlugin(createCoreToolsPlugin());
+    await this.pluginCenter.init();
     await this.toolManager.hydrateFromStore();
     if (this.config.runtimeKind === 'local') {
       this.cloudLink.start();
@@ -850,6 +856,7 @@ export class HarnessServerApp {
         session,
         messages,
         pendingApprovals: this.approvalBroker.listBySession(session.id),
+        pendingQuestions: this.interactionBroker.listBySession(session.id),
         contextStats: {
           estimatedTokens,
           contextWindow,
@@ -960,6 +967,8 @@ export class HarnessServerApp {
             toolManager: this.toolManager,
             remoteToolExecutor: this.buildRemoteToolExecutor(session),
             approvalBroker: this.approvalBroker,
+            interactionBroker: this.interactionBroker,
+            interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
             store: this.store,
             signal: abort.signal,
             emit: send,
@@ -982,6 +991,17 @@ export class HarnessServerApp {
       }
       const ok = this.approvalBroker.resolve(approvalId, body.decision);
       if (!ok) return c.json({ error: '该审批请求已过期或已处理' }, 404);
+      return c.json({ ok: true });
+    });
+
+    // Resolve an in-flight structured question card (ask_user plugin)
+    this.app.post('/api/v2/sessions/:id/questions/:questionId', async (c) => {
+      const questionId = c.req.param('questionId');
+      const body = (await c.req.json()) as { answer: string };
+      const answer = String(body.answer ?? '').trim();
+      if (!answer) return c.json({ error: '回答不能为空' }, 400);
+      const ok = this.interactionBroker.answer(questionId, answer);
+      if (!ok) return c.json({ error: '该反问卡片已过期或已回复' }, 404);
       return c.json({ ok: true });
     });
 
@@ -1153,6 +1173,8 @@ export class HarnessServerApp {
             toolManager: this.toolManager,
             remoteToolExecutor: this.buildRemoteToolExecutor(session),
             approvalBroker: this.approvalBroker,
+            interactionBroker: this.interactionBroker,
+            interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
             store: this.store,
             signal: abort.signal,
             emit: send,
@@ -1385,7 +1407,66 @@ export class HarnessServerApp {
       }
     });
 
-    // 9. Tools & Self-Bootstrapped Extensions (Module 4 Workshop)
+    // 9. Unified Substrate Plugin Center + Tools Workshop
+    this.app.get('/api/v2/plugins', (c) => {
+      return c.json({
+        epoch: this.kernel.currentEpoch,
+        plugins: this.pluginCenter.listPlugins(),
+      });
+    });
+
+    this.app.post('/api/v2/plugins/:id/toggle', async (c) => {
+      try {
+        const id = decodeURIComponent(c.req.param('id'));
+        const body = (await c.req.json()) as { enabled: boolean };
+        const plugin = await this.pluginCenter.togglePlugin(id, Boolean(body.enabled));
+        return c.json({ ok: true, plugin, epoch: this.kernel.currentEpoch });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.get('/api/v2/plugins/web-search/settings', (c) => {
+      return c.json({ settings: this.pluginCenter.getWebSearchPublicSettings() });
+    });
+
+    this.app.put('/api/v2/plugins/web-search/settings', async (c) => {
+      try {
+        const body = (await c.req.json()) as {
+          provider?: WebSearchProviderKind;
+          apiKey?: string;
+          baseUrl?: string;
+        };
+        const settings = this.pluginCenter.updateWebSearchSettings(body);
+        return c.json({ ok: true, settings });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.delete('/api/v2/plugins/web-search/settings', async (c) => {
+      try {
+        const settings = await this.pluginCenter.deleteWebSearchKey();
+        return c.json({ ok: true, settings });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/plugins/web-search/test', async (c) => {
+      try {
+        const body = (await c.req.json().catch(() => ({}))) as {
+          provider?: WebSearchProviderKind;
+          apiKey?: string;
+          baseUrl?: string;
+        };
+        const res = await this.pluginCenter.testWebSearch(body);
+        return c.json(res);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
     this.app.get('/api/v2/tools', (c) => {
       return c.json({
         epoch: this.kernel.currentEpoch,
