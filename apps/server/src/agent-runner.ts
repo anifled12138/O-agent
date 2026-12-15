@@ -19,6 +19,7 @@ import {
 } from './approval.js';
 import type { InteractionBroker, PendingQuestion } from './interaction.js';
 import { compactSessionContext, estimateSessionContextTokens } from './compaction.js';
+import { formatProjectContextForPrompt, loadWorkspaceProjectContext } from './workspace-context.js';
 import type { ToolWorkshopManager } from './tool-manager.js';
 import type {
   ChatSession,
@@ -205,7 +206,11 @@ async function runIsolatedSubagentTurn(params: {
   };
 }
 
-function buildSystemPrompt(session: ChatSession, notes: ExperienceNote[]): string {
+function buildSystemPrompt(
+  session: ChatSession,
+  notes: ExperienceNote[],
+  projectContextBlock = '',
+): string {
   const activeNotes = notes.filter((n) => n.enabled).slice(0, 5);
   const notesBlock =
     activeNotes.length > 0
@@ -222,7 +227,7 @@ function buildSystemPrompt(session: ChatSession, notes: ExperienceNote[]): strin
 1. 尽量直接用工具验证事实和完成任务，不要凭空猜测文件内容或命令结果。
 2. 简单问题直接回答；涉及 3 步以上的复杂任务，先调用 update_plan 列出清晰步骤并随进度更新状态。
 3. 当任务需要反复进行复杂数据清洗、格式解析或计算，且现有工具不够用时，你可以调用 create_tool 现场编写一个纯 JS 函数工具（通过沙箱测试后会自动热挂载，下一轮就能直接调用它）。
-4. 回答使用简洁清晰的中文和 Markdown 格式。${summaryBlock}${notesBlock}`;
+4. 回答使用简洁清晰的中文和 Markdown 格式。${projectContextBlock}${summaryBlock}${notesBlock}`;
 }
 
 function buildUpdatePlanContract(): CapabilityContract {
@@ -422,6 +427,7 @@ export async function runRealAgentTurn(params: {
   interactionBroker?: InteractionBroker;
   interactionEnabled?: boolean;
   subagentEnabled?: boolean;
+  globalDataDir?: string;
   store: HarnessStore;
   signal: AbortSignal;
   emit: (event: StreamEvent) => void;
@@ -439,6 +445,7 @@ export async function runRealAgentTurn(params: {
     interactionBroker,
     interactionEnabled,
     subagentEnabled,
+    globalDataDir,
     store,
     signal,
     emit,
@@ -514,12 +521,17 @@ export async function runRealAgentTurn(params: {
     }
   }
 
-  // 4. Build hydrated LLM conversation messages
+  // 4. Build hydrated LLM conversation messages (+ project AGENTS.md & Skills index)
   const { activeMessages: messagesToSend } = estimateSessionContextTokens(session, allMessagesNow);
   const notes = store.listNotes();
+  const projectCtxBlock = !remoteToolExecutor
+    ? formatProjectContextForPrompt(
+        await loadWorkspaceProjectContext(session.workspaceDir, globalDataDir).catch(() => ({ skills: [] })),
+      )
+    : '';
   const supportsVision = Boolean(modelClient.config.supportsVision);
   const llmMessages: ChatMessage[] = [
-    { role: 'system', content: buildSystemPrompt(session, notes) },
+    { role: 'system', content: buildSystemPrompt(session, notes, projectCtxBlock) },
   ];
   for (const m of messagesToSend) {
     llmMessages.push(await hydrateMessageForModel(m, session.workspaceDir, supportsVision));

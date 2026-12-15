@@ -198,6 +198,39 @@ export interface SubstratePluginInfo {
   webSearchSettings?: WebSearchPublicSettings;
 }
 
+export interface McpServerStatusView {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  url?: string;
+  hasSecrets: boolean;
+  enabled: boolean;
+  status: 'connected' | 'disconnected' | 'error';
+  error?: string;
+  tools: Array<{ name: string; registeredName: string; description: string }>;
+  updatedAt: string;
+}
+
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  cronExpression: string;
+  prompt: string;
+  sessionId?: string;
+  workspaceDir?: string;
+  providerId?: string;
+  model?: string;
+  enabled: boolean;
+  lastRunAt?: string;
+  lastStatus: 'idle' | 'running' | 'ok' | 'error';
+  lastOutput?: string;
+  runCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ContextStats {
   estimatedTokens: number;
   contextWindow: number;

@@ -45,6 +45,9 @@ import {
 import { runRealAgentTurn, type StreamEvent } from './agent-runner.js';
 import { ToolWorkshopManager } from './tool-manager.js';
 import { PluginCenter } from './plugin-center.js';
+import { McpManager, type McpServerConfigInput } from './mcp-manager.js';
+import { CronScheduler } from './scheduler.js';
+import { loadWorkspaceProjectContext } from './workspace-context.js';
 import { InteractionBroker } from './interaction.js';
 import { ActiveRunManager } from './run-manager.js';
 import { CloudLinkClient, normalizeCloudHttpUrl, type CloudLinkConfig } from './cloud-link.js';
@@ -102,6 +105,8 @@ export class HarnessServerApp {
   public readonly kernel: Microkernel;
   public readonly bootstrap: BootstrapEngine;
   public readonly pluginCenter: PluginCenter;
+  public readonly mcpManager: McpManager;
+  public readonly scheduler: CronScheduler;
   public readonly toolManager: ToolWorkshopManager;
   public readonly cloudLink: CloudLinkClient;
   public readonly approvalBroker: ApprovalBroker;
@@ -120,6 +125,7 @@ export class HarnessServerApp {
     this.kernel = new Microkernel(config.runtimeId);
     this.bootstrap = new BootstrapEngine(this.kernel);
     this.pluginCenter = new PluginCenter(this.kernel, this.store, this.vault);
+    this.mcpManager = new McpManager(this.kernel, this.store, this.vault);
     this.toolManager = new ToolWorkshopManager(
       this.kernel,
       this.bootstrap,
@@ -146,13 +152,64 @@ export class HarnessServerApp {
     this.approvalBroker = new ApprovalBroker();
     this.interactionBroker = new InteractionBroker();
     this.runManager = new ActiveRunManager();
+    this.scheduler = new CronScheduler(this.store, async (job) => {
+      let session = job.sessionId ? this.store.getSession(job.sessionId) : undefined;
+      if (!session) {
+        const sid = newId('sess');
+        const wsDir = job.workspaceDir
+          ? path.resolve(job.workspaceDir)
+          : path.join(this.getDefaultWorkspacesRoot(), sid);
+        await fs.mkdir(wsDir, { recursive: true });
+        const now = new Date().toISOString();
+        const defaultProv = this.store.listProviders()[0];
+        session = {
+          id: sid,
+          title: `[定时] ${job.name}`,
+          providerId: job.providerId ?? defaultProv?.id ?? null,
+          model: job.model ?? defaultProv?.model ?? null,
+          executionNodeId: this.config.runtimeId,
+          workspaceDir: wsDir,
+          permissionProfile: 'workspace_auto',
+          status: 'idle',
+          planSteps: [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.store.saveSession(session);
+      }
+      const modelClient = this.resolveModelClient(session.providerId, session.model);
+      let finalReply = '';
+      const activeRun = this.runManager.startRun(session.id, async ({ signal, emit }) => {
+        const msg = await runRealAgentTurn({
+          session: session!,
+          userContent: job.prompt,
+          modelClient,
+          kernel: this.kernel,
+          bootstrap: this.bootstrap,
+          toolManager: this.toolManager,
+          approvalBroker: this.approvalBroker,
+          interactionBroker: this.interactionBroker,
+          interactionEnabled: false, // Unattended scheduled runs never block waiting for interactive UI prompt
+          subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
+          globalDataDir: this.config.dataDir,
+          store: this.store,
+          signal,
+          emit,
+        });
+        finalReply = msg.content;
+      });
+      await activeRun.promise;
+      return { sessionId: session.id, summary: finalReply || '定时任务已执行完毕' };
+    });
     this.app = new Hono();
     this.setupRoutes();
   }
 
   async init(): Promise<void> {
     await this.pluginCenter.init();
+    await this.mcpManager.init();
     await this.toolManager.hydrateFromStore();
+    this.scheduler.start();
     if (this.config.runtimeKind === 'local') {
       this.cloudLink.start();
     }
@@ -1026,6 +1083,7 @@ export class HarnessServerApp {
             interactionBroker: this.interactionBroker,
             interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
             subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
+            globalDataDir: this.config.dataDir,
             store: this.store,
             signal,
             emit,
@@ -1282,6 +1340,7 @@ export class HarnessServerApp {
             interactionBroker: this.interactionBroker,
             interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
             subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
+            globalDataDir: this.config.dataDir,
             store: this.store,
             signal,
             emit,
@@ -1590,7 +1649,108 @@ export class HarnessServerApp {
       }
     });
 
-    // 9. Unified Substrate Plugin Center + Tools Workshop
+    this.app.get('/api/v2/sessions/:id/workspace-context', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      if (session.executionNodeId !== this.config.runtimeId) {
+        return c.json({ rulesFile: null, skills: [] });
+      }
+      const ctx = await loadWorkspaceProjectContext(session.workspaceDir, this.config.dataDir);
+      return c.json(ctx);
+    });
+
+    // 9. Unified Substrate Plugin Center + MCP Servers + Tools Workshop + Automations
+    this.app.get('/api/v2/mcp/servers', (c) => {
+      return c.json({ servers: this.mcpManager.listServers() });
+    });
+
+    this.app.post('/api/v2/mcp/servers', async (c) => {
+      try {
+        const body = (await c.req.json()) as McpServerConfigInput;
+        const server = await this.mcpManager.upsertServer(body);
+        return c.json({ ok: true, server });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/mcp/servers/:id/toggle', async (c) => {
+      try {
+        const body = (await c.req.json()) as { enabled: boolean };
+        const server = await this.mcpManager.toggleServer(c.req.param('id'), Boolean(body.enabled));
+        return c.json({ ok: true, server });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/mcp/servers/:id/refresh', async (c) => {
+      try {
+        const server = await this.mcpManager.refreshServer(c.req.param('id'));
+        return c.json({ ok: true, server });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.delete('/api/v2/mcp/servers/:id', async (c) => {
+      await this.mcpManager.deleteServer(c.req.param('id'));
+      return c.json({ ok: true });
+    });
+
+    // Scheduled Automations (Cron)
+    this.app.get('/api/v2/automations', (c) => {
+      return c.json({ jobs: this.store.listScheduledJobs() });
+    });
+
+    this.app.post('/api/v2/automations', async (c) => {
+      try {
+        const body = (await c.req.json()) as {
+          name: string;
+          cronExpression: string;
+          prompt: string;
+          workspaceDir?: string;
+          providerId?: string;
+          model?: string;
+          enabled?: boolean;
+        };
+        const job = this.scheduler.createJob(body);
+        return c.json({ ok: true, job });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.patch('/api/v2/automations/:id', async (c) => {
+      try {
+        const body = (await c.req.json()) as {
+          name?: string;
+          cronExpression?: string;
+          prompt?: string;
+          enabled?: boolean;
+          workspaceDir?: string;
+        };
+        const job = this.scheduler.updateJob(c.req.param('id'), body);
+        return c.json({ ok: true, job });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/automations/:id/run-now', async (c) => {
+      try {
+        const job = await this.scheduler.runJob(c.req.param('id'));
+        return c.json({ ok: true, job });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.delete('/api/v2/automations/:id', (c) => {
+      this.store.deleteScheduledJob(c.req.param('id'));
+      return c.json({ ok: true });
+    });
+
     this.app.get('/api/v2/plugins', (c) => {
       return c.json({
         epoch: this.kernel.currentEpoch,

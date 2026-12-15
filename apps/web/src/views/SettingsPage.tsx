@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { KeyRound, Server } from 'lucide-react';
+import { KeyRound, Server, Clock } from 'lucide-react';
 import {
   buildOrderedEnabledModels,
   type CloudLinkStatus,
@@ -10,6 +10,7 @@ import { ProviderSidebar, type ProviderSidebarMode } from '../components/setting
 import { ProviderDetailPane } from '../components/settings/ProviderDetailPane';
 import { GlobalModelsOverview } from '../components/settings/GlobalModelsOverview';
 import { CloudDevicesPane } from '../components/settings/CloudDevicesPane';
+import { AutomationsPane } from '../components/settings/AutomationsPane';
 
 export function SettingsPage({
   providers,
@@ -32,7 +33,7 @@ export function SettingsPage({
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [section, setSection] = useState<'models' | 'devices'>('models');
+  const [section, setSection] = useState<'models' | 'devices' | 'automations'>('models');
   const [mode, setMode] = useState<ProviderSidebarMode>(providers.length > 0 ? 'overview' : 'create');
   const [selectedId, setSelectedId] = useState<string | null>(providers[0]?.id ?? null);
 
@@ -89,6 +90,18 @@ export function SettingsPage({
           >
             <Server className="w-3.5 h-3.5" />
             连接设备
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('automations')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
+              section === 'automations'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5" />
+            定时自动化
           </button>
         </div>
       </div>
@@ -151,6 +164,11 @@ export function SettingsPage({
           onPulledSession={onPulledSession}
           onToast={onToast}
         />
+      )}
+
+      {/* Scheduled Automations Panel */}
+      {section === 'automations' && (
+        <AutomationsPane onOpenSession={onPulledSession} onToast={onToast} />
       )}
     </div>
   );

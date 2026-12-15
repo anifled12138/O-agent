@@ -34,6 +34,7 @@ import {
   type ContextStats,
   type ExperienceNote,
   type HealthInfo,
+  type McpServerStatusView,
   type MessageAttachment,
   type PendingApproval,
   type PendingQuestion,
@@ -90,6 +91,7 @@ export default function App() {
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([]);
   const [plugins, setPlugins] = useState<SubstratePluginInfo[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerStatusView[]>([]);
   const [tools, setTools] = useState<ToolItem[]>([]);
   const [notes, setNotes] = useState<ExperienceNote[]>([]);
 
@@ -131,12 +133,13 @@ export default function App() {
         return;
       }
 
-      const [n, cl, p, s, pl, t, no] = await Promise.all([
+      const [n, cl, p, s, pl, mcps, t, no] = await Promise.all([
         apiFetch<{ nodes: RuntimeNodeInfo[] }>('/api/v2/nodes'),
         apiFetch<{ status: CloudLinkStatus }>('/api/v2/cloud-link').catch(() => ({ status: null })),
         apiFetch<{ providers: ProviderItem[]; modelOrder?: string[] }>('/api/v2/providers'),
         apiFetch<{ sessions: ChatSession[] }>('/api/v2/sessions'),
         apiFetch<{ plugins: SubstratePluginInfo[] }>('/api/v2/plugins').catch(() => ({ plugins: [] })),
+        apiFetch<{ servers: McpServerStatusView[] }>('/api/v2/mcp/servers').catch(() => ({ servers: [] })),
         apiFetch<{ tools: ToolItem[] }>('/api/v2/tools'),
         apiFetch<{ notes: ExperienceNote[] }>('/api/v2/notes'),
       ]);
@@ -148,6 +151,7 @@ export default function App() {
       setModelOrder(nextOrder);
       setSessions(s.sessions);
       setPlugins(pl.plugins);
+      setMcpServers(mcps.servers);
       setTools(t.tools);
       setNotes(no.notes);
       const ordered = buildOrderedEnabledModels(p.providers, nextOrder);
@@ -1085,7 +1089,13 @@ export default function App() {
             )}
 
             {page === 'tools' && (
-              <ToolsPage tools={tools} plugins={plugins} onRefresh={refreshGlobal} onToast={showToast} />
+              <ToolsPage
+                tools={tools}
+                plugins={plugins}
+                mcpServers={mcpServers}
+                onRefresh={refreshGlobal}
+                onToast={showToast}
+              />
             )}
             {page === 'notes' && <NotesPage notes={notes} onRefresh={refreshGlobal} onToast={showToast} />}
             {page === 'settings' && (

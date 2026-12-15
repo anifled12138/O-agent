@@ -114,6 +114,24 @@ export interface StoredCustomTool {
   updatedAt: string;
 }
 
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  cronExpression: string;
+  prompt: string;
+  sessionId?: string;
+  workspaceDir?: string;
+  providerId?: string;
+  model?: string;
+  enabled: boolean;
+  lastRunAt?: string;
+  lastStatus: 'idle' | 'running' | 'ok' | 'error';
+  lastOutput?: string;
+  runCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface StoredProvider extends ProviderConfig {
   models: ModelOption[];
   enabledModels: string[];
@@ -217,6 +235,24 @@ export class HarnessStore {
         enabled INTEGER NOT NULL DEFAULT 1,
         evidence_count INTEGER NOT NULL DEFAULT 0,
         versions_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS scheduled_jobs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        cron_expression TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        session_id TEXT,
+        workspace_dir TEXT,
+        provider_id TEXT,
+        model TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT,
+        last_status TEXT NOT NULL DEFAULT 'idle',
+        last_output TEXT,
+        run_count INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -690,6 +726,87 @@ export class HarnessStore {
 
   deleteCustomTool(id: string): void {
     this.db.prepare('DELETE FROM custom_tools WHERE id = ?').run(id);
+  }
+
+  saveScheduledJob(job: ScheduledJob): void {
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_jobs (
+           id, name, cron_expression, prompt, session_id, workspace_dir,
+           provider_id, model, enabled, last_run_at, last_status, last_output,
+           run_count, created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           cron_expression = excluded.cron_expression,
+           prompt = excluded.prompt,
+           session_id = excluded.session_id,
+           workspace_dir = excluded.workspace_dir,
+           provider_id = excluded.provider_id,
+           model = excluded.model,
+           enabled = excluded.enabled,
+           last_run_at = excluded.last_run_at,
+           last_status = excluded.last_status,
+           last_output = excluded.last_output,
+           run_count = excluded.run_count,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        job.id,
+        job.name,
+        job.cronExpression,
+        job.prompt,
+        job.sessionId ?? null,
+        job.workspaceDir ?? null,
+        job.providerId ?? null,
+        job.model ?? null,
+        job.enabled ? 1 : 0,
+        job.lastRunAt ?? null,
+        job.lastStatus,
+        job.lastOutput ?? null,
+        job.runCount,
+        job.createdAt,
+        job.updatedAt,
+      );
+  }
+
+  getScheduledJob(id: string): ScheduledJob | undefined {
+    const row = this.db.prepare('SELECT * FROM scheduled_jobs WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapScheduledJob(row) : undefined;
+  }
+
+  listScheduledJobs(): ScheduledJob[] {
+    const rows = this.db
+      .prepare('SELECT * FROM scheduled_jobs ORDER BY updated_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapScheduledJob(r));
+  }
+
+  deleteScheduledJob(id: string): void {
+    this.db.prepare('DELETE FROM scheduled_jobs WHERE id = ?').run(id);
+  }
+
+  private mapScheduledJob(r: Record<string, unknown>): ScheduledJob {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      cronExpression: String(r.cron_expression),
+      prompt: String(r.prompt),
+      sessionId: r.session_id ? String(r.session_id) : undefined,
+      workspaceDir: r.workspace_dir ? String(r.workspace_dir) : undefined,
+      providerId: r.provider_id ? String(r.provider_id) : undefined,
+      model: r.model ? String(r.model) : undefined,
+      enabled: Number(r.enabled) === 1,
+      lastRunAt: r.last_run_at ? String(r.last_run_at) : undefined,
+      lastStatus: String(r.last_status || 'idle') as ScheduledJob['lastStatus'],
+      lastOutput: r.last_output ? String(r.last_output) : undefined,
+      runCount: Number(r.run_count ?? 0),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
   }
 
   private mapCustomTool(r: Record<string, unknown>): StoredCustomTool {

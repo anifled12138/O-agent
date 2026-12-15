@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Blocks, Plus, Search, Sparkles, ShieldCheck, X } from 'lucide-react';
-import { apiFetch, type SubstratePluginInfo, type ToolItem } from '../api';
+import { Blocks, Plug, Plus, Search, Sparkles, ShieldCheck, X } from 'lucide-react';
+import { apiFetch, type McpServerStatusView, type SubstratePluginInfo, type ToolItem } from '../api';
 import { ToolDetailPane, tierMeta } from '../components/ToolDetailPane';
 import { SubstratePluginPane } from '../components/SubstratePluginPane';
+import { McpServerPane } from '../components/McpServerPane';
 
 const L1_TEMPLATE_CODE = `(input) => {
   const nums = Array.isArray(input.values) ? input.values.map(Number).filter(Number.isFinite) : [];
@@ -33,18 +34,21 @@ function parseList(text: string): string[] {
 export function ToolsPage({
   tools,
   plugins,
+  mcpServers,
   onRefresh,
   onToast,
 }: {
   tools: ToolItem[];
   plugins: SubstratePluginInfo[];
+  mcpServers: McpServerStatusView[];
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
   const [search, setSearch] = useState('');
-  const [selectedKind, setSelectedKind] = useState<'plugin' | 'tool'>('plugin');
+  const [selectedKind, setSelectedKind] = useState<'plugin' | 'tool' | 'mcp'>('plugin');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [creatingMcp, setCreatingMcp] = useState(false);
 
   // Create form state
   const [newTier, setNewTier] = useState<'L1_FRAGMENT' | 'L3_RELEASE'>('L1_FRAGMENT');
@@ -77,12 +81,23 @@ export function ToolsPage({
     );
   }, [plugins, search]);
 
+  const filteredMcp = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return mcpServers;
+    return mcpServers.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) ||
+        m.tools.some((t) => t.name.toLowerCase().includes(q) || t.registeredName.toLowerCase().includes(q)),
+    );
+  }, [mcpServers, search]);
+
   const customTools = filteredTools.filter((t) => t.tier !== 'BUILTIN');
 
   useEffect(() => {
-    if (creating) return;
+    if (creating || creatingMcp) return;
     if (selectedKind === 'tool' && selectedId && tools.some((t) => t.id === selectedId)) return;
     if (selectedKind === 'plugin' && selectedId && plugins.some((p) => p.id === selectedId)) return;
+    if (selectedKind === 'mcp' && selectedId && mcpServers.some((m) => m.id === selectedId)) return;
     const firstCustom = tools.find((t) => t.tier !== 'BUILTIN');
     if (firstCustom) {
       setSelectedKind('tool');
@@ -91,10 +106,11 @@ export function ToolsPage({
       setSelectedKind('plugin');
       setSelectedId(plugins[0].id);
     }
-  }, [tools, plugins, selectedId, selectedKind, creating]);
+  }, [tools, plugins, mcpServers, selectedId, selectedKind, creating, creatingMcp]);
 
   const selectedTool = selectedKind === 'tool' ? tools.find((t) => t.id === selectedId) ?? null : null;
   const selectedPlugin = selectedKind === 'plugin' ? plugins.find((p) => p.id === selectedId) ?? null : null;
+  const selectedMcp = selectedKind === 'mcp' ? mcpServers.find((m) => m.id === selectedId) ?? null : null;
 
   function applyTemplate(tier: 'L1_FRAGMENT' | 'L3_RELEASE') {
     setNewTier(tier);
@@ -155,14 +171,31 @@ export function ToolsPage({
         <div className="p-3.5 border-b border-zinc-200 dark:border-zinc-800 space-y-2.5">
           <div className="flex items-center justify-between">
             <h1 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">工具与扩展工坊</h1>
-            <button
-              type="button"
-              onClick={() => setCreating(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 transition"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              新建
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setCreating(false);
+                  setCreatingMcp(true);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+                title="接入外部 MCP 服务"
+              >
+                <Plug className="w-3 h-3" />
+                MCP
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingMcp(false);
+                  setCreating(true);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                新建
+              </button>
+            </div>
           </div>
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -197,6 +230,7 @@ export function ToolsPage({
                     type="button"
                     onClick={() => {
                       setCreating(false);
+                      setCreatingMcp(false);
                       setSelectedKind('tool');
                       setSelectedId(t.id);
                     }}
@@ -244,6 +278,7 @@ export function ToolsPage({
                   type="button"
                   onClick={() => {
                     setCreating(false);
+                    setCreatingMcp(false);
                     setSelectedKind('plugin');
                     setSelectedId(p.id);
                   }}
@@ -273,6 +308,56 @@ export function ToolsPage({
                 </button>
               );
             })}
+          </div>
+          {/* External MCP Servers (Mounted as Standard Kernel Plugins) */}
+          <div className="space-y-1">
+            <div className="px-2 text-[11px] font-medium text-zinc-400 flex items-center justify-between">
+              <span>外部 MCP 服务</span>
+              <span>{filteredMcp.length}</span>
+            </div>
+            {filteredMcp.length === 0 ? (
+              <div className="px-2.5 py-2.5 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 text-[11px] text-zinc-400">
+                点击上方「MCP」可挂载外部 stdio / HTTP MCP Server。
+              </div>
+            ) : (
+              filteredMcp.map((m) => {
+                const isSelected = !creating && !creatingMcp && selectedKind === 'mcp' && selectedId === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setCreating(false);
+                      setCreatingMcp(false);
+                      setSelectedKind('mcp');
+                      setSelectedId(m.id);
+                    }}
+                    className={`w-full text-left px-3 py-2 rounded-xl transition space-y-0.5 ${
+                      isSelected
+                        ? 'bg-white dark:bg-zinc-900 shadow-2xs ring-1 ring-zinc-200 dark:ring-zinc-700 text-zinc-900 dark:text-zinc-100'
+                        : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/40 dark:hover:bg-zinc-900/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            m.status === 'connected'
+                              ? 'bg-emerald-500'
+                              : m.status === 'error'
+                                ? 'bg-rose-500'
+                                : 'bg-zinc-300 dark:bg-zinc-700'
+                          }`}
+                        />
+                        <Plug className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                        <span className="text-xs font-medium truncate">{m.name}</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-zinc-400 shrink-0">{m.tools.length}</span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
           </div>
         </div>
       </aside>
@@ -432,6 +517,24 @@ export function ToolsPage({
               </div>
             </div>
           </div>
+        ) : creatingMcp || selectedMcp ? (
+          <McpServerPane
+            server={selectedMcp}
+            isCreating={creatingMcp}
+            onCancelCreate={() => setCreatingMcp(false)}
+            onSaved={async (id) => {
+              setCreatingMcp(false);
+              await onRefresh();
+              setSelectedKind('mcp');
+              setSelectedId(id);
+            }}
+            onDeleted={async () => {
+              setSelectedId(null);
+              await onRefresh();
+            }}
+            onRefresh={onRefresh}
+            onToast={onToast}
+          />
         ) : selectedPlugin ? (
           <SubstratePluginPane plugin={selectedPlugin} onRefresh={onRefresh} onToast={onToast} />
         ) : selectedTool ? (
