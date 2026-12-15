@@ -17,10 +17,13 @@ import {
   KeyRound,
   Sparkles,
   Upload,
+  LogOut,
 } from 'lucide-react';
 import {
   apiFetch,
   buildOrderedEnabledModels,
+  getAuthToken,
+  setAuthToken,
   streamChatTurn,
   streamStepRewrite,
   type ChatMessageItem,
@@ -41,6 +44,7 @@ import { ChatMessageCard } from './components/ChatMessageCard';
 import { ChatComposer } from './components/ChatComposer';
 import { ApprovalCard } from './components/ApprovalCard';
 import { RightPanel } from './components/RightPanel';
+import { AuthGate } from './components/AuthGate';
 import { ToolsPage } from './views/ToolsPage';
 import { NotesPage } from './views/NotesPage';
 import { SettingsPage } from './views/SettingsPage';
@@ -69,6 +73,7 @@ export default function App() {
   const [rightOpen, setRightOpen] = useState(false);
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [authLocked, setAuthLocked] = useState(false);
   const [nodes, setNodes] = useState<RuntimeNodeInfo[]>([]);
   const [cloudLink, setCloudLink] = useState<CloudLinkStatus | null>(null);
   const [providers, setProviders] = useState<ProviderItem[]>([]);
@@ -110,8 +115,14 @@ export default function App() {
 
   const refreshGlobal = useCallback(async () => {
     try {
-      const [h, n, cl, p, s, t, no] = await Promise.all([
-        apiFetch<HealthInfo>('/api/v2/health'),
+      const h = await apiFetch<HealthInfo>('/api/v2/health');
+      setHealth(h);
+      if (h.authRequired && !getAuthToken()) {
+        setAuthLocked(true);
+        return;
+      }
+
+      const [n, cl, p, s, t, no] = await Promise.all([
         apiFetch<{ nodes: RuntimeNodeInfo[] }>('/api/v2/nodes'),
         apiFetch<{ status: CloudLinkStatus }>('/api/v2/cloud-link').catch(() => ({ status: null })),
         apiFetch<{ providers: ProviderItem[]; modelOrder?: string[] }>('/api/v2/providers'),
@@ -119,8 +130,8 @@ export default function App() {
         apiFetch<{ tools: ToolItem[] }>('/api/v2/tools'),
         apiFetch<{ notes: ExperienceNote[] }>('/api/v2/notes'),
       ]);
+      setAuthLocked(false);
       const nextOrder = p.modelOrder ?? [];
-      setHealth(h);
       setNodes(n.nodes);
       setCloudLink(cl.status);
       setProviders(p.providers);
@@ -139,8 +150,12 @@ export default function App() {
         setSelectedProviderId('');
         setSelectedModel('');
       }
-    } catch {
-      // ignore transient errors
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('Unauthorized') || msg.includes('401')) {
+        setAuthToken('');
+        setAuthLocked(true);
+      }
     }
   }, [selectedProviderId, selectedModel]);
 
@@ -602,6 +617,18 @@ export default function App() {
   const activeNode = nodes.find((n) => n.nodeId === (activeSession?.executionNodeId ?? health?.runtime.nodeId));
   const currentPermission: PermissionProfile = activeSession?.permissionProfile ?? defaultPermission;
 
+  if (authLocked) {
+    return (
+      <AuthGate
+        runtimeName={health?.runtime.name}
+        onUnlocked={async () => {
+          setAuthLocked(false);
+          await refreshGlobal();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-white dark:bg-[#141417] text-zinc-900 dark:text-zinc-100">
       {/* Left Minimal Sidebar */}
@@ -719,6 +746,19 @@ export default function App() {
               >
                 {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
+              {health?.authRequired && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthToken('');
+                    setAuthLocked(true);
+                  }}
+                  className="p-2 rounded-xl text-zinc-500 hover:text-rose-500 hover:bg-zinc-200/50 dark:hover:bg-zinc-800 transition"
+                  title="锁定并退出访问口令"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              )}
             </div>
           </div>
         </aside>
