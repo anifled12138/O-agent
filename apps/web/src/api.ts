@@ -32,6 +32,8 @@ export interface ProviderItem {
   kind: 'deepseek' | 'openai' | 'anthropic' | 'openai-compatible' | 'mock';
   baseUrl: string;
   model: string;
+  enabledModels: string[];
+  availableModels: string[];
   contextWindow: number;
   hasApiKey: boolean;
   isDefault: boolean;
@@ -58,6 +60,7 @@ export interface ChatSession {
   id: string;
   title: string;
   providerId: string | null;
+  model: string | null;
   executionNodeId: string;
   workspaceDir: string;
   status: 'idle' | 'running' | 'error';
@@ -157,7 +160,7 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export async function streamChatTurn(
   sessionId: string,
-  payload: { content: string; providerId?: string },
+  payload: { content: string; providerId?: string; model?: string },
   onEvent: (ev: ChatStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {

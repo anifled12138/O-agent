@@ -25,6 +25,7 @@ export interface ChatSession {
   id: string;
   title: string;
   providerId: string | null;
+  model: string | null;
   executionNodeId: string;
   workspaceDir: string;
   status: 'idle' | 'running' | 'error';
@@ -65,6 +66,8 @@ export interface ExperienceNote {
 }
 
 export interface StoredProvider extends ProviderConfig {
+  enabledModels: string[];
+  availableModels: string[];
   hasApiKey: boolean;
   isDefault: boolean;
   encryptedApiKey?: string;
@@ -134,22 +137,36 @@ export class HarnessStore {
         kind TEXT NOT NULL,
         base_url TEXT NOT NULL,
         model TEXT NOT NULL,
+        enabled_models_json TEXT NOT NULL DEFAULT '[]',
+        available_models_json TEXT NOT NULL DEFAULT '[]',
         encrypted_api_key TEXT,
         context_window INTEGER NOT NULL,
         is_default INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
     `);
+
+    this.ensureColumn('sessions', 'model', 'TEXT');
+    this.ensureColumn('providers', 'enabled_models_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('providers', 'available_models_json', "TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   saveSession(s: ChatSession): void {
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, provider_id, execution_node_id, workspace_dir, status, plan_steps_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO sessions (id, title, provider_id, model, execution_node_id, workspace_dir, status, plan_steps_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            title = excluded.title,
            provider_id = excluded.provider_id,
+           model = excluded.model,
            execution_node_id = excluded.execution_node_id,
            workspace_dir = excluded.workspace_dir,
            status = excluded.status,
@@ -160,6 +177,7 @@ export class HarnessStore {
         s.id,
         s.title,
         s.providerId,
+        s.model,
         s.executionNodeId,
         s.workspaceDir,
         s.status,
@@ -192,6 +210,7 @@ export class HarnessStore {
       id: String(r.id),
       title: String(r.title),
       providerId: r.provider_id ? String(r.provider_id) : null,
+      model: r.model ? String(r.model) : null,
       executionNodeId: String(r.execution_node_id),
       workspaceDir: String(r.workspace_dir),
       status: String(r.status) as ChatSession['status'],
@@ -318,22 +337,36 @@ export class HarnessStore {
     this.db.prepare('DELETE FROM notes WHERE id = ?').run(id);
   }
 
-  saveProvider(cfg: ProviderConfig, encryptedApiKey: string | null, isDefault = false): void {
+  saveProvider(
+    cfg: ProviderConfig & { enabledModels?: string[]; availableModels?: string[] },
+    encryptedApiKey: string | null,
+    isDefault = false,
+  ): void {
     if (isDefault) {
       this.db.exec('UPDATE providers SET is_default = 0');
     }
+    const enabled = Array.from(
+      new Set((cfg.enabledModels && cfg.enabledModels.length > 0 ? cfg.enabledModels : [cfg.model]).filter(Boolean)),
+    );
+    const available = Array.from(
+      new Set([...(cfg.availableModels ?? []), ...enabled].filter(Boolean)),
+    );
+    const defaultModel = cfg.model || enabled[0] || '';
+
     this.db
       .prepare(
-        `INSERT INTO providers (id, name, kind, base_url, model, encrypted_api_key, context_window, is_default, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO providers (id, name, kind, base_url, model, enabled_models_json, available_models_json, encrypted_api_key, context_window, is_default, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            kind = excluded.kind,
            base_url = excluded.base_url,
            model = excluded.model,
+           enabled_models_json = excluded.enabled_models_json,
+           available_models_json = excluded.available_models_json,
            encrypted_api_key = COALESCE(excluded.encrypted_api_key, providers.encrypted_api_key),
            context_window = excluded.context_window,
-           is_default = excluded.is_default,
+           is_default = CASE WHEN excluded.is_default = 1 THEN 1 ELSE providers.is_default END,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -341,12 +374,21 @@ export class HarnessStore {
         cfg.name,
         cfg.kind,
         cfg.baseUrl,
-        cfg.model,
+        defaultModel,
+        JSON.stringify(enabled),
+        JSON.stringify(available),
         encryptedApiKey,
         cfg.contextWindow,
         isDefault ? 1 : 0,
         new Date().toISOString(),
       );
+  }
+
+  getProvider(id: string): StoredProvider | undefined {
+    const row = this.db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapProvider(row) : undefined;
   }
 
   deleteProvider(id: string): void {
@@ -357,17 +399,38 @@ export class HarnessStore {
     const rows = this.db.prepare('SELECT * FROM providers ORDER BY is_default DESC, updated_at DESC').all() as Array<
       Record<string, unknown>
     >;
-    return rows.map((r) => ({
+    return rows.map((r) => this.mapProvider(r));
+  }
+
+  private mapProvider(r: Record<string, unknown>): StoredProvider {
+    const model = String(r.model);
+    let enabled: string[] = [];
+    let available: string[] = [];
+    try {
+      enabled = JSON.parse(String(r.enabled_models_json || '[]')) as string[];
+    } catch {
+      enabled = [];
+    }
+    try {
+      available = JSON.parse(String(r.available_models_json || '[]')) as string[];
+    } catch {
+      available = [];
+    }
+    if (enabled.length === 0 && model) enabled = [model];
+    if (available.length === 0) available = [...enabled];
+    return {
       id: String(r.id),
       name: String(r.name),
       kind: String(r.kind) as ProviderConfig['kind'],
       baseUrl: String(r.base_url),
-      model: String(r.model),
+      model,
+      enabledModels: enabled,
+      availableModels: available,
       contextWindow: Number(r.context_window),
       hasApiKey: Boolean(r.encrypted_api_key),
       isDefault: Number(r.is_default) === 1,
       encryptedApiKey: r.encrypted_api_key ? String(r.encrypted_api_key) : undefined,
-    }));
+    };
   }
 
   close(): void {

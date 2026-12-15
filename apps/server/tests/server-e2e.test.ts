@@ -23,10 +23,38 @@ describe('O-Agent Real Session & Workspace E2E API', () => {
         kind: 'mock',
         baseUrl: 'mock://test',
         model: 'test-model',
+        enabledModels: ['test-model', 'test-reasoner'],
         isDefault: true,
       }),
     });
     expect(provRes.status).toBe(200);
+    const { provider } = (await provRes.json()) as { provider: { id: string; enabledModels: string[] } };
+    expect(provider.enabledModels).toEqual(['test-model', 'test-reasoner']);
+
+    // Fetch models & edit existing provider models without re-sending key
+    const fetchModelsRes = await server.app.request('/api/v2/providers/fetch-models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ providerId: provider.id }),
+    });
+    expect(fetchModelsRes.status).toBe(200);
+    const fetched = (await fetchModelsRes.json()) as { models: string[] };
+    expect(fetched.models).toContain('mock-model-v1');
+
+    const editProvRes = await server.app.request(`/api/v2/providers/${provider.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Test Provider Renamed',
+        model: 'test-reasoner',
+        enabledModels: ['test-reasoner', 'custom-v2'],
+      }),
+    });
+    expect(editProvRes.status).toBe(200);
+    const edited = (await editProvRes.json()) as { provider: { name: string; model: string; enabledModels: string[] } };
+    expect(edited.provider.name).toBe('Test Provider Renamed');
+    expect(edited.provider.model).toBe('test-reasoner');
+    expect(edited.provider.enabledModels).toEqual(['test-reasoner', 'custom-v2']);
 
     // 1. Create a real session
     const sessRes = await server.app.request('/api/v2/sessions', {

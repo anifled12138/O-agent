@@ -532,3 +532,66 @@ export function createModelClient(config: ProviderConfig): ModelClient {
   }
   return new HttpModelClient(config);
 }
+
+/**
+ * Queries the provider's live `/models` endpoint (OpenAI / DeepSeek / OpenAI-compatible / Anthropic)
+ * and returns a clean, sorted list of available model IDs.
+ */
+export async function fetchProviderModels(params: {
+  kind: ProviderKind;
+  baseUrl: string;
+  apiKey?: string;
+}): Promise<string[]> {
+  if (params.kind === 'mock') {
+    return ['mock-model-v1', 'mock-model-reasoner'];
+  }
+  const base = params.baseUrl.replace(/\/+$/, '');
+
+  if (params.kind === 'anthropic') {
+    const url = base.endsWith('/models')
+      ? base
+      : base.endsWith('/v1')
+        ? `${base}/models`
+        : `${base}/v1/models`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'anthropic-version': '2023-06-01',
+        ...(params.apiKey ? { 'x-api-key': params.apiKey } : {}),
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`拉取 Anthropic 模型失败 (${res.status}): ${text.slice(0, 300)}`);
+    }
+    const data = (await res.json()) as { data?: Array<{ id?: string }> };
+    return Array.from(
+      new Set((data.data ?? []).map((m) => String(m.id ?? '').trim()).filter(Boolean)),
+    ).sort();
+  }
+
+  // OpenAI / DeepSeek / OpenAI-compatible
+  const cleanedBase = base.replace(/\/chat\/completions$/, '');
+  const url = cleanedBase.endsWith('/models') ? cleanedBase : `${cleanedBase}/models`;
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      ...(params.apiKey ? { Authorization: `Bearer ${params.apiKey}` } : {}),
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`拉取模型列表失败 (${res.status}): ${text.slice(0, 300)}`);
+  }
+  const json = (await res.json()) as {
+    data?: Array<{ id?: string }>;
+    models?: Array<{ id?: string; name?: string }>;
+  };
+  const rawList =
+    json.data?.map((m) => String(m.id ?? '').trim()) ??
+    json.models?.map((m) => String(m.id ?? m.name ?? '').trim()) ??
+    [];
+  return Array.from(new Set(rawList.filter(Boolean))).sort();
+}

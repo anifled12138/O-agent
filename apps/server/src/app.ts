@@ -13,7 +13,7 @@ import {
   type WsControlMessage,
 } from '@harness/protocol';
 import { createCoreToolsPlugin, Microkernel } from '@harness/kernel';
-import { createModelClient, SecretVault, type ProviderConfig } from '@harness/provider';
+import { createModelClient, fetchProviderModels, SecretVault, type ProviderConfig } from '@harness/provider';
 import { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
 import {
@@ -192,17 +192,18 @@ export class HarnessServerApp {
     });
   }
 
-  private resolveModelClient(providerId?: string | null) {
+  private resolveModelClient(providerId?: string | null, modelOverride?: string | null) {
     const providers = this.store.listProviders();
     const picked = (providerId ? providers.find((p) => p.id === providerId) : undefined) ?? providers[0];
     if (!picked) {
-      throw new Error('还没有配置大模型 API，请先点击左下角「设置」添加 DeepSeek / OpenAI / Anthropic 密钥。');
+      throw new Error('还没有配置大模型 API，请先点击左下角「设置与设备」添加模型密钥。');
     }
     if (picked.kind !== 'mock' && !picked.encryptedApiKey) {
-      throw new Error(`模型 "${picked.name}" 尚未填写 API Key，请在「设置」中补充。`);
+      throw new Error(`模型 "${picked.name}" 尚未填写 API Key，请在「设置与设备」中补充。`);
     }
     const apiKey = picked.encryptedApiKey ? this.vault.decrypt(picked.encryptedApiKey) : undefined;
-    return createModelClient({ ...picked, apiKey });
+    const activeModel = modelOverride?.trim() || picked.model || picked.enabledModels[0];
+    return createModelClient({ ...picked, model: activeModel, apiKey });
   }
 
   private setupRoutes(): void {
@@ -239,29 +240,135 @@ export class HarnessServerApp {
       });
     });
 
-    // 3. Providers (CRUD + Real Connectivity Test)
+    // 3. Providers (CRUD + Live Model Fetch + Connectivity Test)
     this.app.get('/api/v2/providers', (c) => {
       return c.json({
         providers: this.store.listProviders().map(({ encryptedApiKey: _hidden, ...rest }) => rest),
       });
     });
 
-    this.app.post('/api/v2/providers', async (c) => {
-      const body = (await c.req.json()) as Partial<ProviderConfig> & { isDefault?: boolean };
-      if (!body.name || !body.kind || !body.model) {
-        return c.json({ error: '请填写名称、类型和模型名' }, 400);
+    this.app.post('/api/v2/providers/fetch-models', async (c) => {
+      try {
+        const body = (await c.req.json()) as {
+          providerId?: string;
+          kind?: ProviderConfig['kind'];
+          baseUrl?: string;
+          apiKey?: string;
+        };
+        let kind = body.kind;
+        let baseUrl = body.baseUrl;
+        let apiKey = body.apiKey?.trim();
+
+        if (body.providerId) {
+          const existing = this.store.getProvider(body.providerId);
+          if (!existing) return c.json({ error: '供应商配置不存在' }, 404);
+          kind = kind ?? existing.kind;
+          baseUrl = baseUrl || existing.baseUrl;
+          if (!apiKey && existing.encryptedApiKey) {
+            apiKey = this.vault.decrypt(existing.encryptedApiKey);
+          }
+        }
+
+        if (!kind || !baseUrl) {
+          return c.json({ error: '请填写接口类型与 Base URL' }, 400);
+        }
+
+        const models = await fetchProviderModels({ kind, baseUrl, apiKey });
+        if (body.providerId) {
+          const existing = this.store.getProvider(body.providerId);
+          if (existing) {
+            this.store.saveProvider(
+              { ...existing, availableModels: models },
+              null,
+              existing.isDefault,
+            );
+          }
+        }
+        return c.json({ ok: true, models });
+      } catch (err) {
+        return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
       }
-      const cfg: ProviderConfig = {
-        id: body.id ?? newId('prov'),
+    });
+
+    this.app.post('/api/v2/providers', async (c) => {
+      const body = (await c.req.json()) as Partial<ProviderConfig> & {
+        enabledModels?: string[];
+        availableModels?: string[];
+        isDefault?: boolean;
+      };
+      const enabledModels = Array.from(
+        new Set((body.enabledModels ?? []).map((m) => m.trim()).filter(Boolean)),
+      );
+      const primaryModel = body.model?.trim() || enabledModels[0] || '';
+      if (!body.name?.trim() || !body.kind || !primaryModel) {
+        return c.json({ error: '请填写名称、类型，并至少勾选或输入一个模型' }, 400);
+      }
+      const id = body.id ?? newId('prov');
+      const existing = this.store.getProvider(id);
+      if (!existing && body.kind !== 'mock' && !body.apiKey?.trim()) {
+        return c.json({ error: '新建供应商需要填写 API Key' }, 400);
+      }
+
+      const finalEnabled = enabledModels.length > 0 ? enabledModels : [primaryModel];
+      const cfg = {
+        id,
         name: body.name.trim(),
         kind: body.kind,
         baseUrl: (body.baseUrl ?? 'https://api.deepseek.com/v1').trim(),
-        model: body.model.trim(),
+        model: finalEnabled.includes(primaryModel) ? primaryModel : finalEnabled[0],
+        enabledModels: finalEnabled,
+        availableModels: Array.from(
+          new Set([...(body.availableModels ?? []), ...finalEnabled].map((m) => m.trim()).filter(Boolean)),
+        ),
         contextWindow: body.contextWindow ?? 128000,
       };
       const enc = body.apiKey?.trim() ? this.vault.encrypt(body.apiKey.trim()) : null;
-      this.store.saveProvider(cfg, enc, body.isDefault ?? true);
-      return c.json({ ok: true, provider: { ...cfg, hasApiKey: Boolean(enc) } });
+      this.store.saveProvider(cfg, enc, body.isDefault ?? !existing);
+      const saved = this.store.getProvider(id);
+      if (!saved) return c.json({ error: '保存失败' }, 500);
+      const { encryptedApiKey: _hidden, ...publicProvider } = saved;
+      return c.json({ ok: true, provider: publicProvider });
+    });
+
+    this.app.put('/api/v2/providers/:id', async (c) => {
+      const id = c.req.param('id');
+      const existing = this.store.getProvider(id);
+      if (!existing) return c.json({ error: '供应商配置不存在' }, 404);
+
+      const body = (await c.req.json()) as Partial<ProviderConfig> & {
+        enabledModels?: string[];
+        availableModels?: string[];
+        isDefault?: boolean;
+      };
+      const enabledModels = Array.from(
+        new Set(
+          (body.enabledModels ?? existing.enabledModels).map((m) => m.trim()).filter(Boolean),
+        ),
+      );
+      const requestedModel = body.model?.trim() || existing.model;
+      const finalEnabled = enabledModels.length > 0 ? enabledModels : [requestedModel].filter(Boolean);
+      if (finalEnabled.length === 0) {
+        return c.json({ error: '至少保留一个可用模型' }, 400);
+      }
+      const primaryModel = finalEnabled.includes(requestedModel) ? requestedModel : finalEnabled[0];
+
+      const cfg = {
+        id,
+        name: body.name?.trim() || existing.name,
+        kind: body.kind ?? existing.kind,
+        baseUrl: body.baseUrl?.trim() || existing.baseUrl,
+        model: primaryModel,
+        enabledModels: finalEnabled,
+        availableModels: Array.from(
+          new Set([...(body.availableModels ?? existing.availableModels), ...finalEnabled].filter(Boolean)),
+        ),
+        contextWindow: body.contextWindow ?? existing.contextWindow,
+      };
+      const enc = body.apiKey?.trim() ? this.vault.encrypt(body.apiKey.trim()) : null;
+      this.store.saveProvider(cfg, enc, Boolean(body.isDefault));
+      const saved = this.store.getProvider(id)!;
+      const { encryptedApiKey: _hidden, ...publicProvider } = saved;
+      return c.json({ ok: true, provider: publicProvider });
     });
 
     this.app.delete('/api/v2/providers/:id', (c) => {
@@ -273,17 +380,24 @@ export class HarnessServerApp {
       try {
         const body = (await c.req.json()) as Partial<ProviderConfig> & { providerId?: string };
         let client;
-        if (body.providerId) {
-          client = this.resolveModelClient(body.providerId);
+        if (body.providerId && !body.apiKey?.trim()) {
+          client = this.resolveModelClient(body.providerId, body.model);
         } else {
-          if (!body.kind || !body.model) return c.json({ error: '请填写模型类型与名称' }, 400);
+          const existing = body.providerId ? this.store.getProvider(body.providerId) : undefined;
+          const kind = body.kind ?? existing?.kind;
+          const baseUrl = body.baseUrl || existing?.baseUrl || 'https://api.deepseek.com/v1';
+          const model = body.model?.trim() || existing?.model;
+          const apiKey =
+            body.apiKey?.trim() ||
+            (existing?.encryptedApiKey ? this.vault.decrypt(existing.encryptedApiKey) : undefined);
+          if (!kind || !model) return c.json({ error: '请选择或填写要测试的模型名称' }, 400);
           client = createModelClient({
             id: 'test_conn',
-            name: body.name ?? 'Test',
-            kind: body.kind,
-            baseUrl: body.baseUrl ?? 'https://api.deepseek.com/v1',
-            model: body.model,
-            apiKey: body.apiKey,
+            name: body.name ?? existing?.name ?? 'Test',
+            kind,
+            baseUrl,
+            model,
+            apiKey,
             contextWindow: 128000,
           });
         }
@@ -311,6 +425,7 @@ export class HarnessServerApp {
       const body = (await c.req.json().catch(() => ({}))) as {
         title?: string;
         providerId?: string;
+        model?: string;
         executionNodeId?: string;
         workspaceDir?: string;
       };
@@ -320,11 +435,12 @@ export class HarnessServerApp {
         : path.join(this.getDefaultWorkspacesRoot(), id);
       await fs.mkdir(wsDir, { recursive: true });
       const now = new Date().toISOString();
-      const defaultProv = this.store.listProviders()[0]?.id ?? null;
+      const defaultProv = this.store.listProviders()[0];
       const session: ChatSession = {
         id,
         title: body.title?.trim() || '新对话',
-        providerId: body.providerId ?? defaultProv,
+        providerId: body.providerId ?? defaultProv?.id ?? null,
+        model: body.model ?? defaultProv?.model ?? null,
         executionNodeId: body.executionNodeId ?? this.config.runtimeId,
         workspaceDir: wsDir,
         status: 'idle',
@@ -346,9 +462,10 @@ export class HarnessServerApp {
     this.app.patch('/api/v2/sessions/:id', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
-      const body = (await c.req.json()) as Partial<Pick<ChatSession, 'title' | 'providerId' | 'workspaceDir'>>;
+      const body = (await c.req.json()) as Partial<Pick<ChatSession, 'title' | 'providerId' | 'model' | 'workspaceDir'>>;
       if (body.title !== undefined) session.title = body.title.trim() || session.title;
       if (body.providerId !== undefined) session.providerId = body.providerId;
+      if (body.model !== undefined) session.model = body.model;
       if (body.workspaceDir !== undefined && body.workspaceDir.trim()) {
         session.workspaceDir = path.resolve(body.workspaceDir.trim());
         await fs.mkdir(session.workspaceDir, { recursive: true });
@@ -369,18 +486,25 @@ export class HarnessServerApp {
     this.app.post('/api/v2/sessions/:id/chat', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
-      const body = (await c.req.json()) as { content: string; providerId?: string };
+      const body = (await c.req.json()) as { content: string; providerId?: string; model?: string };
       if (!body.content?.trim()) return c.json({ error: '消息不能为空' }, 400);
 
       let modelClient;
       try {
-        modelClient = this.resolveModelClient(body.providerId ?? session.providerId);
+        modelClient = this.resolveModelClient(
+          body.providerId ?? session.providerId,
+          body.model ?? session.model,
+        );
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
 
-      if (body.providerId && body.providerId !== session.providerId) {
-        session.providerId = body.providerId;
+      if (
+        (body.providerId && body.providerId !== session.providerId) ||
+        (body.model && body.model !== session.model)
+      ) {
+        if (body.providerId) session.providerId = body.providerId;
+        if (body.model) session.model = body.model;
         this.store.saveSession(session);
       }
 

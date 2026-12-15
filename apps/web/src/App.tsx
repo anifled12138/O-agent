@@ -61,6 +61,7 @@ export default function App() {
 
   const [input, setInput] = useState('');
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
+  const [selectedModel, setSelectedModel] = useState<string>('');
   const [streaming, setStreaming] = useState(false);
   const [streamingMsg, setStreamingMsg] = useState<ChatMessageItem | null>(null);
   const [editingWs, setEditingWs] = useState(false);
@@ -96,13 +97,25 @@ export default function App() {
       setSessions(s.sessions);
       setTools(t.tools);
       setNotes(no.notes);
-      if (!selectedProviderId && p.providers[0]) {
-        setSelectedProviderId(p.providers[0].id);
+      if (p.providers.length > 0) {
+        const currentProv = p.providers.find((x) => x.id === selectedProviderId) ?? p.providers[0];
+        if (!selectedProviderId || !p.providers.some((x) => x.id === selectedProviderId)) {
+          setSelectedProviderId(currentProv.id);
+          setSelectedModel(currentProv.model || currentProv.enabledModels[0] || '');
+        } else {
+          const validModels = currentProv.enabledModels.length > 0 ? currentProv.enabledModels : [currentProv.model];
+          if (!selectedModel || !validModels.includes(selectedModel)) {
+            setSelectedModel(currentProv.model || validModels[0] || '');
+          }
+        }
+      } else {
+        setSelectedProviderId('');
+        setSelectedModel('');
       }
     } catch {
       // ignore network blips
     }
-  }, [selectedProviderId]);
+  }, [selectedProviderId, selectedModel]);
 
   const loadSessionDetail = useCallback(async (id: string) => {
     try {
@@ -110,6 +123,7 @@ export default function App() {
       setMessages(res.messages);
       setSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
       if (res.session.providerId) setSelectedProviderId(res.session.providerId);
+      if (res.session.model) setSelectedModel(res.session.model);
     } catch {
       // ignore
     }
@@ -136,7 +150,10 @@ export default function App() {
   async function createNewSession(): Promise<ChatSession> {
     const res = await apiFetch<{ session: ChatSession }>('/api/v2/sessions', {
       method: 'POST',
-      body: JSON.stringify({ providerId: selectedProviderId || undefined }),
+      body: JSON.stringify({
+        providerId: selectedProviderId || undefined,
+        model: selectedModel || undefined,
+      }),
     });
     setSessions((prev) => [res.session, ...prev]);
     setActiveSessionId(res.session.id);
@@ -176,7 +193,11 @@ export default function App() {
 
       await streamChatTurn(
         session.id,
-        { content: text, providerId: selectedProviderId || undefined },
+        {
+          content: text,
+          providerId: selectedProviderId || undefined,
+          model: selectedModel || undefined,
+        },
         (ev) => {
           if (ev.type === 'user_message') {
             setMessages((prev) => [...prev, ev.message]);
@@ -617,18 +638,38 @@ export default function App() {
                     <div className="flex items-center justify-between pt-2 mt-1 border-t border-zinc-100 dark:border-zinc-800/80">
                       <div className="flex items-center gap-2">
                         <select
-                          value={selectedProviderId}
-                          onChange={(e) => setSelectedProviderId(e.target.value)}
-                          className="text-xs bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 rounded-lg px-2.5 py-1.5 focus:outline-none"
+                          value={selectedProviderId && selectedModel ? `${selectedProviderId}::${selectedModel}` : ''}
+                          onChange={(e) => {
+                            const [provId, ...modelParts] = e.target.value.split('::');
+                            const modelId = modelParts.join('::');
+                            if (provId && modelId) {
+                              setSelectedProviderId(provId);
+                              setSelectedModel(modelId);
+                              if (activeSession) {
+                                void apiFetch(`/api/v2/sessions/${activeSession.id}`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ providerId: provId, model: modelId }),
+                                });
+                              }
+                            }
+                          }}
+                          className="text-xs bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 rounded-lg px-2.5 py-1.5 focus:outline-none max-w-[280px] truncate"
                         >
                           {providers.length === 0 ? (
                             <option value="">未配置模型</option>
                           ) : (
-                            providers.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name} ({p.model})
-                              </option>
-                            ))
+                            providers.map((p) => {
+                              const models = p.enabledModels?.length ? p.enabledModels : [p.model];
+                              return (
+                                <optgroup key={p.id} label={p.name}>
+                                  {models.map((m) => (
+                                    <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
+                                      {m}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              );
+                            })
                           )}
                         </select>
                       </div>
