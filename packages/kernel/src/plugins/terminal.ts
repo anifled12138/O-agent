@@ -185,7 +185,7 @@ function resolveTerminalExecution(
 /**
  * Built-in Replaceable Substrate Plugin: `core:terminal`
  * Provides `run_command` + background process lifecycle with pluggable OS-level bwrap sandbox
- * (Fail-Closed capable) and automatic Cordis Scope cleanup on unmount.
+ * (Fail-Closed capable) and automatic Scope disposer cleanup on unmount.
  */
 export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): KernelPlugin {
   const pluginId = 'core:terminal';

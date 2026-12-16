@@ -47,7 +47,7 @@ export function isPrivateIp(rawIp: string): boolean {
 }
 
 /**
- * Zero-Trust Host Resource Broker (Patent 1 Security Core).
+ * Zero-Trust Host Resource Broker.
  * Every L3 Release sidecar/worker accesses FS, HTTPS, and Secrets exclusively
  * through this broker, enforcing manifest grants, symlink containment,
  * SSRF private-IP rejection, and exact secret scoping.

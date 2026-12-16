@@ -87,7 +87,7 @@ async function runAssertion(
 }
 
 /**
- * ReAct-DAG Execution & Surgical Recovery Engine (Patent 2 Core).
+ * ReAct-DAG Execution & Surgical Recovery Engine.
  * - Parallel execution of conflict-free ready nodes
  * - Per-node TurnLease pinning capability epoch
  * - Post-verification + CAS Checkpoint commitment

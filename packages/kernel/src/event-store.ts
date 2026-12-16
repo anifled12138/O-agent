@@ -10,7 +10,7 @@ export type EventListener = (event: EventEnvelope) => void | Promise<void>;
 
 /**
  * Append-only, tree-structured, content-addressed Event Store.
- * Supports Pi-style session branching and DeepSeek-style prefix-cache hashing.
+ * Supports tree-structured session branching and deterministic prefix-cache hashing.
  */
 export class EventStore {
   private readonly events: EventEnvelope[] = [];

@@ -101,7 +101,7 @@ interface DrainingEntry {
 }
 
 /**
- * Spatio-Temporal Composable Microkernel (Patent 1 Core).
+ * Spatio-Temporal Composable Microkernel.
  * - Everything-as-a-plugin with Scope/Disposer automatic side-effect reversal
  * - Epoch-versioned immutable capability registry
  * - 4-phase atomic hot-swap (prepare -> validate -> commit -> drain)

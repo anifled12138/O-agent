@@ -754,7 +754,7 @@ export class HarnessServerApp {
         body.deviceName !== undefined ? body.deviceName.trim() || this.config.runtimeName : prev.deviceName;
 
       if (enabled && !cloudUrl) {
-        return c.json({ error: '请先填写云端服务器地址（例如 http://1.15.153.41:8787）' }, 400);
+        return c.json({ error: '请先填写云端服务器地址（例如 https://your-cloud-host:8787）' }, 400);
       }
 
       const stored: StoredCloudLinkSetting = {
@@ -1522,7 +1522,7 @@ export class HarnessServerApp {
       return c.json({ ok: true });
     });
 
-    // Non-destructive Session Fork (Pi-style conversation + workspace tree branching)
+    // Non-destructive Session Fork (tree-structured conversation + workspace branching)
     this.app.post('/api/v2/sessions/:id/fork', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);

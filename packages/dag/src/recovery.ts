@@ -9,7 +9,7 @@ import {
 } from '@harness/protocol';
 
 /**
- * Computes the Minimal Invalidation Closure C(u) in the ReAct-DAG (Patent 2 Core Algorithm).
+ * Computes the Minimal Invalidation Closure C(u) in the ReAct-DAG.
  * Given a failing root node u, returns every downstream node transitively reachable via
  * data/control/verification edges, while identifying all independent succeeded nodes
  * that can be 100% preserved without re-execution!

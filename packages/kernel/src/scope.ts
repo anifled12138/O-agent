@@ -3,7 +3,7 @@ import { newId } from '@harness/protocol';
 export type Disposer = () => void | Promise<void>;
 
 /**
- * Cordis-inspired Spatio-Temporal Scope.
+ * Spatio-Temporal Disposable Scope.
  * Every plugin, ephemeral L1 extension, or DAG branch owns a Scope.
  * All registered tools, hooks, timers, and subprocess handles attach a Disposer;
  * disposing the scope atomically reverses all side effects in strict LIFO order.

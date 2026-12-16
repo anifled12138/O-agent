@@ -198,7 +198,7 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
         method: 'GET',
         headers: {
           Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.8',
-          'User-Agent': 'O-Agent/2.1 (+https://github.com/anifled12138/O-agent)',
+          'User-Agent': 'O-Agent/1.0',
         },
         redirect: 'manual',
         signal: ctrl.signal,

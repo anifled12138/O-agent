@@ -56,7 +56,7 @@ const DEFAULT_L1_PERMISSIONS: PermissionManifest = {
 };
 
 /**
- * 3-Tier Progressive Capability Self-Bootstrapping Engine (Patent 1 Core).
+ * 3-Tier Progressive Capability Self-Bootstrapping Engine.
  * Drives capabilities along:
  *   L1 Fragment (Ephemeral pure worker, disposable scope)
  *     -> L2 Capsule (Content-addressed + 100% deterministic evidence & holdout replay gate)
@@ -248,7 +248,7 @@ export class BootstrapEngine {
   }
 
   /**
-   * Deterministic Evidence + Holdout Replay Verification Gate (Patent 1 Key Claim).
+   * Deterministic Evidence + Holdout Replay Verification Gate.
    * Re-runs every recorded sample (including holdout samples) against a candidate revision
    * and verifies 100% content-addressed output equivalence.
    */
@@ -522,7 +522,7 @@ export class BootstrapEngine {
   }
 
   /**
-   * Kernel Plugin exposing lean Pi/DeepSeek-style meta-programming tools:
+   * Kernel Plugin exposing lean meta-programming tools:
    * `cap_search` (compact cards without bloating prompt) and `cap_forge_l1`.
    */
   createMetaToolsPlugin(): KernelPlugin {

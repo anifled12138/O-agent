@@ -11,7 +11,7 @@ import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag
 import type { BootstrapEngine } from '@harness/bootstrap';
 
 /**
- * Cloud <-> Local Lossless Context Handoff & Effect Reconciliation Engine (Patent 2 Core).
+ * Cloud <-> Local Lossless Context Handoff & Effect Reconciliation Engine.
  * Enables seamless mid-task takeover between a user's local computer and Cloud Runtime:
  * - Exports Event-Tree Delta + CAS Workspace Snapshot + Portable Capabilities + Effect Ledger
  * - Strictly requires per-item reconciliation of pending/irreversible external effects
