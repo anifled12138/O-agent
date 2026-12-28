@@ -50,7 +50,7 @@ import {
   type StoredMessage,
 } from './store.js';
 import { runRealAgentTurn, type StreamEvent } from './agent-runner.js';
-import { ToolWorkshopManager } from './tool-manager.js';
+import { ToolWorkshopManager, type ToolAssertion } from './tool-manager.js';
 import { PluginCenter } from './plugin-center.js';
 import { McpManager, type McpServerConfigInput } from './mcp-manager.js';
 import { CronScheduler } from './scheduler.js';
@@ -161,6 +161,7 @@ export class HarnessServerApp {
       this.bootstrap,
       this.store,
       path.join(this.getDefaultWorkspacesRoot(), '_tool_sandbox'),
+      this.vault,
     );
     const savedLink = this.store.getSetting<StoredCloudLinkSetting | null>('cloud_link_config', null);
     const initialLink: CloudLinkConfig = {
@@ -550,7 +551,10 @@ export class HarnessServerApp {
   async exportSessionBundle(sessionId: string): Promise<SessionTransferBundle> {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error('会话不存在');
-    const snap = await captureWorkspaceSnapshot(session.workspaceDir);
+    const snap = await captureWorkspaceSnapshot(session.workspaceDir, true);
+    if (snap.captureStatus !== 'complete') {
+      throw new Error(`工作区快照不完整（跳过 ${snap.skipped.length} 项），无法导出无损迁移包`);
+    }
     return {
       bundleVersion: 2,
       sourceNodeId: this.config.runtimeId,
@@ -581,6 +585,11 @@ export class HarnessServerApp {
     importedToolCount: number;
     verified: boolean;
   }> {
+    for (const [rel, val] of Object.entries(bundle.workspaceFiles ?? {})) {
+      if (typeof val === 'string' && val.startsWith('cas:')) {
+        throw new Error(`远端迁移包包含非便携本机 CAS 引用: ${rel}`);
+      }
+    }
     const newSessionId = newId('sess');
     const newWsDir = path.join(this.getDefaultWorkspacesRoot(), newSessionId);
     await fs.mkdir(newWsDir, { recursive: true });
@@ -1377,7 +1386,7 @@ export class HarnessServerApp {
       const subDir = isImage ? '.o-attachments' : 'uploads';
       const uniqueName = `${Date.now().toString(36)}_${safeName}`;
       const relPath = `${subDir}/${uniqueName}`;
-      const absPath = path.resolve(session.workspaceDir, relPath);
+      const absPath = await safeResolveReal(session.workspaceDir, relPath);
       await fs.mkdir(path.dirname(absPath), { recursive: true });
       await fs.writeFile(absPath, buf);
 
@@ -1433,11 +1442,21 @@ export class HarnessServerApp {
       const ckpt = this.store.getCheckpoint(target.checkpointId);
       if (!ckpt) return c.json({ error: '对应的检查点快照不存在' }, 404);
 
-      const restored = await restoreWorkspaceSnapshot(
-        session.workspaceDir,
-        ckpt.snapshot,
-        ckpt.workspaceTreeHash,
-      );
+      let restored;
+      try {
+        restored = await restoreWorkspaceSnapshot(
+          session.workspaceDir,
+          ckpt.snapshot,
+          ckpt.workspaceTreeHash,
+          session.lastWorkspaceManifest,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/conflict|postimage|Incomplete/i.test(msg)) {
+          return c.json({ error: `工作区存在外部修改冲突，已拒绝回滚以保护用户改动：${msg}` }, 409);
+        }
+        return c.json({ error: msg }, 400);
+      }
 
       // Compute downstream closure (excluding the target step itself, which stays done at its checkpoint)
       const { invalidatedIds, preservedDoneIds } = computeStepInvalidationClosure(
@@ -1470,15 +1489,43 @@ export class HarnessServerApp {
       const stepId = c.req.param('stepId');
       const body = (await c.req.json().catch(() => ({}))) as { instruction?: string; restoreCheckpoint?: boolean };
 
-      let prepared;
-      try {
-        prepared = prepareSurgicalStepRewrite({
-          steps: session.planSteps,
-          targetStepId: stepId,
-          instruction: body.instruction ?? '',
-        });
-      } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      let prepared: {
+        updatedSteps: typeof session.planSteps;
+        invalidatedIds: string[];
+        preservedDoneIds: string[];
+        upstreamCheckpointId: string | null;
+        rewritePrompt: string;
+      };
+      const hasWorkspaceHistory = this.store.workspace.history(session.id).length > 0;
+      if (hasWorkspaceHistory && body.restoreCheckpoint !== false) {
+        try {
+          const rw = await this.store.workspace.rewrite(
+            session.id,
+            newId('rew'),
+            session.workspaceDir,
+            session.planSteps,
+            stepId,
+            body.instruction ?? '',
+          );
+          session.lastWorkspaceManifest = rw.head;
+          prepared = rw;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/conflict|uncertain|Missing/i.test(msg)) {
+            return c.json({ error: `工作区存在未归因外部修改或冲突，已拒绝覆盖：${msg}` }, 409);
+          }
+          return c.json({ error: msg }, 400);
+        }
+      } else {
+        try {
+          prepared = prepareSurgicalStepRewrite({
+            steps: session.planSteps,
+            targetStepId: stepId,
+            instruction: body.instruction ?? '',
+          });
+        } catch (err) {
+          return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
       }
 
       let modelClient;
@@ -1488,11 +1535,24 @@ export class HarnessServerApp {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
 
-      // Optionally restore workspace to nearest stable upstream checkpoint before re-running this step
-      if (body.restoreCheckpoint !== false && prepared.upstreamCheckpointId) {
+      // Optionally restore workspace to nearest stable upstream checkpoint when not using WorkspaceStore journal
+      if (!hasWorkspaceHistory && body.restoreCheckpoint !== false && prepared.upstreamCheckpointId) {
         const ckpt = this.store.getCheckpoint(prepared.upstreamCheckpointId);
         if (ckpt) {
-          await restoreWorkspaceSnapshot(session.workspaceDir, ckpt.snapshot, ckpt.workspaceTreeHash);
+          try {
+            await restoreWorkspaceSnapshot(
+              session.workspaceDir,
+              ckpt.snapshot,
+              ckpt.workspaceTreeHash,
+              session.lastWorkspaceManifest,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/conflict|postimage|Incomplete/i.test(msg)) {
+              return c.json({ error: `工作区存在外部修改冲突，已拒绝覆盖用户改动：${msg}` }, 409);
+            }
+            return c.json({ error: msg }, 400);
+          }
         }
       }
 
@@ -1664,8 +1724,21 @@ export class HarnessServerApp {
       if (ckptId) {
         const ckpt = this.store.getCheckpoint(ckptId);
         if (ckpt) {
-          await restoreWorkspaceSnapshot(session.workspaceDir, ckpt.snapshot, ckpt.workspaceTreeHash);
-          restoredFiles = true;
+          try {
+            await restoreWorkspaceSnapshot(
+              session.workspaceDir,
+              ckpt.snapshot,
+              ckpt.workspaceTreeHash,
+              session.lastWorkspaceManifest,
+            );
+            restoredFiles = true;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/conflict|postimage|Incomplete/i.test(msg)) {
+              return c.json({ error: `工作区存在外部修改冲突，已拒绝撤回以保护用户改动：${msg}` }, 409);
+            }
+            return c.json({ error: msg }, 400);
+          }
         }
       }
 
@@ -2171,9 +2244,35 @@ export class HarnessServerApp {
         const id = c.req.param('id');
         const body = (await c.req.json().catch(() => ({}))) as {
           permissions?: Partial<PermissionManifest>;
+          assertions?: ToolAssertion[];
         };
-        const res = await this.toolManager.promoteTool(id, { permissions: body.permissions });
+        const res = await this.toolManager.promoteTool(id, {
+          permissions: body.permissions,
+          assertions: body.assertions,
+        });
         return c.json({ ok: true, tool: res.tool, replayPassed: res.replayPassed });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/tools/:id/assertions', async (c) => {
+      try {
+        const id = c.req.param('id');
+        const body = (await c.req.json()) as { assertions: ToolAssertion[] };
+        this.toolManager.setAssertions(id, body.assertions);
+        return c.json({ ok: true });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/tools/:id/secrets', async (c) => {
+      try {
+        const id = c.req.param('id');
+        const body = (await c.req.json()) as { name: string; value: string };
+        this.toolManager.setSecret(id, body.name, body.value);
+        return c.json({ ok: true });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }

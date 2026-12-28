@@ -5,7 +5,7 @@ import {
   type CapabilityContract,
   type PermissionManifest,
 } from '@harness/protocol';
-import type { ToolWorkshopManager } from './tool-manager.js';
+import type { ToolAssertion, ToolWorkshopManager } from './tool-manager.js';
 import type { CronScheduler } from './scheduler.js';
 import type { ChatSession } from './store.js';
 
@@ -160,6 +160,18 @@ export function buildBootstrapMetaContracts(): CapabilityContract[] {
               fsWritePaths: { type: 'array', items: { type: 'string' } },
               netHttpsHosts: { type: 'array', items: { type: 'string' } },
               timeoutMs: { type: 'integer' },
+            },
+          },
+          assertions: {
+            type: 'array',
+            description: 'L1→L2 升级所需的多样本功能断言（至少 2 个不同输入及期望输出）',
+            items: {
+              type: 'object',
+              properties: {
+                input: { type: 'object' },
+                expected: { type: 'object' },
+              },
+              required: ['input', 'expected'],
             },
           },
         },
@@ -345,11 +357,15 @@ export async function executeBootstrapMetaTool(params: {
     const existing = toolManager.listAllTools().find((t) => t.tier !== 'BUILTIN' && (t.id === target || t.name === target));
     if (!existing) throw new Error(`未找到自定义工具 "${target}"`);
 
+    const assertions = Array.isArray(args.assertions)
+      ? (args.assertions as ToolAssertion[])
+      : undefined;
     const res = await toolManager.promoteTool(existing.id, {
       permissions:
         args.permissions && typeof args.permissions === 'object'
           ? (args.permissions as Partial<PermissionManifest>)
           : undefined,
+      assertions,
       workspaceDir: session.workspaceDir,
     });
     return {

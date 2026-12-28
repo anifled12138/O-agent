@@ -133,11 +133,25 @@ describe('O-Agent Real Session & Workspace E2E API', () => {
     const sseText = await chatRes.text();
     expect(sseText).toContain('event: done');
 
-    // Mutate workspace file after turn, then rewind to restore exact pre-turn file!
-    await fs.writeFile(path.join(session.workspaceDir, 'hello.txt'), 'mutated-after', 'utf8');
+    // External unrecorded user edit MUST be protected with HTTP 409 Conflict!
+    await fs.writeFile(path.join(session.workspaceDir, 'hello.txt'), 'user-external-edit', 'utf8');
     const detailRes = await server.app.request(`/api/v2/sessions/${session.id}`);
     const { messages } = (await detailRes.json()) as { messages: Array<{ id: string; role: string }> };
     expect(messages).toHaveLength(2);
+
+    const conflictRewind = await server.app.request(`/api/v2/sessions/${session.id}/rewind`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId: messages[1].id }),
+    });
+    expect(conflictRewind.status).toBe(409);
+    expect(await fs.readFile(path.join(session.workspaceDir, 'hello.txt'), 'utf8')).toBe('user-external-edit');
+
+    // Recorded agent postimage rewinds cleanly to pre-turn checkpoint!
+    await fs.writeFile(path.join(session.workspaceDir, 'hello.txt'), 'agent-mutated', 'utf8');
+    const liveSess = server.store.getSession(session.id)!;
+    liveSess.lastWorkspaceManifest = await server.store.workspace.cas.capture(session.workspaceDir);
+    server.store.saveSession(liveSess);
 
     const rewindRes = await server.app.request(`/api/v2/sessions/${session.id}/rewind`, {
       method: 'POST',
@@ -162,7 +176,16 @@ describe('O-Agent Real Session & Workspace E2E API', () => {
     const toolData = (await toolRes.json()) as { tool: { id: string }; sampleOutput: { words: number } };
     expect(toolData.sampleOutput.words).toBe(3);
 
-    const promRes = await server.app.request(`/api/v2/tools/${toolData.tool.id}/promote`, { method: 'POST' });
+    const promRes = await server.app.request(`/api/v2/tools/${toolData.tool.id}/promote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        assertions: [
+          { input: { text: 'hello agent harness' }, expected: { words: 3 } },
+          { input: { text: 'single' }, expected: { words: 1 } },
+        ],
+      }),
+    });
     expect(promRes.status).toBe(200);
 
     // 5. Real session handoff clones messages + workspace files

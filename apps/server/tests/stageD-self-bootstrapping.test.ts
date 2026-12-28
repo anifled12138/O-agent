@@ -113,10 +113,22 @@ describe('Stage D: Full Agent Self-Bootstrapping Closed Loop (L1->Self-Heal->L2,
           };
         }
         if (turnStep === 3) {
-          // Step 3: Agent promotes verified `parse_scores` from L1 -> L2 via deterministic replay gate
+          // Step 3: Agent promotes verified `parse_scores` from L1 -> L2 via multi-case functional assertions
           return {
             content: '',
-            toolCalls: [{ id: 'tc_3', name: 'promote_tool', arguments: { nameOrId: 'parse_scores' } }],
+            toolCalls: [
+              {
+                id: 'tc_3',
+                name: 'promote_tool',
+                arguments: {
+                  nameOrId: 'parse_scores',
+                  assertions: [
+                    { input: { csv: 'a,10\nb,20' }, expected: { count: 2, sum: 30, avg: 15, max: 20 } },
+                    { input: { csv: 'x,5\ny,15\nz,25' }, expected: { count: 3, sum: 45, avg: 15, max: 25 } },
+                  ],
+                },
+              },
+            ],
             usage,
             finishReason: 'tool_calls' as const,
             latencyMs: 5,
@@ -238,11 +250,12 @@ describe('Stage D: Full Agent Self-Bootstrapping Closed Loop (L1->Self-Heal->L2,
 
     expect(assistantMsg.content).toContain('已完成全链路能力自举闭环');
 
-    // Verify 2 security approval gates fired (1 for L3 create_tool, 1 for register_automation)
-    expect(approvalsTriggered.length).toBe(2);
+    // Verify 3 security approval gates fired: L3 create_tool, independent L3 tool invocation, and register_automation
+    expect(approvalsTriggered.length).toBe(3);
     expect(approvalsTriggered[0]).toContain('create_tool');
     expect(approvalsTriggered[0]).toContain('L3');
-    expect(approvalsTriggered[1]).toContain('register_automation');
+    expect(approvalsTriggered[1]).toContain('read_csv_stats');
+    expect(approvalsTriggered[2]).toContain('register_automation');
 
     // Verify `parse_scores` evolved v1 -> v2 (self-healed) -> L2_CAPSULE with version history preserved
     const parseTool = server.store.getCustomTool('parse_scores')!;

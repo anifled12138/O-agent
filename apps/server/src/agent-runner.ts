@@ -193,6 +193,10 @@ async function runIsolatedSubagentTurn(params: {
         subUsage.totalTokens += res.usage.totalTokens;
 
         if (res.content) finalReply = res.content;
+        if (res.finishReason === 'length' && res.toolCalls.length === 0) {
+          finalReply = `${finalReply}\n\n[子代理输出因长度上限被截断]`.trim();
+          break;
+        }
         if (res.toolCalls.length === 0) break;
 
         subMessages.push({
@@ -209,6 +213,8 @@ async function runIsolatedSubagentTurn(params: {
                 ? await params.remoteToolExecutor(tc.name, tc.arguments)
                 : await lease.invoke(tc.name, tc.arguments, {
                     taskId: `${params.session.id}:sub`,
+                    sessionId: params.session.id,
+                    source: 'subagent',
                     nodeId: params.session.executionNodeId,
                     toolCallId: tc.id,
                     workspaceDir: params.session.workspaceDir,
@@ -576,15 +582,17 @@ export async function runRealAgentTurn(params: {
   let checkpointId: string | undefined;
   if (!remoteToolExecutor) {
     const snap = await captureWorkspaceSnapshot(session.workspaceDir);
-    checkpointId = newId('ckpt');
-    store.saveCheckpoint({
-      id: checkpointId,
-      sessionId: session.id,
-      workspaceTreeHash: snap.workspaceTreeHash,
-      snapshot: snap.workspaceSnapshot,
-      createdAt: new Date().toISOString(),
-    });
-    emit({ type: 'checkpoint', checkpointId });
+    if (snap.captureStatus === 'complete') {
+      checkpointId = newId('ckpt');
+      store.saveCheckpoint({
+        id: checkpointId,
+        sessionId: session.id,
+        workspaceTreeHash: snap.workspaceTreeHash,
+        snapshot: snap.workspaceSnapshot,
+        createdAt: new Date().toISOString(),
+      });
+      emit({ type: 'checkpoint', checkpointId });
+    }
   }
 
   // 3. Pre-turn session compaction when approaching model contextWindow (72% threshold)
@@ -690,21 +698,36 @@ export async function runRealAgentTurn(params: {
       excludeKernelTools: EXCLUDED_KERNEL_TOOLS,
       parallelReadOnlyTools: PARALLEL_SAFE_TOOLS,
       isWorkspaceLocal: !remoteToolExecutor,
-      canRunToolWithoutApproval: (tc) =>
-        !evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments).requiresApproval,
+      canRunToolWithoutApproval: (tc) => {
+        const cap = kernel.listActiveCapabilities().find((c) => c.name === tc.name);
+        return !evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments, cap?.tier, {
+          effect: cap?.effectClass,
+          external: Boolean(cap && (cap.tags.includes('mcp') || cap.tier === 'L3_RELEASE')),
+        }).requiresApproval;
+      },
       approvalGate: async (tc) => {
         const existingTargetTool =
           (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
             ? store.getCustomTool(String(tc.arguments.nameOrId))
             : undefined;
+        const mountedCap = kernel.listActiveCapabilities().find((c) => c.name === tc.name);
         const check = evaluateToolApproval(
           session.permissionProfile,
           tc.name,
           tc.arguments,
-          existingTargetTool?.tier,
+          existingTargetTool?.tier ?? mountedCap?.tier,
+          {
+            effect: mountedCap?.effectClass,
+            external: Boolean(
+              mountedCap && (mountedCap.tags.includes('mcp') || mountedCap.tier === 'L3_RELEASE'),
+            ),
+          },
         );
-        if (!check.requiresApproval) {
+        if (check.decision === 'allow') {
           return { allowed: true };
+        }
+        if (check.decision === 'deny') {
+          return { allowed: false, reason: `策略拒绝执行 ${tc.name}（${check.reason}）` };
         }
         const { approval, promise } = approvalBroker.request(
           {
@@ -1024,6 +1047,17 @@ export async function runRealAgentTurn(params: {
     store.saveMessage(assistantMsg);
     result.run.finalMessageId = assistantMsg.id;
     store.runtime.saveRun(result.run);
+
+    if (!remoteToolExecutor) {
+      try {
+        const postSnap = await captureWorkspaceSnapshot(session.workspaceDir);
+        if (postSnap.captureStatus === 'complete') {
+          session.lastWorkspaceManifest = postSnap.manifest;
+        }
+      } catch {
+        // Best-effort postimage capture
+      }
+    }
 
     session.status = mapRunStatusToSessionStatus(result.run.status);
     session.updatedAt = new Date().toISOString();

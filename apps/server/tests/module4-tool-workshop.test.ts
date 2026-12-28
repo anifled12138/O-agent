@@ -109,11 +109,16 @@ describe('Module 4: Practical Self-Bootstrapping Tool Workshop', () => {
     expect(enableRes.status).toBe(200);
     expect(server1.kernel.listActiveCapabilities().some((c) => c.id === toolId)).toBe(true);
 
-    // 5. Promote L1 -> L2 -> L3
+    // 5. Promote L1 -> L2 -> L3 (with trusted multi-case assertions verifying functional correctness!)
     const l2Res = await server1.app.request(`/api/v2/tools/${toolId}/promote`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify({
+        assertions: [
+          { input: { values: [2, 4, 6] }, expected: { count: 3, sum: 12, avg: 4 } },
+          { input: { values: [10, 20] }, expected: { count: 2, sum: 30, avg: 15 } },
+        ],
+      }),
     });
     expect(l2Res.status).toBe(200);
     expect(((await l2Res.json()) as { tool: { tier: string } }).tool.tier).toBe('L2_CAPSULE');

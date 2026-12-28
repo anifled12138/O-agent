@@ -10,6 +10,7 @@ const PORT = Number(process.env.HARNESS_PORT ?? 8787);
 const RUNTIME_KIND = (process.env.HARNESS_RUNTIME_KIND === 'local' ? 'local' : 'cloud') as 'cloud' | 'local';
 const HOST = process.env.HARNESS_HOST ?? (RUNTIME_KIND === 'local' ? '127.0.0.1' : '0.0.0.0');
 const DATA_DIR = path.resolve(process.env.HARNESS_DATA_DIR ?? path.join(process.cwd(), 'data-v2'));
+process.env.O_AGENT_CAS_DIR ??= path.join(DATA_DIR, 'cas');
 const RUNTIME_ID = process.env.HARNESS_RUNTIME_ID ?? (RUNTIME_KIND === 'cloud' ? 'node_cloud_primary' : 'node_local_primary');
 const RUNTIME_NAME =
   process.env.HARNESS_RUNTIME_NAME ??

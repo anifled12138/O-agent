@@ -62,10 +62,11 @@ describe('Module 3: Long-Horizon Step DAG, Checkpoints & Surgical Rewrite', () =
     // Create workspace state v1 and save checkpoint for s1
     await fs.writeFile(path.join(session.workspaceDir, 'app.txt'), 'state-at-s1', 'utf8');
     const savedSess = server.store.getSession(session.id)!;
+    const ckptSnap = await server.store.workspace.cas.capture(session.workspaceDir);
     server.store.saveCheckpoint({
       id: 'ckpt_s1',
       sessionId: session.id,
-      workspaceTreeHash: '',
+      workspaceTreeHash: ckptSnap.workspaceTreeHash,
       snapshot: { 'app.txt': Buffer.from('state-at-s1').toString('base64') },
       createdAt: new Date().toISOString(),
     });
@@ -77,8 +78,20 @@ describe('Module 3: Long-Horizon Step DAG, Checkpoints & Surgical Rewrite', () =
     ];
     server.store.saveSession(savedSess);
 
-    // Mutate file after s1, then trigger surgical rewrite on s2b -> restores upstream ckpt_s1 & streams!
+    // 1. External unrecorded user edit MUST trigger HTTP 409 Conflict and preserve the user's file!
+    await fs.writeFile(path.join(session.workspaceDir, 'app.txt'), 'manual-user-edit', 'utf8');
+    const conflictRes = await server.app.request(`/api/v2/sessions/${session.id}/steps/s2b/rewrite`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: '修正模块 B 逻辑', restoreCheckpoint: true }),
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(await fs.readFile(path.join(session.workspaceDir, 'app.txt'), 'utf8')).toBe('manual-user-edit');
+
+    // 2. Recorded agent postimage allows clean surgical restore & rewrite!
     await fs.writeFile(path.join(session.workspaceDir, 'app.txt'), 'corrupted-by-s2b', 'utf8');
+    savedSess.lastWorkspaceManifest = await server.store.workspace.cas.capture(session.workspaceDir);
+    server.store.saveSession(savedSess);
 
     const rewriteRes = await server.app.request(`/api/v2/sessions/${session.id}/steps/s2b/rewrite`, {
       method: 'POST',

@@ -421,13 +421,18 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         };
         params.persistence?.appendTurn(assistantTurn);
 
-        // 4. Model proposed finishing -> enter Independent Verification Gate
-        if (response.toolCalls.length === 0) {
-          // If output was truncated by max_tokens, note it transparently
-          if (response.finishReason === 'length') {
-            textSegments.push('> ⚠️ 本次模型输出达到单次响应长度上限（finishReason=length），内容可能被截断。');
-          }
+        // 4. Handle output truncation (finishReason === 'length') BEFORE treating empty toolCalls as complete
+        if (response.finishReason === 'length' && response.toolCalls.length === 0) {
+          runRecord.budgetExhaustionReason = 'max_total_tokens';
+          transitionTo(
+            'budget_exhausted',
+            '模型输出达到单次响应长度上限（finishReason=length），结果不完整',
+          );
+          break;
+        }
 
+        // 5. Model proposed finishing -> enter Independent Verification Gate
+        if (response.toolCalls.length === 0) {
           transitionTo('verifying', '执行独立验证检查');
           params.kernel.events.append({
             taskId: params.sessionId,
@@ -669,6 +674,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           ): Promise<RuntimeToolExecResult> => {
             const res = await lease.invoke(name, args, {
               taskId: params.sessionId,
+              sessionId: params.sessionId,
               nodeId: params.kernel.runtimeId,
               toolCallId: tc.id,
               workspaceDir: params.workspaceDir,
