@@ -1,5 +1,6 @@
 export * from './event-store.js';
 export * from './scope.js';
+export * from './service-registry.js';
 export * from './microkernel.js';
 export * from './core-tools.js';
 export * from './plugins/shared.js';

@@ -22,6 +22,7 @@ import {
 } from '@harness/protocol';
 import { EventStore, type EventJournal } from './event-store.js';
 import { Scope } from './scope.js';
+import { ServiceRegistry } from './service-registry.js';
 
 export interface CapabilityExecutionContext {
   taskId: string;
@@ -59,8 +60,14 @@ export interface MountedCapability {
 export interface KernelPlugin {
   id: string;
   name: string;
+  /** Optional plugin IDs or service names (`service:<name>`) that must be active before mounting. */
+  requires?: string[];
+  /** Optional service names published by this plugin (informational + cascade tracking). */
+  provides?: string[];
   setup: (kernel: Microkernel, scope: Scope) => void | Promise<void>;
 }
+
+export type PluginLifecycleState = 'mounted' | 'suspended' | 'unmounted';
 
 /**
  * Per-Turn Release Lease pinning a fixed registry epoch.
@@ -150,6 +157,7 @@ interface DrainingEntry {
 export class Microkernel {
   public readonly rootScope: Scope;
   public readonly events: EventStore;
+  public readonly services: ServiceRegistry;
 
   private epoch = 0;
   private activeMap = new Map<string, MountedCapability>();
@@ -158,12 +166,52 @@ export class Microkernel {
   private readonly activeLeases = new Map<string, TurnLease>();
   private readonly drainingQueue: DrainingEntry[] = [];
   private readonly plugins = new Map<string, Scope>();
+  private readonly pluginDefs = new Map<string, KernelPlugin>();
+  private readonly suspendedPlugins = new Map<string, KernelPlugin>();
   private readonly hotSwapHistory: HotSwapRecord[] = [];
   private swapLock: Promise<void> = Promise.resolve();
 
   constructor(public readonly runtimeId: string, journal?: EventJournal) {
     this.rootScope = new Scope(`kernel:${runtimeId}`);
     this.events = new EventStore(runtimeId, journal);
+    this.services = new ServiceRegistry();
+  }
+
+  /** Publish a scope-bound named service for decoupled cross-plugin collaboration. */
+  provideService<T>(scope: Scope, name: string, instance: T): void {
+    this.services.provide(scope, name, instance);
+  }
+
+  /** Resolve a named service published by another plugin or host. */
+  getService<T>(name: string): T | undefined {
+    return this.services.get<T>(name);
+  }
+
+  getPluginState(pluginId: string): PluginLifecycleState {
+    if (this.plugins.has(pluginId)) return 'mounted';
+    if (this.suspendedPlugins.has(pluginId)) return 'suspended';
+    return 'unmounted';
+  }
+
+  listPluginStates(): Array<{ id: string; state: PluginLifecycleState; requires: string[] }> {
+    const ids = new Set([...this.plugins.keys(), ...this.suspendedPlugins.keys()]);
+    return Array.from(ids).map((id) => ({
+      id,
+      state: this.getPluginState(id),
+      requires: [...(this.pluginDefs.get(id)?.requires ?? [])],
+    }));
+  }
+
+  private areDependenciesSatisfied(requires?: string[]): boolean {
+    if (!requires || requires.length === 0) return true;
+    for (const dep of requires) {
+      if (dep.startsWith('service:')) {
+        if (!this.services.has(dep.slice(8))) return false;
+      } else if (!this.plugins.has(dep) && !this.services.has(dep)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   get currentEpoch(): number {
@@ -254,30 +302,114 @@ export class Microkernel {
     });
   }
 
-  /** Mount a kernel plugin inside its own disposable Scope. */
+  /**
+   * Mount a kernel plugin inside its own disposable Scope.
+   * - If declared `requires` are not yet active, enters `suspended` state and auto-mounts
+   *   as soon as all upstream dependencies become available.
+   * - After mounting, automatically resumes any previously suspended downstream plugins.
+   */
   async mountPlugin(plugin: KernelPlugin): Promise<Scope> {
     if (this.plugins.has(plugin.id)) {
       throw new Error(`Plugin "${plugin.id}" is already mounted`);
     }
+    this.pluginDefs.set(plugin.id, plugin);
+
+    if (!this.areDependenciesSatisfied(plugin.requires)) {
+      this.suspendedPlugins.set(plugin.id, plugin);
+      return this.rootScope.fork(`plugin-suspended:${plugin.id}`);
+    }
+
+    this.suspendedPlugins.delete(plugin.id);
     const pluginScope = this.rootScope.fork(`plugin:${plugin.id}`);
     try {
       await plugin.setup(this, pluginScope);
       this.plugins.set(plugin.id, pluginScope);
-      return pluginScope;
     } catch (err) {
       await pluginScope.dispose();
       throw err;
     }
+
+    await this.resumeReadyDependents();
+    return pluginScope;
   }
 
-  /** Unmount a plugin and atomically dispose every side effect it registered. */
-  async unmountPlugin(pluginId: string): Promise<{ disposedCount: number; errors: string[] }> {
+  private async resumeReadyDependents(): Promise<void> {
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const [id, waiting] of [...this.suspendedPlugins.entries()]) {
+        if (this.plugins.has(id)) {
+          this.suspendedPlugins.delete(id);
+          continue;
+        }
+        if (this.areDependenciesSatisfied(waiting.requires)) {
+          this.suspendedPlugins.delete(id);
+          const depScope = this.rootScope.fork(`plugin:${id}`);
+          try {
+            await waiting.setup(this, depScope);
+            this.plugins.set(id, depScope);
+            progressed = true;
+          } catch {
+            await depScope.dispose();
+            this.suspendedPlugins.set(id, waiting);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Unmount a plugin and atomically dispose every side effect it registered.
+   * Any downstream mounted plugins declaring `requires` on this plugin (or its services)
+   * are automatically cascade-suspended to prevent dangling references, and will auto-resume
+   * if this plugin is re-mounted later.
+   */
+  async unmountPlugin(
+    pluginId: string,
+    options?: { keepSuspended?: boolean },
+  ): Promise<{ disposedCount: number; errors: string[]; suspendedDependents: string[] }> {
+    if (!options?.keepSuspended) {
+      this.suspendedPlugins.delete(pluginId);
+    }
     const scope = this.plugins.get(pluginId);
     if (!scope) {
-      return { disposedCount: 0, errors: [] };
+      return { disposedCount: 0, errors: [], suspendedDependents: [] };
     }
+
+    const providedServices = new Set([
+      ...this.services.listByScope(scope),
+      ...(this.pluginDefs.get(pluginId)?.provides ?? []),
+    ]);
+
+    const suspendedDependents: string[] = [];
+    const errors: string[] = [];
+    let disposedCount = 0;
+
+    // Cascade-suspend mounted dependents first (reverse dependency order)
+    for (const [otherId] of [...this.plugins.entries()]) {
+      if (otherId === pluginId) continue;
+      const otherDef = this.pluginDefs.get(otherId);
+      const reqs = otherDef?.requires ?? [];
+      const depends = reqs.some(
+        (r) =>
+          r === pluginId ||
+          (r.startsWith('service:') && providedServices.has(r.slice(8))) ||
+          providedServices.has(r),
+      );
+      if (depends && otherDef) {
+        const sub = await this.unmountPlugin(otherId, { keepSuspended: true });
+        this.suspendedPlugins.set(otherId, otherDef);
+        disposedCount += sub.disposedCount;
+        errors.push(...sub.errors);
+        suspendedDependents.push(otherId, ...sub.suspendedDependents);
+      }
+    }
+
     this.plugins.delete(pluginId);
-    return scope.dispose();
+    const res = await scope.dispose();
+    disposedCount += res.disposedCount;
+    errors.push(...res.errors);
+    return { disposedCount, errors, suspendedDependents };
   }
 
   /**

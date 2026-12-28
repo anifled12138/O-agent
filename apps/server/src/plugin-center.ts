@@ -27,6 +27,10 @@ import { createBranchStagingPlugin, type BranchStagingManager } from './plugins/
 import { createFailureImmunityPlugin } from './plugins/failure-immunity.js';
 import { createAsyncTasksPlugin, type AsyncTaskCoordinator } from './plugins/async-tasks.js';
 import { createTraceCrystallizerPlugin, type TraceCrystallizerManager } from './plugins/trace-crystallizer.js';
+import {
+  createAcceptanceContractPlugin,
+  type AcceptanceContractManager,
+} from './plugins/acceptance-contract.js';
 
 export interface WebSearchPublicSettings {
   provider: WebSearchProviderKind;
@@ -68,6 +72,8 @@ export interface SubstratePluginInfo {
   description: string;
   category: 'workspace' | 'terminal' | 'web' | 'interaction' | 'runtime';
   enabled: boolean;
+  lifecycleState?: 'mounted' | 'suspended' | 'unmounted';
+  requires?: string[];
   replaceable: true;
   tools: string[];
   configurable?: boolean;
@@ -84,6 +90,7 @@ interface RegisteredPluginSpec {
   description: string;
   category: SubstratePluginInfo['category'];
   defaultEnabled: boolean;
+  requires?: string[];
   tools: string[];
   configurable?: boolean;
   requiresConfig?: boolean;
@@ -114,6 +121,7 @@ export class PluginCenter {
     private readonly branchManager?: BranchStagingManager,
     private readonly asyncCoordinator?: AsyncTaskCoordinator,
     private readonly crystallizer?: TraceCrystallizerManager,
+    private readonly acceptanceContract?: AcceptanceContractManager,
   ) {
     this.registerSpec({
       id: 'core:workspace-fs',
@@ -320,8 +328,24 @@ export class PluginCenter {
           '将工作区 `.o-agent/presets.json` 暴露为低 Token 确定性工具，并基于真实工具轨迹按 ROI 净收益公式自动识别可沉淀的 Preset 脚本与 Skill。',
         category: 'runtime',
         defaultEnabled: true,
+        requires: ['core:async-tasks', 'service:async.coordinator'],
         tools: ['list_presets', 'run_preset'],
         factory: () => createTraceCrystallizerPlugin(crys),
+      });
+    }
+
+    if (this.acceptanceContract && this.runtimeHooks) {
+      const manager = this.acceptanceContract;
+      const hooks = this.runtimeHooks;
+      this.registerSpec({
+        id: 'core:acceptance-contract',
+        name: '任务验收契约与边界门禁',
+        description:
+          '管理显式任务验收契约（目标、允许/禁改路径边界、必需文件、可执行验证命令），写入前强制拦截违规修改并在交付前校验达标。',
+        category: 'runtime',
+        defaultEnabled: true,
+        tools: ['set_acceptance_contract'],
+        factory: () => createAcceptanceContractPlugin({ manager, hooks }),
       });
     }
   }
@@ -375,28 +399,33 @@ export class PluginCenter {
   }
 
   isEnabled(pluginId: string): boolean {
-    return this.mountedIds.has(pluginId);
+    return this.kernel.getPluginState(pluginId) === 'mounted';
   }
 
   listPlugins(): SubstratePluginInfo[] {
     const wsPublic = this.getWebSearchPublicSettings();
     const wfPublic = this.getWebFetchPublicSettings();
     const termPublic = this.getTerminalPublicSettings();
-    return Array.from(this.specs.values()).map((spec) => ({
-      id: spec.id,
-      name: spec.name,
-      description: spec.description,
-      category: spec.category,
-      enabled: this.mountedIds.has(spec.id),
-      replaceable: true,
-      tools: [...spec.tools],
-      configurable: spec.configurable,
-      requiresConfig: spec.requiresConfig,
-      configured: spec.id === 'core:web-search' ? wsPublic.configured : true,
-      webSearchSettings: spec.id === 'core:web-search' ? wsPublic : undefined,
-      webFetchSettings: spec.id === 'core:web-fetch' ? wfPublic : undefined,
-      terminalSettings: spec.id === 'core:terminal' ? termPublic : undefined,
-    }));
+    return Array.from(this.specs.values()).map((spec) => {
+      const lifecycleState = this.kernel.getPluginState(spec.id);
+      return {
+        id: spec.id,
+        name: spec.name,
+        description: spec.description,
+        category: spec.category,
+        enabled: lifecycleState === 'mounted',
+        lifecycleState,
+        requires: spec.requires ? [...spec.requires] : undefined,
+        replaceable: true,
+        tools: [...spec.tools],
+        configurable: spec.configurable,
+        requiresConfig: spec.requiresConfig,
+        configured: spec.id === 'core:web-search' ? wsPublic.configured : true,
+        webSearchSettings: spec.id === 'core:web-search' ? wsPublic : undefined,
+        webFetchSettings: spec.id === 'core:web-fetch' ? wfPublic : undefined,
+        terminalSettings: spec.id === 'core:terminal' ? termPublic : undefined,
+      };
+    });
   }
 
   async togglePlugin(pluginId: string, enabled: boolean): Promise<SubstratePluginInfo> {
@@ -407,10 +436,11 @@ export class PluginCenter {
     }
 
     const enabledMap = this.store.getSetting<Record<string, boolean>>('substrate_plugins_enabled', {});
-    if (enabled && !this.mountedIds.has(pluginId)) {
+    const state = this.kernel.getPluginState(pluginId);
+    if (enabled && state === 'unmounted') {
       await this.kernel.mountPlugin(spec.factory());
       this.mountedIds.add(pluginId);
-    } else if (!enabled && this.mountedIds.has(pluginId)) {
+    } else if (!enabled && state !== 'unmounted') {
       await this.kernel.unmountPlugin(pluginId);
       this.mountedIds.delete(pluginId);
     }

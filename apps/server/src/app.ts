@@ -54,6 +54,8 @@ import {
 import { runIsolatedSubagentTurn, runRealAgentTurn, type StreamEvent } from './agent-runner.js';
 import { AsyncTaskCoordinator } from './plugins/async-tasks.js';
 import { TraceCrystallizerManager } from './plugins/trace-crystallizer.js';
+import { AcceptanceContractManager } from './plugins/acceptance-contract.js';
+import { PluginBundleManager, type PortablePluginBundlePackage } from './plugin-bundle.js';
 import { ToolWorkshopManager, type ToolAssertion } from './tool-manager.js';
 import { PluginCenter } from './plugin-center.js';
 import { McpManager, type McpServerConfigInput } from './mcp-manager.js';
@@ -132,6 +134,8 @@ export class HarnessServerApp {
   public readonly branchManager: BranchStagingManager;
   public readonly asyncCoordinator: AsyncTaskCoordinator;
   public readonly crystallizer: TraceCrystallizerManager;
+  public readonly acceptanceContract: AcceptanceContractManager;
+  public readonly pluginBundleManager: PluginBundleManager;
   public readonly cloudLink: CloudLinkClient;
   public readonly approvalBroker: ApprovalBroker;
   public readonly interactionBroker: InteractionBroker;
@@ -265,6 +269,12 @@ export class HarnessServerApp {
       this.runManager,
     );
     this.crystallizer = new TraceCrystallizerManager(this.store, this.asyncCoordinator);
+    this.acceptanceContract = new AcceptanceContractManager(this.store);
+    const pluginsRootDir =
+      this.config.dataDir === ':memory:'
+        ? path.join(os.tmpdir(), `o-agent-plugins-${this.config.runtimeId}`)
+        : path.join(this.config.dataDir, 'plugins');
+    this.pluginBundleManager = new PluginBundleManager(this.kernel, this.store, pluginsRootDir);
     this.pluginCenter = new PluginCenter(
       this.kernel,
       this.store,
@@ -273,6 +283,7 @@ export class HarnessServerApp {
       this.branchManager,
       this.asyncCoordinator,
       this.crystallizer,
+      this.acceptanceContract,
     );
 
     // Reactive Wakeup Dispatcher: automatically resumes idle/waiting_async sessions when background tasks finish
@@ -384,6 +395,7 @@ export class HarnessServerApp {
       this.store.async.recoverOrphanedTasksOnBoot(this.config.runtimeId);
     }
     await this.pluginCenter.init();
+    await this.pluginBundleManager.init();
     await this.mcpManager.init();
     await this.toolManager.hydrateFromStore();
     await this.branchManager.hydrateActiveBranches();
@@ -1907,8 +1919,89 @@ export class HarnessServerApp {
     this.app.get('/api/v2/sessions/:id/presets', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
-      const presets = await this.crystallizer.listPresets(session.workspaceDir);
-      return c.json({ presets });
+      const wsPresets = await this.crystallizer.listPresets(session.workspaceDir);
+      const bundlePresets = this.pluginBundleManager.listActiveBundlePresets();
+      const merged = [...wsPresets];
+      for (const bp of bundlePresets) {
+        if (!merged.some((p) => p.name === bp.name)) merged.push(bp);
+      }
+      return c.json({ presets: merged });
+    });
+
+    // P0 Task Acceptance Contract Management
+    this.app.get('/api/v2/sessions/:id/contract', (c) => {
+      const id = c.req.param('id');
+      const session = this.store.getSession(id);
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      return c.json({ contract: this.acceptanceContract.getContract(id) ?? null });
+    });
+
+    this.app.put('/api/v2/sessions/:id/contract', async (c) => {
+      const id = c.req.param('id');
+      const session = this.store.getSession(id);
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const body = (await c.req.json().catch(() => ({}))) as {
+        goal?: string;
+        allowedPaths?: string[];
+        forbiddenPaths?: string[];
+        criteria?: string[];
+        requiredFiles?: string[];
+        verificationCommands?: string[];
+      };
+      const contract = this.acceptanceContract.upsertContract(id, body);
+      return c.json({ ok: true, contract });
+    });
+
+    this.app.delete('/api/v2/sessions/:id/contract', (c) => {
+      const id = c.req.param('id');
+      this.acceptanceContract.clearContract(id);
+      return c.json({ ok: true });
+    });
+
+    // Standard Portable Plugin Bundles (Copy-and-Paste Directory / JSON Import & Export)
+    this.app.get('/api/v2/plugin-bundles', (c) => {
+      return c.json({
+        pluginsDir: this.pluginBundleManager.pluginsRootDir,
+        bundles: this.pluginBundleManager.listBundles(),
+      });
+    });
+
+    this.app.post('/api/v2/plugin-bundles/import', async (c) => {
+      try {
+        const body = (await c.req.json()) as { bundle?: PortablePluginBundlePackage } | PortablePluginBundlePackage;
+        const pkg = 'bundle' in body && body.bundle ? body.bundle : (body as PortablePluginBundlePackage);
+        const loaded = await this.pluginBundleManager.importBundle(pkg);
+        return c.json({ ok: true, bundle: loaded, epoch: this.kernel.currentEpoch });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.get('/api/v2/plugin-bundles/:id/export', async (c) => {
+      try {
+        const id = decodeURIComponent(c.req.param('id'));
+        const pkg = await this.pluginBundleManager.exportBundle(id);
+        return c.json({ ok: true, bundle: pkg });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 404);
+      }
+    });
+
+    this.app.post('/api/v2/plugin-bundles/:id/toggle', async (c) => {
+      try {
+        const id = decodeURIComponent(c.req.param('id'));
+        const body = (await c.req.json()) as { enabled: boolean };
+        const bundle = await this.pluginBundleManager.toggleBundle(id, Boolean(body.enabled));
+        return c.json({ ok: true, bundle, epoch: this.kernel.currentEpoch });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.delete('/api/v2/plugin-bundles/:id', async (c) => {
+      const id = decodeURIComponent(c.req.param('id'));
+      await this.pluginBundleManager.deleteBundle(id);
+      return c.json({ ok: true, epoch: this.kernel.currentEpoch });
     });
 
     this.app.post('/api/v2/sessions/:id/presets/:name/run', async (c) => {

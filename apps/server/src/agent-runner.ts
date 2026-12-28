@@ -47,6 +47,7 @@ import type { CronScheduler } from './scheduler.js';
 import type { ToolWorkshopManager } from './tool-manager.js';
 import type { BranchStagingManager } from './plugins/branch-staging.js';
 import type { AsyncTaskCoordinator } from './plugins/async-tasks.js';
+import type { AcceptanceContractManager } from './plugins/acceptance-contract.js';
 import type { AsyncTaskRecord } from './store-async.js';
 import type {
   ChatSession,
@@ -757,8 +758,38 @@ export async function runRealAgentTurn(params: {
         await loadWorkspaceProjectContext(session.workspaceDir, globalDataDir).catch(() => ({ skills: [] })),
       )
     : '';
-  const priorStateBlock = previousState ? formatTaskStateBlock(previousState) : '';
-  const systemPrompt = buildSystemPrompt(session, notes, projectCtxBlock, priorStateBlock);
+  const contractMgr = kernel.getService<AcceptanceContractManager>('acceptance.contract');
+  const activeContract = contractMgr?.getContract(session.id);
+  const contractBlock = activeContract
+    ? [
+        '## 当前任务验收契约（强约束）',
+        `- 交付目标：${activeContract.goal}`,
+        activeContract.forbiddenPaths.length > 0
+          ? `- 禁止修改路径：${activeContract.forbiddenPaths.join(', ')}`
+          : '',
+        activeContract.allowedPaths.length > 0
+          ? `- 允许修改范围：${activeContract.allowedPaths.join(', ')}`
+          : '',
+        activeContract.requiredFiles.length > 0
+          ? `- 必需交付文件：${activeContract.requiredFiles.join(', ')}`
+          : '',
+        activeContract.criteria.length > 0
+          ? `- 验收条款：${activeContract.criteria.join('；')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+  const combinedStateBlock = [
+    previousState ? formatTaskStateBlock(previousState) : '',
+    contractBlock,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+  const systemPrompt = buildSystemPrompt(session, notes, projectCtxBlock, combinedStateBlock);
+
+  const contractVerifiers = contractMgr ? contractMgr.buildVerificationSpecs(session.id) : [];
+  const effectiveVerifiers = [...(verifiers ?? []), ...contractVerifiers];
 
   const extraTools: CapabilityContract[] = [
     buildUpdatePlanContract(),
@@ -807,7 +838,7 @@ export async function runRealAgentTurn(params: {
       persistence: store.runtime,
       steeringQueue,
       hooks,
-      verifiers,
+      verifiers: effectiveVerifiers.length > 0 ? effectiveVerifiers : undefined,
       maxVerificationAttempts,
       extraTools,
       excludeKernelTools: EXCLUDED_KERNEL_TOOLS,

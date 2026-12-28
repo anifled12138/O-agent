@@ -228,7 +228,17 @@ export function SubstratePluginPane({
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-700 dark:text-sky-300">
                   可插拔 / 可替换
                 </span>
+                {plugin.lifecycleState === 'suspended' && (
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
+                    级联挂起（等待上游依赖）
+                  </span>
+                )}
               </div>
+              {plugin.requires && plugin.requires.length > 0 && (
+                <div className="text-[11px] font-mono text-zinc-400">
+                  声明依赖：{plugin.requires.join(' · ')}
+                </div>
+              )}
               <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">{plugin.description}</p>
             </div>
           </div>

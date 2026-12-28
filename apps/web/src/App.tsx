@@ -21,6 +21,7 @@ import {
   GitBranch,
   AlertTriangle,
   Play,
+  History,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -53,6 +54,7 @@ import { ChatComposer } from './components/ChatComposer';
 import { ApprovalCard } from './components/ApprovalCard';
 import { AskUserCard } from './components/AskUserCard';
 import { RightPanel, type RightPanelTab } from './components/RightPanel';
+import { TrajectoryTimeline } from './components/TrajectoryTimeline';
 import { AuthGate } from './components/AuthGate';
 import { RemoteNodeSessionsSection } from './components/RemoteNodeSessionsSection';
 import { ToolsPage } from './views/ToolsPage';
@@ -143,6 +145,8 @@ export default function App() {
   const [pendingSteerCount, setPendingSteerCount] = useState(0);
   const [lastRecoveryReport, setLastRecoveryReport] = useState<ContextRecoveryReport | null>(null);
   const [rightPreferredTab, setRightPreferredTab] = useState<RightPanelTab | null>(null);
+  const [rightFileToOpen, setRightFileToOpen] = useState<string | null>(null);
+  const [timelineOpen, setTimelineOpen] = useState(false);
   const [editingWs, setEditingWs] = useState(false);
   const [wsInput, setWsInput] = useState('');
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
@@ -1243,6 +1247,19 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setTimelineOpen(true)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition ${
+                    timelineOpen
+                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                      : 'border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                  }`}
+                  title="打开可视化执行轨迹时间轴（支持搜索、筛选、证据下钻与任意节点 Fork）"
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">轨迹</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setRightOpen((v) => !v)}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition ${
                     rightOpen
@@ -1466,6 +1483,7 @@ export default function App() {
               session={activeSession}
               streaming={streaming}
               preferredTab={rightPreferredTab}
+              fileToOpen={rightFileToOpen}
               lastRecoveryReport={lastRecoveryReport}
               onRewriteStep={handleRewriteStep}
               onRollbackStep={handleRollbackStep}
@@ -1477,11 +1495,26 @@ export default function App() {
               onClose={() => {
                 setRightOpen(false);
                 setRightPreferredTab(null);
+                setRightFileToOpen(null);
               }}
             />
           )}
         </div>
       </div>
+
+      {page === 'chat' && timelineOpen && activeSession && (
+        <TrajectoryTimeline
+          session={activeSession}
+          messages={messages}
+          onForkMessage={handleFork}
+          onOpenArtifactFile={(relPath) => {
+            setRightPreferredTab('files');
+            setRightFileToOpen(relPath);
+            setRightOpen(true);
+          }}
+          onClose={() => setTimelineOpen(false)}
+        />
+      )}
 
       {toast && (
         <div

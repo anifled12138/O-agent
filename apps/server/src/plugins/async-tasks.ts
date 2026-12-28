@@ -224,6 +224,10 @@ export class AsyncTaskCoordinator {
     this.disposed = false;
   }
 
+  resetForMount(): void {
+    this.disposed = false;
+  }
+
   disposeAll(): void {
     this.disposed = true;
     for (const timer of this.coalesceTimers.values()) clearTimeout(timer);
@@ -730,7 +734,10 @@ export function createAsyncTasksPlugin(params: {
   return {
     id: 'core:async-tasks',
     name: '异步任务与响应式唤醒引擎',
+    provides: ['async.coordinator'],
     setup(kernel, scope) {
+      coordinator.resetForMount();
+      kernel.provideService(scope, 'async.coordinator', coordinator);
       coordinator.activate();
       kernel.registerScopedCapability(
         scope,

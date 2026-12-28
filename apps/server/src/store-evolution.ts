@@ -104,6 +104,19 @@ export interface CrystallizationCandidate {
   updatedAt: string;
 }
 
+export interface AcceptanceContractRecord {
+  sessionId: string;
+  goal: string;
+  allowedPaths: string[];
+  forbiddenPaths: string[];
+  criteria: string[];
+  requiredFiles: string[];
+  verificationCommands: string[];
+  status: 'active' | 'satisfied' | 'violated';
+  lastViolation?: string;
+  updatedAt: string;
+}
+
 /**
  * Durable SQLite store for Iteration 2 plugins:
  * - Single-layer exploration branches & staged assets (tools, notes, pending_commit cron Outbox)
@@ -206,6 +219,19 @@ export class EvolutionStore {
         updated_at TEXT NOT NULL
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_crystallization_fp ON crystallization_candidates(workspace_hash, fingerprint);
+
+      CREATE TABLE IF NOT EXISTS acceptance_contracts (
+        session_id TEXT PRIMARY KEY,
+        goal TEXT NOT NULL,
+        allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+        forbidden_paths_json TEXT NOT NULL DEFAULT '[]',
+        criteria_json TEXT NOT NULL DEFAULT '[]',
+        required_files_json TEXT NOT NULL DEFAULT '[]',
+        verification_commands_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'active',
+        last_violation TEXT,
+        updated_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -597,7 +623,64 @@ export class EvolutionStore {
     };
   }
 
+  saveAcceptanceContract(contract: AcceptanceContractRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO acceptance_contracts (
+           session_id, goal, allowed_paths_json, forbidden_paths_json,
+           criteria_json, required_files_json, verification_commands_json,
+           status, last_violation, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           goal = excluded.goal,
+           allowed_paths_json = excluded.allowed_paths_json,
+           forbidden_paths_json = excluded.forbidden_paths_json,
+           criteria_json = excluded.criteria_json,
+           required_files_json = excluded.required_files_json,
+           verification_commands_json = excluded.verification_commands_json,
+           status = excluded.status,
+           last_violation = excluded.last_violation,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        contract.sessionId,
+        contract.goal,
+        JSON.stringify(contract.allowedPaths),
+        JSON.stringify(contract.forbiddenPaths),
+        JSON.stringify(contract.criteria),
+        JSON.stringify(contract.requiredFiles),
+        JSON.stringify(contract.verificationCommands),
+        contract.status,
+        contract.lastViolation ?? null,
+        contract.updatedAt,
+      );
+  }
+
+  getAcceptanceContract(sessionId: string): AcceptanceContractRecord | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM acceptance_contracts WHERE session_id = ?')
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    return {
+      sessionId: String(r.session_id),
+      goal: String(r.goal),
+      allowedPaths: JSON.parse(String(r.allowed_paths_json || '[]')) as string[],
+      forbiddenPaths: JSON.parse(String(r.forbidden_paths_json || '[]')) as string[],
+      criteria: JSON.parse(String(r.criteria_json || '[]')) as string[],
+      requiredFiles: JSON.parse(String(r.required_files_json || '[]')) as string[],
+      verificationCommands: JSON.parse(String(r.verification_commands_json || '[]')) as string[],
+      status: String(r.status) as AcceptanceContractRecord['status'],
+      lastViolation: r.last_violation ? String(r.last_violation) : undefined,
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  deleteAcceptanceContract(sessionId: string): void {
+    this.db.prepare('DELETE FROM acceptance_contracts WHERE session_id = ?').run(sessionId);
+  }
+
   deleteSessionData(sessionId: string): void {
+    this.db.prepare('DELETE FROM acceptance_contracts WHERE session_id = ?').run(sessionId);
     this.db.prepare('DELETE FROM branch_staged_tools WHERE session_id = ?').run(sessionId);
     this.db.prepare('DELETE FROM branch_staged_automations WHERE session_id = ?').run(sessionId);
     this.db.prepare('DELETE FROM branch_staged_notes WHERE session_id = ?').run(sessionId);

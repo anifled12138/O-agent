@@ -154,4 +154,68 @@ describe('Microkernel Spatio-Temporal Scope & 2PC Atomic Hot-Swap', () => {
     await branchScope.dispose();
     expect(kernel.listActiveCapabilities('exp_1').some((c) => c.name === 'staged_calc')).toBe(false);
   });
+
+  it('supports ServiceRegistry and declarative requires cascade-suspend and auto-resume', async () => {
+    const kernel = new Microkernel('rt_services');
+    let consumerMounted = 0;
+    let consumerDisposed = 0;
+
+    // Mount downstream consumer BEFORE upstream provider -> enters suspended state cleanly
+    await kernel.mountPlugin({
+      id: 'plugin:consumer',
+      name: 'Consumer',
+      requires: ['plugin:provider', 'service:math.adder'],
+      setup(k, scope) {
+        consumerMounted++;
+        const adder = k.getService<(a: number, b: number) => number>('math.adder')!;
+        k.registerScopedCapability(
+          scope,
+          makeCap('cap.double_add', 'double_add', '1.0.0'),
+          async (args) => ({ output: { val: adder(Number(args.a), Number(args.b)) * 2 } }),
+        );
+        scope.effect('consumer-cleanup', () => {
+          consumerDisposed++;
+        });
+      },
+    });
+    expect(kernel.getPluginState('plugin:consumer')).toBe('suspended');
+    expect(consumerMounted).toBe(0);
+
+    // Mount upstream provider -> consumer automatically resumes!
+    const providerPlugin = {
+      id: 'plugin:provider',
+      name: 'Provider',
+      provides: ['math.adder'],
+      setup(k: Microkernel, scope: import('../src/scope.js').Scope) {
+        k.provideService(scope, 'math.adder', (a: number, b: number) => a + b);
+      },
+    };
+    await kernel.mountPlugin(providerPlugin);
+    expect(kernel.getPluginState('plugin:provider')).toBe('mounted');
+    expect(kernel.getPluginState('plugin:consumer')).toBe('mounted');
+    expect(consumerMounted).toBe(1);
+
+    const lease = kernel.acquireLease();
+    const out = await lease.invoke(
+      'double_add',
+      { a: 3, b: 4 },
+      { taskId: 't', nodeId: 'n', toolCallId: 'c1', workspaceDir: '.', runtimeId: 'rt' },
+    );
+    expect(out.output.val).toBe(14);
+    await lease.release();
+
+    // Unmount upstream provider -> consumer is cascade-suspended & disposed (zero dangling refs!)
+    const un = await kernel.unmountPlugin('plugin:provider');
+    expect(un.suspendedDependents).toContain('plugin:consumer');
+    expect(kernel.getPluginState('plugin:consumer')).toBe('suspended');
+    expect(consumerDisposed).toBe(1);
+    expect(kernel.services.has('math.adder')).toBe(false);
+    expect(kernel.listActiveCapabilities().some((c) => c.name === 'double_add')).toBe(false);
+
+    // Re-mount upstream provider -> consumer automatically comes back online!
+    await kernel.mountPlugin(providerPlugin);
+    expect(kernel.getPluginState('plugin:consumer')).toBe('mounted');
+    expect(consumerMounted).toBe(2);
+    expect(kernel.listActiveCapabilities().some((c) => c.name === 'double_add')).toBe(true);
+  });
 });

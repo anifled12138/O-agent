@@ -419,7 +419,10 @@ export function createTraceCrystallizerPlugin(manager: TraceCrystallizerManager)
   return {
     id: 'core:trace-crystallizer',
     name: '预设脚本与轨迹 ROI 结晶引擎',
+    requires: ['core:async-tasks', 'service:async.coordinator'],
+    provides: ['crystallizer.manager'],
     setup(kernel, scope) {
+      kernel.provideService(scope, 'crystallizer.manager', manager);
       kernel.registerScopedCapability(
         scope,
         makePresetContract(

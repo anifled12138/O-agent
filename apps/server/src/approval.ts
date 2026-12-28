@@ -31,6 +31,7 @@ const READ_ONLY_TOOLS = new Set([
   'render_ui',
   'list_presets',
   'schedule_timer',
+  'set_acceptance_contract',
 ]);
 
 export type PolicyDecision = 'allow' | 'ask' | 'deny';

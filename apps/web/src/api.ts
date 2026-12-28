@@ -212,6 +212,8 @@ export interface SubstratePluginInfo {
   description: string;
   category: 'workspace' | 'terminal' | 'web' | 'interaction' | 'runtime';
   enabled: boolean;
+  lifecycleState?: 'mounted' | 'suspended' | 'unmounted';
+  requires?: string[];
   replaceable: true;
   tools: string[];
   configurable?: boolean;
@@ -444,6 +446,46 @@ export interface CrystallizationCandidateView {
   status: 'proposed' | 'materialized' | 'dismissed';
   materializedTarget?: string;
   updatedAt: string;
+}
+
+export interface AcceptanceContractView {
+  sessionId: string;
+  goal: string;
+  allowedPaths: string[];
+  forbiddenPaths: string[];
+  criteria: string[];
+  requiredFiles: string[];
+  verificationCommands: string[];
+  status: 'active' | 'satisfied' | 'violated';
+  lastViolation?: string;
+  updatedAt: string;
+}
+
+export interface KernelEventRecord {
+  id: string;
+  seq: number;
+  kind: string;
+  taskId?: string;
+  runtimeId: string;
+  epoch: number;
+  timestamp: string;
+  payload: Record<string, unknown>;
+}
+
+export interface LoadedPluginBundleView {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author?: string;
+  sourceDir: string;
+  requires: string[];
+  enabled: boolean;
+  lifecycleState: 'mounted' | 'suspended' | 'unmounted';
+  tools: string[];
+  skills: Array<{ name: string; content: string; relPath: string }>;
+  presets: WorkspacePresetView[];
+  error?: string;
 }
 
 export interface ImmunityCardView {

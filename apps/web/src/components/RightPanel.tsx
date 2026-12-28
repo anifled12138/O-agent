@@ -39,6 +39,7 @@ export function RightPanel({
   session,
   streaming,
   preferredTab,
+  fileToOpen,
   lastRecoveryReport,
   onRewriteStep,
   onRollbackStep,
@@ -49,6 +50,7 @@ export function RightPanel({
   session: ChatSession;
   streaming: boolean;
   preferredTab?: RightPanelTab | null;
+  fileToOpen?: string | null;
   lastRecoveryReport: ContextRecoveryReport | null;
   onRewriteStep: (stepId: string, instruction: string, restoreCheckpoint: boolean) => Promise<void>;
   onRollbackStep: (stepId: string) => Promise<void>;
@@ -108,6 +110,13 @@ export function RightPanel({
   useEffect(() => {
     if (preferredTab) setTab(preferredTab);
   }, [preferredTab]);
+
+  useEffect(() => {
+    if (fileToOpen) {
+      setTab('files');
+      void openFile(fileToOpen);
+    }
+  }, [fileToOpen]);
 
   useEffect(() => {
     void loadFiles();
