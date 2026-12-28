@@ -47,6 +47,7 @@ export function ToolDetailPane({
   onToast: (msg: string, err?: boolean) => void;
 }) {
   const [subTab, setSubTab] = useState<'code' | 'perms' | 'history'>('code');
+  const [assertions, setAssertions] = useState('');
   const [desc, setDesc] = useState(tool.description);
   const [code, setCode] = useState(tool.sourceCode ?? '');
   const [sampleJson, setSampleJson] = useState(JSON.stringify(tool.sampleInput ?? {}, null, 2));
@@ -69,6 +70,7 @@ export function ToolDetailPane({
   } | null>(null);
 
   useEffect(() => {
+    setAssertions('');
     setDesc(tool.description);
     setCode(tool.sourceCode ?? '');
     const formatted = JSON.stringify(tool.sampleInput ?? {}, null, 2);
@@ -165,7 +167,7 @@ export function ToolDetailPane({
     setBusy(true);
     try {
       const payload =
-        tool.tier === 'L2_CAPSULE' ? { permissions: buildPermissionsPayload() } : {};
+        tool.tier === 'L2_CAPSULE' ? { permissions: buildPermissionsPayload() } : assertions.trim() ? { assertions: JSON.parse(assertions) } : {};
       const res = await apiFetch<{ tool: ToolItem }>(`/api/v2/tools/${tool.id}/promote`, {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -259,9 +261,17 @@ export function ToolDetailPane({
               v{tool.version}
             </span>
             <span className="text-[11px] text-zinc-400">累计验证 {tool.evidenceCount} 次</span>
+            {tool.suspendedForFailures && <span className="text-xs text-amber-700 dark:text-amber-300">连续三个任务执行失败，已暂停。修复或回滚后可重新启用。</span>}
+            {tool.stats && <span className="text-xs text-zinc-500">成功 {tool.stats.successes} · 失败 {tool.stats.failures}</span>}
           </div>
         </div>
 
+        {tool.tier === 'L1_FRAGMENT' && <details className="w-full text-xs text-zinc-500">
+          <summary className="cursor-pointer">固化校验 · 输入至少两组不同的测试用例</summary>
+          <textarea value={assertions} onChange={e => setAssertions(e.target.value)} rows={3}
+            aria-label="固化测试用例" placeholder={'[{"input":{"x":1},"expected":{"y":2}},{"input":{"x":3},"expected":{"y":6}}]'}
+            className="mt-2 w-full rounded-lg border bg-transparent p-2 font-mono" />
+        </details>}
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"

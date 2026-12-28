@@ -287,10 +287,9 @@ export class DomainWikiEngine {
   }): WikiRetrievalResult[] {
     const threshold = params.fastPathThreshold ?? 0.75;
     const topK = params.topK ?? 3;
-    const tokens = params.query
-      .toLowerCase()
-      .split(/[\s,.;:/_-]+/)
-      .filter((t) => t.length >= 2);
+    const tokens = [...new Set(Array.from(new Intl.Segmenter('zh', { granularity: 'word' })
+      .segment(params.query.slice(0, 4096).toLowerCase()))
+      .filter(t => t.isWordLike && t.segment.length >= 2).map(t => t.segment))];
     const wantedTags = (params.tags ?? []).map((t) => t.toLowerCase());
     const availSet = new Set(params.availableCapabilities ?? []);
 

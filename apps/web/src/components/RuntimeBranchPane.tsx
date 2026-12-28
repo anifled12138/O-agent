@@ -81,6 +81,8 @@ export function RuntimeBranchPane({
   onToast: (msg: string, err?: boolean) => void;
 }) {
   const [loading, setLoading] = useState(false);
+  type RecoveryView = { runId: string; action: 'review' | 'trim' | 'repair' | 'retry'; impactedSteps: number; costs: { expectedTokens: number }[] };
+  const [recovery, setRecovery] = useState<RecoveryView | null>(null);
   const [branches, setBranches] = useState<BranchDetailView[]>([]);
   const [runs, setRuns] = useState<RunRecordView[]>([]);
   const [latestInvocations, setLatestInvocations] = useState<ToolInvocationView[]>([]);
@@ -112,11 +114,12 @@ export function RuntimeBranchPane({
         ).catch(() => ({ activeBranchId: null, branches: [] })),
         apiFetch<{
           runs: RunRecordView[];
+          recovery: RecoveryView | null;
           latestInvocations: ToolInvocationView[];
           latestVerifications: VerificationReportView[];
           artifacts: RunArtifactView[];
         }>(`/api/v2/sessions/${session.id}/runs`).catch(() => ({
-          runs: [],
+          runs: [], recovery: null,
           latestInvocations: [],
           latestVerifications: [],
           artifacts: [],
@@ -139,6 +142,7 @@ export function RuntimeBranchPane({
       ]);
       setBranches(branchRes.branches);
       setRuns(runRes.runs);
+      setRecovery(runRes.recovery);
       setLatestInvocations(runRes.latestInvocations);
       setLatestVerifications(runRes.latestVerifications);
       setArtifacts(runRes.artifacts);
@@ -544,6 +548,7 @@ export function RuntimeBranchPane({
             <div className="rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-900/60 p-2.5 space-y-1.5">
               <div className="font-medium text-indigo-900 dark:text-indigo-200 truncate">
                 {activeBranch.title}
+                {activeBranch.recoveryIssue && <p className="whitespace-normal break-words text-amber-700 dark:text-amber-300">撤销尚未完成。{activeBranch.recoveryIssue}。请核对文件后重试放弃。</p>}
               </div>
               <div className="flex flex-wrap items-center gap-2 text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
                 <span className="inline-flex items-center gap-1">
@@ -574,7 +579,7 @@ export function RuntimeBranchPane({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                disabled={streaming || branchBusy}
+                disabled={streaming || branchBusy || !!activeBranch.recoveryIssue}
                 onClick={() => void handleCommitBranch(activeBranch.id)}
                 className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium disabled:opacity-40 transition"
               >
@@ -683,6 +688,15 @@ export function RuntimeBranchPane({
           )}
         </div>
 
+        {latestRun?.generation && <details className="text-[11px] text-zinc-500 mb-2">
+          <summary className="cursor-pointer">运行配置 · {latestRun.generation.id.slice(-10)} · 引用知识 {latestRun.generation.knowledge.length} 条</summary>
+          <p className="mt-1 break-words">{latestRun.generation.model} · {latestRun.generation.plugins.join(' · ')}</p>
+          {latestRun.generation.knowledge.map(k => <p key={k.id}>{k.id} · v{k.version}</p>)}
+        </details>}
+        {recovery && recovery.runId === latestRun?.id && <p className="mb-2 text-xs text-amber-700 dark:text-amber-300">
+          恢复建议 · {({ repair: '局部修复', retry: '检查后重试', trim: '缩短失败日志', review: '人工复核' })[recovery.action]}
+          {' · '}影响 {recovery.impactedSteps} 步{recovery.action !== 'review' && recovery.costs.length ? ' · 预计 ' + recovery.costs[0].expectedTokens + ' tokens' : ''}
+        </p>}
         {!latestRun ? (
           <div className="text-[11px] text-zinc-400 py-2">暂无持久化运行记录</div>
         ) : (
@@ -932,11 +946,12 @@ export function RuntimeBranchPane({
                       {c.title}
                     </span>
                     <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                      +{formatTokens(c.roi.netUtilityTokens)} tok
+                      预计 {formatTokens(c.roi.netUtilityTokens)} tok
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[10px] text-zinc-500">
                     <span>
+                      {c.roi.observations?.preset ? '已校准 · ' + c.roi.observations.preset + ' 次预设调用 · ' : ''}
                       重复 {c.occurrences} 次 · {c.recommendedForm === 'preset_script' ? '预设脚本' : 'Skill 工作流'}
                     </span>
                     {c.status === 'materialized' ? (

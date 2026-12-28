@@ -23,13 +23,14 @@ import { DEFAULT_L1_PERMS, DEFAULT_L3_PERMS, type ToolWorkshopManager } from '..
 import { parseCronExpression, type CronScheduler } from '../scheduler.js';
 
 export interface BranchDetailView extends ExplorationBranch {
+  recoveryIssue?: string;
   stagedTools: StagedBranchTool[];
   stagedAutomations: StagedBranchAutomation[];
   stagedNotes: StagedBranchNote[];
 }
 
 /**
- * Single-Layer Exploration Branch MVCC Staging Manager (`core:branch-staging`).
+ * Single-layer branch transaction manager (`core:branch-staging`).
  * Isolates branch-created tools (via Microkernel BranchOverlay), candidate notes,
  * workspace mutations (via WorkspaceCAS), and Cron automations (via pending_commit Outbox).
  * - Commit: promotes staged assets into global registries and Squash-merges summary into main.
@@ -45,11 +46,18 @@ export class BranchStagingManager {
     private readonly scheduler: CronScheduler,
   ) {}
 
-  async hydrateActiveBranches(): Promise<void> {
+  async hydrateActiveBranches(readOnly = false): Promise<void> {
     for (const sess of this.store.listSessions()) {
       if (!sess.activeBranchId) continue;
       const branch = this.store.evolution.getBranch(sess.activeBranchId);
       if (!branch || branch.status !== 'active') continue;
+      if (this.store.evolution.abortIntent(branch.id)) {
+        if (!readOnly && !this.store.runtime.getActiveLease(sess.id)) {
+          try { await this.abortBranch(sess.id, branch.id); }
+          catch (error) { this.store.evolution.abortIssue(branch.id, String(error)); }
+        }
+        continue;
+      }
       const scope = this.ensureBranchScope(branch.id);
       for (const tool of this.store.evolution.listStagedTools(branch.id)) {
         if (tool.status === 'staged') {
@@ -118,6 +126,7 @@ export class BranchStagingManager {
   listBranches(sessionId: string): BranchDetailView[] {
     return this.store.evolution.listBranchesBySession(sessionId).map((b) => ({
       ...b,
+      recoveryIssue: this.store.evolution.abortIntent(b.id)?.issue,
       stagedTools: this.store.evolution.listStagedTools(b.id),
       stagedAutomations: this.store.evolution.listStagedAutomations(b.id),
       stagedNotes: this.store.evolution.listStagedNotes(b.id),
@@ -150,16 +159,18 @@ export class BranchStagingManager {
       createdAt: now,
     };
 
-    const head = this.store.workspace.history(sessionId).at(-1);
-    this.store.workspace.begin(sessionId, `open:${branch.id}`, 'user_external_sync',
-      head?.after ?? baseManifest, session.workspaceDir);
-    this.store.workspace.finish(sessionId, `open:${branch.id}`, baseManifest, []);
+    this.store.evolution.publishBranch(() => {
+      const head = this.store.workspace.history(sessionId).at(-1);
+      this.store.workspace.begin(sessionId, `open:${branch.id}`, 'user_external_sync',
+        head?.after ?? baseManifest, session.workspaceDir);
+      this.store.workspace.finish(sessionId, `open:${branch.id}`, baseManifest, []);
+      this.store.evolution.saveBranch(branch);
+      session.activeBranchId = branch.id;
+      session.lastWorkspaceManifest = baseManifest;
+      session.updatedAt = now;
+      this.store.saveSession(session);
+    });
     this.ensureBranchScope(branch.id);
-    this.store.evolution.saveBranch(branch);
-    session.activeBranchId = branch.id;
-    session.lastWorkspaceManifest = baseManifest;
-    session.updatedAt = now;
-    this.store.saveSession(session);
 
     return {
       ...branch,
@@ -325,6 +336,8 @@ export class BranchStagingManager {
       throw new Error(`探索分支 ${branchId} 不存在或已关闭`);
     }
 
+    if (this.store.evolution.abortIntent(branchId)) throw new Error('分支撤销未完成，请先处理工作区冲突');
+    this.store.runtime.assertReconciled(sessionId);
     const postManifest = await this.store.workspace.cas.capture(session.workspaceDir, true);
     const latest = this.store.runtime.getLatestRun(sessionId);
     if (!latest || latest.status !== 'completed' ||
@@ -486,100 +499,127 @@ export class BranchStagingManager {
       throw new Error(`探索分支 ${branchId} 不存在或已关闭`);
     }
 
-    // Reverse only recorded branch writes. Never treat the live tree as the agent's postimage.
-    const current = await this.store.workspace.cas.capture(session.workspaceDir, true);
-    if (current.captureStatus !== 'complete') throw new Error('Incomplete workspace');
-    const history = this.store.workspace.history(sessionId);
-    const start = history.findIndex((row) => row.invocation === `open:${branchId}`);
-    if (start < 0) throw new Error('Missing branch journal boundary');
-    const files: Record<string, string> = Object.assign(Object.create(null), current.files);
-    const protectedPaths = new Set<string>();
-    for (const row of history.slice(start + 1).reverse()) {
-      if (!row.after || !row.evidence) throw new Error('Uncertain workspace operation');
-      for (const file of row.evidence.writes) {
-        if (row.stepId === 'user_external_sync') protectedPaths.add(file);
-        if (protectedPaths.has(file)) continue;
-        if (files[file] !== row.after.files[file]) throw new Error(`Workspace conflict: ${file}`);
-        if (row.before.files[file]) files[file] = row.before.files[file];
-        else delete files[file];
+    if (session.activeBranchId !== branchId || this.store.runtime.getActiveLease(sessionId)) {
+      throw new Error('Branch busy or no longer current');
+    }
+    const live = await this.store.workspace.cas.capture(session.workspaceDir, true);
+    if (live.captureStatus !== 'complete') throw new Error('Incomplete workspace');
+    let intent = this.store.evolution.abortIntent(branchId);
+    if (!intent) {
+      const current = live;
+      const history = this.store.workspace.history(sessionId);
+      const start = history.findIndex((row) => row.invocation === `open:${branchId}`);
+      if (start < 0) throw new Error('Missing branch journal boundary');
+      const files: Record<string, string> = Object.assign(Object.create(null), current.files);
+      const protectedPaths = new Set<string>();
+      for (const row of history.slice(start + 1).reverse()) {
+        if (!row.after || !row.evidence) throw new Error('Uncertain workspace operation');
+        for (const file of row.evidence.writes) {
+          if (row.stepId === 'user_external_sync') protectedPaths.add(file);
+          if (protectedPaths.has(file)) continue;
+          if (files[file] !== row.after.files[file]) throw new Error(`Workspace conflict: ${file}`);
+          if (row.before.files[file]) files[file] = row.before.files[file];
+          else delete files[file];
+        }
       }
+      const target = { ...current, files, workspaceTreeHash: manifestHash(files) };
+      const prepared = { undo: newId('undo'), root: session.workspaceDir, before: current, target, reason };
+      this.store.evolution.publishBranch(() => {
+        const head = history.at(-1)!.after!;
+        if (current.workspaceTreeHash !== head.workspaceTreeHash) {
+          const sync = newId('usersync');
+          this.store.workspace.begin(sessionId, sync, 'user_external_sync', head, session.workspaceDir);
+          this.store.workspace.finish(sessionId, sync, current, []);
+        }
+        this.store.workspace.begin(sessionId, prepared.undo, 'abort:' + branchId, current, session.workspaceDir);
+        this.store.evolution.saveAbortIntent(branchId, prepared);
+      });
+      intent = prepared;
     }
-    const target = { ...current, files, workspaceTreeHash: manifestHash(files) };
-    const restoredWorkspace = target.workspaceTreeHash !== current.workspaceTreeHash;
-    const head = history.at(-1)!.after!;
-    if (current.workspaceTreeHash !== head.workspaceTreeHash) {
-      const sync = newId('usersync');
-      this.store.workspace.begin(sessionId, sync, 'user_external_sync', head, session.workspaceDir);
-      this.store.workspace.finish(sessionId, sync, current, []);
-    }
-    if (restoredWorkspace) {
-      const undo = newId('undo');
-      this.store.workspace.begin(sessionId, undo, `abort:${branchId}`, current, session.workspaceDir);
-      await this.store.workspace.cas.apply(session.workspaceDir, current, target);
-      this.store.workspace.finish(sessionId, undo, target, []);
+    const { before, target, root, undo } = intent;
+    const restoredWorkspace = before.workspaceTreeHash !== target.workspaceTreeHash;
+    reason = intent.reason;
+    if (root !== session.workspaceDir || manifestHash(target.files) !== target.workspaceTreeHash ||
+        manifestHash(before.files) !== before.workspaceTreeHash) throw new Error('Branch manifest mismatch');
+    try {
+      if (live.workspaceTreeHash !== target.workspaceTreeHash) {
+        if (live.workspaceTreeHash !== before.workspaceTreeHash) throw new Error('Workspace conflict: 撤销期间文件已变更，需先核实');
+        await this.store.workspace.cas.apply(root, before, target);
+      }
+      const verified = await this.store.workspace.cas.capture(root, true);
+      if (verified.captureStatus !== 'complete' || verified.workspaceTreeHash !== target.workspaceTreeHash)
+        throw new Error('Workspace conflict after abort');
+    } catch (error) {
+      this.store.evolution.abortIssue(branchId, String(error));
+      throw error;
     }
 
     // 2. Atomically dispose branch Scope -> unloads all overlay capabilities from Microkernel!
     const scope = this.branchScopes.get(branchId);
     if (scope) {
       this.branchScopes.delete(branchId);
-      await scope.dispose();
+      const result = await scope.dispose();
+      if (result.errors.length) throw new Error(result.errors.join(', '));
     }
 
-    // 3. Mark staged tools, notes, and pending_commit automations aborted (ZERO global pollution!)
-    const now = new Date().toISOString();
-    let abortedTools = 0;
-    for (const st of this.store.evolution.listStagedTools(branchId)) {
-      if (st.status === 'staged') {
-        st.status = 'aborted';
-        st.updatedAt = now;
-        this.store.evolution.saveStagedTool(st);
-        abortedTools++;
+    return this.store.evolution.publishBranch(() => {
+      this.store.workspace.finish(sessionId, undo, target, []);
+      this.store.evolution.clearAbortIntent(branchId);
+      // 3. Mark staged tools, notes, and pending_commit automations aborted (ZERO global pollution!)
+      const now = new Date().toISOString();
+      let abortedTools = 0;
+      for (const st of this.store.evolution.listStagedTools(branchId)) {
+        if (st.status === 'staged') {
+          st.status = 'aborted';
+          st.updatedAt = now;
+          this.store.evolution.saveStagedTool(st);
+          abortedTools++;
+        }
       }
-    }
-    let abortedAutomations = 0;
-    for (const sa of this.store.evolution.listStagedAutomations(branchId)) {
-      if (sa.status === 'pending_commit') {
-        sa.status = 'aborted';
-        sa.updatedAt = now;
-        this.store.evolution.saveStagedAutomation(sa);
-        abortedAutomations++;
+      let abortedAutomations = 0;
+      for (const sa of this.store.evolution.listStagedAutomations(branchId)) {
+        if (sa.status === 'pending_commit') {
+          sa.status = 'aborted';
+          sa.updatedAt = now;
+          this.store.evolution.saveStagedAutomation(sa);
+          abortedAutomations++;
+        }
       }
-    }
-    for (const sn of this.store.evolution.listStagedNotes(branchId)) {
-      if (sn.status === 'staged') {
-        sn.status = 'aborted';
-        sn.updatedAt = now;
-        this.store.evolution.saveStagedNote(sn);
+      for (const sn of this.store.evolution.listStagedNotes(branchId)) {
+        if (sn.status === 'staged') {
+          sn.status = 'aborted';
+          sn.updatedAt = now;
+          this.store.evolution.saveStagedNote(sn);
+        }
       }
-    }
 
-    // 4. Mark branch turns superseded for main context while PRESERVING every audit/token record!
-    const preservedAuditTurns = this.store.runtime.markBranchTurnsSuperseded(
-      sessionId,
-      branchId,
-      `abort:${branchId}`,
-    );
+      // 4. Mark branch turns superseded for main context while PRESERVING every audit/token record!
+      const preservedAuditTurns = this.store.runtime.markBranchTurnsSuperseded(
+        sessionId,
+        branchId,
+        `abort:${branchId}`,
+      );
 
-    branch.status = 'aborted';
-    branch.summary = reason?.trim() || '分支已放弃，工作区与暂存能力已原子回收';
-    branch.closedAt = now;
-    this.store.evolution.saveBranch(branch);
+      branch.status = 'aborted';
+      branch.summary = reason?.trim() || '分支已放弃，工作区与暂存能力已原子回收';
+      branch.closedAt = now;
+      this.store.evolution.saveBranch(branch);
 
-    session.activeBranchId = null;
-    if (branch.baseManifest) {
-      session.lastWorkspaceManifest = target;
-    }
-    session.updatedAt = now;
-    this.store.saveSession(session);
+      session.activeBranchId = null;
+      if (branch.baseManifest) {
+        session.lastWorkspaceManifest = target;
+      }
+      session.updatedAt = now;
+      this.store.saveSession(session);
 
-    return {
-      branch,
-      restoredWorkspace,
-      abortedTools,
-      abortedAutomations,
-      preservedAuditTurns,
-    };
+      return {
+        branch,
+        restoredWorkspace,
+        abortedTools,
+        abortedAutomations,
+        preservedAuditTurns,
+      };
+    });
   }
 
   async disposeAll(): Promise<void> {

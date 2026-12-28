@@ -62,6 +62,7 @@ export interface WorkshopToolView {
   form?: 'Fragment' | 'Capsule' | 'Plugin';
   trust?: 'Experimental' | 'Tested' | 'Verified' | 'Stable';
   stats?: { successes: number; failures: number };
+  suspendedForFailures?: boolean;
   id: string;
   name: string;
   version: string;
@@ -253,6 +254,7 @@ export class ToolWorkshopManager {
 
     const customs: WorkshopToolView[] = this.store.listCustomTools().map((t) => ({
       ...this.trustView(t),
+      suspendedForFailures: !t.enabled && this.store.getSetting('failureRuns:' + t.digest, [] as string[]).length >= 3,
       id: t.id,
       name: t.name,
       version: t.version,
@@ -397,6 +399,23 @@ export class ToolWorkshopManager {
       workspaceDir: patch.workspaceDir ?? this.defaultTestWorkspaceDir,
     });
 
+    if (existing.tier === 'L2_CAPSULE' && nextSource !== existing.sourceCode) {
+      const expected = new Map<string, { input: Record<string, unknown>; digest: string }>();
+      for (const row of this.store.runtime.verifiedToolInputs(existing.digest)) {
+        if (!row.evidence?.outputDigest || row.argsJson.length >= 4000) continue;
+        const input = JSON.parse(row.argsJson);
+        if (computeDigest(input) === row.argsDigest) expected.set(row.argsDigest, { input, digest: row.evidence.outputDigest });
+      }
+      const assertions = this.store.getSetting<ToolAssertion[]>('replay:' + existing.digest, []);
+      for (const a of assertions) expected.set(computeDigest(a.input), { input: a.input, digest: computeDigest(a.expected) });
+      if (expected.size < 2) throw new Error('缺少独立回放样本，请保留当前版本并新建候选工具');
+      for (const sample of expected.values()) {
+        const candidate = await this.executeInSandbox({ capabilityId: existing.id, tier: existing.tier,
+          sourceCode: nextSource, input: sample.input, permissions: nextPerms, workspaceDir: this.defaultTestWorkspaceDir });
+        if (computeDigest(candidate.output) !== sample.digest) throw new Error('差分回放失败，已保留原版本');
+      }
+    }
+
     const now = new Date().toISOString();
     const prevSnapshot: ToolVersionSnapshot = {
       version: existing.version,
@@ -431,6 +450,10 @@ export class ToolWorkshopManager {
       updatedAt: now,
     };
 
+    if (existing.tier === 'L2_CAPSULE') {
+      this.store.setSetting('replay:' + nextDigest, this.store.getSetting('replay:' + existing.digest, []));
+      this.store.setSetting('verified:' + nextDigest, true);
+    }
     await this.persist(updated, existing);
     return { tool: updated, sampleOutput: testRes.output, durationMs: testRes.durationMs };
   }
@@ -505,6 +528,8 @@ export class ToolWorkshopManager {
     if (existing.tier === 'L1_FRAGMENT') {
       const cases =
         params?.assertions ?? this.store.getSetting<ToolAssertion[]>('assertions:' + existing.digest, []);
+      if (!Array.isArray(cases) || cases.some(c => !c || !c.input || typeof c.input !== 'object' ||
+          !c.expected || typeof c.expected !== 'object')) throw new Error('每组用例都需要 input 和 expected 对象');
       if (cases.length > 64 || new Set(cases.map((c) => computeDigest(c.input))).size < 2)
         throw new Error('Promotion requires at least two distinct input/output assertions');
       for (const sample of cases) {
@@ -539,6 +564,7 @@ export class ToolWorkshopManager {
         updatedAt: now,
       };
       this.store.setSetting('verified:' + nextDigest, true);
+      this.store.setSetting('replay:' + nextDigest, cases);
       await this.persist(promoted, existing);
       return { tool: promoted, replayPassed: true };
     }
@@ -576,12 +602,41 @@ export class ToolWorkshopManager {
     return { tool: promoted };
   }
 
+  /** Evaluate once per run after all turn leases have drained. Never replay L3 side effects. */
+  async reviewToolHealth(runId: string) {
+    const calls = this.store.runtime.listToolInvocationsByRun(runId);
+    const checked = new Set<string>();
+    const suspended: string[] = [];
+    for (const call of calls) {
+      const cap = call.evidence?.capability;
+      if (!cap || call.branchId || checked.has(cap.digest)) continue;
+      checked.add(cap.digest);
+      const tool = this.store.getCustomTool(cap.id);
+      if (!tool?.enabled || tool.digest !== cap.digest || tool.tier === 'L3_RELEASE') continue;
+      const attempts = calls.filter(i => i.evidence?.capability?.digest === cap.digest);
+      const key = 'failureRuns:' + cap.digest;
+      if (attempts.some(i => i.status === 'done')) {
+        this.store.setSetting(key, []);
+        continue;
+      }
+      if (!attempts.every(i => i.status === 'error' && ['timeout','execution_error'].includes(i.failureClass ?? ''))) continue;
+      const recent = [...new Set([...this.store.getSetting<string[]>(key, []), runId])].slice(-3);
+      this.store.setSetting(key, recent);
+      if (recent.length === 3) {
+        await this.setEnabled(tool.id, false);
+        suspended.push(tool.name);
+      }
+    }
+    return suspended;
+  }
+
   async setEnabled(id: string, enabled: boolean): Promise<StoredCustomTool> {
     const existing = this.store.getCustomTool(id);
     if (!existing) throw new Error('工具不存在');
     existing.enabled = enabled;
     existing.updatedAt = new Date().toISOString();
     await this.persist(existing, this.store.getCustomTool(id));
+    if (enabled) this.store.setSetting('failureRuns:' + existing.digest, []);
     return existing;
   }
 
@@ -622,6 +677,9 @@ export class ToolWorkshopManager {
       updatedAt: now,
     };
 
+    if (target.tier === 'L2_CAPSULE') {
+      this.store.setSetting('replay:' + rolled.digest, this.store.getSetting('replay:' + target.digest, []));
+    }
     await this.persist(rolled, existing);
     return rolled;
   }

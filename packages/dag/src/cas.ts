@@ -99,11 +99,12 @@ export class WorkspaceCAS {
     const skipped: WorkspaceManifest['skipped'] = [];
     const walk = async (dir: string, prefix: string) => {
       const entries = await fs.readdir(dir, { withFileTypes: true });
-      for (const entry of entries) {
+      // Bound open files and avoid multiplying concurrency at nested directory levels.
+      const visit = async (entry: (typeof entries)[number]) => {
         const rel = prefix + entry.name;
         if (IGNORED_DIRS.has(entry.name.toLowerCase()) || entry.name === '.harness-tmp') {
           skipped.push({ path: rel, reason: 'excluded' });
-          continue;
+          return;
         }
         try {
           const file = await workspacePath(real, rel);
@@ -119,7 +120,7 @@ export class WorkspaceCAS {
               (await this.stamp(this.object(cached.hash)).catch(() => null)) === cached.objectStamp
             ) {
               files[rel] = cached.hash;
-              continue;
+              return;
             }
             const buf = await fs.readFile(file);
             if (fingerprint !== (await this.stamp(file))) throw new Error('changed during capture');
@@ -131,9 +132,15 @@ export class WorkspaceCAS {
         } catch (err) {
           skipped.push({ path: rel, reason: String(err) });
         }
+      };
+      for (const entry of entries) if (entry.isDirectory()) await visit(entry);
+      const leaves = entries.filter(e => !e.isDirectory());
+      for (let i = 0; i < leaves.length; i += 4) {
+        await Promise.all(leaves.slice(i, i + 4).map(visit));
       }
     };
     await walk(real, '');
+    skipped.sort((a, b) => a.path.localeCompare(b.path));
     return {
       files,
       skipped,
@@ -154,9 +161,18 @@ export class WorkspaceCAS {
     const changes = [...new Set([...Object.keys(expected.files), ...Object.keys(target.files)])].filter(
       (p) => expected.files[p] !== target.files[p],
     );
-    for (const p of changes) {
-      await workspacePath(root, p);
-      if (target.files[p]) await this.get(target.files[p]);
+    const checked = new Set<string>();
+    for (let i = 0; i < changes.length; i += 4) {
+      const checks = await Promise.allSettled(changes.slice(i, i + 4).map(async p => {
+        await workspacePath(root, p);
+        const hash = target.files[p];
+        if (hash && !checked.has(hash)) {
+          checked.add(hash);
+          await this.get(hash);
+        }
+      }));
+      const error = checks.find(r => r.status === 'rejected');
+      if (error) throw error.reason;
     }
     const applied: string[] = [];
     const replace = async (p: string, from?: string, to?: string) => {
@@ -166,9 +182,25 @@ export class WorkspaceCAS {
       await replaceWorkspaceFile(file, data, from);
     };
     try {
-      for (const p of changes) {
-        await replace(p, expected.files[p], target.files[p]);
-        applied.push(p);
+      // Batch only independent new siblings. Drain all writes before rollback.
+      for (let i = 0; i < changes.length;) {
+        const first = changes[i++];
+        const batch = [first];
+        if (!expected.files[first]) {
+          while (batch.length < 4 && i < changes.length) {
+            const p = changes[i];
+            if (expected.files[p] || path.dirname(p) !== path.dirname(first) ||
+                batch.some(b => b.toLowerCase() === p.toLowerCase())) break;
+            batch.push(p);
+            i++;
+          }
+        }
+        const settled = await Promise.allSettled(batch.map(async p => {
+          await replace(p, expected.files[p], target.files[p]);
+          applied.push(p);
+        }));
+        const failed = settled.find(r => r.status === 'rejected');
+        if (failed) throw failed.reason;
       }
       const after = await this.capture(root, true);
       if (after.captureStatus !== 'complete' || after.workspaceTreeHash !== target.workspaceTreeHash)

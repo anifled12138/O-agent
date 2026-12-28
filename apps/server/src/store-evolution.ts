@@ -78,6 +78,7 @@ export interface ImmunityCard {
 export type CrystallizationForm = 'preset_script' | 'skill' | 'l1_fragment' | 'l2_capsule';
 
 export interface CrystallizationRoiBreakdown {
+  observations?: { baseline: number; preset: number };
   expectedReuses: number;
   baselineTokensPerUse: number;
   crystallizedTokensPerUse: number;
@@ -122,9 +123,21 @@ export interface AcceptanceContractRecord {
  * - Single-layer exploration branches & staged assets (tools, notes, pending_commit cron Outbox)
  * - Conditional execution-fingerprint Failure Immunity Cards (0 resident tokens)
  */
+export interface AbortIntent {
+  undo: string;
+  root: string;
+  before: import('@harness/dag').WorkspaceManifest;
+  target: import('@harness/dag').WorkspaceManifest;
+  reason?: string;
+  issue?: string;
+}
+
 export class EvolutionStore {
   constructor(private readonly db: DatabaseSync) {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS branch_abort_intents (
+        branch_id TEXT PRIMARY KEY, intent_json TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS branches (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -247,6 +260,25 @@ export class EvolutionStore {
       this.db.exec('ROLLBACK TO publish_branch; RELEASE publish_branch');
       throw error;
     }
+  }
+
+  abortIntent(branchId: string): AbortIntent | undefined {
+    const row = this.db.prepare('SELECT intent_json FROM branch_abort_intents WHERE branch_id=?').get(branchId);
+    return row ? JSON.parse(String(row.intent_json)) : undefined;
+  }
+
+  saveAbortIntent(branchId: string, intent: AbortIntent) {
+    this.db.prepare('INSERT INTO branch_abort_intents VALUES(?,?)').run(branchId, JSON.stringify(intent));
+  }
+
+  abortIssue(branchId: string, issue: string) {
+    this.db.prepare("UPDATE branch_abort_intents SET intent_json=json_set(intent_json,'$.issue',?) WHERE branch_id=?")
+      .run(issue, branchId);
+  }
+
+  clearAbortIntent(branchId: string) {
+    const result = this.db.prepare('DELETE FROM branch_abort_intents WHERE branch_id=?').run(branchId);
+    if (!result.changes) throw new Error('Missing abort intent');
   }
 
   saveBranch(branch: ExplorationBranch): void {
@@ -582,20 +614,23 @@ export class EvolutionStore {
     sessionId: string;
     toolName: string;
     argsJson: string;
+    modelTokensShare?: number;
     durationMs: number;
     startedAt: string;
   }> {
     const rows = this.db
       .prepare(
-        `SELECT ti.run_id, ti.session_id, ti.tool_name, ti.args_json, ti.duration_ms, ti.started_at
+        `SELECT ti.run_id, ti.session_id, ti.tool_name, ti.args_json, ti.duration_ms, ti.started_at,
+                json_extract(ti.evidence_json, '$.modelTokensShare') AS share
          FROM tool_invocations ti
          JOIN sessions s ON s.id = ti.session_id
          WHERE LOWER(s.workspace_dir) = LOWER(?) AND ti.status = 'done'
-         ORDER BY ti.started_at ASC
+         ORDER BY ti.started_at DESC, ti.rowid DESC
          LIMIT ?`,
       )
       .all(workspaceDir, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+    return rows.reverse().map((r) => ({
+      modelTokensShare: Number(r.share) || undefined,
       runId: String(r.run_id),
       sessionId: String(r.session_id),
       toolName: String(r.tool_name),

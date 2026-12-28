@@ -94,16 +94,20 @@ export function computeCrystallizationRoi(params: {
   form: CrystallizationForm;
   occurrences: number;
   stepCount: number;
+  baseline?: number[];
+  preset?: number[];
 }): CrystallizationRoiBreakdown {
   const expectedReuses = Math.max(params.occurrences, 3) * 2;
-  const baselineTokensPerUse =
+  const calibrated = (prior: number, samples: number[] = []) =>
+    Math.round((prior + samples.reduce((total,n) => total + n, 0)) / (samples.length + 1));
+  const baselineTokensPerUse = calibrated(
     params.form === 'preset_script'
       ? 1400
       : params.form === 'skill'
         ? 900 * Math.max(2, params.stepCount)
-        : 2200;
+        : 2200, params.baseline);
   const crystallizedTokensPerUse =
-    params.form === 'preset_script' ? 180 : params.form === 'skill' ? 420 : 300;
+    calibrated(params.form === 'preset_script' ? 180 : params.form === 'skill' ? 420 : 300, params.preset);
   const generationCostTokens =
     params.form === 'preset_script' ? 400 : params.form === 'skill' ? 1200 : 4500;
   const verificationCostTokens =
@@ -121,6 +125,7 @@ export function computeCrystallizationRoi(params: {
     exposureCostTokens;
 
   return {
+    observations: { baseline: params.baseline?.length ?? 0, preset: params.preset?.length ?? 0 },
     expectedReuses,
     baselineTokensPerUse,
     crystallizedTokensPerUse,
@@ -192,13 +197,32 @@ export class TraceCrystallizerManager {
   ): Promise<CrystallizationCandidate[]> {
     const wsHash = computeWorkspaceHash(workspaceDir);
     const invocations = this.store.evolution.listRecentSuccessfulInvocationsForWorkspace(workspaceDir, 500);
-    const existingPresets = new Set((await loadWorkspacePresets(workspaceDir)).map((p) => p.command.trim()));
+    const presets = await loadWorkspacePresets(workspaceDir);
+    const existingPresets = new Set(presets.map(p => p.command.trim()));
+    const samples = (tool: string, field: string, value: string) => invocations.flatMap(inv => {
+      if (inv.toolName !== tool || !inv.modelTokensShare) return [];
+      try {
+        return JSON.parse(inv.argsJson)[field] === value ? [inv.modelTokensShare] : [];
+      } catch { return []; } // Historical invocation arguments may be truncated.
+    });
     const existingCandidates = new Map(
       this.store.evolution.listCrystallizationCandidates({ workspaceHash: wsHash }).map((c) => [c.fingerprint, c]),
     );
 
     const now = new Date().toISOString();
     const discovered: CrystallizationCandidate[] = [];
+
+    for (const prev of existingCandidates.values()) {
+      if (prev.status !== 'materialized' || !prev.sampleCommand) continue;
+      const name = prev.materializedTarget?.split('#').at(-1);
+      if (!name || !presets.some(p => p.name === name && p.command === prev.sampleCommand)) continue;
+      const preset = samples('run_preset', 'name', name);
+      const baseline = samples('run_command', 'command', prev.sampleCommand);
+      if (!preset.length || !baseline.length) continue;
+      prev.roi = computeCrystallizationRoi({ form: 'preset_script', stepCount: 1, occurrences: prev.occurrences, baseline, preset });
+      prev.updatedAt = now;
+      this.store.evolution.saveCrystallizationCandidate(prev);
+    }
 
     // 1. Detect repeated non-trivial shell commands -> recommend `preset_script`
     const cmdCounts = new Map<string, { count: number; command: string }>();
@@ -228,6 +252,7 @@ export class TraceCrystallizerManager {
       const roi = computeCrystallizationRoi({
         form: 'preset_script',
         occurrences: info.count,
+        baseline: samples('run_command', 'command', normCmd),
         stepCount: 1,
       });
       if (roi.netUtilityTokens <= 0) continue;

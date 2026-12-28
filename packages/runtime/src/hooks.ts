@@ -68,6 +68,11 @@ export interface RuntimeLifecycleHook {
     identicalBatches: number;
     cycle?: Readonly<import('./step-monitor.js').Cycle>;
     allToolsFailed: boolean;
+    recovery?: {
+      budget: Readonly<import('@harness/protocol').RunBudget>;
+      failures: ReadonlyArray<{ id: string; kind: RuntimeFailureClass; effect: EffectClass; chars: number }>;
+      shortenFailedOutputs: () => void;
+    };
     stopReason?: string;
     advise: (message: string, reason?: import('./step-monitor.js').StepGuidance['reason']) => void;
   }) => void | Promise<void>;

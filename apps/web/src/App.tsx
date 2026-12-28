@@ -860,7 +860,7 @@ export default function App() {
     try {
       await apiFetch(`/api/v2/sessions/${activeSessionId}/summarize-note`, { method: 'POST' });
       await refreshGlobal();
-      showToast('已自动提炼并保存到「经验笔记」');
+      showToast('已保存候选笔记，请在「领域知识」中核对后启用');
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -1101,7 +1101,7 @@ export default function App() {
             >
               <span className="inline-flex items-center gap-2.5">
                 <BookOpen className="w-4 h-4" />
-                经验笔记
+                领域知识
               </span>
               <span className="text-[11px] text-zinc-400">{notes.length}</span>
             </button>

@@ -264,6 +264,7 @@ export interface SteeringMessageView {
 }
 
 export interface RunRecordView {
+  generation?: { id: string; model: string; plugins: string[]; knowledge: { id: string; version: string }[] };
   id: string;
   sessionId: string;
   parentRunId?: string | null;
@@ -388,6 +389,7 @@ export interface StagedBranchNoteView {
 }
 
 export interface BranchDetailView {
+  recoveryIssue?: string;
   id: string;
   sessionId: string;
   parentBranchId: string;
@@ -439,6 +441,7 @@ export interface CrystallizationCandidateView {
   sampleCommand?: string;
   toolSequence: string[];
   roi: {
+    observations?: { baseline: number; preset: number };
     expectedReuses: number;
     baselineTokensPerUse: number;
     crystallizedTokensPerUse: number;
@@ -598,6 +601,9 @@ export interface ToolVersionSnapshot {
 }
 
 export interface ToolItem {
+  stats?: { successes: number; failures: number; consecutive?: number };
+  trust?: string;
+  suspendedForFailures?: boolean;
   id: string;
   name: string;
   version: string;
@@ -615,6 +621,8 @@ export interface ToolItem {
 }
 
 export interface ExperienceNote {
+  version?: number;
+  envConstraints?: { os?: string[]; requiredCapabilities?: string[]; runtimeKind?: string[] };
   id: string;
   title: string;
   tags: string[];

@@ -99,7 +99,19 @@ export interface TaskState {
   updatedAt: string;
 }
 
+export interface RunGeneration {
+  id: string;
+  model: string;
+  provider: string;
+  systemPromptDigest: string;
+  capabilitiesDigest: string;
+  knowledge: import('./execution-evidence.js').KnowledgeUse[];
+  plugins: string[];
+  budget: RunBudget;
+}
+
 export interface RunRecord {
+  generation?: RunGeneration;
   id: string;
   sessionId: string;
   parentRunId?: string | null;
@@ -138,6 +150,8 @@ export interface TurnRecord {
 }
 
 export interface InvocationEvidence {
+  outputDigest?: string;
+  modelTokensShare?: number;
   epoch: number;
   capability?: import('./execution-evidence.js').ResourceRevision;
   knowledge: import('./execution-evidence.js').KnowledgeUse[];

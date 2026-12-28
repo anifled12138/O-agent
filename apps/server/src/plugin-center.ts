@@ -24,6 +24,8 @@ import { createProgressAdvisor, type RuntimeHookRegistry } from '@harness/runtim
 import type { HarnessStore } from './store.js';
 import { createWorkspaceAttributionPlugin } from './plugins/workspace-attribution.js';
 import { createBranchStagingPlugin, type BranchStagingManager } from './plugins/branch-staging.js';
+import { wikiPlugin } from './plugins/domain-wiki.js';
+import { recoveryPlugin } from './plugins/recovery-planner.js';
 import { createFailureImmunityPlugin } from './plugins/failure-immunity.js';
 import { createAsyncTasksPlugin, type AsyncTaskCoordinator } from './plugins/async-tasks.js';
 import { createTraceCrystallizerPlugin, type TraceCrystallizerManager } from './plugins/trace-crystallizer.js';
@@ -122,6 +124,7 @@ export class PluginCenter {
     private readonly asyncCoordinator?: AsyncTaskCoordinator,
     private readonly crystallizer?: TraceCrystallizerManager,
     private readonly acceptanceContract?: AcceptanceContractManager,
+    private readonly runtimeKind: 'cloud' | 'local' = 'local',
   ) {
     this.registerSpec({
       id: 'core:workspace-fs',
@@ -246,6 +249,18 @@ export class PluginCenter {
 
     if (this.runtimeHooks) {
       const hooks = this.runtimeHooks;
+      this.registerSpec({
+        id: 'core:domain-wiki', name: '领域知识检索',
+        description: '按任务、操作系统与工具匹配启用的笔记，最多注入 3 条，合计不超过 3000 字符。关闭后停止注入。',
+        category: 'runtime', defaultEnabled: true, tools: [],
+        factory: () => wikiPlugin(this.store, this.runtimeKind),
+      });
+      this.registerSpec({
+        id: 'core:recovery-planner', name: '自适应恢复',
+        description: '依据历史失败、依赖范围和剩余预算提示修复方向，按需缩短失败日志。不会自动回滚文件。',
+        category: 'runtime', defaultEnabled: true, tools: [],
+        factory: () => recoveryPlugin(this.store, hooks),
+      });
       this.registerSpec({
         id: 'core:progress-advisor',
         name: '长任务与重复操作提醒',

@@ -95,6 +95,8 @@ export interface StoredCheckpoint {
 }
 
 export interface ExperienceNote {
+  version?: number;
+  envConstraints?: import('@harness/protocol').WikiEntry['envConstraints'];
   id: string;
   title: string;
   tags: string[];
@@ -309,6 +311,20 @@ export class HarnessStore {
     this.ensureColumn('providers', 'models_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'enabled_models_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'available_models_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('notes', 'version', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('notes', 'constraints_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.db.exec(`CREATE TABLE IF NOT EXISTS note_history (
+        id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(id,version)
+      );
+      CREATE TRIGGER IF NOT EXISTS archive_note BEFORE UPDATE ON notes
+      BEGIN
+        INSERT INTO note_history VALUES(OLD.id,OLD.version,json_object('id', OLD.id, 'title', OLD.title,
+          'version', OLD.version, 'tags', json(OLD.tags_json), 'content', OLD.content,
+          'sourceSessionId', OLD.source_session_id, 'enabled', json(CASE OLD.enabled WHEN 1 THEN 'true' ELSE 'false' END),
+          'envConstraints', json(OLD.constraints_json), 'createdAt', OLD.created_at, 'updatedAt', OLD.updated_at));
+      END;
+      CREATE TRIGGER IF NOT EXISTS remove_note_revisions AFTER DELETE ON notes
+      BEGIN DELETE FROM note_history WHERE id=OLD.id; END;`);
     this.runtime = new RuntimeStore(this.db);
     this.workspace = new WorkspaceStore(this.db, workspaceCAS());
     this.evolution = new EvolutionStore(this.db);
@@ -504,11 +520,13 @@ export class HarnessStore {
   saveNote(note: ExperienceNote): void {
     this.db
       .prepare(
-        `INSERT INTO notes (id, title, tags_json, content, source_session_id, enabled, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO notes (id, title, tags_json, content, source_session_id, enabled, created_at, updated_at, constraints_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            title = excluded.title,
            tags_json = excluded.tags_json,
+           constraints_json = excluded.constraints_json,
+           version = notes.version + 1,
            content = excluded.content,
            enabled = excluded.enabled,
            updated_at = excluded.updated_at`,
@@ -522,6 +540,7 @@ export class HarnessStore {
         note.enabled ? 1 : 0,
         note.createdAt,
         note.updatedAt,
+        JSON.stringify(note.envConstraints ?? {}),
       );
   }
 
@@ -532,6 +551,8 @@ export class HarnessStore {
     return rows.map((r) => ({
       id: String(r.id),
       title: String(r.title),
+      version: Number(r.version),
+      envConstraints: JSON.parse(String(r.constraints_json || '{}')),
       tags: JSON.parse(String(r.tags_json || '[]')) as string[],
       content: String(r.content),
       sourceSessionId: r.source_session_id ? String(r.source_session_id) : undefined,
@@ -539,6 +560,11 @@ export class HarnessStore {
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     }));
+  }
+
+  noteHistory(id: string): ExperienceNote[] {
+    return this.db.prepare('SELECT body FROM note_history WHERE id=? ORDER BY version DESC')
+      .all(id).map(r => JSON.parse(String(r.body)));
   }
 
   deleteNote(id: string): void {

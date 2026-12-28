@@ -30,7 +30,7 @@ These instructions apply to the whole repository (branch `v2/harness` and derive
 | `apps/server` | Thin HTTP/SSE/WS Control Plane, SQLite store, CLI, Scheduler | Active |
 | `apps/web` | React 19 + Vite 6 + Tailwind v4 Web UI | Active |
 | `apps/desktop` | Electron wrapper for Windows desktop | Active |
-| `packages/wiki` | Structured SOP knowledge and revision history. ExperienceNote migration pending. ImmunityCard remains a separate fingerprint layer. | Active research |
+| `packages/wiki` | Structured SOP retrieval over versioned SQLite notes. ImmunityCard remains a separate fingerprint layer. | Active research |
 | `packages/eval` | Paired experiments and headless evaluation | Active research |
 | `packages/sync`, `apps/local-daemon` | Research/experimental modules; do not wire new production dependencies here without explicit architectural decision | Frozen / Experimental |
 

@@ -285,6 +285,7 @@ export class HarnessServerApp {
       this.asyncCoordinator,
       this.crystallizer,
       this.acceptanceContract,
+      config.runtimeKind,
     );
 
     // Reactive Wakeup Dispatcher: automatically resumes idle/waiting_async sessions when background tasks finish
@@ -400,7 +401,7 @@ export class HarnessServerApp {
     await this.pluginBundleManager.init();
     await this.mcpManager.init();
     await this.toolManager.hydrateFromStore();
-    await this.branchManager.hydrateActiveBranches();
+    await this.branchManager.hydrateActiveBranches(!!options?.readOnly);
     if (!options?.readOnly) {
       this.scheduler.start();
       if (this.config.runtimeKind === 'local') {
@@ -1895,6 +1896,7 @@ export class HarnessServerApp {
       return c.json({
         runs,
         activeLease: this.store.runtime.getActiveLease(id) ?? null,
+        recovery: this.store.getSetting('recovery:last:' + id, null),
         latestInvocations: latestRun ? this.store.runtime.listToolInvocationsByRun(latestRun.id) : [],
         latestVerifications: latestRun ? this.store.runtime.listVerificationsByRun(latestRun.id) : [],
         artifacts: this.store.runtime.listArtifactsBySession(id),
@@ -1940,8 +1942,11 @@ export class HarnessServerApp {
       const branchId = c.req.param('branchId');
       const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
       try {
-        this.asyncCoordinator.killBranchTasks(id, branchId);
-        const res = await this.runManager.withIdleSession(id, () => this.branchManager.abortBranch(id, branchId, body.reason));
+        const res = await this.runManager.withIdleSession(id, () => {
+          if (this.store.getSession(id)?.activeBranchId !== branchId) throw new Error('非当前探索分支');
+          this.asyncCoordinator.killBranchTasks(id, branchId);
+          return this.branchManager.abortBranch(id, branchId, body.reason);
+        });
         return c.json({ ok: true, ...res, session: this.store.getSession(id) });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -2837,7 +2842,14 @@ export class HarnessServerApp {
         return c.json({ error: '标题和内容不能为空' }, 400);
       }
       const now = new Date().toISOString();
+      const constraints = body.envConstraints ?? {};
+      const validList = (v: unknown) => v === undefined || (Array.isArray(v) && v.length <= 50 && v.every(x => typeof x === 'string' && x.trim() && x.length < 128));
+      if (!validList(body.tags) || !validList(constraints.os) || !validList(constraints.requiredCapabilities) ||
+          !validList(constraints.runtimeKind) || constraints.runtimeKind?.some(k => !['local','cloud'].includes(k))) {
+        return c.json({ error: '标签和环境条件无效' }, 400);
+      }
       const note: ExperienceNote = {
+        envConstraints: constraints,
         id: body.id ?? newId('note'),
         title: body.title.trim(),
         tags: body.tags ?? [],
@@ -2848,7 +2860,7 @@ export class HarnessServerApp {
         updatedAt: now,
       };
       this.store.saveNote(note);
-      return c.json({ note });
+      return c.json({ note: this.store.listNotes().find(n => n.id === note.id) });
     });
 
     this.app.post('/api/v2/sessions/:id/summarize-note', async (c) => {
@@ -2886,12 +2898,21 @@ export class HarnessServerApp {
         tags: ['自动总结'],
         content: completion.content.trim(),
         sourceSessionId: session.id,
-        enabled: true,
+        enabled: false,
         createdAt: now,
         updatedAt: now,
       };
       this.store.saveNote(note);
-      return c.json({ note });
+      return c.json({ note: this.store.listNotes().find(n => n.id === note.id) });
+    });
+
+    this.app.get('/api/v2/notes/:id/history', c => c.json({ history: this.store.noteHistory(c.req.param('id')) }));
+    this.app.post('/api/v2/notes/:id/restore/:version', c => {
+      const id = c.req.param('id');
+      const prior = this.store.noteHistory(id).find(n => n.version === Number(c.req.param('version')));
+      if (!prior) return c.json({ error: '找不到历史版本' }, 404);
+      this.store.saveNote({ ...prior, updatedAt: new Date().toISOString() });
+      return c.json({ note: this.store.listNotes().find(n => n.id === id) });
     });
 
     this.app.delete('/api/v2/notes/:id', (c) => {

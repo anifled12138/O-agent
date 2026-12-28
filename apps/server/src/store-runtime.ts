@@ -149,6 +149,7 @@ export class RuntimeStore implements RuntimePersistencePort {
     this.ensureColumn('turns', 'superseded_by', 'TEXT');
     this.ensureColumn('tool_invocations', 'step_id', 'TEXT');
     this.ensureColumn('tool_invocations', 'branch_id', 'TEXT');
+    this.ensureColumn('runs', 'generation_json', 'TEXT');
     this.ensureColumn('tool_invocations', 'evidence_json', 'TEXT');
     this.ensureColumn('tool_invocations', 'resolution_json', 'TEXT');
   }
@@ -166,9 +167,9 @@ export class RuntimeStore implements RuntimePersistencePort {
         `INSERT INTO runs (
            id, session_id, parent_run_id, status, stop_reason, budget_exhaustion_reason,
            budget_json, usage_json, owner_runtime_id, owner_pid, workspace_dir,
-           user_prompt, final_message_id, task_state_json, created_at, updated_at, completed_at
+           user_prompt, final_message_id, task_state_json, created_at, updated_at, completed_at, generation_json
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            status = excluded.status,
            stop_reason = excluded.stop_reason,
@@ -197,6 +198,7 @@ export class RuntimeStore implements RuntimePersistencePort {
         run.createdAt,
         run.updatedAt,
         run.completedAt ?? null,
+        run.generation ? JSON.stringify(run.generation) : null,
       );
   }
 
@@ -338,6 +340,15 @@ export class RuntimeStore implements RuntimePersistencePort {
         inv.finishedAt ?? null,
         inv.evidence ? JSON.stringify(inv.evidence) : null,
       );
+  }
+
+  verifiedToolInputs(digest: string) {
+    return this.db.prepare(`SELECT i.* FROM tool_invocations i JOIN runs r ON r.id=i.run_id
+      WHERE i.status='done' AND i.branch_id IS NULL AND r.status='completed'
+        AND json_extract(i.evidence_json,'$.capability.digest')=?
+        AND json_extract(i.evidence_json,'$.outputDigest') IS NOT NULL
+        AND EXISTS (SELECT 1 FROM verification_results v WHERE v.run_id=i.run_id AND v.status='passed')
+      ORDER BY i.rowid DESC LIMIT 32`).all(digest).map(row => this.mapInvocation(row));
   }
 
   findArtifactId(sessionId: string, relPath: string, digest: string) {
@@ -682,6 +693,7 @@ export class RuntimeStore implements RuntimePersistencePort {
     return {
       id: String(r.id),
       sessionId: String(r.session_id),
+      generation: r.generation_json ? JSON.parse(String(r.generation_json)) : undefined,
       parentRunId: r.parent_run_id ? String(r.parent_run_id) : null,
       status: String(r.status) as RunStatus,
       stopReason: r.stop_reason ? String(r.stop_reason) : undefined,

@@ -140,10 +140,11 @@ it('H11/H12 rejects constant output, verifies multiple cases and preserves the w
     await expect(mgr.promoteTool(tool.id, { assertions })).rejects.toThrow(/assertion/);
     await mgr.updateTool(tool.id, { sourceCode: 'input=>({y:input.x*2})' });
     await mgr.promoteTool(tool.id, { assertions });
+    await expect(mgr.updateTool(tool.id, { sourceCode: 'input=>({y:999})' })).rejects.toThrow(/差分回放/);
     vi.spyOn(store, 'saveCustomTool').mockImplementationOnce(() => {
       throw new Error('storage unavailable');
     });
-    await expect(mgr.updateTool(tool.id, { sourceCode: 'input=>({y:999})' })).rejects.toThrow(
+    await expect(mgr.updateTool(tool.id, { sourceCode: 'input=>({y:input.x+input.x})' })).rejects.toThrow(
       /storage unavailable/,
     );
     await expect(

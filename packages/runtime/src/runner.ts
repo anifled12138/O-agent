@@ -254,6 +254,15 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
       taskId: params.sessionId, kind: 'task.created',
       payload: { runId, branchId, model: params.modelClient.config.model, budget: budgetTracker.budget },
     });
+    const generation = {
+      model: params.modelClient.config.model, provider: params.modelClient.config.id,
+      systemPromptDigest: computeDigest(params.systemPrompt), budget: { ...budgetTracker.budget },
+      knowledge: structuredClone(params.knowledge ?? []),
+      plugins: params.kernel.listPluginStates().filter(p => p.state === 'mounted').map(p => p.id).sort(),
+      capabilitiesDigest: computeDigest([...params.kernel.listActiveCapabilities(params.branchId), ...(params.extraTools ?? [])]
+        .filter(c => !params.excludeKernelTools?.has(c.name)).map(c => [c.id, c.version, c.digest]).sort()),
+    };
+    runRecord.generation = { ...generation, id: computeDigest(generation) };
     transitionTo('running');
     await params.hooks?.emit('onRunStart', {
       runId,
@@ -825,6 +834,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             status: 'running',
             evidence: {
               epoch: lease.epoch, knowledge, outcome: 'unknown',
+              modelTokensShare: Math.round((response.usage?.totalTokens ?? 0) / response.toolCalls.length),
               capability: cap && { id: cap.id, version: cap.version, digest: cap.digest },
             },
             startedAt: startedIso,
@@ -945,6 +955,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               invocation.evidence!.producedArtifactId = spilled.artifact.id;
             }
 
+            if (cap?.tier === 'L2_CAPSULE') invocation.evidence!.outputDigest = computeDigest(execRes.output);
             invocation.evidence!.outcome = 'confirmed_success';
             invocation.status = 'done';
             invocation.summary = execRes.summary ?? `完成 ${tc.name}`;
@@ -1082,9 +1093,15 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           payload: { runId, branchId, stepId: currentStepId, stepIndex, identicalBatches, cycle, allToolsFailed, stopReason },
         });
         const advice: StepGuidance[] = [];
+        const failures = invocations.filter(i => i.turnId === assistantTurn.id && (i.status === 'error' || i.status === 'denied'))
+          .map(i => ({ id: i.toolCallId, kind: i.failureClass ?? 'execution_error' as const,
+            effect: i.effectClass, chars: i.error?.length ?? 0 }));
+        let shorten = false;
         await batchHooks.emit('afterToolBatch', {
           runId, sessionId: params.sessionId, workspaceDir: params.workspaceDir,
           stepIndex, stepId: currentStepId, branchId, usage, identicalBatches, cycle, allToolsFailed, stopReason,
+          recovery: { budget: Object.freeze({ ...budgetTracker.budget }), failures,
+            shortenFailedOutputs: () => { shorten = true; } },
           advise: (message, reason = 'plugin') => {
             if (message.trim() && advice.length < 4) advice.push({ reason, message: message.trim().slice(0, 500) });
           },
@@ -1093,6 +1110,14 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           runRecord.budgetExhaustionReason = stopReason;
           transitionTo('budget_exhausted', limit.message ?? '连续三步工具输入与失败结果相同，已停止重试');
           break;
+        }
+        if (shorten && failures.length) {
+          // Only shorten this batch's failed outputs. Keep call IDs and durable turns intact.
+          for (const msg of llmMessages.slice(-toolResults.length)) {
+            if (msg.role === 'tool' && msg.content.length > 900 && failures.some(f => f.id === msg.toolCallId)) {
+              msg.content = msg.content.slice(0, 420) + '\n[已省略失败日志中段]\n' + msg.content.slice(-420);
+            }
+          }
         }
         for (const { reason, message } of advice) {
           const content = `[运行时提示]\n${message}`;
