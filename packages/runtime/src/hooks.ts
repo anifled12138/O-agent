@@ -33,6 +33,8 @@ export interface HookToolExecResult {
 }
 
 export interface AroundToolContext extends HookBaseContext {
+  invocationId?: string;
+  access?: { onAccess?: (kind: 'read' | 'write', path: string) => void };
   toolCall: ToolCallRequest;
   lease: TurnLease;
   isWorkspaceLocal: boolean;
@@ -45,6 +47,14 @@ export interface RuntimeLifecycleHook {
   /** If true, hook errors fail the stage rather than being isolated (use for security/policy hooks). */
   failClosed?: boolean;
   onRunStart?: (ctx: HookBaseContext & { userPrompt: string }) => void | Promise<void>;
+  /** Review each settled batch before the next model request. */
+  afterToolBatch?: (ctx: HookBaseContext & {
+    usage: Readonly<import('@harness/protocol').RunBudgetUsage>;
+    identicalBatches: number;
+    allToolsFailed: boolean;
+    stopReason?: string;
+    advise: (message: string) => void;
+  }) => void | Promise<void>;
   beforeContextBuild?: (
     ctx: HookBaseContext & { messages: ChatMessage[]; tools: CapabilityContract[] },
   ) => void | Promise<void>;
@@ -144,6 +154,7 @@ export class RuntimeHookRegistry {
       const hook = middlewares[index];
       let nextCalled = false;
       const next = () => {
+        if (nextCalled) return Promise.reject(new Error('Tool middleware called next twice'));
         nextCalled = true;
         return dispatch(index + 1);
       };
@@ -151,7 +162,7 @@ export class RuntimeHookRegistry {
         if (nextCalled || hook.failClosed) {
           throw err;
         }
-        return dispatch(index + 1);
+        return next();
       });
     };
     return dispatch(0);

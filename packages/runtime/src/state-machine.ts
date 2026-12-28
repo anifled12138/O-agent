@@ -68,27 +68,27 @@ export class RunStateMachine {
   }
 }
 
-export function normalizeRunBudget(partial?: Partial<RunBudget>): RunBudget {
-  return {
-    maxSteps: Math.max(1, partial?.maxSteps ?? DEFAULT_RUN_BUDGET.maxSteps),
-    maxModelRequests: Math.max(1, partial?.maxModelRequests ?? DEFAULT_RUN_BUDGET.maxModelRequests),
-    maxTotalTokens:
-      partial?.maxTotalTokens !== undefined && partial.maxTotalTokens > 0
-        ? partial.maxTotalTokens
-        : DEFAULT_RUN_BUDGET.maxTotalTokens,
-    maxWallClockMs:
-      partial?.maxWallClockMs !== undefined && partial.maxWallClockMs > 0
-        ? partial.maxWallClockMs
-        : DEFAULT_RUN_BUDGET.maxWallClockMs,
-    maxConsecutiveFailures: Math.max(
-      1,
-      partial?.maxConsecutiveFailures ?? DEFAULT_RUN_BUDGET.maxConsecutiveFailures,
-    ),
-    maxNoProgressSteps: Math.max(
-      1,
-      partial?.maxNoProgressSteps ?? DEFAULT_RUN_BUDGET.maxNoProgressSteps,
-    ),
-  };
+export function normalizeRunBudget(partial?: Partial<RunBudget>, interactive = false): RunBudget {
+  if (partial !== undefined && (!partial || typeof partial !== 'object' || Array.isArray(partial))) {
+    throw new Error('budget must be an object');
+  }
+  const budget = { ...DEFAULT_RUN_BUDGET };
+  if (interactive) {
+    delete budget.maxSteps;
+    delete budget.maxModelRequests;
+    delete budget.maxWallClockMs;
+  }
+  for (const [key, value] of Object.entries(partial ?? {})) {
+    if (key !== 'maxTotalTokens' && !Object.hasOwn(DEFAULT_RUN_BUDGET, key)) {
+      throw new Error(`Unknown budget field: ${key}`);
+    }
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new Error(`budget.${key} must be a positive safe integer`);
+    }
+    budget[key as keyof RunBudget] = value;
+  }
+  return budget;
 }
 
 export function createInitialBudgetUsage(): RunBudgetUsage {
@@ -110,8 +110,8 @@ export class BudgetTracker {
   public readonly usage: RunBudgetUsage;
   private readonly startedAtMs: number;
 
-  constructor(budget?: Partial<RunBudget>, initialUsage?: Partial<RunBudgetUsage>) {
-    this.budget = normalizeRunBudget(budget);
+  constructor(budget?: Partial<RunBudget>, initialUsage?: Partial<RunBudgetUsage>, interactive = false) {
+    this.budget = normalizeRunBudget(budget, interactive);
     this.usage = { ...createInitialBudgetUsage(), ...initialUsage };
     this.startedAtMs = Date.now() - this.usage.elapsedMs;
   }
@@ -152,14 +152,14 @@ export class BudgetTracker {
 
   checkBeforeStep(): { exhausted: boolean; reason?: BudgetExhaustionReason; message?: string } {
     this.refreshElapsed();
-    if (this.usage.steps >= this.budget.maxSteps) {
+    if (this.budget.maxSteps !== undefined && this.usage.steps >= this.budget.maxSteps) {
       return {
         exhausted: true,
         reason: 'max_steps',
         message: `已达到单轮最大工具执行步数上限（${this.budget.maxSteps} 步）`,
       };
     }
-    if (this.usage.modelRequests >= this.budget.maxModelRequests) {
+    if (this.budget.maxModelRequests !== undefined && this.usage.modelRequests >= this.budget.maxModelRequests) {
       return {
         exhausted: true,
         reason: 'max_model_requests',

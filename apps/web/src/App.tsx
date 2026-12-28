@@ -266,10 +266,12 @@ export default function App() {
           setPendingSteerCount((c) => Math.max(0, c - ev.messages.length));
           showToast(`已实时注入 ${ev.messages.length} 条插话引导约束`);
         } else if (ev.type === 'verification_completed') {
-          if (ev.report.passed) {
+          if (ev.report.status === 'passed') {
             showToast(`交付验证通过：${ev.report.summary}`);
-          } else {
+          } else if (ev.report.status === 'failed') {
             showToast(`交付验证未通过：${ev.report.summary}`, true);
+          } else {
+            showToast(`验证状态：${ev.report.summary}`);
           }
         } else if (ev.type === 'recovery_applied') {
           setLastRecoveryReport(ev.report);

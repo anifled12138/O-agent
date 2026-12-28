@@ -33,7 +33,7 @@ import {
 } from '@harness/provider';
 import { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
-import { RuntimeHookRegistry } from '@harness/runtime';
+import { RuntimeHookRegistry, normalizeRunBudget } from '@harness/runtime';
 import {
   ApprovalBroker,
   type ApprovalDecision,
@@ -228,6 +228,7 @@ export class HarnessServerApp {
             kernel: this.kernel,
             bootstrap: this.bootstrap,
             toolManager: this.toolManager,
+            branchManager: this.branchManager,
             scheduler: this.scheduler,
             approvalBroker: this.approvalBroker,
             interactionBroker: this.interactionBroker,
@@ -282,12 +283,14 @@ export class HarnessServerApp {
       const modelClient = this.resolveModelClient(latestSession.providerId, latestSession.model);
       this.runManager.startRun(sessionId, async ({ signal, emit }) => {
         await runRealAgentTurn({
+          interactive: true,
           session: latestSession,
           userContent: content,
           modelClient,
           kernel: this.kernel,
           bootstrap: this.bootstrap,
           toolManager: this.toolManager,
+          branchManager: this.branchManager,
           scheduler: this.scheduler,
           remoteToolExecutor: this.buildRemoteToolExecutor(latestSession),
           approvalBroker: this.approvalBroker,
@@ -1242,6 +1245,8 @@ export class HarnessServerApp {
       if (!session) return c.json({ error: '会话不存在' }, 404);
       const body = (await c.req.json()) as {
         content: string;
+        budget?: Parameters<typeof normalizeRunBudget>[0];
+        taskMode?: 'continue' | 'new';
         attachments?: MessageAttachment[];
         providerId?: string;
         model?: string;
@@ -1250,8 +1255,13 @@ export class HarnessServerApp {
         return c.json({ error: '消息不能为空' }, 400);
       }
 
+      let budget;
       let modelClient;
       try {
+        if (body.taskMode !== undefined && body.taskMode !== 'continue' && body.taskMode !== 'new') {
+          return c.json({ error: 'Invalid taskMode' }, 400);
+        }
+        budget = normalizeRunBudget(body.budget, true);
         modelClient = this.resolveModelClient(
           body.providerId ?? session.providerId,
           body.model ?? session.model,
@@ -1272,7 +1282,10 @@ export class HarnessServerApp {
       try {
         this.runManager.startRun(session.id, async ({ signal, emit }) => {
           await runRealAgentTurn({
+            interactive: true,
             session,
+            budget,
+            taskMode: body.taskMode,
             userContent: body.content?.trim() || '请查看我发送的附件。',
             attachments: body.attachments,
             modelClient,
@@ -1467,6 +1480,32 @@ export class HarnessServerApp {
       const ckpt = this.store.getCheckpoint(target.checkpointId);
       if (!ckpt) return c.json({ error: '对应的检查点快照不存在' }, 404);
 
+      if (session.activeBranchId || this.runManager.isRunning(session.id)) {
+        return c.json({ error: 'Finish the active run or exploration branch before rollback' }, 409);
+      }
+      const { invalidatedIds, preservedDoneIds } = computeStepInvalidationClosure(session.planSteps, stepId);
+      if (this.store.workspace.history(session.id).length) {
+        try {
+          const op = newId('rollback');
+          const result = await this.runManager.withIdleSession(session.id, () =>
+            this.store.workspace.rewrite(session.id, op, session.workspaceDir, session.planSteps, stepId, '', true),
+          );
+          session.planSteps = result.updatedSteps;
+          session.lastWorkspaceManifest = result.head;
+          session.updatedAt = new Date().toISOString();
+          this.store.runtime.markStepsSuperseded(session.id, result.invalidatedIds, op);
+          this.store.saveSession(session);
+          return c.json({
+            ok: true, verified: true, workspaceTreeHash: result.head.workspaceTreeHash,
+            invalidatedDownstreamIds: result.invalidatedIds, preservedDoneIds: result.preservedDoneIds, session,
+          });
+        } catch (err) {
+          return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+        }
+      }
+      if (preservedDoneIds.length) {
+        return c.json({ error: 'Missing file evidence for retained steps' }, 409);
+      }
       let restored;
       try {
         restored = await restoreWorkspaceSnapshot(
@@ -1483,11 +1522,6 @@ export class HarnessServerApp {
         return c.json({ error: msg }, 400);
       }
 
-      // Compute downstream closure (excluding the target step itself, which stays done at its checkpoint)
-      const { invalidatedIds, preservedDoneIds } = computeStepInvalidationClosure(
-        session.planSteps,
-        stepId,
-      );
       const downstreamSet = new Set(invalidatedIds.filter((id) => id !== stepId));
       session.planSteps = session.planSteps.map((s) =>
         downstreamSet.has(s.id)
@@ -1512,6 +1546,9 @@ export class HarnessServerApp {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
       const stepId = c.req.param('stepId');
+      if (session.activeBranchId || this.runManager.isRunning(session.id)) {
+        return c.json({ error: 'Finish the active run or exploration branch before rewriting' }, 409);
+      }
       const body = (await c.req.json().catch(() => ({}))) as {
         instruction?: string;
         restoreCheckpoint?: boolean;
@@ -1622,6 +1659,7 @@ export class HarnessServerApp {
           emit({ type: 'plan_update', steps: session.planSteps });
           emit({ type: 'recovery_applied', report: recovery.report });
           await runRealAgentTurn({
+            interactive: true,
             session,
             userContent: prepared.rewritePrompt,
             priorMessagesOverride: activeTurns.length > 0 ? recovery.messages : undefined,
@@ -1693,8 +1731,11 @@ export class HarnessServerApp {
       const content = String(body.content ?? '').trim();
       if (!content) return c.json({ error: '引导指令内容不能为空' }, 400);
       const mode = body.mode === 'follow_up' ? 'follow_up' : 'steer';
+      const running = this.runManager.isRunning(id);
+      if (!running && mode === 'follow_up') return c.json({ error: 'Session is idle' }, 409);
       const item = this.runManager.steer(id, content, mode);
-      return c.json({ ok: true, item, pending: this.runManager.listPendingSteering(id) });
+      return c.json({ ok: true, item, pending: this.runManager.listPendingSteering(id),
+        delivery: !running ? 'queued_for_resume' : mode === 'steer' ? 'next_step' : 'after_run' });
     });
 
     // Inspect durable runtime runs, tool invocations, artifacts, and verification reports
@@ -1728,7 +1769,7 @@ export class HarnessServerApp {
       const id = c.req.param('id');
       const body = (await c.req.json().catch(() => ({}))) as { title?: string };
       try {
-        const branch = await this.branchManager.openBranch(id, body.title);
+        const branch = await this.runManager.withIdleSession(id, () => this.branchManager.openBranch(id, body.title));
         return c.json({ ok: true, branch, session: this.store.getSession(id) });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -1740,7 +1781,7 @@ export class HarnessServerApp {
       const branchId = c.req.param('branchId');
       const body = (await c.req.json().catch(() => ({}))) as { summary?: string };
       try {
-        const res = await this.branchManager.commitBranch(id, branchId, body.summary);
+        const res = await this.runManager.withIdleSession(id, () => this.branchManager.commitBranch(id, branchId, body.summary));
         return c.json({ ok: true, ...res, session: this.store.getSession(id) });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -1752,7 +1793,7 @@ export class HarnessServerApp {
       const branchId = c.req.param('branchId');
       const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
       try {
-        const res = await this.branchManager.abortBranch(id, branchId, body.reason);
+        const res = await this.runManager.withIdleSession(id, () => this.branchManager.abortBranch(id, branchId, body.reason));
         return c.json({ ok: true, ...res, session: this.store.getSession(id) });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);

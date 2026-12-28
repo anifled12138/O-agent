@@ -1,3 +1,4 @@
+import { manifestHash } from '@harness/dag';
 import {
   computeDigest,
   newId,
@@ -149,6 +150,10 @@ export class BranchStagingManager {
       createdAt: now,
     };
 
+    const head = this.store.workspace.history(sessionId).at(-1);
+    this.store.workspace.begin(sessionId, `open:${branch.id}`, 'user_external_sync',
+      head?.after ?? baseManifest, session.workspaceDir);
+    this.store.workspace.finish(sessionId, `open:${branch.id}`, baseManifest, []);
     this.ensureBranchScope(branch.id);
     this.store.evolution.saveBranch(branch);
     session.activeBranchId = branch.id;
@@ -321,6 +326,21 @@ export class BranchStagingManager {
     }
 
     const postManifest = await this.store.workspace.cas.capture(session.workspaceDir, true);
+    const latest = this.store.runtime.getLatestRun(sessionId);
+    if (!latest || latest.status !== 'completed' ||
+        !this.store.runtime.listTurnsByRun(latest.id).some((t) => t.branchId === branchId) ||
+        this.store.runtime.listVerificationsByRun(latest.id).at(-1)?.status !== 'passed') {
+      throw new Error('Branch requires a completed run with passing verification');
+    }
+    const head = this.store.workspace.history(sessionId).at(-1)?.after;
+    if (postManifest.captureStatus !== 'complete' || postManifest.workspaceTreeHash !== head?.workspaceTreeHash) {
+      throw new Error('Workspace changed since verification');
+    }
+    for (const staged of this.store.evolution.listStagedTools(branchId)) {
+      if (staged.status === 'staged' && this.store.getCustomTool(staged.name)) {
+        throw new Error(`Tool already exists: ${staged.name}`);
+      }
+    }
     const baseFiles = branch.baseManifest?.files ?? {};
     const changedFiles = Array.from(
       new Set([...Object.keys(baseFiles), ...Object.keys(postManifest.files)]),
@@ -328,120 +348,124 @@ export class BranchStagingManager {
       .filter((p) => baseFiles[p] !== postManifest.files[p])
       .sort();
 
-    // Dispose branch overlay BEFORE promoting to global registry to avoid name collisions
-    const scope = this.branchScopes.get(branchId);
-    if (scope) {
-      this.branchScopes.delete(branchId);
-      await scope.dispose();
-    }
+    const scopes: Scope[] = [];
+    let published;
+    try {
+      published = this.store.evolution.publishBranch(() => {
+        const now = new Date().toISOString();
+        const promotedTools: string[] = [];
+        for (const st of this.store.evolution.listStagedTools(branchId)) {
+          if (st.status !== 'staged') continue;
+          const scope = this.kernel.rootScope.fork(`published:${st.name}`);
+          scopes.push(scope);
+          this.toolManager.publishStagedTool({
+            name: st.name,
+            description: st.description,
+            sourceCode: st.sourceCode,
+            sampleInput: st.sampleInput,
+            tier: st.tier,
+            permissions: st.permissions,
+          }, scope);
+          st.status = 'committed';
+          st.updatedAt = now;
+          this.store.evolution.saveStagedTool(st);
+          promotedTools.push(st.name);
+        }
 
-    const now = new Date().toISOString();
-    const promotedTools: string[] = [];
-    for (const st of this.store.evolution.listStagedTools(branchId)) {
-      if (st.status !== 'staged') continue;
-      if (!this.store.getCustomTool(st.name)) {
-        await this.toolManager.createTool({
-          name: st.name,
-          description: st.description,
-          sourceCode: st.sourceCode,
-          sampleInput: st.sampleInput,
-          tier: st.tier,
-          permissions: st.permissions,
-          workspaceDir: session.workspaceDir,
-          taskId: sessionId,
+        const activatedAutomations: string[] = [];
+        for (const sa of this.store.evolution.listStagedAutomations(branchId)) {
+          if (sa.status !== 'pending_commit') continue;
+          this.scheduler.createJob({
+            name: sa.name,
+            cronExpression: sa.cronExpression,
+            prompt: sa.prompt,
+            workspaceDir: sa.workspaceDir ?? session.workspaceDir,
+            providerId: sa.providerId ?? session.providerId ?? undefined,
+            model: sa.model ?? session.model ?? undefined,
+            enabled: true,
+          });
+          sa.status = 'committed';
+          sa.updatedAt = now;
+          this.store.evolution.saveStagedAutomation(sa);
+          activatedAutomations.push(sa.name);
+        }
+
+        const promotedNotes: string[] = [];
+        for (const sn of this.store.evolution.listStagedNotes(branchId)) {
+          if (sn.status !== 'staged') continue;
+          this.store.saveNote({
+            id: newId('note'),
+            title: sn.title,
+            tags: sn.tags,
+            content: sn.content,
+            sourceSessionId: sessionId,
+            enabled: true,
+            createdAt: now,
+            updatedAt: now,
+          });
+          sn.status = 'committed';
+          sn.updatedAt = now;
+          this.store.evolution.saveStagedNote(sn);
+          promotedNotes.push(sn.title);
+        }
+
+        // Squash Merge: mark verbose exploration turns superseded (keep audit!), append 1 clean summary turn to main
+        const squashedTurns = this.store.runtime.markBranchTurnsSuperseded(
+          sessionId,
+          branchId,
+          `squash:${branchId}`,
+        );
+        const squashText = [
+          `[探索分支已验证并 Squash 合并：${branch.title}]`,
+          summary?.trim() ? `结论摘要：${summary.trim()}` : '',
+          changedFiles.length > 0 ? `合入文件变更：${changedFiles.join(', ')}` : '无文件变更',
+          promotedTools.length > 0 ? `晋级工具：${promotedTools.join(', ')}` : '',
+          activatedAutomations.length > 0 ? `激活定时任务：${activatedAutomations.join(', ')}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        this.store.runtime.appendTurn({
+          id: newId('turn'),
+          runId: `squash_${branchId}`,
+          sessionId,
+          stepIndex: 0,
+          stepId: `branch_squash_${branchId}`,
+          branchId: 'main',
+          role: 'assistant',
+          content: squashText,
+          createdAt: now,
         });
-      }
-      st.status = 'committed';
-      st.updatedAt = now;
-      this.store.evolution.saveStagedTool(st);
-      promotedTools.push(st.name);
-    }
 
-    const activatedAutomations: string[] = [];
-    for (const sa of this.store.evolution.listStagedAutomations(branchId)) {
-      if (sa.status !== 'pending_commit') continue;
-      this.scheduler.createJob({
-        name: sa.name,
-        cronExpression: sa.cronExpression,
-        prompt: sa.prompt,
-        workspaceDir: sa.workspaceDir ?? session.workspaceDir,
-        providerId: sa.providerId ?? session.providerId ?? undefined,
-        model: sa.model ?? session.model ?? undefined,
-        enabled: true,
+        branch.status = 'committed';
+        branch.summary = summary?.trim() || squashText;
+        branch.closedAt = now;
+        this.store.evolution.saveBranch(branch);
+
+        session.activeBranchId = null;
+        if (postManifest.captureStatus === 'complete') {
+          session.lastWorkspaceManifest = postManifest;
+        }
+        session.updatedAt = now;
+        this.store.saveSession(session);
+
+        return {
+          branch,
+          promotedTools,
+          activatedAutomations,
+          promotedNotes,
+          changedFiles,
+          squashedTurns,
+        };
       });
-      sa.status = 'committed';
-      sa.updatedAt = now;
-      this.store.evolution.saveStagedAutomation(sa);
-      activatedAutomations.push(sa.name);
+    } catch (error) {
+      await Promise.all(scopes.map((scope) => scope.dispose()));
+      throw error;
     }
-
-    const promotedNotes: string[] = [];
-    for (const sn of this.store.evolution.listStagedNotes(branchId)) {
-      if (sn.status !== 'staged') continue;
-      this.store.saveNote({
-        id: newId('note'),
-        title: sn.title,
-        tags: sn.tags,
-        content: sn.content,
-        sourceSessionId: sessionId,
-        enabled: true,
-        createdAt: now,
-        updatedAt: now,
-      });
-      sn.status = 'committed';
-      sn.updatedAt = now;
-      this.store.evolution.saveStagedNote(sn);
-      promotedNotes.push(sn.title);
-    }
-
-    // Squash Merge: mark verbose exploration turns superseded (keep audit!), append 1 clean summary turn to main
-    const squashedTurns = this.store.runtime.markBranchTurnsSuperseded(
-      sessionId,
-      branchId,
-      `squash:${branchId}`,
-    );
-    const squashText = [
-      `[探索分支已验证并 Squash 合并：${branch.title}]`,
-      summary?.trim() ? `结论摘要：${summary.trim()}` : '',
-      changedFiles.length > 0 ? `合入文件变更：${changedFiles.join(', ')}` : '无文件变更',
-      promotedTools.length > 0 ? `晋级工具：${promotedTools.join(', ')}` : '',
-      activatedAutomations.length > 0 ? `激活定时任务：${activatedAutomations.join(', ')}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    this.store.runtime.appendTurn({
-      id: newId('turn'),
-      runId: `squash_${branchId}`,
-      sessionId,
-      stepIndex: 0,
-      stepId: `branch_squash_${branchId}`,
-      branchId: 'main',
-      role: 'assistant',
-      content: squashText,
-      createdAt: now,
-    });
-
-    branch.status = 'committed';
-    branch.summary = summary?.trim() || squashText;
-    branch.closedAt = now;
-    this.store.evolution.saveBranch(branch);
-
-    session.activeBranchId = null;
-    if (postManifest.captureStatus === 'complete') {
-      session.lastWorkspaceManifest = postManifest;
-    }
-    session.updatedAt = now;
-    this.store.saveSession(session);
-
-    return {
-      branch,
-      promotedTools,
-      activatedAutomations,
-      promotedNotes,
-      changedFiles,
-      squashedTurns,
-    };
+    const overlay = this.branchScopes.get(branchId);
+    this.branchScopes.delete(branchId);
+    await overlay?.dispose();
+    return published;
   }
 
   async abortBranch(
@@ -462,17 +486,37 @@ export class BranchStagingManager {
       throw new Error(`探索分支 ${branchId} 不存在或已关闭`);
     }
 
-    // 1. Roll back workspace files to branch baseManifest via CAS
-    let restoredWorkspace = false;
-    if (branch.baseManifest) {
-      const current = await this.store.workspace.cas.capture(session.workspaceDir, true);
-      if (
-        current.captureStatus === 'complete' &&
-        current.workspaceTreeHash !== branch.baseManifest.workspaceTreeHash
-      ) {
-        await this.store.workspace.cas.apply(session.workspaceDir, current, branch.baseManifest);
-        restoredWorkspace = true;
+    // Reverse only recorded branch writes. Never treat the live tree as the agent's postimage.
+    const current = await this.store.workspace.cas.capture(session.workspaceDir, true);
+    if (current.captureStatus !== 'complete') throw new Error('Incomplete workspace');
+    const history = this.store.workspace.history(sessionId);
+    const start = history.findIndex((row) => row.invocation === `open:${branchId}`);
+    if (start < 0) throw new Error('Missing branch journal boundary');
+    const files: Record<string, string> = Object.assign(Object.create(null), current.files);
+    const protectedPaths = new Set<string>();
+    for (const row of history.slice(start + 1).reverse()) {
+      if (!row.after || !row.evidence) throw new Error('Uncertain workspace operation');
+      for (const file of row.evidence.writes) {
+        if (row.stepId === 'user_external_sync') protectedPaths.add(file);
+        if (protectedPaths.has(file)) continue;
+        if (files[file] !== row.after.files[file]) throw new Error(`Workspace conflict: ${file}`);
+        if (row.before.files[file]) files[file] = row.before.files[file];
+        else delete files[file];
       }
+    }
+    const target = { ...current, files, workspaceTreeHash: manifestHash(files) };
+    const restoredWorkspace = target.workspaceTreeHash !== current.workspaceTreeHash;
+    const head = history.at(-1)!.after!;
+    if (current.workspaceTreeHash !== head.workspaceTreeHash) {
+      const sync = newId('usersync');
+      this.store.workspace.begin(sessionId, sync, 'user_external_sync', head, session.workspaceDir);
+      this.store.workspace.finish(sessionId, sync, current, []);
+    }
+    if (restoredWorkspace) {
+      const undo = newId('undo');
+      this.store.workspace.begin(sessionId, undo, `abort:${branchId}`, current, session.workspaceDir);
+      await this.store.workspace.cas.apply(session.workspaceDir, current, target);
+      this.store.workspace.finish(sessionId, undo, target, []);
     }
 
     // 2. Atomically dispose branch Scope -> unloads all overlay capabilities from Microkernel!
@@ -524,7 +568,7 @@ export class BranchStagingManager {
 
     session.activeBranchId = null;
     if (branch.baseManifest) {
-      session.lastWorkspaceManifest = branch.baseManifest;
+      session.lastWorkspaceManifest = target;
     }
     session.updatedAt = now;
     this.store.saveSession(session);

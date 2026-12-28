@@ -38,13 +38,14 @@ export type BudgetExhaustionReason =
   | 'max_steps'
   | 'max_model_requests'
   | 'max_total_tokens'
+  | 'model_output_limit'
   | 'max_wall_clock'
   | 'max_consecutive_failures'
   | 'max_no_progress';
 
 export interface RunBudget {
-  maxSteps: number;
-  maxModelRequests: number;
+  maxSteps?: number;
+  maxModelRequests?: number;
   maxTotalTokens?: number;
   maxWallClockMs?: number;
   maxConsecutiveFailures: number;

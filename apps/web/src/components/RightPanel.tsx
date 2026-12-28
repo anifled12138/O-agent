@@ -395,7 +395,7 @@ export function RightPanel({
             <div className="mx-3.5 mt-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/60 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 truncate">
                 <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                局部恢复已裁剪 {lastRecoveryReport.prunedTurnCount} 轮失效历史
+                局部恢复已裁剪 {lastRecoveryReport.prunedTurns} 轮失效历史
               </span>
               <span className="font-mono text-[10px] shrink-0">
                 -{lastRecoveryReport.savedTokens} tok

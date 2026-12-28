@@ -1,9 +1,9 @@
+import { sha256Hex } from '@harness/protocol';
 import { promises as fs } from 'node:fs';
 import { execFile } from 'node:child_process';
-import path from 'node:path';
+import { buildSanitizedEnv, safeResolveReal } from '@harness/kernel';
 import { promisify } from 'node:util';
 import {
-  computeDigest,
   newId,
   type RuntimeFailureClass,
   type VerificationCheckResult,
@@ -74,39 +74,6 @@ export function getFailureGuidance(failureClass: RuntimeFailureClass): string {
   }
 }
 
-/**
- * Tracks repeated identical failing tool invocations to stop fruitless retry loops early.
- */
-export class RepeatedFailureDetector {
-  private readonly counts = new Map<string, number>();
-
-  constructor(private readonly maxIdenticalFailures = 3) {}
-
-  recordFailure(toolName: string, args: Record<string, unknown>, failureClass: RuntimeFailureClass): {
-    fingerprint: string;
-    repeatCount: number;
-    loopDetected: boolean;
-  } {
-    const fingerprint = computeDigest({ toolName, args, failureClass });
-    const repeatCount = (this.counts.get(fingerprint) ?? 0) + 1;
-    this.counts.set(fingerprint, repeatCount);
-    return {
-      fingerprint,
-      repeatCount,
-      loopDetected: repeatCount >= this.maxIdenticalFailures,
-    };
-  }
-
-  recordSuccess(toolName: string, args: Record<string, unknown>): void {
-    // Clear matching entries if the same tool+args eventually succeeds
-    for (const key of this.counts.keys()) {
-      if (key === computeDigest({ toolName, args, failureClass: 'transient_network' })) {
-        this.counts.delete(key);
-      }
-    }
-  }
-}
-
 export interface VerificationSpec {
   id: string;
   name: string;
@@ -129,6 +96,8 @@ export interface VerificationInput {
   mutatedPaths: string[];
   hasMutations: boolean;
   specs?: VerificationSpec[];
+  commandFailures?: string[];
+  expectedDigests?: ReadonlyMap<string, string>;
   signal?: AbortSignal;
 }
 
@@ -143,12 +112,23 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
 
   // Default minimum evidence verifier whenever the agent mutated workspace files
   if (input.hasMutations && effectiveSpecs.length === 0) {
-    for (const rel of Array.from(new Set(input.mutatedPaths)).slice(0, 12)) {
+    for (const rel of new Set(input.mutatedPaths)) {
       effectiveSpecs.push({
         id: `verify_file_${rel}`,
         name: `验证产物存在: ${rel}`,
         kind: 'file_exists',
         relPath: rel,
+      });
+    }
+  }
+
+  if (!input.specs?.length) {
+    for (const [index, failure] of (input.commandFailures ?? []).entries()) {
+      effectiveSpecs.push({
+        id: `command_failure_${index}`,
+        kind: 'custom',
+        name: '命令尚未成功重试',
+        run: async () => ({ passed: false, summary: failure }),
       });
     }
   }
@@ -171,9 +151,10 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
     const started = performance.now();
     try {
       if (spec.kind === 'file_exists' && spec.relPath) {
-        const abs = path.resolve(input.workspaceDir, spec.relPath);
+        const abs = await safeResolveReal(input.workspaceDir, spec.relPath);
         const st = await fs.stat(abs).catch(() => null);
-        const passed = Boolean(st && st.isFile());
+        const digest = input.expectedDigests?.get(spec.relPath);
+        const passed = Boolean(st?.isFile() && (!digest || 'sha256:' + sha256Hex(await fs.readFile(abs)) === digest));
         checks.push({
           id: spec.id,
           name: spec.name,
@@ -181,7 +162,7 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
           passed,
           summary: passed
             ? `文件存在 (${st!.size} bytes): ${spec.relPath}`
-            : `预期文件缺失或不可读: ${spec.relPath}`,
+            : `预期文件缺失、不可读或内容已变化: ${spec.relPath}`,
           durationMs: Math.round(performance.now() - started),
         });
       } else if (spec.kind === 'command' && spec.command) {
@@ -189,10 +170,11 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
         const shellArgs =
           process.platform === 'win32'
             ? ['-NoProfile', '-Command', spec.command]
-            : ['-lc', spec.command];
+            : ['-c', spec.command];
         try {
           const { stdout, stderr } = await execFileAsync(shellFile, shellArgs, {
             cwd: input.workspaceDir,
+            env: buildSanitizedEnv(),
             timeout: Math.min(Math.max(spec.timeoutMs ?? 60_000, 1000), 180_000),
             maxBuffer: 1024 * 1024,
             signal: input.signal,

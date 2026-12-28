@@ -163,6 +163,20 @@ export class EvolutionStore {
     `);
   }
 
+  // Synchronous only. Never yield a shared SQLite connection inside this savepoint.
+  publishBranch<T>(publish: () => T): T {
+    this.db.exec('SAVEPOINT publish_branch');
+    try {
+      const result = publish();
+      if (result instanceof Promise) throw new Error('Async branch publication is not supported');
+      this.db.exec('RELEASE publish_branch');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK TO publish_branch; RELEASE publish_branch');
+      throw error;
+    }
+  }
+
   saveBranch(branch: ExplorationBranch): void {
     this.db
       .prepare(

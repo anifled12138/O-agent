@@ -29,6 +29,8 @@ function normalizeErrorSignature(errMsg: string): string {
 
 interface PendingFailureTrace {
   workspaceHash: string;
+  runId: string;
+  command: unknown;
   toolName: string;
   commandPrefix?: string;
   failureClass: RuntimeFailureClass;
@@ -123,6 +125,8 @@ export function createFailureImmunityPlugin(params: {
             const list = recentFailures.get(ctx.sessionId) ?? [];
             list.push({
               workspaceHash: wsHash,
+              runId: ctx.runId,
+              command: ctx.toolCall.arguments.command,
               toolName: ctx.toolCall.name,
               commandPrefix: cmdPrefix,
               failureClass: ctx.failureClass ?? 'execution_error',
@@ -163,7 +167,8 @@ export function createFailureImmunityPlugin(params: {
           const failures = recentFailures.get(ctx.sessionId);
           if (!failures || failures.length === 0) return;
           const idx = failures.findIndex(
-            (f) => f.toolName === ctx.toolCall.name && f.workspaceHash === wsHash,
+            (f) => f.toolName === ctx.toolCall.name && f.workspaceHash === wsHash &&
+              f.runId === ctx.runId && f.command === ctx.toolCall.arguments.command,
           );
           if (idx < 0) return;
           const recovered = failures.splice(idx, 1)[0];

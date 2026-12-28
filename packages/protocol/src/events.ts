@@ -8,6 +8,8 @@ export type EventKind =
   | 'task.failed'
   | 'task.paused'
   | 'run.steered'
+  | 'run.step_reviewed'
+  | 'run.guidance'
   | 'context.compacted'
   | 'verification.completed'
   | 'dag.planned'

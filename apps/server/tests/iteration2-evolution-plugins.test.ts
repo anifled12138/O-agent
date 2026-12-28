@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '@harness/protocol';
 import { MockModelClient } from '@harness/provider';
 import { HarnessServerApp } from '../src/app.js';
@@ -60,6 +60,7 @@ describe('Iteration 2: Pluggable MVCC Branch Staging & Zero-Resident-Token Failu
     };
     expect(branch.status).toBe('active');
     expect(server.store.getSession(session.id)?.activeBranchId).toBe(branch.id);
+    await expect(server.branchManager.commitBranch(session.id, branch.id)).rejects.toThrow(/verification/i);
 
     // Run a real Agent turn inside the active exploration branch:
     // 1. Mutate main.txt + create branch_only.txt
@@ -155,6 +156,13 @@ describe('Iteration 2: Pluggable MVCC Branch Staging & Zero-Resident-Token Failu
     expect(server.kernel.listActiveCapabilities().some((c) => c.name === 'branch_calc')).toBe(false);
 
     // Abort the exploration branch via REST API
+    const manualPath = path.join(session.workspaceDir, 'manual.txt');
+    await fs.writeFile(manualPath, 'KEEP');
+    await fs.writeFile(mainFilePath, 'MANUAL');
+    await expect(server.branchManager.abortBranch(session.id, branch.id)).rejects.toThrow(/conflict/i);
+    expect(await fs.readFile(mainFilePath, 'utf8')).toBe('MANUAL');
+    expect(server.store.getSession(session.id)?.activeBranchId).toBe(branch.id);
+    await fs.writeFile(mainFilePath, 'BRANCH_DIRTY_OVERRIDE');
     const abortRes = await server.app.request(`/api/v2/sessions/${session.id}/branches/${branch.id}/abort`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -178,6 +186,7 @@ describe('Iteration 2: Pluggable MVCC Branch Staging & Zero-Resident-Token Failu
     // 1) Active branch cleared
     expect(server.store.getSession(session.id)?.activeBranchId ?? null).toBeNull();
     // 2) Workspace rolled back via CAS
+    expect(await fs.readFile(manualPath, 'utf8')).toBe('KEEP');
     expect(await fs.readFile(mainFilePath, 'utf8')).toBe('MAIN_ORIGINAL_v1');
     await expect(fs.stat(path.join(session.workspaceDir, 'branch_only.txt'))).rejects.toThrow();
     // 3) Branch overlay tool atomically disposed
@@ -281,6 +290,17 @@ describe('Iteration 2: Pluggable MVCC Branch Staging & Zero-Resident-Token Failu
     });
 
     // Commit branch via REST API
+    const job = vi.spyOn(server.scheduler, 'createJob').mockImplementationOnce(() => {
+      throw new Error('scheduler publication failed');
+    });
+    try {
+      await expect(server.branchManager.commitBranch(session.id, branch.id)).rejects.toThrow(/publication failed/);
+      expect(server.store.getCustomTool('branch_promoted_tool')).toBeFalsy();
+      expect(server.store.getSession(session.id)?.activeBranchId).toBe(branch.id);
+      expect(server.kernel.listActiveCapabilities().some((c) => c.name === 'branch_promoted_tool')).toBe(false);
+    } finally {
+      job.mockRestore();
+    }
     const commitRes = await server.app.request(`/api/v2/sessions/${session.id}/branches/${branch.id}/commit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

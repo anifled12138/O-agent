@@ -65,6 +65,12 @@ export class SteeringQueue {
     return { ...picked, consumedAt: new Date().toISOString() };
   }
 
+  requeueFollowUp(item: SteeringMessage): void {
+    const queue = this.queues.get(item.sessionId) ?? [];
+    queue.unshift({ ...item, consumedAt: undefined });
+    this.queues.set(item.sessionId, queue);
+  }
+
   listPending(sessionId: string): SteeringMessage[] {
     return [...(this.queues.get(sessionId) ?? [])];
   }

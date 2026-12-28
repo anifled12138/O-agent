@@ -46,6 +46,7 @@ import { computeDigest, type CapabilityContract } from '@harness/protocol';
 
 export const IGNORED_DIRS = new Set([
   '.git',
+  '.o-artifacts',
   'node_modules',
   'dist',
   'build',

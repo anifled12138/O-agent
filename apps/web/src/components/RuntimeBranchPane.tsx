@@ -382,9 +382,9 @@ export function RuntimeBranchPane({
             </span>
           </div>
           <div className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 leading-relaxed">
-            已裁剪 {lastRecoveryReport.prunedTurnCount} 轮失效轨迹，保留 {lastRecoveryReport.preservedStepIds.length} 个独立步骤与{' '}
-            {lastRecoveryReport.preservedFiles.length} 个有效文件产物（{formatTokens(lastRecoveryReport.beforeTokens)} →{' '}
-            {formatTokens(lastRecoveryReport.afterTokens)} tokens）。
+            已裁剪 {lastRecoveryReport.prunedTurns} 轮失效轨迹，保留 {lastRecoveryReport.preservedStepIds.length} 个独立步骤与{' '}
+            {lastRecoveryReport.preservedFiles.length} 个有效文件产物（{formatTokens(lastRecoveryReport.beforeEstimatedTokens)} →{' '}
+            {formatTokens(lastRecoveryReport.afterEstimatedTokens)} tokens）。
           </div>
         </section>
       )}
@@ -412,48 +412,52 @@ export function RuntimeBranchPane({
               <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-1.5 border border-zinc-100 dark:border-zinc-800/80">
                 <div className="text-[10px] text-zinc-400">步数 / 调用</div>
                 <div className="font-mono text-xs font-medium text-zinc-800 dark:text-zinc-200">
-                  {latestRun.stepsUsed} / {latestInvocations.length}
+                  {latestRun.usage?.steps ?? 0} / {latestInvocations.length}
                 </div>
               </div>
               <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-1.5 border border-zinc-100 dark:border-zinc-800/80">
                 <div className="text-[10px] text-zinc-400">总 Token</div>
                 <div className="font-mono text-xs font-medium text-zinc-800 dark:text-zinc-200">
-                  {formatTokens(latestRun.promptTokensUsed + latestRun.completionTokensUsed)}
+                  {formatTokens(latestRun.usage?.totalTokens ?? 0)}
                 </div>
               </div>
               <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-1.5 border border-zinc-100 dark:border-zinc-800/80">
                 <div className="text-[10px] text-zinc-400">缓存命中</div>
                 <div className="font-mono text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                  {formatTokens(latestRun.cachedPromptTokensUsed)}
+                  {formatTokens(latestRun.usage?.cachedPromptTokens ?? 0)}
                 </div>
               </div>
             </div>
 
-            {latestRun.terminationReason && (
+            {latestRun.stopReason && (
               <div className="text-[11px] text-zinc-500 dark:text-zinc-400 bg-zinc-50 dark:bg-zinc-950 rounded-lg px-2 py-1.5">
-                终止说明：{latestRun.terminationReason}
+                终止说明：{latestRun.stopReason}
               </div>
             )}
 
             {latestVerification && (
               <div
                 className={`rounded-lg p-2 border space-y-1 ${
-                  latestVerification.passed
+                  latestVerification.status === 'passed'
                     ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200/70 dark:border-emerald-900/50'
-                    : 'bg-rose-50/70 dark:bg-rose-950/25 border-rose-200/70 dark:border-rose-900/50'
+                    : latestVerification.status === 'failed'
+                      ? 'bg-rose-50/70 dark:bg-rose-950/25 border-rose-200/70 dark:border-rose-900/50'
+                      : 'bg-amber-50/60 dark:bg-amber-950/20 border-amber-200/70 dark:border-amber-900/50'
                 }`}
               >
                 <div className="flex items-center gap-1.5 font-medium text-[11px]">
-                  {latestVerification.passed ? (
+                  {latestVerification.status === 'passed' ? (
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   ) : (
                     <XCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
                   )}
                   <span
                     className={
-                      latestVerification.passed
+                      latestVerification.status === 'passed'
                         ? 'text-emerald-800 dark:text-emerald-200'
-                        : 'text-rose-800 dark:text-rose-200'
+                        : latestVerification.status === 'failed'
+                          ? 'text-rose-800 dark:text-rose-200'
+                          : 'text-amber-800 dark:text-amber-200'
                     }
                   >
                     交付验证：{latestVerification.summary}
@@ -461,7 +465,7 @@ export function RuntimeBranchPane({
                 </div>
                 {latestVerification.checks.slice(0, 4).map((chk, idx) => (
                   <div
-                    key={`${chk.name}-${idx}`}
+                    key={`${chk.id || chk.name}-${idx}`}
                     className="flex items-center justify-between gap-2 text-[10px] text-zinc-600 dark:text-zinc-400 pl-5"
                   >
                     <span className="truncate">{chk.name}</span>
@@ -487,7 +491,7 @@ export function RuntimeBranchPane({
                   >
                     <span className="inline-flex items-center gap-1.5 truncate text-zinc-700 dark:text-zinc-300">
                       <FileCode2 className="w-3 h-3 text-indigo-500 shrink-0" />
-                      <span className="truncate">{art.title}</span>
+                      <span className="truncate">{art.name}</span>
                     </span>
                     <span className="font-mono text-[10px] text-zinc-400 shrink-0">
                       {art.bytes < 1024 ? `${art.bytes}B` : `${(art.bytes / 1024).toFixed(1)}K`}

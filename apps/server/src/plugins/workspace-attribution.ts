@@ -61,13 +61,14 @@ export function createWorkspaceAttributionPlugin(params: {
     const gate = new Promise<void>((r) => {
       release = r;
     });
-    sessionLocks.set(sessionId, prev.then(() => gate));
+    const tail = prev.then(() => gate);
+    sessionLocks.set(sessionId, tail);
     await prev;
     try {
       return await fn();
     } finally {
       release();
-      if (sessionLocks.get(sessionId) === gate) {
+      if (sessionLocks.get(sessionId) === tail) {
         sessionLocks.delete(sessionId);
       }
     }
@@ -80,7 +81,7 @@ export function createWorkspaceAttributionPlugin(params: {
       const unregister = hooks.register({
         id: 'plugin:workspace-attribution',
         priority: 30,
-        failClosed: false,
+        failClosed: true,
         aroundToolExecution: async (ctx, next) => {
           if (!ctx.isWorkspaceLocal) {
             return next();
@@ -88,60 +89,31 @@ export function createWorkspaceAttributionPlugin(params: {
           const toolName = ctx.toolCall.name;
           const stepId = ctx.stepId || `turn_${ctx.runId}`;
 
+          const invocation = ctx.invocationId ?? `${ctx.runId}:${ctx.stepIndex}:${ctx.toolCall.id}`;
           if (FILE_EVIDENCE_TOOLS.has(toolName)) {
-            return withSessionLock(ctx.sessionId, async () => {
-              const res = await store.workspace.invoke(
-                ctx.lease,
+            return withSessionLock(ctx.sessionId, () =>
+              store.workspace.trackFile(
+                { sessionId: ctx.sessionId, toolCallId: invocation, workspaceDir: ctx.workspaceDir },
                 stepId,
-                toolName,
-                ctx.toolCall.arguments,
-                {
-                  taskId: ctx.sessionId,
-                  sessionId: ctx.sessionId,
-                  nodeId: runtimeId,
-                  toolCallId: ctx.toolCall.id,
-                  workspaceDir: ctx.workspaceDir,
-                  runtimeId,
-                  signal: ctx.signal,
+                (record) => {
+                  if (!ctx.access) throw new Error('Missing file access recorder');
+                  ctx.access.onAccess = record;
+                  return next();
                 },
-              );
-              return { output: res.output, summary: res.summary };
-            });
+              ),
+            );
           }
 
           if (COMMAND_EVIDENCE_TOOLS.has(toolName)) {
             return withSessionLock(ctx.sessionId, async () => {
               const before = await store.workspace.cas.capture(ctx.workspaceDir);
-              let begun = false;
-              if (before.captureStatus === 'complete') {
-                try {
-                  store.workspace.begin(ctx.sessionId, ctx.toolCall.id, stepId, before, ctx.workspaceDir);
-                  begun = true;
-                } catch {
-                  // Do not block command execution if journal has an unrelated conflict/pending entry
-                }
-              }
+              store.workspace.begin(ctx.sessionId, invocation, stepId, before, ctx.workspaceDir);
               try {
-                const res = await next();
-                if (begun) {
-                  const after = await store.workspace.cas.capture(ctx.workspaceDir);
-                  if (after.captureStatus === 'complete') {
-                    store.workspace.finish(ctx.sessionId, ctx.toolCall.id, after, []);
-                  }
-                }
-                return res;
-              } catch (err) {
-                if (begun) {
-                  const afterErr = await store.workspace.cas.capture(ctx.workspaceDir).catch(() => null);
-                  if (afterErr?.captureStatus === 'complete') {
-                    try {
-                      store.workspace.finish(ctx.sessionId, ctx.toolCall.id, afterErr, []);
-                    } catch {
-                      // leave as uncertain if unable to finalize
-                    }
-                  }
-                }
-                throw err;
+                return await next();
+              } finally {
+                const after = await store.workspace.cas.capture(ctx.workspaceDir);
+                if (after.captureStatus !== 'complete') throw new Error('Incomplete command postimage');
+                store.workspace.finish(ctx.sessionId, invocation, after, []);
               }
             });
           }

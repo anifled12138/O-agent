@@ -15,6 +15,7 @@ export async function rewriteWorkspace(params: {
   steps: PlanStep[];
   targetStepId: string;
   instruction: string;
+  keepTarget?: boolean;
 }) {
   const prepared = prepareSurgicalStepRewrite(params);
   for (const id of [...prepared.preservedDoneIds, ...prepared.invalidatedIds]) {
@@ -24,14 +25,22 @@ export async function rewriteWorkspace(params: {
     )
       throw new Error('Missing step evidence: ' + id);
   }
+  const invalidatedIds = prepared.invalidatedIds.filter((id) => !params.keepTarget || id !== params.targetStepId);
   const head = await revertSteps(
     params.cas,
     params.root,
     params.head,
     params.history,
-    new Set(prepared.invalidatedIds),
+    new Set(invalidatedIds),
   );
-  return { ...prepared, head };
+  if (!params.keepTarget) return { ...prepared, head };
+  return {
+    ...prepared, head, invalidatedIds,
+    preservedDoneIds: [...prepared.preservedDoneIds, params.targetStepId],
+    updatedSteps: params.steps.map((step) => invalidatedIds.includes(step.id)
+      ? { ...step, status: 'pending' as const, summary: undefined, checkpointId: undefined, updatedAt: new Date().toISOString() }
+      : step),
+  };
 }
 
 export interface StepClosureResult {

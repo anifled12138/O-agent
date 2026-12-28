@@ -285,6 +285,7 @@ describe('Harness Runtime Durability & Semantics (H02, H14, H15, Cross-Turn Tool
         body: JSON.stringify({ content: '恢复时先核实 a.ts 是否已写入', mode: 'steer' }),
       });
       expect(steerRes.status).toBe(200);
+      expect(await steerRes.json()).toMatchObject({ delivery: 'queued_for_resume' });
     } finally {
       await srv2.shutdown();
       await fs.rm(tmp, { recursive: true, force: true });

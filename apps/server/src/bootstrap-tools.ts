@@ -233,6 +233,12 @@ export async function executeBootstrapMetaTool(params: {
 }): Promise<{ output: Record<string, unknown>; summary: string }> {
   const { toolName, args, session, toolManager, branchManager, scheduler, globalDataDir, onCapabilityChanged } = params;
 
+  if (session.activeBranchId) {
+    if (!branchManager) throw new Error('Branch staging unavailable');
+    if (['update_tool', 'promote_tool', 'save_skill'].includes(toolName)) {
+      throw new Error('探索分支禁止直接修改全局工具和技能，请在主分支操作');
+    }
+  }
   if (toolName === 'create_tool') {
     const sampleInput =
       args.sampleInput && typeof args.sampleInput === 'object'

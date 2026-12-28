@@ -59,6 +59,7 @@ export type StreamEvent =
   | { type: 'user_message'; message: StoredMessage }
   | { type: 'checkpoint'; checkpointId: string }
   | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
+  | { type: 'run_guidance'; runId: string; stepIndex: number; reason: string; message: string }
   | { type: 'steering_injected'; runId: string; messages: SteeringMessage[] }
   | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { type: 'reasoning_delta'; delta: string }
@@ -524,10 +525,12 @@ export async function runRealAgentTurn(params: {
   globalDataDir?: string;
   steeringQueue?: SteeringQueue;
   hooks?: RuntimeHookRegistry;
+  interactive?: boolean;
   budget?: Partial<RunBudget>;
   verifiers?: VerificationSpec[];
   maxVerificationAttempts?: number;
   parentRunId?: string | null;
+  taskMode?: 'continue' | 'new';
   branchId?: string;
   priorMessagesOverride?: ChatMessage[];
   store: HarnessStore;
@@ -612,16 +615,25 @@ export async function runRealAgentTurn(params: {
   // 3. Pre-turn session compaction when approaching model contextWindow (72% threshold)
   const allMessagesNow = [...priorMessages, userMsg];
   const latestRun = store.runtime.getLatestRun(session.id);
+  const persistedTurns = store.runtime.listTurnsBySession(session.id, 240);
+  const audit = store.runtime.listTurnsBySession(session.id, 240, { includeSuperseded: true });
+  const hasAuditHistory = audit.length > 0;
+  const activeIds = new Set(persistedTurns.map((t) => t.id));
+  const hasHiddenTurns = audit.some((t) => !activeIds.has(t.id));
+  const continuing = params.taskMode === 'continue' ||
+    (!params.taskMode && (parentRunId || /^(继续|接着|续上|continue\b|resume\b)/i.test(userContent.trim())));
+  const previousState = continuing && latestRun && persistedTurns.some((t) => t.runId === latestRun.id)
+    ? latestRun.taskState : undefined;
   const ctxWindow = modelClient.config.contextWindow || 128000;
   const { estimatedTokens, activeMessages } = estimateSessionContextTokens(session, allMessagesNow);
-  if (estimatedTokens >= ctxWindow * 0.72 && activeMessages.length > 6) {
+  if (!hasHiddenTurns && !session.activeBranchId && estimatedTokens >= ctxWindow * 0.72 && activeMessages.length > 6) {
     try {
       const compactRes = await compactSessionContext({
         session,
         messages: priorMessages,
         modelClient,
         keepRecentCount: 6,
-        taskState: latestRun?.taskState,
+        taskState: previousState,
         signal,
       });
       if (compactRes.compacted) {
@@ -643,7 +655,6 @@ export async function runRealAgentTurn(params: {
   // 4. Build lossless prior conversation history (preserving cross-turn toolCalls + tool results!)
   const { activeMessages: messagesToSend } = estimateSessionContextTokens(session, priorMessages);
   const supportsVision = Boolean(modelClient.config.supportsVision);
-  const persistedTurns = store.runtime.listTurnsBySession(session.id, 240);
   const cutoffCreatedAt = session.compactedUpToMessageId
     ? priorMessages.find((m) => m.id === session.compactedUpToMessageId)?.createdAt
     : undefined;
@@ -652,11 +663,17 @@ export async function runRealAgentTurn(params: {
     : persistedTurns;
 
   let priorChatMessages: ChatMessage[];
-  const hasAttachmentsInHistory = messagesToSend.some((m) => (m.attachments?.length ?? 0) > 0);
   if (priorMessagesOverride !== undefined) {
     priorChatMessages = [...priorMessagesOverride];
-  } else if (activePersistedTurns.length > 0 && !hasAttachmentsInHistory) {
-    priorChatMessages = hydrateTurnsToMessages(activePersistedTurns);
+  } else if (persistedTurns.length || hasAuditHistory) {
+    const users = new Map<string, ChatMessage>();
+    const activeIds = new Set(activePersistedTurns.map((t) => t.id));
+    for (const m of messagesToSend) {
+      if (activeIds.has(m.id) && m.attachments?.length) {
+        users.set(m.id, await hydrateMessageForModel(m, session.workspaceDir, supportsVision));
+      }
+    }
+    priorChatMessages = hydrateTurnsToMessages(activePersistedTurns, users);
   } else {
     priorChatMessages = [];
     for (const m of messagesToSend) {
@@ -665,7 +682,9 @@ export async function runRealAgentTurn(params: {
   }
 
   // Hydrate current user message attachments if present
-  const hydratedCurrentUser = await hydrateMessageForModel(userMsg, session.workspaceDir, supportsVision);
+  const hydratedCurrentUser = await hydrateMessageForModel(
+    { ...userMsg, attachments: attachments ?? userMsg.attachments }, session.workspaceDir, supportsVision,
+  );
 
   const notes = store.listNotes();
   const projectCtxBlock = !remoteToolExecutor
@@ -673,7 +692,7 @@ export async function runRealAgentTurn(params: {
         await loadWorkspaceProjectContext(session.workspaceDir, globalDataDir).catch(() => ({ skills: [] })),
       )
     : '';
-  const priorStateBlock = latestRun?.taskState ? formatTaskStateBlock(latestRun.taskState) : '';
+  const priorStateBlock = previousState ? formatTaskStateBlock(previousState) : '';
   const systemPrompt = buildSystemPrompt(session, notes, projectCtxBlock, priorStateBlock);
 
   const extraTools: CapabilityContract[] = [
@@ -704,11 +723,14 @@ export async function runRealAgentTurn(params: {
       sessionId: session.id,
       workspaceDir: session.workspaceDir,
       userPrompt: hydratedCurrentUser.content,
+      userMessage: hydratedCurrentUser,
+      userMessageId: userMsg.id,
       systemPrompt,
       priorMessages: priorChatMessages,
-      initialTaskState: latestRun?.taskState,
+      initialTaskState: previousState,
       modelClient,
       kernel,
+      interactive: params.interactive,
       budget,
       persistence: store.runtime,
       steeringQueue,
@@ -986,7 +1008,7 @@ export async function runRealAgentTurn(params: {
           session.updatedAt = new Date().toISOString();
           store.saveSession(session);
           emit(ev);
-        } else if (ev.type === 'steering_injected') {
+        } else if (ev.type === 'steering_injected' || ev.type === 'run_guidance') {
           emit(ev);
         } else if (ev.type === 'context_compacted') {
           emit({

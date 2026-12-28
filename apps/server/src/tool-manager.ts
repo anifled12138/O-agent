@@ -6,7 +6,7 @@ import {
   type JsonSchema,
   type PermissionManifest,
 } from '@harness/protocol';
-import type { Microkernel } from '@harness/kernel';
+import type { CapabilityHandler, Microkernel, Scope } from '@harness/kernel';
 import type { BootstrapEngine } from '@harness/bootstrap';
 import {
   auditCapabilitySource,
@@ -15,6 +15,17 @@ import {
   runPureFragment,
 } from '@harness/sandbox';
 import type { HarnessStore, StoredCustomTool, ToolVersionSnapshot } from './store.js';
+
+interface NewToolInput {
+  name: string;
+  description: string;
+  sourceCode: string;
+  sampleInput?: Record<string, unknown>;
+  tier?: StoredCustomTool['tier'];
+  permissions?: Partial<PermissionManifest>;
+  workspaceDir?: string;
+  taskId?: string;
+}
 
 import type { SecretVault } from '@harness/provider';
 export interface ToolAssertion {
@@ -266,21 +277,7 @@ export class ToolWorkshopManager {
     return [...customs, ...builtIns];
   }
 
-  async createTool(params: {
-    name: string;
-    description: string;
-    sourceCode: string;
-    sampleInput?: Record<string, unknown>;
-    tier?: StoredCustomTool['tier'];
-    permissions?: Partial<PermissionManifest>;
-    workspaceDir?: string;
-    taskId?: string;
-  }): Promise<{
-    tool: StoredCustomTool;
-    contract: CapabilityContract;
-    sampleOutput: Record<string, unknown>;
-    durationMs: number;
-  }> {
+  private prepareNewTool(params: NewToolInput): StoredCustomTool {
     const name = params.name.trim();
     if (!/^[a-zA-Z_][a-zA-Z0-9_-]{1,48}$/.test(name)) {
       throw new Error('工具名仅支持字母、数字、下划线或连字符，且以字母或下划线开头（2~49字符）');
@@ -305,15 +302,6 @@ export class ToolWorkshopManager {
     const description = params.description.trim() || name;
     const inputSchema: JsonSchema = { type: 'object' };
     const outputSchema: JsonSchema = { type: 'object' };
-
-    const testRes = await this.executeInSandbox({
-      capabilityId: `probe_${name}`,
-      tier,
-      sourceCode: params.sourceCode,
-      input: sampleInput,
-      permissions,
-      workspaceDir: params.workspaceDir ?? this.defaultTestWorkspaceDir,
-    });
 
     const now = new Date().toISOString();
     const id = newId('cap');
@@ -345,6 +333,26 @@ export class ToolWorkshopManager {
       updatedAt: now,
     };
 
+    return stored;
+  }
+
+  // Branch staging already ran the sample. Publishing must never repeat its side effects.
+  publishStagedTool(params: NewToolInput, scope: Scope): void {
+    const stored = this.prepareNewTool(params);
+    this.store.saveCustomTool(stored);
+    this.kernel.registerScopedCapability(scope, makeContract(stored), this.toolHandler(stored));
+  }
+
+  async createTool(params: NewToolInput) {
+    const stored = this.prepareNewTool(params);
+    const testRes = await this.executeInSandbox({
+      capabilityId: `probe_${stored.name}`,
+      tier: stored.tier,
+      sourceCode: stored.sourceCode,
+      input: stored.sampleInput,
+      permissions: stored.permissions,
+      workspaceDir: params.workspaceDir ?? this.defaultTestWorkspaceDir,
+    });
     await this.persist(stored, undefined, params.taskId);
 
     return {
@@ -663,38 +671,42 @@ export class ToolWorkshopManager {
     });
   }
 
+  private toolHandler(tool: StoredCustomTool): CapabilityHandler {
+    return async (args, ctx) => {
+      let res;
+      try {
+        res = await this.executeInSandbox({
+          capabilityId: tool.id,
+          tier: tool.tier,
+          sourceCode: tool.sourceCode,
+          input: args,
+          permissions: tool.permissions,
+          workspaceDir: ctx.workspaceDir || this.defaultTestWorkspaceDir,
+        });
+      } catch (e) {
+        this.noteResult(tool, false);
+        throw e;
+      }
+      this.noteResult(tool, true);
+      const latest = this.store.getCustomTool(tool.id);
+      if (latest?.digest === tool.digest) {
+        latest.evidenceCount++;
+        this.store.saveCustomTool(latest);
+      }
+      return {
+        output: res.output,
+        summary: `调用工具 ${tool.name}@${tool.version} (${res.durationMs}ms)`,
+      };
+    };
+  }
+
   private async mountToolIntoKernel(tool: StoredCustomTool, taskId?: string): Promise<void> {
     const contract = makeContract(tool);
     await this.kernel.hotSwapCapability({
       taskId,
       contract,
       prepare: async () => ({
-        handler: async (args, ctx) => {
-          let res;
-          try {
-            res = await this.executeInSandbox({
-              capabilityId: tool.id,
-              tier: tool.tier,
-              sourceCode: tool.sourceCode,
-              input: args,
-              permissions: tool.permissions,
-              workspaceDir: ctx.workspaceDir || this.defaultTestWorkspaceDir,
-            });
-          } catch (e) {
-            this.noteResult(tool, false);
-            throw e;
-          }
-          this.noteResult(tool, true);
-          const latest = this.store.getCustomTool(tool.id);
-          if (latest?.digest === tool.digest) {
-            latest.evidenceCount++;
-            this.store.saveCustomTool(latest);
-          }
-          return {
-            output: res.output,
-            summary: `调用工具 ${tool.name}@${tool.version} (${res.durationMs}ms)`,
-          };
-        },
+        handler: this.toolHandler(tool),
         healthCheck: async () => true,
       }),
     });

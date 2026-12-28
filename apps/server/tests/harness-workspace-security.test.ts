@@ -43,7 +43,7 @@ it('H03 does not repeat an uncertain invocation on restart', async () => {
     next.close();
   }
 });
-it('H06 retains real login.ts, invalidates readers and rebases history', async () => {
+it.each([false, true])('H06 retains login.ts and invalidates readers (keepTarget=%s)', async (keepTarget) => {
   const root = await tmp();
   const cas = new WorkspaceCAS(await tmp());
   const steps = ['A', 'B', 'C', 'D', 'E'].map((id) => ({
@@ -81,7 +81,14 @@ it('H06 retains real login.ts, invalidates readers and rebases history', async (
     await expect(journal.rewrite('s', 'conflict', root, steps, 'C', 'redo')).rejects.toThrow(/conflict/);
     expect(await fs.readFile(path.join(root, 'register.ts'), 'utf8')).toBe('user');
     await fs.writeFile(path.join(root, 'register.ts'), 'contents register.ts');
-    const result = await journal.rewrite('s', 'rewrite-c', root, steps, 'C', 'redo');
+    const result = await journal.rewrite('s', 'rewrite-c', root, steps, 'C', 'redo', keepTarget);
+    if (keepTarget) {
+      expect(result.invalidatedIds).toEqual(['D', 'E']);
+      expect((await fs.readdir(root)).sort()).toEqual(['base', 'login.ts', 'register.ts']);
+      expect(await fs.readFile(path.join(root, 'login.ts'), 'utf8')).toBe('contents login.ts');
+      expect(result.updatedSteps[2].status).toBe('done');
+      return;
+    }
     expect(result.invalidatedIds).toEqual(['C', 'D', 'E']);
     expect(await fs.readFile(path.join(root, 'login.ts'), 'utf8')).toBe('contents login.ts');
     expect((await fs.readdir(root)).sort()).toEqual(['base', 'login.ts']);

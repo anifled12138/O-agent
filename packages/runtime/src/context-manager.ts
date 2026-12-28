@@ -1,3 +1,4 @@
+import { safeResolveReal } from '@harness/kernel';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
@@ -71,11 +72,11 @@ export async function spillToolOutputIfNeeded(params: {
     try {
       const safeId = params.toolCallId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
       const safeName = params.toolName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
-      const fileName = `${safeName}_${safeId}.txt`;
+      const fileName = `${safeName}_${safeId}_${newId("log")}.txt`;
       const relPath = `.o-artifacts/${fileName}`;
-      const absPath = path.resolve(params.workspaceDir, relPath);
+      const absPath = await safeResolveReal(params.workspaceDir, relPath);
       await fs.mkdir(path.dirname(absPath), { recursive: true });
-      await fs.writeFile(absPath, params.rawOutput, 'utf8');
+      await fs.writeFile(absPath, params.rawOutput, { encoding: 'utf8', flag: 'wx' });
       artifact = {
         id: newId('art'),
         runId: params.runId,
@@ -103,9 +104,14 @@ export async function spillToolOutputIfNeeded(params: {
  * assistant toolCalls and matching tool_result entries across turns while scrubbing any
  * orphaned tool_call/tool_result pairs (e.g. from an interrupted crash).
  */
-export function hydrateTurnsToMessages(turns: TurnRecord[]): ChatMessage[] {
+export function hydrateTurnsToMessages(turns: TurnRecord[], users?: Map<string, ChatMessage>): ChatMessage[] {
   const raw: ChatMessage[] = [];
   for (const t of turns) {
+    const hydrated = t.role === 'user' ? users?.get(t.id) : undefined;
+    if (hydrated) {
+      raw.push(hydrated);
+      continue;
+    }
     if (t.role === 'steering') {
       raw.push({
         role: 'user',
@@ -239,6 +245,7 @@ export async function compactInTurnMessages(params: {
   thresholdRatio?: number;
   keepTailCount?: number;
   taskState?: TaskState;
+  beforeCompaction?: (estimatedTokens: number) => void | Promise<void>;
   signal?: AbortSignal;
 }): Promise<{
   compacted: boolean;
@@ -257,6 +264,7 @@ export async function compactInTurnMessages(params: {
   if (splitIdx < 0) {
     return { compacted: false, messages: params.messages, beforeTokens, afterTokens: beforeTokens };
   }
+  await params.beforeCompaction?.(beforeTokens);
 
   const systemMsg = params.messages[0]?.role === 'system' ? params.messages[0] : null;
   const startOfOld = systemMsg ? 1 : 0;

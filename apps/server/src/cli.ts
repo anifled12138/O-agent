@@ -46,7 +46,7 @@ async function main() {
   if (command === 'help' || command === '--help') {
     console.log(`O-Agent Headless CLI (V2)
 Usage:
-  o-agent run --prompt "<task>" [--session <id>|--resume <id>] [--workspace <dir>] [--provider <id>] [--model <name>] [--max-steps <n>] [--max-tokens <n>] [--json|--jsonl] [--allow-all] [--data-dir <dir>]
+  o-agent run --prompt "<task>" [--session <id>|--resume <id>] [--workspace <dir>] [--provider <id>] [--model <name>] [--max-steps <n>] [--max-tokens <n>] [--max-model-requests <n>] [--max-wall-ms <n>] [--json|--jsonl] [--allow-all] [--data-dir <dir>]
   o-agent events [--verify] [--limit 50] [--data-dir <dir>]
   o-agent runs --session <id> [--data-dir <dir>]
   o-agent profile-export --out <file.json> [--data-dir <dir>]
@@ -170,13 +170,17 @@ Usage:
         };
         harness.store.saveSession(session);
       }
-
       const budget: Partial<RunBudget> = {};
-      if (typeof flags['max-steps'] === 'string' && Number(flags['max-steps']) > 0) {
-        budget.maxSteps = Number(flags['max-steps']);
-      }
-      if (typeof flags['max-tokens'] === 'string' && Number(flags['max-tokens']) > 0) {
-        budget.maxTotalTokens = Number(flags['max-tokens']);
+      for (const [flag, field] of [
+        ['max-steps', 'maxSteps'], ['max-tokens', 'maxTotalTokens'],
+        ['max-model-requests', 'maxModelRequests'], ['max-wall-ms', 'maxWallClockMs'],
+      ] as const) {
+        if (flags[flag] === undefined) continue;
+        const value = Number(flags[flag]);
+        if (typeof flags[flag] !== 'string' || !Number.isSafeInteger(value) || value < 1) {
+          throw new Error(`--${flag} must be a positive safe integer`);
+        }
+        budget[field] = value;
       }
 
       const modelClient = harness.resolveModelClientForCli(
@@ -191,10 +195,12 @@ Usage:
       const msg = await runRealAgentTurn({
         session,
         userContent: prompt,
+        taskMode: flags.resume ? 'continue' : undefined,
         modelClient,
         kernel: harness.kernel,
         bootstrap: harness.bootstrap,
         toolManager: harness.toolManager,
+        branchManager: harness.branchManager,
         scheduler: harness.scheduler,
         approvalBroker: harness.approvalBroker,
         interactionBroker: harness.interactionBroker,

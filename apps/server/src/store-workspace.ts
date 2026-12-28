@@ -46,6 +46,7 @@ export class WorkspaceStore {
     steps: PlanStep[],
     targetStepId: string,
     instruction: string,
+    keepTarget = false,
   ) {
     const rows = this.db
       .prepare(
@@ -73,6 +74,7 @@ export class WorkspaceStore {
       steps,
       targetStepId,
       instruction,
+      keepTarget,
     });
     this.db.exec('SAVEPOINT record_rewrite');
     try {
@@ -98,25 +100,47 @@ export class WorkspaceStore {
     args: Record<string, unknown>,
     ctx: Omit<CapabilityExecutionContext, 'epoch'> & { sessionId: string },
   ) {
-    const { sessionId, toolCallId, workspaceDir } = ctx;
+    return this.trackFile(ctx, step, (record) =>
+      lease.invoke(tool, args, {
+        ...ctx,
+        onAccess: (kind, file) => {
+          record(kind, file);
+          ctx.onAccess?.(kind, file);
+        },
+      }),
+    );
+  }
+
+  async trackFile<T extends { output: unknown }>(
+    { sessionId, toolCallId, workspaceDir }: { sessionId: string; toolCallId: string; workspaceDir: string },
+    step: string,
+    execute: (record: NonNullable<CapabilityExecutionContext['onAccess']>) => Promise<T>,
+  ) {
     const before = await this.cas.capture(workspaceDir);
     const reads = new Set<string>();
     const writes = new Set<string>();
     this.begin(sessionId, toolCallId, step, before, workspaceDir);
-    const result = await lease.invoke(tool, args, {
-      ...ctx,
-      onAccess: (kind, file) => {
+    let result: T;
+    try {
+      result = await execute((kind, file) => {
         (kind === 'read' ? reads : writes).add(path.posix.normalize(file.replaceAll('\\', '/')));
-        ctx.onAccess?.(kind, file);
-      },
-    });
+      });
+    } catch (err) {
+      // A rejected edit or missing file is recoverable only with a proven unchanged tree.
+      const after = await this.cas.capture(workspaceDir);
+      if (after.captureStatus === 'complete' && after.workspaceTreeHash === before.workspaceTreeHash) {
+        this.finish(sessionId, toolCallId, after, reads);
+      }
+      throw err;
+    }
     const after = await this.cas.capture(workspaceDir);
     const changes = recordStep(step, before, after, reads);
+    const digest = (result.output as { digest?: unknown } | null)?.digest;
     if (changes.writes.some((file) => !writes.has(file)))
       throw new Error('Unattributed workspace change, reconciliation required');
     if (
-      typeof result.output.digest === 'string' &&
-      changes.writes.some((p) => 'sha256:' + after.files[p] !== result.output.digest)
+      typeof digest === 'string' &&
+      changes.writes.some((p) => 'sha256:' + after.files[p] !== digest)
     )
       throw new Error('Written file changed before capture, reconciliation required');
     this.finish(sessionId, toolCallId, after, reads);

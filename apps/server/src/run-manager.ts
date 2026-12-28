@@ -31,6 +31,18 @@ export class ActiveRunManager {
     this.followUpDispatcher = handler;
   }
 
+  private readonly reserved = new Set<string>();
+
+  async withIdleSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    if (this.isRunning(sessionId) || this.reserved.has(sessionId)) throw new Error('Session busy');
+    this.reserved.add(sessionId);
+    try {
+      return await fn();
+    } finally {
+      this.reserved.delete(sessionId);
+    }
+  }
+
   isRunning(sessionId: string): boolean {
     const r = this.runs.get(sessionId);
     return Boolean(r && !r.finished);
@@ -57,7 +69,7 @@ export class ActiveRunManager {
     executor: (ctx: { signal: AbortSignal; emit: (ev: StreamEvent) => void }) => Promise<void>,
   ): ActiveRun {
     const existing = this.runs.get(sessionId);
-    if (existing && !existing.finished) {
+    if (this.reserved.has(sessionId) || (existing && !existing.finished)) {
       throw new Error('该会话当前已有正在执行的任务，可使用 steer 插入引导或等待完成');
     }
 
@@ -91,7 +103,7 @@ export class ActiveRunManager {
       })
       .finally(() => {
         run.finished = true;
-        // Keep finished buffer briefly (30s) so rapid reconnects still get the final `done` frame
+        // Keep the final SSE frame available for reconnects.
         setTimeout(() => {
           if (this.runs.get(sessionId) === run) {
             this.runs.delete(sessionId);
@@ -101,9 +113,10 @@ export class ActiveRunManager {
         if (!run.stoppedByUser && this.followUpDispatcher) {
           const nextFollowUp = this.steeringQueue.shiftFollowUp(sessionId);
           if (nextFollowUp) {
-            queueMicrotask(() => {
-              void Promise.resolve(this.followUpDispatcher?.(sessionId, nextFollowUp.content)).catch(() => {});
-            });
+            const dispatch = this.followUpDispatcher;
+            void Promise.resolve()
+              .then(() => dispatch(sessionId, nextFollowUp.content))
+              .catch(() => this.steeringQueue.requeueFollowUp(nextFollowUp));
           }
         }
       });

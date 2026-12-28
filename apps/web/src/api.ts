@@ -263,40 +263,45 @@ export interface SteeringMessageView {
 export interface RunRecordView {
   id: string;
   sessionId: string;
+  parentRunId?: string | null;
   status: RunStatus;
-  goal: string;
-  providerId?: string;
-  model?: string;
-  stepsUsed: number;
-  modelCallsUsed: number;
-  promptTokensUsed: number;
-  completionTokensUsed: number;
-  cachedPromptTokensUsed: number;
-  consecutiveFailures: number;
-  noProgressTurns: number;
-  startedAt: string;
+  stopReason?: string;
+  budgetExhaustionReason?: string;
+  userPrompt: string;
+  usage: {
+    steps: number;
+    modelRequests: number;
+    promptTokens: number;
+    completionTokens: number;
+    cachedPromptTokens: number;
+    totalTokens: number;
+    elapsedMs: number;
+    consecutiveFailures: number;
+    noProgressSteps: number;
+  };
+  createdAt: string;
   updatedAt: string;
-  endedAt?: string;
-  terminationReason?: string;
-  lastError?: string;
+  completedAt?: string;
 }
 
 export interface ToolInvocationView {
   id: string;
   runId: string;
   sessionId: string;
-  turnId: string;
+  turnId?: string;
+  stepId?: string;
+  branchId?: string;
   toolCallId: string;
   toolName: string;
-  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'denied';
+  status: 'pending' | 'running' | 'done' | 'error' | 'denied' | 'interrupted';
   effectClass: string;
-  argsSummary: string;
-  resultSummary?: string;
+  summary?: string;
+  resultArtifactPath?: string;
   error?: string;
   failureClass?: string;
   durationMs?: number;
   startedAt: string;
-  endedAt?: string;
+  finishedAt?: string;
 }
 
 export interface RunArtifactView {
@@ -304,12 +309,11 @@ export interface RunArtifactView {
   runId: string;
   sessionId: string;
   toolCallId?: string;
-  kind: 'tool_output' | 'file' | 'diff' | 'report';
-  title: string;
+  kind: 'tool_output' | 'ui_artifact' | 'verification_log' | 'file';
+  name: string;
   relPath: string;
   bytes: number;
-  sha256: string;
-  preview: string;
+  digest: string;
   createdAt: string;
 }
 
@@ -317,34 +321,34 @@ export interface VerificationReportView {
   id: string;
   runId: string;
   sessionId: string;
-  passed: boolean;
+  attempt: number;
+  status: 'passed' | 'failed' | 'skipped' | 'unverifiable';
   summary: string;
   checks: Array<{
+    id: string;
     name: string;
     kind: string;
     passed: boolean;
-    detail: string;
-    command?: string;
-    exitCode?: number;
-    durationMs?: number;
+    summary: string;
+    details?: string;
+    durationMs: number;
   }>;
   createdAt: string;
 }
 
 export interface ContextRecoveryReport {
-  policy: string;
+  policyId: string;
   targetStepId: string;
   invalidatedStepIds: string[];
   preservedStepIds: string[];
-  prunedTurnCount: number;
-  retainedTurnCount: number;
-  beforeTokens: number;
-  afterTokens: number;
-  savedTokens: number;
   preservedFiles: string[];
-  rolledBackFiles: string[];
-  failureLessonSummary?: string;
-  createdAt: string;
+  originalTurnCount: number;
+  retainedPrefixTurns: number;
+  prunedTurns: number;
+  foldedPreservedTurns: number;
+  beforeEstimatedTokens: number;
+  afterEstimatedTokens: number;
+  savedTokens: number;
 }
 
 export interface StagedBranchToolView {
