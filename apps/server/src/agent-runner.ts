@@ -46,6 +46,8 @@ import {
 import type { CronScheduler } from './scheduler.js';
 import type { ToolWorkshopManager } from './tool-manager.js';
 import type { BranchStagingManager } from './plugins/branch-staging.js';
+import type { AsyncTaskCoordinator } from './plugins/async-tasks.js';
+import type { AsyncTaskRecord } from './store-async.js';
 import type {
   ChatSession,
   ExperienceNote,
@@ -74,6 +76,9 @@ export type StreamEvent =
   | { type: 'artifact_created'; artifact: RunArtifactRecord }
   | { type: 'verification_completed'; report: VerificationReport }
   | { type: 'recovery_applied'; report: ContextRecoveryReport }
+  | { type: 'async_task_started'; task: AsyncTaskRecord }
+  | { type: 'async_task_completed'; task: AsyncTaskRecord }
+  | { type: 'wakeup_triggered'; sessionId: string; summary: string }
   | { type: 'capability_created'; capability: CapabilityContract }
   | { type: 'done'; message: StoredMessage; runStatus?: RunStatus; runId?: string }
   | { type: 'error'; error: string };
@@ -120,6 +125,10 @@ function buildSpawnSubagentContract(): CapabilityContract {
       properties: {
         role: { type: 'string', description: '子代理角色简称，如 "代码库调研员"' },
         task: { type: 'string', description: '交给子代理的具体调研目标与期望返回内容' },
+        async: {
+          type: 'boolean',
+          description: '设为 true 时在后台并行运行子代理并立即返回 taskId，完成后自动唤醒主 Agent（适合并行调研）',
+        },
       },
       required: ['task'],
     },
@@ -140,26 +149,76 @@ function buildSpawnSubagentContract(): CapabilityContract {
   };
 }
 
-async function runIsolatedSubagentTurn(params: {
+function buildMessageSubagentContract(): CapabilityContract {
+  const now = new Date().toISOString();
+  return {
+    id: 'core.message_subagent',
+    name: 'message_subagent',
+    version: '2.1.0',
+    tier: 'BUILTIN',
+    digest: computeDigest({ id: 'core.message_subagent', v: '2.1.0' }),
+    runtimeScope: 'portable',
+    effectClass: 'read_only',
+    description:
+      '向之前派发的异步子代理发送后续追问，复用其已有独立调研上下文在后台继续工作，完成后再次唤醒主 Agent。',
+    tags: ['core', 'runtime', 'subagent'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: '之前 spawn_subagent(async=true) 返回的 taskId' },
+        role: { type: 'string', description: '可选：子代理角色名' },
+        message: { type: 'string', description: '发给该子代理的追问或补充任务' },
+      },
+      required: ['taskId', 'message'],
+    },
+    outputSchema: { type: 'object' },
+    permissions: {
+      fsReadPaths: ['.'],
+      fsWritePaths: [],
+      netHttpsHosts: [],
+      secretNames: [],
+      trustedCommands: [],
+      maxMemoryMb: 128,
+      timeoutMs: 90000,
+    },
+    status: 'active',
+    evidenceCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export async function runIsolatedSubagentTurn(params: {
   role: string;
   task: string;
   session: ChatSession;
   modelClient: ModelClient;
   kernel: Microkernel;
+  priorHistory?: ChatMessage[];
   remoteToolExecutor?: (
     toolName: string,
     args: Record<string, unknown>,
   ) => Promise<{ output: unknown; summary?: string }>;
   signal: AbortSignal;
-}): Promise<{ role: string; summary: string; steps: number; toolCalls: number; usage: ModelUsage }> {
-  const subMessages: ChatMessage[] = [
-    {
-      role: 'system',
-      content: `你是主助手派生的只读调研子代理（角色：${params.role}）。当前工作区：${params.session.workspaceDir}。
+}): Promise<{
+  role: string;
+  summary: string;
+  steps: number;
+  toolCalls: number;
+  usage: ModelUsage;
+  history: ChatMessage[];
+}> {
+  const subMessages: ChatMessage[] =
+    params.priorHistory && params.priorHistory.length > 0
+      ? [...params.priorHistory, { role: 'user', content: params.task }]
+      : [
+          {
+            role: 'system',
+            content: `你是主助手派生的只读调研子代理（角色：${params.role}）。当前工作区：${params.session.workspaceDir}。
 请只用只读工具高效调查事实，最后返回一份简洁、精准、带文件路径与行号依据的结构化摘要给主助手。`,
-    },
-    { role: 'user', content: params.task },
-  ];
+          },
+          { role: 'user', content: params.task },
+        ];
 
   const subUsage: ModelUsage = {
     promptTokens: 0,
@@ -264,6 +323,7 @@ async function runIsolatedSubagentTurn(params: {
     steps,
     toolCalls: toolCallsCount,
     usage: subUsage,
+    history: subMessages,
   };
 }
 
@@ -511,6 +571,7 @@ export async function runRealAgentTurn(params: {
   bootstrap: BootstrapEngine;
   toolManager?: ToolWorkshopManager;
   branchManager?: BranchStagingManager;
+  asyncCoordinator?: AsyncTaskCoordinator;
   scheduler?: CronScheduler;
   remoteToolExecutor?: (
     toolName: string,
@@ -546,6 +607,7 @@ export async function runRealAgentTurn(params: {
     bootstrap,
     toolManager,
     branchManager,
+    asyncCoordinator,
     scheduler,
     remoteToolExecutor,
     approvalBroker,
@@ -699,7 +761,11 @@ export async function runRealAgentTurn(params: {
     buildUpdatePlanContract(),
     ...(bootstrapEnabled !== false ? buildBootstrapMetaContracts() : []),
     ...(interactionBroker && interactionEnabled !== false ? [buildAskUserContract()] : []),
-    ...(subagentEnabled !== false ? [buildSpawnSubagentContract()] : []),
+    ...(subagentEnabled !== false
+      ? asyncCoordinator
+        ? [buildSpawnSubagentContract(), buildMessageSubagentContract()]
+        : [buildSpawnSubagentContract()]
+      : []),
     ...(uiArtifactsEnabled !== false ? [buildRenderUiContract()] : []),
   ];
 
@@ -892,6 +958,27 @@ export async function runRealAgentTurn(params: {
           const role = String(tc.arguments.role ?? '代码调研子代理').trim() || '调研子代理';
           const task = String(tc.arguments.task ?? '').trim();
           if (!task) throw new Error('spawn_subagent 需要提供 task 参数');
+          if (Boolean(tc.arguments.async) && asyncCoordinator) {
+            const launched = await asyncCoordinator.launchSubagent({
+              sessionId: session.id,
+              branchId: effectiveBranchId ?? null,
+              workspaceDir: session.workspaceDir,
+              role,
+              prompt: task,
+            });
+            return {
+              output: {
+                async: true,
+                taskId: launched.id,
+                role,
+                status: launched.status,
+                logRelPath: launched.logRelPath,
+                note: '子代理已在后台并行启动，完成后系统会自动将结论投递给你，无需轮询。',
+              },
+              summary: `已异步派发子代理「${role}」(${launched.id})`,
+              effectClass: 'read_only',
+            };
+          }
           const subRes = await runIsolatedSubagentTurn({
             role,
             task,
@@ -913,6 +1000,31 @@ export async function runRealAgentTurn(params: {
               toolCalls: subRes.toolCalls,
             },
             summary: `子代理「${role}」完成调研（${subRes.steps} 轮 / ${subRes.toolCalls} 次工具调用）`,
+            effectClass: 'read_only',
+          };
+        }
+
+        if (tc.name === 'message_subagent' && asyncCoordinator) {
+          const taskId = String(tc.arguments.taskId ?? '').trim();
+          const message = String(tc.arguments.message ?? '').trim();
+          const role = String(tc.arguments.role ?? '续跑子代理').trim() || '续跑子代理';
+          if (!taskId || !message) throw new Error('message_subagent 需要提供 taskId 和 message');
+          const launched = await asyncCoordinator.launchSubagent({
+            sessionId: session.id,
+            branchId: effectiveBranchId ?? null,
+            workspaceDir: session.workspaceDir,
+            role,
+            prompt: message,
+            existingTaskId: taskId,
+          });
+          return {
+            output: {
+              async: true,
+              taskId: launched.id,
+              status: launched.status,
+              note: '已向该子代理投递追问并在后台继续运行，完成后自动唤醒。',
+            },
+            summary: `已向子代理 ${taskId} 发送后续追问`,
             effectClass: 'read_only',
           };
         }
@@ -1103,7 +1215,11 @@ export async function runRealAgentTurn(params: {
       }
     }
 
-    session.status = mapRunStatusToSessionStatus(result.run.status);
+    const mappedStatus = mapRunStatusToSessionStatus(result.run.status);
+    session.status =
+      mappedStatus === 'idle' && asyncCoordinator?.hasPendingFiniteTasks(session.id)
+        ? 'waiting_async'
+        : mappedStatus;
     session.updatedAt = new Date().toISOString();
     store.saveSession(session);
 

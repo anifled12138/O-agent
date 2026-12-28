@@ -1,0 +1,472 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import {
+  computeDigest,
+  newId,
+  sha256Hex,
+  type CapabilityContract,
+  type JsonSchema,
+} from '@harness/protocol';
+import { safeResolveReal, type KernelPlugin } from '@harness/kernel';
+import type { HarnessStore } from '../store.js';
+import type {
+  CrystallizationCandidate,
+  CrystallizationForm,
+  CrystallizationRoiBreakdown,
+} from '../store-evolution.js';
+import { computeWorkspaceHash } from './failure-immunity.js';
+import type { AsyncTaskCoordinator } from './async-tasks.js';
+
+export interface WorkspacePresetScript {
+  name: string;
+  description: string;
+  command: string;
+  cwd?: string;
+  category?: 'verify' | 'build' | 'package' | 'test' | 'custom';
+  async?: boolean;
+  waitMsBeforeAsync?: number;
+  isDaemon?: boolean;
+}
+
+const PRESETS_REL_PATH = '.o-agent/presets.json';
+
+function slugify(input: string): string {
+  return (
+    input
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 36) || `preset_${Date.now().toString(36)}`
+  );
+}
+
+/**
+ * Loads declarative deterministic presets from `<workspace>/.o-agent/presets.json`.
+ */
+export async function loadWorkspacePresets(workspaceDir: string): Promise<WorkspacePresetScript[]> {
+  try {
+    const abs = await safeResolveReal(workspaceDir, PRESETS_REL_PATH);
+    const raw = await fs.readFile(abs, 'utf8');
+    const parsed = JSON.parse(raw) as { presets?: WorkspacePresetScript[] };
+    if (!Array.isArray(parsed.presets)) return [];
+    return parsed.presets.filter(
+      (p) =>
+        p &&
+        typeof p.name === 'string' &&
+        p.name.trim().length > 0 &&
+        typeof p.command === 'string' &&
+        p.command.trim().length > 0,
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function saveWorkspacePreset(
+  workspaceDir: string,
+  preset: WorkspacePresetScript,
+): Promise<{ path: string; presets: WorkspacePresetScript[] }> {
+  const existing = await loadWorkspacePresets(workspaceDir);
+  const cleanName = slugify(preset.name);
+  const nextPreset: WorkspacePresetScript = {
+    ...preset,
+    name: cleanName,
+    description: preset.description.trim() || preset.command.trim(),
+    command: preset.command.trim(),
+  };
+  const merged = existing.some((p) => p.name === cleanName)
+    ? existing.map((p) => (p.name === cleanName ? nextPreset : p))
+    : [...existing, nextPreset];
+
+  const abs = await safeResolveReal(workspaceDir, PRESETS_REL_PATH);
+  await fs.mkdir(path.dirname(abs), { recursive: true });
+  await fs.writeFile(abs, `${JSON.stringify({ presets: merged }, null, 2)}\n`, 'utf8');
+  return { path: PRESETS_REL_PATH, presets: merged };
+}
+
+/**
+ * Explicit Net-Utility ROI Model:
+ *   U(t) = N_t * (C_baseline - C_tool) - C_gen - C_verify - C_maint - C_exposure
+ * Only patterns with positive net utility (U(t) > 0) are proposed for crystallization,
+ * preventing low-value tool proliferation and schema bloat.
+ */
+export function computeCrystallizationRoi(params: {
+  form: CrystallizationForm;
+  occurrences: number;
+  stepCount: number;
+}): CrystallizationRoiBreakdown {
+  const expectedReuses = Math.max(params.occurrences, 3) * 2;
+  const baselineTokensPerUse =
+    params.form === 'preset_script'
+      ? 1400
+      : params.form === 'skill'
+        ? 900 * Math.max(2, params.stepCount)
+        : 2200;
+  const crystallizedTokensPerUse =
+    params.form === 'preset_script' ? 180 : params.form === 'skill' ? 420 : 300;
+  const generationCostTokens =
+    params.form === 'preset_script' ? 400 : params.form === 'skill' ? 1200 : 4500;
+  const verificationCostTokens =
+    params.form === 'preset_script' ? 300 : params.form === 'skill' ? 500 : 2200;
+  const maintenanceCostTokens =
+    params.form === 'preset_script' ? 150 : params.form === 'skill' ? 300 : 900;
+  const exposureCostTokens =
+    params.form === 'preset_script' ? 120 : params.form === 'skill' ? 180 : 600;
+
+  const netUtilityTokens =
+    expectedReuses * (baselineTokensPerUse - crystallizedTokensPerUse) -
+    generationCostTokens -
+    verificationCostTokens -
+    maintenanceCostTokens -
+    exposureCostTokens;
+
+  return {
+    expectedReuses,
+    baselineTokensPerUse,
+    crystallizedTokensPerUse,
+    generationCostTokens,
+    verificationCostTokens,
+    maintenanceCostTokens,
+    exposureCostTokens,
+    netUtilityTokens,
+  };
+}
+
+const TRIVIAL_COMMANDS = new Set(['git status', 'git diff', 'ls', 'dir', 'pwd', 'cd']);
+
+/**
+ * Iteration 3 Trace-Driven ROI Crystallizer & Preset Runner (`core:trace-crystallizer`).
+ * - Executes workspace `.o-agent/presets.json` scripts deterministically with minimal tokens.
+ * - Mines durable `tool_invocations` to detect recurring multi-step flows or shell commands.
+ * - Evaluates explicit net-utility ROI before proposing `preset_script` or `skill` crystallization.
+ */
+export class TraceCrystallizerManager {
+  constructor(
+    private readonly store: HarnessStore,
+    private readonly asyncCoordinator: AsyncTaskCoordinator,
+  ) {}
+
+  async listPresets(workspaceDir: string): Promise<WorkspacePresetScript[]> {
+    return loadWorkspacePresets(workspaceDir);
+  }
+
+  async runPreset(params: {
+    sessionId: string;
+    workspaceDir: string;
+    name: string;
+    asyncOverride?: boolean;
+  }): Promise<{
+    preset: WorkspacePresetScript;
+    result: Awaited<ReturnType<AsyncTaskCoordinator['runAsyncCommand']>>;
+  }> {
+    const presets = await loadWorkspacePresets(params.workspaceDir);
+    const preset = presets.find((p) => p.name === params.name);
+    if (!preset) {
+      throw new Error(
+        `预设脚本 "${params.name}" 不存在。可用预设：${presets.map((p) => p.name).join(', ') || '(无)'}`,
+      );
+    }
+    const sess = this.store.getSession(params.sessionId);
+    const useAsync = params.asyncOverride ?? Boolean(preset.async);
+    const result = await this.asyncCoordinator.runAsyncCommand({
+      sessionId: params.sessionId,
+      branchId: sess?.activeBranchId ?? null,
+      workspaceDir: params.workspaceDir,
+      command: preset.command,
+      cwd: preset.cwd,
+      title: `预设 · ${preset.name}`,
+      waitMsBeforeAsync: preset.waitMsBeforeAsync ?? (useAsync ? 500 : 12_000),
+      isDaemon: Boolean(preset.isDaemon),
+    });
+    return { preset, result };
+  }
+
+  /**
+   * Scans real successful `tool_invocations` for a workspace, discovers repeated command patterns
+   * and multi-step tool sequences, scores them with the ROI utility formula, and persists positive-ROI
+   * crystallization candidates.
+   */
+  async scanWorkspaceTraces(
+    workspaceDir: string,
+    minOccurrences = 3,
+  ): Promise<CrystallizationCandidate[]> {
+    const wsHash = computeWorkspaceHash(workspaceDir);
+    const invocations = this.store.evolution.listRecentSuccessfulInvocationsForWorkspace(workspaceDir, 500);
+    const existingPresets = new Set((await loadWorkspacePresets(workspaceDir)).map((p) => p.command.trim()));
+    const existingCandidates = new Map(
+      this.store.evolution.listCrystallizationCandidates({ workspaceHash: wsHash }).map((c) => [c.fingerprint, c]),
+    );
+
+    const now = new Date().toISOString();
+    const discovered: CrystallizationCandidate[] = [];
+
+    // 1. Detect repeated non-trivial shell commands -> recommend `preset_script`
+    const cmdCounts = new Map<string, { count: number; command: string }>();
+    for (const inv of invocations) {
+      if (inv.toolName !== 'run_command' && inv.toolName !== 'run_async_command') continue;
+      let cmd = '';
+      try {
+        const parsed = JSON.parse(inv.argsJson) as { command?: string };
+        cmd = String(parsed.command ?? '').trim();
+      } catch {
+        continue;
+      }
+      if (!cmd || cmd.length < 4) continue;
+      const norm = cmd.replace(/\s+/g, ' ').trim();
+      if (TRIVIAL_COMMANDS.has(norm.toLowerCase()) || existingPresets.has(norm)) continue;
+      const entry = cmdCounts.get(norm) ?? { count: 0, command: norm };
+      entry.count += 1;
+      cmdCounts.set(norm, entry);
+    }
+
+    for (const [normCmd, info] of cmdCounts.entries()) {
+      if (info.count < minOccurrences) continue;
+      const fp = `cmd:${sha256Hex(normCmd).slice(0, 16)}`;
+      const prev = existingCandidates.get(fp);
+      if (prev && prev.status === 'dismissed') continue;
+
+      const roi = computeCrystallizationRoi({
+        form: 'preset_script',
+        occurrences: info.count,
+        stepCount: 1,
+      });
+      if (roi.netUtilityTokens <= 0) continue;
+
+      const candidate: CrystallizationCandidate = {
+        id: prev?.id ?? newId('crys'),
+        workspaceHash: wsHash,
+        fingerprint: fp,
+        title: `预设脚本：${normCmd.slice(0, 42)}`,
+        recommendedForm: 'preset_script',
+        occurrences: info.count,
+        sampleCommand: normCmd,
+        toolSequence: ['run_command'],
+        roi,
+        status: prev?.status ?? 'proposed',
+        materializedTarget: prev?.materializedTarget,
+        createdAt: prev?.createdAt ?? now,
+        updatedAt: now,
+      };
+      this.store.evolution.saveCrystallizationCandidate(candidate);
+      discovered.push(candidate);
+    }
+
+    // 2. Detect recurring multi-tool workflows (2-3 step distinct tool sequences across runs) -> recommend `skill`
+    const runsMap = new Map<string, string[]>();
+    for (const inv of invocations) {
+      const list = runsMap.get(inv.runId) ?? [];
+      if (list[list.length - 1] !== inv.toolName) {
+        list.push(inv.toolName);
+      }
+      runsMap.set(inv.runId, list);
+    }
+    const seqCounts = new Map<string, { count: number; seq: string[] }>();
+    for (const seq of runsMap.values()) {
+      if (seq.length < 2) continue;
+      const seenInRun = new Set<string>();
+      for (let i = 0; i <= seq.length - 2; i++) {
+        const sub = seq.slice(i, Math.min(seq.length, i + 3));
+        if (new Set(sub).size < 2) continue;
+        const key = sub.join(' -> ');
+        if (seenInRun.has(key)) continue;
+        seenInRun.add(key);
+        const entry = seqCounts.get(key) ?? { count: 0, seq: sub };
+        entry.count += 1;
+        seqCounts.set(key, entry);
+      }
+    }
+
+    for (const [key, info] of seqCounts.entries()) {
+      if (info.count < minOccurrences) continue;
+      const fp = `seq:${sha256Hex(key).slice(0, 16)}`;
+      const prev = existingCandidates.get(fp);
+      if (prev && prev.status === 'dismissed') continue;
+
+      const roi = computeCrystallizationRoi({
+        form: 'skill',
+        occurrences: info.count,
+        stepCount: info.seq.length,
+      });
+      if (roi.netUtilityTokens <= 0) continue;
+
+      const candidate: CrystallizationCandidate = {
+        id: prev?.id ?? newId('crys'),
+        workspaceHash: wsHash,
+        fingerprint: fp,
+        title: `复用工作流 Skill：${key}`,
+        recommendedForm: 'skill',
+        occurrences: info.count,
+        toolSequence: info.seq,
+        roi,
+        status: prev?.status ?? 'proposed',
+        materializedTarget: prev?.materializedTarget,
+        createdAt: prev?.createdAt ?? now,
+        updatedAt: now,
+      };
+      this.store.evolution.saveCrystallizationCandidate(candidate);
+      discovered.push(candidate);
+    }
+
+    return this.store.evolution.listCrystallizationCandidates({ workspaceHash: wsHash });
+  }
+
+  /**
+   * Materializes a positive-ROI candidate into a real durable artifact:
+   * - `preset_script` -> saved to `<workspace>/.o-agent/presets.json`
+   * - `skill` -> saved to `<workspace>/.o-agent/skills/<slug>.md` (auto-discovered by workspace context)
+   */
+  async materializeCandidate(
+    candidateId: string,
+    workspaceDir: string,
+    customName?: string,
+  ): Promise<{ candidate: CrystallizationCandidate; targetPath: string }> {
+    const candidate = this.store.evolution.getCrystallizationCandidate(candidateId);
+    if (!candidate) throw new Error('结晶候选不存在');
+
+    let targetPath: string;
+    if (candidate.recommendedForm === 'preset_script' && candidate.sampleCommand) {
+      const name = slugify(customName || candidate.sampleCommand.split(/\s+/).slice(0, 3).join('_'));
+      const saved = await saveWorkspacePreset(workspaceDir, {
+        name,
+        description: `从 ${candidate.occurrences} 次真实轨迹结晶的确定性脚本（预计净省 ${candidate.roi.netUtilityTokens} tokens）`,
+        command: candidate.sampleCommand,
+        category: 'custom',
+      });
+      targetPath = `${saved.path}#${name}`;
+    } else {
+      const slug = slugify(customName || candidate.toolSequence.join('_'));
+      const relPath = `.o-agent/skills/${slug}.md`;
+      const absPath = await safeResolveReal(workspaceDir, relPath);
+      await fs.mkdir(path.dirname(absPath), { recursive: true });
+      const md = [
+        `---`,
+        `name: ${slug}`,
+        `description: 从 ${candidate.occurrences} 次历史执行轨迹结晶的标准作业流程 (${candidate.toolSequence.join(' -> ')})`,
+        `---`,
+        ``,
+        `# ${candidate.title}`,
+        ``,
+        `## 触发条件`,
+        `当任务需要按顺序执行 \`${candidate.toolSequence.join(' -> ')}\` 时优先遵循本流程。`,
+        ``,
+        `## 标准步骤`,
+        ...candidate.toolSequence.map((tool, i) => `${i + 1}. 调用 \`${tool}\` 完成对应阶段并核验结果。`),
+        ``,
+        `## ROI 依据`,
+        `- 历史重复次数：${candidate.occurrences}`,
+        `- 预计净收益：+${candidate.roi.netUtilityTokens} tokens`,
+        ``,
+      ].join('\n');
+      await fs.writeFile(absPath, md, 'utf8');
+      targetPath = relPath;
+    }
+
+    candidate.status = 'materialized';
+    candidate.materializedTarget = targetPath;
+    candidate.updatedAt = new Date().toISOString();
+    this.store.evolution.saveCrystallizationCandidate(candidate);
+    return { candidate, targetPath };
+  }
+
+  dismissCandidate(candidateId: string): CrystallizationCandidate {
+    const candidate = this.store.evolution.getCrystallizationCandidate(candidateId);
+    if (!candidate) throw new Error('结晶候选不存在');
+    candidate.status = 'dismissed';
+    candidate.updatedAt = new Date().toISOString();
+    this.store.evolution.saveCrystallizationCandidate(candidate);
+    return candidate;
+  }
+}
+
+function makePresetContract(
+  id: string,
+  name: string,
+  description: string,
+  effectClass: CapabilityContract['effectClass'],
+  properties: Record<string, JsonSchema>,
+  required: string[] = [],
+): CapabilityContract {
+  const now = new Date().toISOString();
+  return {
+    id,
+    name,
+    version: '2.1.0',
+    tier: 'BUILTIN',
+    digest: computeDigest({ id, name, properties, required }),
+    runtimeScope: 'portable',
+    effectClass,
+    description,
+    tags: ['core', 'presets', 'crystallizer'],
+    inputSchema: { type: 'object', properties, required },
+    outputSchema: { type: 'object' },
+    permissions: {
+      fsReadPaths: ['.'],
+      fsWritePaths: ['.o-agent', '.o-artifacts'],
+      netHttpsHosts: [],
+      secretNames: [],
+      trustedCommands: [],
+      maxMemoryMb: 256,
+      timeoutMs: 30_000,
+    },
+    status: 'active',
+    evidenceCount: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function createTraceCrystallizerPlugin(manager: TraceCrystallizerManager): KernelPlugin {
+  return {
+    id: 'core:trace-crystallizer',
+    name: '预设脚本与轨迹 ROI 结晶引擎',
+    setup(kernel, scope) {
+      kernel.registerScopedCapability(
+        scope,
+        makePresetContract(
+          'core.presets.list',
+          'list_presets',
+          '列出当前工作区 `.o-agent/presets.json` 中预置的确定性快捷脚本（如 typecheck / test / build / build_desktop）。优先使用预设脚本可大幅节省 Token 并保证命令结果稳定。',
+          'read_only',
+          {},
+          [],
+        ),
+        async (_args, ctx) => {
+          const presets = await manager.listPresets(ctx.workspaceDir);
+          return {
+            output: { count: presets.length, presets },
+            summary: `发现 ${presets.length} 个工作区预设脚本`,
+          };
+        },
+      );
+
+      kernel.registerScopedCapability(
+        scope,
+        makePresetContract(
+          'core.presets.run',
+          'run_preset',
+          '按名称一键执行工作区预设脚本（支持同步或自动转后台异步唤醒），无需手写拼装长 Shell 命令。',
+          'compensatable',
+          {
+            name: { type: 'string', description: '预设脚本名称（先通过 list_presets 查看）' },
+            async: { type: 'boolean', description: '可选：强制设为 true 立即转后台并在完成后唤醒' },
+          },
+          ['name'],
+        ),
+        async (args, ctx) => {
+          const { preset, result } = await manager.runPreset({
+            sessionId: ctx.sessionId ?? ctx.taskId,
+            workspaceDir: ctx.workspaceDir,
+            name: String(args.name ?? ''),
+            asyncOverride: args.async !== undefined ? Boolean(args.async) : undefined,
+          });
+          return {
+            output: { preset: preset.name, ...result },
+            summary: result.backgrounded
+              ? `预设「${preset.name}」已转后台运行 (${result.taskId})`
+              : `预设「${preset.name}」执行完毕 (exitCode=${result.exitCode ?? 0})`,
+          };
+        },
+      );
+    },
+  };
+}

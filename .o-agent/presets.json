@@ -1,0 +1,36 @@
+{
+  "presets": [
+    {
+      "name": "typecheck",
+      "description": "全仓 TypeScript 静态类型检查（含后端、核心包与 apps/web 前端）",
+      "command": "npm run typecheck",
+      "category": "verify",
+      "async": false,
+      "waitMsBeforeAsync": 15000
+    },
+    {
+      "name": "test",
+      "description": "运行全量 Vitest 单元与集成测试套件",
+      "command": "npm test",
+      "category": "test",
+      "async": true,
+      "waitMsBeforeAsync": 8000
+    },
+    {
+      "name": "build",
+      "description": "编译构建全部 workspace 包、服务端与 Web 生产包",
+      "command": "npm run build",
+      "category": "build",
+      "async": true,
+      "waitMsBeforeAsync": 8000
+    },
+    {
+      "name": "build_desktop",
+      "description": "一键编译并打包 Windows 桌面端 O-Agent.exe（含依赖自动同步与启动自检）",
+      "command": "npm run build:desktop",
+      "category": "package",
+      "async": true,
+      "waitMsBeforeAsync": 5000
+    }
+  ]
+}

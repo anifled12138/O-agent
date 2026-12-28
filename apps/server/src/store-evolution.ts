@@ -75,6 +75,35 @@ export interface ImmunityCard {
   expiresAt?: string;
 }
 
+export type CrystallizationForm = 'preset_script' | 'skill' | 'l1_fragment' | 'l2_capsule';
+
+export interface CrystallizationRoiBreakdown {
+  expectedReuses: number;
+  baselineTokensPerUse: number;
+  crystallizedTokensPerUse: number;
+  generationCostTokens: number;
+  verificationCostTokens: number;
+  maintenanceCostTokens: number;
+  exposureCostTokens: number;
+  netUtilityTokens: number;
+}
+
+export interface CrystallizationCandidate {
+  id: string;
+  workspaceHash: string;
+  fingerprint: string;
+  title: string;
+  recommendedForm: CrystallizationForm;
+  occurrences: number;
+  sampleCommand?: string;
+  toolSequence: string[];
+  roi: CrystallizationRoiBreakdown;
+  status: 'proposed' | 'materialized' | 'dismissed';
+  materializedTarget?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /**
  * Durable SQLite store for Iteration 2 plugins:
  * - Single-layer exploration branches & staged assets (tools, notes, pending_commit cron Outbox)
@@ -160,6 +189,23 @@ export class EvolutionStore {
         expires_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_immunity_lookup ON immunity_cards(workspace_hash, tool_name, status);
+
+      CREATE TABLE IF NOT EXISTS crystallization_candidates (
+        id TEXT PRIMARY KEY,
+        workspace_hash TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        title TEXT NOT NULL,
+        recommended_form TEXT NOT NULL,
+        occurrences INTEGER NOT NULL DEFAULT 1,
+        sample_command TEXT,
+        tool_sequence_json TEXT NOT NULL DEFAULT '[]',
+        roi_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'proposed',
+        materialized_target TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_crystallization_fp ON crystallization_candidates(workspace_hash, fingerprint);
     `);
   }
 
@@ -433,6 +479,122 @@ export class EvolutionStore {
 
   deleteImmunityCard(id: string): void {
     this.db.prepare('DELETE FROM immunity_cards WHERE id = ?').run(id);
+  }
+
+  saveCrystallizationCandidate(c: CrystallizationCandidate): void {
+    this.db
+      .prepare(
+        `INSERT INTO crystallization_candidates (
+           id, workspace_hash, fingerprint, title, recommended_form, occurrences,
+           sample_command, tool_sequence_json, roi_json, status, materialized_target, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_hash, fingerprint) DO UPDATE SET
+           title = excluded.title,
+           recommended_form = excluded.recommended_form,
+           occurrences = excluded.occurrences,
+           sample_command = excluded.sample_command,
+           tool_sequence_json = excluded.tool_sequence_json,
+           roi_json = excluded.roi_json,
+           status = excluded.status,
+           materialized_target = excluded.materialized_target,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        c.id,
+        c.workspaceHash,
+        c.fingerprint,
+        c.title,
+        c.recommendedForm,
+        c.occurrences,
+        c.sampleCommand ?? null,
+        JSON.stringify(c.toolSequence),
+        JSON.stringify(c.roi),
+        c.status,
+        c.materializedTarget ?? null,
+        c.createdAt,
+        c.updatedAt,
+      );
+  }
+
+  getCrystallizationCandidate(id: string): CrystallizationCandidate | undefined {
+    const r = this.db.prepare('SELECT * FROM crystallization_candidates WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.mapCrystallization(r) : undefined;
+  }
+
+  listCrystallizationCandidates(filters?: {
+    workspaceHash?: string;
+    status?: CrystallizationCandidate['status'];
+  }): CrystallizationCandidate[] {
+    const clauses: string[] = [];
+    const args: string[] = [];
+    if (filters?.workspaceHash) {
+      clauses.push('workspace_hash = ?');
+      args.push(filters.workspaceHash);
+    }
+    if (filters?.status) {
+      clauses.push('status = ?');
+      args.push(filters.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM crystallization_candidates ${where} ORDER BY updated_at DESC LIMIT 100`)
+      .all(...args) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCrystallization(r));
+  }
+
+  /**
+   * Reads recent successful tool invocations joined with their session workspaceDir
+   * for trace-driven ROI crystallization scanning.
+   */
+  listRecentSuccessfulInvocationsForWorkspace(
+    workspaceDir: string,
+    limit = 400,
+  ): Array<{
+    runId: string;
+    sessionId: string;
+    toolName: string;
+    argsJson: string;
+    durationMs: number;
+    startedAt: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT ti.run_id, ti.session_id, ti.tool_name, ti.args_json, ti.duration_ms, ti.started_at
+         FROM tool_invocations ti
+         JOIN sessions s ON s.id = ti.session_id
+         WHERE LOWER(s.workspace_dir) = LOWER(?) AND ti.status = 'done'
+         ORDER BY ti.started_at ASC
+         LIMIT ?`,
+      )
+      .all(workspaceDir, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      runId: String(r.run_id),
+      sessionId: String(r.session_id),
+      toolName: String(r.tool_name),
+      argsJson: String(r.args_json || '{}'),
+      durationMs: Number(r.duration_ms || 0),
+      startedAt: String(r.started_at),
+    }));
+  }
+
+  private mapCrystallization(r: Record<string, unknown>): CrystallizationCandidate {
+    return {
+      id: String(r.id),
+      workspaceHash: String(r.workspace_hash),
+      fingerprint: String(r.fingerprint),
+      title: String(r.title),
+      recommendedForm: String(r.recommended_form) as CrystallizationForm,
+      occurrences: Number(r.occurrences),
+      sampleCommand: r.sample_command ? String(r.sample_command) : undefined,
+      toolSequence: JSON.parse(String(r.tool_sequence_json || '[]')) as string[],
+      roi: JSON.parse(String(r.roi_json)) as CrystallizationRoiBreakdown,
+      status: String(r.status) as CrystallizationCandidate['status'],
+      materializedTarget: r.materialized_target ? String(r.materialized_target) : undefined,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
   }
 
   deleteSessionData(sessionId: string): void {

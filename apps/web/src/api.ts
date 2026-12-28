@@ -398,6 +398,54 @@ export interface BranchDetailView {
   stagedNotes: StagedBranchNoteView[];
 }
 
+export interface AsyncTaskView {
+  id: string;
+  sessionId: string;
+  branchId?: string | null;
+  kind: 'command' | 'subagent' | 'timer';
+  title: string;
+  command?: string;
+  role?: string;
+  isDaemon: boolean;
+  status: 'running' | 'completed' | 'failed' | 'killed' | 'interrupted';
+  exitCode?: number;
+  logRelPath?: string;
+  resultSummary?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+  endedAt?: string;
+}
+
+export interface WorkspacePresetView {
+  name: string;
+  description: string;
+  command: string;
+  category?: string;
+  async?: boolean;
+  isDaemon?: boolean;
+}
+
+export interface CrystallizationCandidateView {
+  id: string;
+  workspaceHash: string;
+  fingerprint: string;
+  title: string;
+  recommendedForm: 'preset_script' | 'skill' | 'l1_fragment' | 'l2_capsule';
+  occurrences: number;
+  sampleCommand?: string;
+  toolSequence: string[];
+  roi: {
+    expectedReuses: number;
+    baselineTokensPerUse: number;
+    crystallizedTokensPerUse: number;
+    netUtilityTokens: number;
+  };
+  status: 'proposed' | 'materialized' | 'dismissed';
+  materializedTarget?: string;
+  updatedAt: string;
+}
+
 export interface ImmunityCardView {
   id: string;
   workspaceHash: string;
@@ -455,6 +503,7 @@ export interface ChatSession {
     | 'running'
     | 'waiting_approval'
     | 'waiting_user'
+    | 'waiting_async'
     | 'verifying'
     | 'budget_exhausted'
     | 'interrupted'
@@ -575,6 +624,9 @@ export type ChatStreamEvent =
   | { type: 'artifact_created'; artifact: RunArtifactView }
   | { type: 'verification_completed'; report: VerificationReportView }
   | { type: 'recovery_applied'; report: ContextRecoveryReport }
+  | { type: 'async_task_started'; task: AsyncTaskView }
+  | { type: 'async_task_completed'; task: AsyncTaskView }
+  | { type: 'wakeup_triggered'; sessionId: string; summary: string }
   | { type: 'capability_created'; capability: ToolItem }
   | { type: 'done'; message: ChatMessageItem; runStatus?: RunStatus; runId?: string }
   | { type: 'error'; error: string };

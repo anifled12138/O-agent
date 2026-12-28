@@ -74,6 +74,7 @@ const SESSION_STATUS_BADGE: Partial<
   verifying: { label: '验证中', className: 'bg-violet-500/15 text-violet-600 dark:text-violet-300' },
   waiting_approval: { label: '待审批', className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
   waiting_user: { label: '待回复', className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
+  waiting_async: { label: '等待后台任务', className: 'bg-sky-500/15 text-sky-600 dark:text-sky-300 animate-pulse' },
   budget_exhausted: { label: '预算已耗尽', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
   interrupted: { label: '中断待恢复', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
   error: { label: '异常', className: 'bg-rose-500/15 text-rose-700 dark:text-rose-300' },
@@ -280,6 +281,15 @@ export default function App() {
           );
         } else if (ev.type === 'artifact_created') {
           showToast(`长输出已溢写至产物：${ev.artifact.relPath}`);
+        } else if (ev.type === 'async_task_started') {
+          showToast(`后台异步任务已启动：${ev.task.title}`);
+        } else if (ev.type === 'async_task_completed') {
+          showToast(
+            `后台任务「${ev.task.title}」已${ev.task.status === 'completed' ? '完成' : ev.task.status}`,
+            ev.task.status === 'failed',
+          );
+        } else if (ev.type === 'wakeup_triggered') {
+          showToast('后台任务完成，已自动唤醒主 Agent 接续执行');
         } else if (ev.type === 'reasoning_delta') {
           draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
           setStreamingMsg(draft);
@@ -434,6 +444,15 @@ export default function App() {
   ]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+
+  // Auto-attach when an idle/waiting_async session is reactively woken up by a background task
+  useEffect(() => {
+    if (!activeSession || streaming || activeSession.status !== 'waiting_async') return;
+    const timer = setInterval(() => {
+      void loadSessionDetail(activeSession.id);
+    }, 3500);
+    return () => clearInterval(timer);
+  }, [activeSession?.id, activeSession?.status, streaming, loadSessionDetail]);
 
   /**
    * Enter the single clean "New Chat" view without creating empty duplicate sessions.

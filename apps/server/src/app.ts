@@ -51,7 +51,9 @@ import {
   type StoredCustomTool,
   type StoredMessage,
 } from './store.js';
-import { runRealAgentTurn, type StreamEvent } from './agent-runner.js';
+import { runIsolatedSubagentTurn, runRealAgentTurn, type StreamEvent } from './agent-runner.js';
+import { AsyncTaskCoordinator } from './plugins/async-tasks.js';
+import { TraceCrystallizerManager } from './plugins/trace-crystallizer.js';
 import { ToolWorkshopManager, type ToolAssertion } from './tool-manager.js';
 import { PluginCenter } from './plugin-center.js';
 import { McpManager, type McpServerConfigInput } from './mcp-manager.js';
@@ -128,6 +130,8 @@ export class HarnessServerApp {
   public readonly scheduler: CronScheduler;
   public readonly toolManager: ToolWorkshopManager;
   public readonly branchManager: BranchStagingManager;
+  public readonly asyncCoordinator: AsyncTaskCoordinator;
+  public readonly crystallizer: TraceCrystallizerManager;
   public readonly cloudLink: CloudLinkClient;
   public readonly approvalBroker: ApprovalBroker;
   public readonly interactionBroker: InteractionBroker;
@@ -270,13 +274,84 @@ export class HarnessServerApp {
       this.toolManager,
       this.scheduler,
     );
+    this.asyncCoordinator = new AsyncTaskCoordinator(
+      this.config.runtimeId,
+      this.store,
+      this.runManager,
+    );
+    this.crystallizer = new TraceCrystallizerManager(this.store, this.asyncCoordinator);
     this.pluginCenter = new PluginCenter(
       this.kernel,
       this.store,
       this.vault,
       this.runtimeHooks,
       this.branchManager,
+      this.asyncCoordinator,
+      this.crystallizer,
     );
+
+    // Reactive Wakeup Dispatcher: automatically resumes idle/waiting_async sessions when background tasks finish
+    this.asyncCoordinator.setWakeupDispatcher(async (sessionId, notificationPrompt) => {
+      const latestSession = this.store.getSession(sessionId);
+      if (!latestSession) return;
+      let modelClient;
+      try {
+        modelClient = this.resolveModelClient(latestSession.providerId, latestSession.model);
+      } catch {
+        return;
+      }
+      this.runManager.startRun(sessionId, async ({ signal, emit }) => {
+        emit({ type: 'wakeup_triggered', sessionId, summary: notificationPrompt.slice(0, 180) });
+        await runRealAgentTurn({
+          interactive: true,
+          taskMode: 'continue',
+          session: latestSession,
+          userContent: notificationPrompt,
+          modelClient,
+          kernel: this.kernel,
+          bootstrap: this.bootstrap,
+          toolManager: this.toolManager,
+          branchManager: this.branchManager,
+          asyncCoordinator: this.asyncCoordinator,
+          scheduler: this.scheduler,
+          remoteToolExecutor: this.buildRemoteToolExecutor(latestSession),
+          approvalBroker: this.approvalBroker,
+          interactionBroker: this.interactionBroker,
+          interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
+          subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
+          bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
+          uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
+          globalDataDir: this.config.dataDir,
+          steeringQueue: this.runManager.steeringQueue,
+          hooks: this.runtimeHooks,
+          store: this.store,
+          signal,
+          emit,
+        });
+      });
+    });
+
+    // Parallel Async Subagent Executor
+    this.asyncCoordinator.setSubagentExecutor(async ({ sessionId, role, prompt, history, signal }) => {
+      const sess = this.store.getSession(sessionId);
+      if (!sess) throw new Error('会话不存在');
+      const modelClient = this.resolveModelClient(sess.providerId, sess.model);
+      const res = await runIsolatedSubagentTurn({
+        role,
+        task: prompt,
+        session: sess,
+        modelClient,
+        kernel: this.kernel,
+        priorHistory: history,
+        remoteToolExecutor: this.buildRemoteToolExecutor(sess),
+        signal,
+      });
+      return {
+        reply: res.summary,
+        history: res.history,
+        toolCalls: res.toolCalls,
+      };
+    });
     this.runManager.setFollowUpDispatcher(async (sessionId, content) => {
       const latestSession = this.store.getSession(sessionId);
       if (!latestSession) return;
@@ -291,6 +366,7 @@ export class HarnessServerApp {
           bootstrap: this.bootstrap,
           toolManager: this.toolManager,
           branchManager: this.branchManager,
+          asyncCoordinator: this.asyncCoordinator,
           scheduler: this.scheduler,
           remoteToolExecutor: this.buildRemoteToolExecutor(latestSession),
           approvalBroker: this.approvalBroker,
@@ -315,6 +391,7 @@ export class HarnessServerApp {
   async init(options?: { readOnly?: boolean }): Promise<void> {
     if (!options?.readOnly) {
       this.store.runtime.recoverOrphanedRunsOnBoot(this.config.runtimeId);
+      this.store.async.recoverOrphanedTasksOnBoot(this.config.runtimeId);
     }
     await this.pluginCenter.init();
     await this.mcpManager.init();
@@ -395,6 +472,7 @@ export class HarnessServerApp {
   }
 
   async shutdown(): Promise<void> {
+    this.asyncCoordinator.disposeAll();
     this.scheduler.stop();
     this.cloudLink.stop();
     for (const [, entry] of this.localNodes.entries()) {
@@ -1234,6 +1312,7 @@ export class HarnessServerApp {
 
     this.app.delete('/api/v2/sessions/:id', (c) => {
       const id = c.req.param('id');
+      this.asyncCoordinator.killSessionTasks(id);
       this.runManager.stopRun(id);
       this.store.deleteSession(id);
       return c.json({ ok: true });
@@ -1278,6 +1357,8 @@ export class HarnessServerApp {
         if (body.model) session.model = body.model;
         this.store.saveSession(session);
       }
+
+      this.asyncCoordinator.resetWakeupCounter(session.id);
 
       try {
         this.runManager.startRun(session.id, async ({ signal, emit }) => {
@@ -1654,6 +1735,8 @@ export class HarnessServerApp {
       session.updatedAt = new Date().toISOString();
       this.store.saveSession(session);
 
+      this.asyncCoordinator.resetWakeupCounter(session.id);
+
       try {
         this.runManager.startRun(session.id, async ({ signal, emit }) => {
           emit({ type: 'plan_update', steps: session.planSteps });
@@ -1718,7 +1801,9 @@ export class HarnessServerApp {
 
     // Stop an active generation explicitly
     this.app.post('/api/v2/sessions/:id/stop', (c) => {
-      this.runManager.stopRun(c.req.param('id'));
+      const id = c.req.param('id');
+      this.asyncCoordinator.cancelPendingWakeups(id);
+      this.runManager.stopRun(id);
       return c.json({ ok: true });
     });
 
@@ -1793,8 +1878,109 @@ export class HarnessServerApp {
       const branchId = c.req.param('branchId');
       const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
       try {
+        this.asyncCoordinator.killBranchTasks(id, branchId);
         const res = await this.runManager.withIdleSession(id, () => this.branchManager.abortBranch(id, branchId, body.reason));
         return c.json({ ok: true, ...res, session: this.store.getSession(id) });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    // Antigravity-Style Async Tasks & Reactive Wakeup Management
+    this.app.get('/api/v2/sessions/:id/async-tasks', (c) => {
+      const id = c.req.param('id');
+      const session = this.store.getSession(id);
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      return c.json({
+        tasks: this.asyncCoordinator.listTasks(id),
+        pendingInbox: this.store.async.listPendingInbox(id),
+      });
+    });
+
+    this.app.post('/api/v2/sessions/:id/async-tasks/:taskId/kill', (c) => {
+      const id = c.req.param('id');
+      const taskId = c.req.param('taskId');
+      try {
+        const task = this.asyncCoordinator.killTask(id, taskId, '用户在工作台手动终止');
+        return c.json({ ok: true, task, session: this.store.getSession(id) });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    // Deterministic Workspace Preset Scripts & Trace-Driven ROI Crystallizer (Iteration 3)
+    this.app.get('/api/v2/sessions/:id/presets', async (c) => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const presets = await this.crystallizer.listPresets(session.workspaceDir);
+      return c.json({ presets });
+    });
+
+    this.app.post('/api/v2/sessions/:id/presets/:name/run', async (c) => {
+      const id = c.req.param('id');
+      const name = decodeURIComponent(c.req.param('name'));
+      const session = this.store.getSession(id);
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const body = (await c.req.json().catch(() => ({}))) as { async?: boolean };
+      try {
+        const out = await this.crystallizer.runPreset({
+          sessionId: id,
+          workspaceDir: session.workspaceDir,
+          name,
+          asyncOverride: body.async,
+        });
+        return c.json({ ok: true, ...out, session: this.store.getSession(id) });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.get('/api/v2/crystallizer/candidates', (c) => {
+      const wsDir = c.req.query('workspaceDir');
+      const status = c.req.query('status') as 'proposed' | 'materialized' | 'dismissed' | undefined;
+      const workspaceHash = wsDir ? computeWorkspaceHash(wsDir) : undefined;
+      return c.json({
+        candidates: this.store.evolution.listCrystallizationCandidates({ workspaceHash, status }),
+      });
+    });
+
+    this.app.post('/api/v2/crystallizer/scan', async (c) => {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        workspaceDir?: string;
+        sessionId?: string;
+        minOccurrences?: number;
+      };
+      const wsDir =
+        body.workspaceDir ||
+        (body.sessionId ? this.store.getSession(body.sessionId)?.workspaceDir : undefined);
+      if (!wsDir) return c.json({ error: '缺少 workspaceDir 或 sessionId' }, 400);
+      const candidates = await this.crystallizer.scanWorkspaceTraces(wsDir, body.minOccurrences ?? 3);
+      return c.json({ ok: true, candidates });
+    });
+
+    this.app.post('/api/v2/crystallizer/candidates/:id/materialize', async (c) => {
+      const id = c.req.param('id');
+      const body = (await c.req.json().catch(() => ({}))) as {
+        workspaceDir?: string;
+        sessionId?: string;
+        name?: string;
+      };
+      const wsDir =
+        body.workspaceDir ||
+        (body.sessionId ? this.store.getSession(body.sessionId)?.workspaceDir : undefined);
+      if (!wsDir) return c.json({ error: '缺少 workspaceDir 或 sessionId' }, 400);
+      try {
+        const res = await this.crystallizer.materializeCandidate(id, wsDir, body.name);
+        return c.json({ ok: true, ...res });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/crystallizer/candidates/:id/dismiss', (c) => {
+      try {
+        const candidate = this.crystallizer.dismissCandidate(c.req.param('id'));
+        return c.json({ ok: true, candidate });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }

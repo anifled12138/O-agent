@@ -18,6 +18,7 @@ import type { PermissionProfile } from './approval.js';
 import { RuntimeStore } from './store-runtime.js';
 import { WorkspaceStore } from './store-workspace.js';
 import { EvolutionStore } from './store-evolution.js';
+import { AsyncTaskStore } from './store-async.js';
 
 export interface PlanStep {
   id: string;
@@ -58,6 +59,7 @@ export interface ChatSession {
     | 'running'
     | 'waiting_approval'
     | 'waiting_user'
+    | 'waiting_async'
     | 'verifying'
     | 'budget_exhausted'
     | 'interrupted'
@@ -168,6 +170,7 @@ export class HarnessStore {
   public readonly runtime: RuntimeStore;
   public readonly workspace: WorkspaceStore;
   public readonly evolution: EvolutionStore;
+  public readonly async: AsyncTaskStore;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -307,6 +310,7 @@ export class HarnessStore {
     this.runtime = new RuntimeStore(this.db);
     this.workspace = new WorkspaceStore(this.db, workspaceCAS());
     this.evolution = new EvolutionStore(this.db);
+    this.async = new AsyncTaskStore(this.db);
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -376,6 +380,7 @@ export class HarnessStore {
   }
 
   deleteSession(id: string): void {
+    this.async.deleteSessionData(id);
     this.evolution.deleteSessionData(id);
     this.runtime.deleteSessionData(id);
     this.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);

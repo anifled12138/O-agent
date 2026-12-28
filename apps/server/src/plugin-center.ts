@@ -25,6 +25,8 @@ import type { HarnessStore } from './store.js';
 import { createWorkspaceAttributionPlugin } from './plugins/workspace-attribution.js';
 import { createBranchStagingPlugin, type BranchStagingManager } from './plugins/branch-staging.js';
 import { createFailureImmunityPlugin } from './plugins/failure-immunity.js';
+import { createAsyncTasksPlugin, type AsyncTaskCoordinator } from './plugins/async-tasks.js';
+import { createTraceCrystallizerPlugin, type TraceCrystallizerManager } from './plugins/trace-crystallizer.js';
 
 export interface WebSearchPublicSettings {
   provider: WebSearchProviderKind;
@@ -110,6 +112,8 @@ export class PluginCenter {
     private readonly vault: SecretVault,
     private readonly runtimeHooks?: RuntimeHookRegistry,
     private readonly branchManager?: BranchStagingManager,
+    private readonly asyncCoordinator?: AsyncTaskCoordinator,
+    private readonly crystallizer?: TraceCrystallizerManager,
   ) {
     this.registerSpec({
       id: 'core:workspace-fs',
@@ -277,6 +281,34 @@ export class PluginCenter {
         defaultEnabled: true,
         tools: [],
         factory: () => createBranchStagingPlugin(mgr),
+      });
+    }
+
+    if (this.asyncCoordinator) {
+      const coordinator = this.asyncCoordinator;
+      this.registerSpec({
+        id: 'core:async-tasks',
+        name: '异步任务与响应式唤醒引擎',
+        description:
+          '支持长命令超时自动转后台、并行异步子代理与非阻塞定时唤醒，任务结束后自动合并通知并唤醒主 Agent，彻底消除轮询消耗。',
+        category: 'runtime',
+        defaultEnabled: true,
+        tools: ['run_async_command', 'manage_task', 'schedule_timer'],
+        factory: () => createAsyncTasksPlugin({ coordinator, store: this.store }),
+      });
+    }
+
+    if (this.crystallizer) {
+      const crys = this.crystallizer;
+      this.registerSpec({
+        id: 'core:trace-crystallizer',
+        name: '预设脚本与轨迹 ROI 结晶引擎',
+        description:
+          '将工作区 `.o-agent/presets.json` 暴露为低 Token 确定性工具，并基于真实工具轨迹按 ROI 净收益公式自动识别可沉淀的 Preset 脚本与 Skill。',
+        category: 'runtime',
+        defaultEnabled: true,
+        tools: ['list_presets', 'run_preset'],
+        factory: () => createTraceCrystallizerPlugin(crys),
       });
     }
   }

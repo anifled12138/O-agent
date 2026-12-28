@@ -26,8 +26,11 @@ const READ_ONLY_TOOLS = new Set([
   'update_plan',
   'ask_user',
   'spawn_subagent',
+  'message_subagent',
   'inspect_tool',
   'render_ui',
+  'list_presets',
+  'schedule_timer',
 ]);
 
 export type PolicyDecision = 'allow' | 'ask' | 'deny';
@@ -86,7 +89,7 @@ export function evaluateToolApproval(
     else if (
       !external &&
       effect !== 'irreversible' &&
-      (['write_file', 'edit_file', 'fs_write', 'save_skill'].includes(toolName) ||
+      (['write_file', 'edit_file', 'fs_write', 'save_skill', 'manage_task', 'run_preset'].includes(toolName) ||
         (toolName === 'run_command' && command === 'git status') ||
         (toolName === 'create_tool' && args.tier !== 'L3_RELEASE') ||
         (toolName === 'update_tool' && !args.permissions && existingToolTier === 'L1_FRAGMENT') ||
