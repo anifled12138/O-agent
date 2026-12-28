@@ -16,7 +16,16 @@ import {
 } from '@harness/sandbox';
 import type { HarnessStore, StoredCustomTool, ToolVersionSnapshot } from './store.js';
 
-const CORE_META_NAMES = new Set(['update_plan', 'create_tool', 'cap_search', 'cap_forge_l1', 'fs_write']);
+import type { SecretVault } from '@harness/provider';
+export interface ToolAssertion {
+  input: Record<string, unknown>;
+  expected: Record<string, unknown>;
+}
+const CORE_META_NAMES = new Set(
+  'list_files read_file write_file edit_file grep_search glob_files run_command start_background_command read_background_output stop_background_command update_plan ask_user spawn_subagent inspect_tool render_ui create_tool update_tool promote_tool save_skill register_automation cap_search cap_forge_l1 fs_write'.split(
+    ' ',
+  ),
+);
 
 export const DEFAULT_L1_PERMS: PermissionManifest = {
   fsReadPaths: [],
@@ -39,6 +48,9 @@ export const DEFAULT_L3_PERMS: PermissionManifest = {
 };
 
 export interface WorkshopToolView {
+  form?: 'Fragment' | 'Capsule' | 'Plugin';
+  trust?: 'Experimental' | 'Tested' | 'Verified' | 'Stable';
+  stats?: { successes: number; failures: number };
   id: string;
   name: string;
   version: string;
@@ -117,7 +129,86 @@ export class ToolWorkshopManager {
     private readonly bootstrap: BootstrapEngine,
     private readonly store: HarnessStore,
     private readonly defaultTestWorkspaceDir: string,
+    private readonly vault?: SecretVault,
   ) {}
+
+  // Bind grants to the exact code and authority, never to a provider key or a display name.
+  setSecret(id: string, name: string, value: string) {
+    const tool = this.store.getCustomTool(id);
+    if (!tool || !this.vault || tool.tier !== 'L3_RELEASE' || !tool.permissions.secretNames.includes(name))
+      throw new Error('Missing vault or secret grant');
+    const key = this.secretKey(tool.id, tool.sourceCode, tool.permissions, name);
+    this.store.setSetting(key, this.vault.encrypt(value));
+    if (this.vault.decrypt(this.store.getSetting(key, '')) !== value)
+      throw new Error('Secret verification failed');
+  }
+
+  private secretKey(id: string, code: string, permissions: PermissionManifest, name: string) {
+    return 'toolSecret:' + computeDigest({ id, code, permissions, name });
+  }
+
+  private secretsFor(id: string, code: string, permissions: PermissionManifest) {
+    const secrets = new Map<string, string>();
+    for (const name of permissions.secretNames) {
+      const encrypted = this.store.getSetting<string>(this.secretKey(id, code, permissions, name), '');
+      if (encrypted && this.vault) secrets.set(name, this.vault.decrypt(encrypted));
+    }
+    return secrets;
+  }
+
+  setAssertions(id: string, cases: ToolAssertion[]) {
+    const tool = this.store.getCustomTool(id);
+    if (!tool) throw new Error('Missing tool');
+    this.store.setSetting('assertions:' + tool.digest, cases);
+  }
+
+  private noteResult(tool: StoredCustomTool, success: boolean) {
+    const key = 'toolStats:' + tool.digest;
+    const stats = this.store.getSetting(key, { successes: 0, failures: 0 });
+    stats[success ? 'successes' : 'failures']++;
+    this.store.setSetting(key, stats);
+  }
+
+  private trustView(t: StoredCustomTool): Pick<WorkshopToolView, 'form' | 'trust' | 'stats'> {
+    const stats = this.store.getSetting('toolStats:' + t.digest, { successes: 0, failures: 0 });
+    const verified = this.store.getSetting('verified:' + t.digest, false);
+    return {
+      stats,
+      form: t.tier === 'L1_FRAGMENT' ? 'Fragment' : t.tier === 'L2_CAPSULE' ? 'Capsule' : 'Plugin',
+      trust: stats.failures
+        ? 'Experimental'
+        : verified
+          ? stats.successes >= 10
+            ? 'Stable'
+            : 'Verified'
+          : stats.successes
+            ? 'Tested'
+            : 'Experimental',
+    };
+  }
+
+  private async persist(next: StoredCustomTool, prev?: StoredCustomTool | null, taskId?: string) {
+    const active = () => this.kernel.listActiveCapabilities().find((c) => c.id === next.id);
+    if (this.store.getCustomTool(next.id)?.digest !== prev?.digest) throw new Error('Concurrent tool change');
+    try {
+      if (next.enabled) await this.mountToolIntoKernel(next, taskId);
+      else if (active()) await this.kernel.unregisterCapability(next.id);
+      this.store.saveCustomTool(next);
+      const saved = this.store.getCustomTool(next.id);
+      if (
+        saved?.digest !== next.digest ||
+        saved.enabled !== next.enabled ||
+        (next.enabled ? active()?.digest !== next.digest : !!active())
+      )
+        throw new Error('Tool state mismatch');
+    } catch (e) {
+      if (prev?.enabled) await this.mountToolIntoKernel(prev);
+      else if (active()) await this.kernel.unregisterCapability(next.id);
+      if (prev) this.store.saveCustomTool(prev);
+      else this.store.deleteCustomTool(next.id);
+      throw e;
+    }
+  }
 
   async hydrateFromStore(): Promise<void> {
     await fs.mkdir(this.defaultTestWorkspaceDir, { recursive: true });
@@ -126,8 +217,8 @@ export class ToolWorkshopManager {
       if (!tool.enabled) continue;
       try {
         await this.mountToolIntoKernel(tool);
-      } catch {
-        // Skip corrupted entry without blocking server startup
+      } catch (error) {
+        throw new Error('Failed to restore tool ' + tool.name, { cause: error });
       }
     }
   }
@@ -150,6 +241,7 @@ export class ToolWorkshopManager {
       }));
 
     const customs: WorkshopToolView[] = this.store.listCustomTools().map((t) => ({
+      ...this.trustView(t),
       id: t.id,
       name: t.name,
       version: t.version,
@@ -183,7 +275,12 @@ export class ToolWorkshopManager {
     permissions?: Partial<PermissionManifest>;
     workspaceDir?: string;
     taskId?: string;
-  }): Promise<{ tool: StoredCustomTool; contract: CapabilityContract; sampleOutput: Record<string, unknown>; durationMs: number }> {
+  }): Promise<{
+    tool: StoredCustomTool;
+    contract: CapabilityContract;
+    sampleOutput: Record<string, unknown>;
+    durationMs: number;
+  }> {
     const name = params.name.trim();
     if (!/^[a-zA-Z_][a-zA-Z0-9_-]{1,48}$/.test(name)) {
       throw new Error('工具名仅支持字母、数字、下划线或连字符，且以字母或下划线开头（2~49字符）');
@@ -203,7 +300,8 @@ export class ToolWorkshopManager {
 
     const tier: StoredCustomTool['tier'] = params.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT';
     const permissions = normalizePermissions(tier, params.permissions);
-    const sampleInput = params.sampleInput && typeof params.sampleInput === 'object' ? params.sampleInput : {};
+    const sampleInput =
+      params.sampleInput && typeof params.sampleInput === 'object' ? params.sampleInput : {};
     const description = params.description.trim() || name;
     const inputSchema: JsonSchema = { type: 'object' };
     const outputSchema: JsonSchema = { type: 'object' };
@@ -247,8 +345,7 @@ export class ToolWorkshopManager {
       updatedAt: now,
     };
 
-    await this.mountToolIntoKernel(stored, params.taskId);
-    this.store.saveCustomTool(stored);
+    await this.persist(stored, undefined, params.taskId);
 
     return {
       tool: stored,
@@ -279,7 +376,8 @@ export class ToolWorkshopManager {
       patch.permissions !== undefined
         ? normalizePermissions(existing.tier, { ...existing.permissions, ...patch.permissions })
         : existing.permissions;
-    const nextDesc = patch.description !== undefined ? patch.description.trim() || existing.name : existing.description;
+    const nextDesc =
+      patch.description !== undefined ? patch.description.trim() || existing.name : existing.description;
 
     // Always verify in real sandbox before committing or hot-swapping
     const testRes = await this.executeInSandbox({
@@ -325,10 +423,7 @@ export class ToolWorkshopManager {
       updatedAt: now,
     };
 
-    if (updated.enabled) {
-      await this.mountToolIntoKernel(updated);
-    }
-    this.store.saveCustomTool(updated);
+    await this.persist(updated, existing);
     return { tool: updated, sampleOutput: testRes.output, durationMs: testRes.durationMs };
   }
 
@@ -350,8 +445,7 @@ export class ToolWorkshopManager {
       params.permissions !== undefined
         ? normalizePermissions(existing.tier, { ...existing.permissions, ...params.permissions })
         : existing.permissions;
-    const testInput =
-      params.input && typeof params.input === 'object' ? params.input : existing.sampleInput;
+    const testInput = params.input && typeof params.input === 'object' ? params.input : existing.sampleInput;
 
     const res = await this.executeInSandbox({
       capabilityId: existing.id,
@@ -375,7 +469,11 @@ export class ToolWorkshopManager {
 
   async promoteTool(
     id: string,
-    params?: { permissions?: Partial<PermissionManifest>; workspaceDir?: string },
+    params?: {
+      assertions?: ToolAssertion[];
+      permissions?: Partial<PermissionManifest>;
+      workspaceDir?: string;
+    },
   ): Promise<{ tool: StoredCustomTool; replayPassed?: boolean }> {
     const existing = this.store.getCustomTool(id);
     if (!existing) throw new Error('工具不存在');
@@ -397,27 +495,24 @@ export class ToolWorkshopManager {
     };
 
     if (existing.tier === 'L1_FRAGMENT') {
-      // Deterministic replay verification: run sample input twice & verify identical digest
-      const first = await this.executeInSandbox({
-        capabilityId: existing.id,
-        tier: 'L1_FRAGMENT',
-        sourceCode: existing.sourceCode,
-        input: existing.sampleInput,
-        permissions: existing.permissions,
-        workspaceDir: params?.workspaceDir ?? this.defaultTestWorkspaceDir,
-      });
-      const second = await this.executeInSandbox({
-        capabilityId: existing.id,
-        tier: 'L1_FRAGMENT',
-        sourceCode: existing.sourceCode,
-        input: existing.sampleInput,
-        permissions: existing.permissions,
-        workspaceDir: params?.workspaceDir ?? this.defaultTestWorkspaceDir,
-      });
-      if (computeDigest(first.output) !== computeDigest(second.output)) {
-        throw new Error('确定性回放校验未通过：同一输入产生了不一致的输出');
+      const cases =
+        params?.assertions ?? this.store.getSetting<ToolAssertion[]>('assertions:' + existing.digest, []);
+      if (cases.length > 64 || new Set(cases.map((c) => computeDigest(c.input))).size < 2)
+        throw new Error('Promotion requires at least two distinct input/output assertions');
+      for (const sample of cases) {
+        for (let trial = 0; trial < 2; trial++) {
+          const result = await this.executeInSandbox({
+            capabilityId: existing.id,
+            tier: 'L1_FRAGMENT',
+            sourceCode: existing.sourceCode,
+            input: sample.input,
+            permissions: existing.permissions,
+            workspaceDir: params?.workspaceDir ?? this.defaultTestWorkspaceDir,
+          });
+          if (!sample.expected || computeDigest(result.output) !== computeDigest(sample.expected))
+            throw new Error('Tool assertion failed');
+        }
       }
-
       const nextVersion = '1.0.0-l2';
       const nextDigest = computeDigest({
         tier: 'L2_CAPSULE',
@@ -435,10 +530,8 @@ export class ToolWorkshopManager {
         versions: [prevSnapshot, ...existing.versions].slice(0, 20),
         updatedAt: now,
       };
-      if (promoted.enabled) {
-        await this.mountToolIntoKernel(promoted);
-      }
-      this.store.saveCustomTool(promoted);
+      this.store.setSetting('verified:' + nextDigest, true);
+      await this.persist(promoted, existing);
       return { tool: promoted, replayPassed: true };
     }
 
@@ -471,10 +564,7 @@ export class ToolWorkshopManager {
       versions: [prevSnapshot, ...existing.versions].slice(0, 20),
       updatedAt: now,
     };
-    if (promoted.enabled) {
-      await this.mountToolIntoKernel(promoted);
-    }
-    this.store.saveCustomTool(promoted);
+    await this.persist(promoted, existing);
     return { tool: promoted };
   }
 
@@ -483,12 +573,7 @@ export class ToolWorkshopManager {
     if (!existing) throw new Error('工具不存在');
     existing.enabled = enabled;
     existing.updatedAt = new Date().toISOString();
-    if (enabled) {
-      await this.mountToolIntoKernel(existing);
-    } else {
-      await this.kernel.unregisterCapability(existing.id);
-    }
-    this.store.saveCustomTool(existing);
+    await this.persist(existing, this.store.getCustomTool(id));
     return existing;
   }
 
@@ -529,16 +614,13 @@ export class ToolWorkshopManager {
       updatedAt: now,
     };
 
-    if (rolled.enabled) {
-      await this.mountToolIntoKernel(rolled);
-    }
-    this.store.saveCustomTool(rolled);
+    await this.persist(rolled, existing);
     return rolled;
   }
 
   async deleteTool(id: string): Promise<void> {
-    await this.bootstrap.disposeL1Fragment(id).catch(() => {});
-    await this.kernel.unregisterCapability(id).catch(() => {});
+    await this.bootstrap.disposeL1Fragment(id);
+    await this.kernel.unregisterCapability(id);
     this.store.deleteCustomTool(id);
   }
 
@@ -553,9 +635,7 @@ export class ToolWorkshopManager {
     const auditTier = params.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT';
     const audit = auditCapabilitySource(params.sourceCode, auditTier);
     if (!audit.passed) {
-      throw new Error(
-        `安全审计未通过：${audit.issues.map((i) => `[${i.rule}] ${i.message}`).join('；')}`,
-      );
+      throw new Error(`安全审计未通过：${audit.issues.map((i) => `[${i.rule}] ${i.message}`).join('；')}`);
     }
 
     if (params.tier === 'L3_RELEASE') {
@@ -564,12 +644,13 @@ export class ToolWorkshopManager {
         params.capabilityId,
         params.workspaceDir,
         params.permissions,
-        new Map(),
+        this.secretsFor(params.capabilityId, params.sourceCode, params.permissions),
       );
       return runBrokeredCapability({
         sourceCode: params.sourceCode,
         input: params.input,
         broker,
+        maxMemoryMb: params.permissions.maxMemoryMb,
         timeoutMs: params.permissions.timeoutMs,
       });
     }
@@ -589,18 +670,24 @@ export class ToolWorkshopManager {
       contract,
       prepare: async () => ({
         handler: async (args, ctx) => {
-          const res = await this.executeInSandbox({
-            capabilityId: tool.id,
-            tier: tool.tier,
-            sourceCode: tool.sourceCode,
-            input: args,
-            permissions: tool.permissions,
-            workspaceDir: ctx.workspaceDir || this.defaultTestWorkspaceDir,
-          });
-          // Persist incremented real invocation evidence
+          let res;
+          try {
+            res = await this.executeInSandbox({
+              capabilityId: tool.id,
+              tier: tool.tier,
+              sourceCode: tool.sourceCode,
+              input: args,
+              permissions: tool.permissions,
+              workspaceDir: ctx.workspaceDir || this.defaultTestWorkspaceDir,
+            });
+          } catch (e) {
+            this.noteResult(tool, false);
+            throw e;
+          }
+          this.noteResult(tool, true);
           const latest = this.store.getCustomTool(tool.id);
-          if (latest) {
-            latest.evidenceCount += 1;
+          if (latest?.digest === tool.digest) {
+            latest.evidenceCount++;
             this.store.saveCustomTool(latest);
           }
           return {

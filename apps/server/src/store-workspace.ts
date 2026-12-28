@@ -1,0 +1,174 @@
+import { realpathSync } from 'node:fs';
+import { rewriteWorkspace } from './step-graph.js';
+import type { PlanStep } from './store.js';
+import { computeDigest } from '@harness/protocol';
+import type { TurnLease, CapabilityExecutionContext } from '@harness/kernel';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { type WorkspaceManifest, type StepEvidence, recordStep, WorkspaceCAS } from '@harness/dag';
+
+// A pending intent survives a crash. Never replay an uncertain external operation.
+export class WorkspaceStore {
+  constructor(
+    private readonly db: DatabaseSync,
+    readonly cas: WorkspaceCAS,
+  ) {
+    db.exec(`CREATE TABLE IF NOT EXISTS workspace_manifests (digest TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workspace_rebases (seq INTEGER PRIMARY KEY, retained TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workspace_effects (
+      seq INTEGER PRIMARY KEY, session TEXT NOT NULL, invocation TEXT NOT NULL,
+      workspace TEXT, step TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT, evidence_json TEXT,
+      UNIQUE(session,invocation));
+      CREATE UNIQUE INDEX IF NOT EXISTS workspace_writer ON workspace_effects(workspace) WHERE after_json IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS workspace_one_pending ON workspace_effects(session) WHERE after_json IS NULL`);
+  }
+
+  private saveManifest(manifest: WorkspaceManifest) {
+    const digest = computeDigest(manifest);
+    this.db
+      .prepare('INSERT OR IGNORE INTO workspace_manifests VALUES(?,?)')
+      .run(digest, JSON.stringify(manifest));
+    return digest;
+  }
+
+  private loadManifest(digest: unknown): WorkspaceManifest {
+    const row = this.db.prepare('SELECT body FROM workspace_manifests WHERE digest=?').get(String(digest));
+    if (!row) throw new Error('Missing manifest');
+    const data = JSON.parse(String(row.body));
+    if (computeDigest(data) !== digest) throw new Error('Corrupt manifest');
+    return data;
+  }
+
+  async rewrite(
+    session: string,
+    invocation: string,
+    root: string,
+    steps: PlanStep[],
+    targetStepId: string,
+    instruction: string,
+  ) {
+    const rows = this.db
+      .prepare(
+        `SELECT w.*,r.retained FROM workspace_effects w
+      LEFT JOIN workspace_rebases r USING(seq) WHERE session=? ORDER BY seq`,
+      )
+      .all(session);
+    const last = rows.at(-1);
+    if (!last?.after_json) throw new Error('Missing or uncertain workspace head');
+    const head = this.loadManifest(last.after_json);
+    let history: StepEvidence[] = [];
+    for (const row of rows) {
+      if (row.retained) history = JSON.parse(String(row.retained));
+      else history.push(JSON.parse(String(row.evidence_json)));
+    }
+    const live = await this.cas.capture(root, true);
+    if (live.captureStatus !== 'complete' || live.workspaceTreeHash !== head.workspaceTreeHash)
+      throw new Error('Workspace conflict before rewrite');
+    this.begin(session, invocation, targetStepId, head, root);
+    const result = await rewriteWorkspace({
+      root,
+      cas: this.cas,
+      head,
+      history,
+      steps,
+      targetStepId,
+      instruction,
+    });
+    this.db.exec('SAVEPOINT record_rewrite');
+    try {
+      this.finish(session, invocation, result.head, []);
+      this.db
+        .prepare(
+          'INSERT INTO workspace_rebases SELECT seq,? FROM workspace_effects WHERE session=? AND invocation=?',
+        )
+        .run(JSON.stringify(history), session, invocation);
+      this.db.exec('RELEASE record_rewrite');
+      return result;
+    } catch (e) {
+      this.db.exec('ROLLBACK TO record_rewrite; RELEASE record_rewrite');
+      throw e;
+    }
+  }
+
+  /** A single writer per workspace. Reconcile uncertain rows before admitting new work. */
+  async invoke(
+    lease: TurnLease,
+    step: string,
+    tool: string,
+    args: Record<string, unknown>,
+    ctx: Omit<CapabilityExecutionContext, 'epoch'> & { sessionId: string },
+  ) {
+    const { sessionId, toolCallId, workspaceDir } = ctx;
+    const before = await this.cas.capture(workspaceDir);
+    const reads = new Set<string>();
+    const writes = new Set<string>();
+    this.begin(sessionId, toolCallId, step, before, workspaceDir);
+    const result = await lease.invoke(tool, args, {
+      ...ctx,
+      onAccess: (kind, file) => {
+        (kind === 'read' ? reads : writes).add(path.posix.normalize(file.replaceAll('\\', '/')));
+        ctx.onAccess?.(kind, file);
+      },
+    });
+    const after = await this.cas.capture(workspaceDir);
+    const changes = recordStep(step, before, after, reads);
+    if (changes.writes.some((file) => !writes.has(file)))
+      throw new Error('Unattributed workspace change, reconciliation required');
+    if (
+      typeof result.output.digest === 'string' &&
+      changes.writes.some((p) => 'sha256:' + after.files[p] !== result.output.digest)
+    )
+      throw new Error('Written file changed before capture, reconciliation required');
+    this.finish(sessionId, toolCallId, after, reads);
+    return result;
+  }
+
+  begin(session: string, invocation: string, step: string, before: WorkspaceManifest, root?: string) {
+    const real = root ? realpathSync(root) : null;
+    const workspace = process.platform === 'win32' ? (real?.toLowerCase() ?? null) : real;
+    if (before.captureStatus !== 'complete') throw new Error('Incomplete preimage');
+    const latest = this.db
+      .prepare('SELECT after_json FROM workspace_effects WHERE session=? ORDER BY seq DESC LIMIT 1')
+      .get(session);
+    if (
+      latest &&
+      (!latest.after_json ||
+        this.loadManifest(latest.after_json).workspaceTreeHash !== before.workspaceTreeHash)
+    )
+      throw new Error('Workspace conflict or pending operation');
+    this.db
+      .prepare(
+        'INSERT INTO workspace_effects(session,invocation,step,before_json,workspace) VALUES(?,?,?,?,?)',
+      )
+      .run(session, invocation, step, this.saveManifest(before), workspace);
+  }
+
+  finish(session: string, invocation: string, after: WorkspaceManifest, reads: Iterable<string>) {
+    const row = this.db
+      .prepare('SELECT * FROM workspace_effects WHERE session=? AND invocation=? AND after_json IS NULL')
+      .get(session, invocation);
+    if (!row) throw new Error('Missing pending invocation');
+    const evidence = recordStep(String(row.step), this.loadManifest(row.before_json), after, reads);
+    const result = this.db
+      .prepare(
+        'UPDATE workspace_effects SET after_json=?, evidence_json=? WHERE seq=? AND after_json IS NULL',
+      )
+      .run(this.saveManifest(after), JSON.stringify(evidence), row.seq);
+    if (!result.changes) throw new Error('Concurrent completion');
+    return evidence;
+  }
+
+  history(session: string) {
+    return this.db
+      .prepare('SELECT * FROM workspace_effects WHERE session=? ORDER BY seq')
+      .all(session)
+      .map((r) => ({
+        invocation: String(r.invocation),
+        stepId: String(r.step),
+        state: r.after_json ? 'recorded' : 'uncertain',
+        before: this.loadManifest(r.before_json),
+        after: r.after_json ? this.loadManifest(r.after_json) : undefined,
+        evidence: r.evidence_json ? (JSON.parse(String(r.evidence_json)) as StepEvidence) : undefined,
+      }));
+  }
+}

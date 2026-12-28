@@ -1,3 +1,6 @@
+import path from 'node:path';
+import { safeResolveReal } from '@harness/kernel';
+import type { CapabilityContract } from '@harness/protocol';
 import { newId } from '@harness/protocol';
 
 export type PermissionProfile = 'readonly' | 'workspace_auto' | 'ask_every_time';
@@ -14,14 +17,6 @@ export interface PendingApproval {
   createdAt: string;
 }
 
-const DANGEROUS_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
-  { pattern: /\b(rm\s+-rf|rmdir|Remove-Item\s+.*-Recurse|del\s+\/[sqf])/i, reason: '包含递归删除文件命令' },
-  { pattern: /\bgit\s+(push|reset\s+--hard|clean\s+-fd|rebase)/i, reason: '包含远程推送或破坏性 Git 操作' },
-  { pattern: /\b(curl|wget|Invoke-WebRequest|Invoke-RestMethod|ssh|scp)\b/i, reason: '包含外部网络请求或远程连接命令' },
-  { pattern: /\b(sudo|chmod|chown|mkfs|shutdown|reboot|Stop-Process|taskkill|reg\s+delete)\b/i, reason: '包含系统级敏感操作命令' },
-  { pattern: /\bnpm\s+(publish|unpublish)\b/i, reason: '包含包发布操作' },
-];
-
 const READ_ONLY_TOOLS = new Set([
   'list_files',
   'read_file',
@@ -35,80 +30,104 @@ const READ_ONLY_TOOLS = new Set([
   'render_ui',
 ]);
 
-/**
- * Evaluates whether a tool call requires explicit user approval under the session's permission profile.
- */
+export type PolicyDecision = 'allow' | 'ask' | 'deny';
+export interface PolicyRule {
+  decision: PolicyDecision;
+  tool?: string;
+  pathPrefix?: string;
+  command?: string;
+  effect?: string;
+  source?: 'agent' | 'cron' | 'subagent';
+}
+
 export function evaluateToolApproval(
   profile: PermissionProfile,
   toolName: string,
   args: Record<string, unknown>,
   existingToolTier?: string,
-): { requiresApproval: boolean; reason?: string } {
-  if (READ_ONLY_TOOLS.has(toolName)) {
-    return { requiresApproval: false };
-  }
-
-  if (profile === 'readonly') {
-    return {
-      requiresApproval: true,
-      reason: `当前为「只读安全」模式，调用 ${toolName} 需要你确认`,
-    };
-  }
-
-  if (profile === 'ask_every_time') {
-    return {
-      requiresApproval: true,
-      reason: `当前为「每次确认」模式，调用 ${toolName} 前需要你批准`,
-    };
-  }
-
-  // High-privilege self-bootstrapping actions ALWAYS require explicit user approval regardless of profile
-  if (toolName === 'create_tool' && args.tier === 'L3_RELEASE') {
-    const perms = (args.permissions as Record<string, unknown> | undefined) ?? {};
-    const reads = Array.isArray(perms.fsReadPaths) ? perms.fsReadPaths.join(', ') : '无';
-    const writes = Array.isArray(perms.fsWritePaths) ? perms.fsWritePaths.join(', ') : '无';
-    const hosts = Array.isArray(perms.netHttpsHosts) ? perms.netHttpsHosts.join(', ') : '无';
-    return {
-      requiresApproval: true,
-      reason: `助手申请自举 L3 受控插件「${String(args.name ?? '')}」（读路径: ${reads || '无'} | 写路径: ${writes || '无'} | HTTPS 白名单: ${hosts || '无'}）`,
-    };
-  }
+  options: {
+    rules?: readonly PolicyRule[];
+    effect?: string;
+    source?: PolicyRule['source'];
+    external?: boolean;
+  } = {},
+): { decision: PolicyDecision; requiresApproval: boolean; reason: string } {
+  const source = options.source ?? 'agent';
+  const command = String(args.command ?? '');
+  const rawPath = String(args.path ?? '').replaceAll('\\', '/');
+  const normalize = (p: string) => {
+    const value = path.posix.normalize(p.replaceAll('\\', '/'));
+    return process.platform === 'win32' ? value.toLowerCase() : value;
+  };
+  const file = normalize(rawPath);
+  const external = options.external || existingToolTier === 'L3_RELEASE';
+  const read = !external && READ_ONLY_TOOLS.has(toolName);
+  const effect = options.effect ?? (read ? 'read_only' : external ? 'irreversible' : 'unknown');
+  const rules = (options.rules ?? []).filter(
+    (r) =>
+      (!r.tool || r.tool === toolName) &&
+      (!r.effect || r.effect === effect) &&
+      (!r.source || r.source === source) &&
+      (r.command === undefined || r.command === command) &&
+      (!r.pathPrefix || file === normalize(r.pathPrefix) || file.startsWith(normalize(r.pathPrefix) + '/')),
+  );
+  const match = (d: PolicyDecision) => rules.some((r) => r.decision === d);
+  let decision: PolicyDecision = 'ask';
   if (
-    toolName === 'update_tool' &&
-    (existingToolTier === 'L3_RELEASE' || (args.permissions && typeof args.permissions === 'object'))
+    match('deny') ||
+    /(^|\/)\.\.(\/|$)|^\/|^[A-Za-z]:|\0/.test(rawPath) ||
+    ((profile === 'readonly' || source === 'subagent') && (!read || effect !== 'read_only'))
   ) {
-    return {
-      requiresApproval: true,
-      reason: `助手申请修改 L3 受控插件「${String(args.nameOrId ?? '')}」的源码或权限清单，需要你的明确批准`,
-    };
+    decision = 'deny';
+  } else if (match('ask')) decision = 'ask';
+  else if (read && effect === 'read_only') decision = 'allow';
+  else if (profile === 'workspace_auto') {
+    if (match('allow')) decision = 'allow';
+    else if (
+      !external &&
+      effect !== 'irreversible' &&
+      (['write_file', 'edit_file', 'fs_write', 'save_skill'].includes(toolName) ||
+        (toolName === 'run_command' && command === 'git status') ||
+        (toolName === 'create_tool' && args.tier !== 'L3_RELEASE') ||
+        (toolName === 'update_tool' && !args.permissions && existingToolTier === 'L1_FRAGMENT') ||
+        (toolName === 'promote_tool' && existingToolTier === 'L1_FRAGMENT' && !args.permissions))
+    )
+      decision = 'allow';
   }
-  if (
-    toolName === 'promote_tool' &&
-    (existingToolTier === 'L2_CAPSULE' || (args.permissions && typeof args.permissions === 'object'))
-  ) {
-    return {
-      requiresApproval: true,
-      reason: `助手申请将工具「${String(args.nameOrId ?? '')}」升级为 L3 受控插件并授予文件系统/HTTPS 权限`,
-    };
-  }
-  if (toolName === 'register_automation') {
-    return {
-      requiresApproval: true,
-      reason: `助手申请注册无人值守定时任务「${String(args.name ?? '')}」（Cron: ${String(args.cronExpression ?? '')}），需要你的确认`,
-    };
-  }
+  if (source !== 'agent' && decision === 'ask') decision = 'deny';
+  return {
+    decision,
+    requiresApproval: decision !== 'allow',
+    reason: [decision, source, toolName, existingToolTier ?? args.tier ?? effect].join(' '),
+  };
+}
 
-  // workspace_auto: auto-allow local file edits/tools, gate dangerous/external shell commands
-  if (toolName === 'run_command' || toolName === 'start_background_command') {
-    const cmd = String(args.command ?? '');
-    for (const rule of DANGEROUS_COMMAND_PATTERNS) {
-      if (rule.pattern.test(cmd)) {
-        return { requiresApproval: true, reason: rule.reason };
-      }
+/** Pass this adapter to TurnLease.invoke or DagRunOptions.authorize. */
+export function policyAuthorizer(params: {
+  profile: PermissionProfile;
+  source: NonNullable<PolicyRule['source']>;
+  workspaceDir: string;
+  rules: readonly PolicyRule[];
+  ask?: (tool: CapabilityContract, input: Record<string, unknown>) => Promise<boolean>;
+}) {
+  return async (tool: CapabilityContract, input: Record<string, unknown>) => {
+    const args = { ...input };
+    if (typeof args.path === 'string') {
+      const resolved = await safeResolveReal(params.workspaceDir, args.path);
+      args.path = path
+        .relative(await safeResolveReal(params.workspaceDir, '.'), resolved)
+        .split(path.sep)
+        .join('/');
     }
-  }
-
-  return { requiresApproval: false };
+    const result = evaluateToolApproval(params.profile, tool.name, args, tool.tier, {
+      source: params.source,
+      effect: tool.effectClass,
+      rules: params.rules,
+      external: tool.tags.includes('mcp') || tool.tier === 'L3_RELEASE',
+    });
+    if (result.decision === 'ask') return params.ask ? params.ask(tool, args) : false;
+    return result.decision === 'allow';
+  };
 }
 
 /**
@@ -133,6 +152,7 @@ export class ApprovalBroker {
       createdAt: new Date().toISOString(),
     };
 
+    if (params.reason.startsWith('deny ')) return { approval, promise: Promise.resolve('deny') };
     const promise = new Promise<ApprovalDecision>((resolve) => {
       const onAbort = () => {
         if (this.pending.delete(approval.id)) {

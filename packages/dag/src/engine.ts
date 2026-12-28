@@ -1,3 +1,5 @@
+import { graphWorkspace, recordStep, revertSteps } from './history.js';
+import { workspaceCAS } from './cas.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
@@ -15,19 +17,11 @@ import {
 } from '@harness/protocol';
 import type { Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
-import {
-  captureWorkspaceSnapshot,
-  compensateEffect,
-  restoreWorkspaceSnapshot,
-} from './checkpoint.js';
+import { captureWorkspaceSnapshot, compensateEffect } from './checkpoint.js';
 import { buildRecoveryPlan, classifyFailure } from './recovery.js';
 
 export interface NodeRewriteCallback {
-  (params: {
-    graph: DAGGraph;
-    failedNode: DAGNode;
-    plan: RecoveryPlan;
-  }): Promise<{
+  (params: { graph: DAGGraph; failedNode: DAGNode; plan: RecoveryPlan }): Promise<{
     goal?: string;
     toolName?: string;
     toolArgs?: Record<string, unknown>;
@@ -35,6 +29,7 @@ export interface NodeRewriteCallback {
 }
 
 export interface DagRunOptions {
+  authorize?: import('@harness/kernel').CapabilityExecutionContext['authorize'];
   workspaceDir: string;
   ablation?: Partial<AblationFlags>;
   maxParallelNodes?: number;
@@ -65,7 +60,9 @@ async function runAssertion(
   if (rule.kind === 'non_empty') {
     const val = output[rule.target];
     const ok = val !== undefined && val !== null && String(val).trim().length > 0;
-    return ok ? { ok: true } : { ok: false, reason: `Assertion "${rule.description}" failed: ${rule.target} is empty` };
+    return ok
+      ? { ok: true }
+      : { ok: false, reason: `Assertion "${rule.description}" failed: ${rule.target} is empty` };
   }
   if (rule.kind === 'file_exists') {
     const targetPath = path.resolve(workspaceDir, rule.target);
@@ -81,7 +78,10 @@ async function runAssertion(
     const re = new RegExp(String(rule.expected ?? ''));
     return re.test(val)
       ? { ok: true }
-      : { ok: false, reason: `Assertion "${rule.description}" failed: regex ${String(rule.expected)} not matched` };
+      : {
+          ok: false,
+          reason: `Assertion "${rule.description}" failed: regex ${String(rule.expected)} not matched`,
+        };
   }
   return { ok: true };
 }
@@ -94,6 +94,7 @@ async function runAssertion(
  * - 4-level Effect Protocol + Minimal Invalidation Closure local recovery
  */
 export class ReActDagEngine {
+  private readonly approved = new WeakSet<DAGNode>();
   constructor(
     private readonly kernel: Microkernel,
     private readonly model?: ModelClient,
@@ -103,10 +104,7 @@ export class ReActDagEngine {
     taskId: string;
     title: string;
     rootGoal: string;
-    nodes: Array<
-      Pick<DAGNode, 'id' | 'title' | 'goal'> &
-        Partial<Omit<DAGNode, 'id' | 'title' | 'goal'>>
-    >;
+    nodes: Array<Pick<DAGNode, 'id' | 'title' | 'goal'> & Partial<Omit<DAGNode, 'id' | 'title' | 'goal'>>>;
     edges: DAGEdge[];
     compiledFromWikiId?: string;
     generationDigest?: string;
@@ -193,7 +191,7 @@ export class ReActDagEngine {
     if (!node || node.status !== 'blocked_approval') return;
     if (approved) {
       node.status = 'ready';
-      node.effectClass = 'idempotent'; // Explicitly authorized for single execution
+      this.approved.add(node);
       graph.status = 'running';
     } else {
       node.status = 'failed';
@@ -212,7 +210,10 @@ export class ReActDagEngine {
   /**
    * Execute the DAG to completion, pause, human-approval block, or terminal failure.
    */
-  async execute(graph: DAGGraph, options: DagRunOptions): Promise<{
+  async execute(
+    graph: DAGGraph,
+    options: DagRunOptions,
+  ): Promise<{
     graph: DAGGraph;
     metrics: DagRunMetrics;
     recoveryHistory: RecoveryPlan[];
@@ -249,7 +250,14 @@ export class ReActDagEngine {
       for (const node of readyNodes) {
         if (
           flags.enableEffectProtocol &&
-          node.effectClass === 'irreversible' &&
+          (node.effectClass === 'irreversible' ||
+            this.kernel
+              .listActiveCapabilities()
+              .some(
+                (c) =>
+                  (c.name === node.toolName || c.id === node.toolName) && c.effectClass === 'irreversible',
+              )) &&
+          !this.approved.has(node) &&
           !options.autoApproveIrreversible
         ) {
           node.status = 'blocked_approval';
@@ -266,7 +274,14 @@ export class ReActDagEngine {
           });
           continue;
         }
+        // Workspace writers require exclusive attribution. Only known read-only calls may overlap.
+        const readOnly = ['read_file', 'list_files', 'grep_search', 'glob_files'].includes(
+          node.toolName ?? '',
+        );
+        if (!readOnly && executableBatch.length) break;
+        this.approved.delete(node);
         executableBatch.push(node);
+        if (!readOnly) break;
         if (executableBatch.length >= maxParallel) break;
       }
 
@@ -325,7 +340,12 @@ export class ReActDagEngine {
 
     this.kernel.events.append({
       taskId: graph.taskId,
-      kind: graph.status === 'succeeded' ? 'task.completed' : graph.status === 'paused' ? 'task.paused' : 'task.failed',
+      kind:
+        graph.status === 'succeeded'
+          ? 'task.completed'
+          : graph.status === 'paused'
+            ? 'task.paused'
+            : 'task.failed',
       payload: { dagId: graph.id, status: graph.status, metrics },
     });
 
@@ -357,6 +377,7 @@ export class ReActDagEngine {
     try {
       // Collect upstream outputs
       const upstreamOutputs: Record<string, unknown> = {};
+      const state = graphWorkspace(graph);
       for (const edge of graph.edges) {
         if (edge.to === node.id) {
           const parent = graph.nodes[edge.from];
@@ -373,11 +394,14 @@ export class ReActDagEngine {
         const args = { ...upstreamOutputs, ...(node.toolArgs ?? {}) };
         const mounted = lease.getCapability(node.toolName);
         if (!mounted) {
-          throw new Error(`capability_gap: Capability "${node.toolName}" not found in pinned epoch ${lease.epoch}`);
+          throw new Error(
+            `capability_gap: Capability "${node.toolName}" not found in pinned epoch ${lease.epoch}`,
+          );
         }
 
         const effectId = newId('eff');
-        const effectClass = mounted.contract.effectClass ?? node.effectClass;
+        const effectClass =
+          node.effectClass === 'irreversible' ? node.effectClass : mounted.contract.effectClass;
         const idempotencyKey = computeDigest({
           taskId: graph.taskId,
           nodeId: node.id,
@@ -401,13 +425,35 @@ export class ReActDagEngine {
         };
         graph.effects.push(effectRecord);
 
+        const before = await workspaceCAS().capture(options.workspaceDir);
+        if (
+          before.captureStatus !== 'complete' ||
+          (state.head && state.head.workspaceTreeHash !== before.workspaceTreeHash)
+        )
+          throw new Error('Workspace conflict before invocation');
+        const reads = new Set<string>();
+        const writes = new Set<string>();
         const execResult = await lease.invoke(node.toolName, args, {
+          authorize: options.authorize,
+          onAccess: (kind, p) =>
+            (kind === 'read' ? reads : writes).add(path.posix.normalize(p.replaceAll('\\', '/'))),
           taskId: graph.taskId,
           nodeId: node.id,
           toolCallId,
           workspaceDir: options.workspaceDir,
           runtimeId: this.kernel.runtimeId,
         });
+        const after = await workspaceCAS().capture(options.workspaceDir);
+        const step = recordStep(node.id, before, after, reads);
+        if (step.writes.some((p) => !writes.has(p)))
+          throw new Error('unknown_external_effect: unattributed workspace change');
+        if (
+          typeof execResult.output.digest === 'string' &&
+          step.writes.some((p) => 'sha256:' + after.files[p] !== execResult.output.digest)
+        )
+          throw new Error('Workspace conflict after tool write');
+        state.history.push(step);
+        state.head = after;
 
         effectRecord.status = 'applied';
         effectRecord.compensation = execResult.compensation;
@@ -443,10 +489,13 @@ export class ReActDagEngine {
               content: `Goal: ${node.goal}\nUpstream inputs: ${JSON.stringify(upstreamOutputs)}${antiText}`,
             },
           ],
-          tools: lease.listContracts().filter((c) =>
-            node.allowedCapabilities.length === 0 ? true : node.allowedCapabilities.includes(c.name),
-          ),
+          tools: lease
+            .listContracts()
+            .filter((c) =>
+              node.allowedCapabilities.length === 0 ? true : node.allowedCapabilities.includes(c.name),
+            ),
         });
+        if (completion.finishReason === 'length') throw new Error('Model output truncated');
         metrics.totalTokens += completion.usage.totalTokens;
         metrics.cachedTokens += completion.usage.cachedPromptTokens;
         output = { text: completion.content, toolCalls: completion.toolCalls };
@@ -465,9 +514,14 @@ export class ReActDagEngine {
 
       // Commit verified output + CAS NodeCheckpoint
       const ckptStart = performance.now();
-      const { workspaceTreeHash, workspaceSnapshot } = await captureWorkspaceSnapshot(
+      const { workspaceTreeHash, workspaceSnapshot, manifest } = await captureWorkspaceSnapshot(
         options.workspaceDir,
       );
+      if (
+        manifest.captureStatus !== 'complete' ||
+        (state.head && state.head.workspaceTreeHash !== workspaceTreeHash)
+      )
+        throw new Error('Workspace conflict during verification');
       const checkpoint: NodeCheckpoint = {
         id: newId('ckpt'),
         taskId: graph.taskId,
@@ -547,11 +601,26 @@ export class ReActDagEngine {
       graph.antiConstraints.push(plan.antiConstraint);
     }
 
+    if (plan.action === 'human_reconcile') return plan;
+    const state = graphWorkspace(graph);
+    if (state.head) {
+      state.head = await revertSteps(
+        workspaceCAS(),
+        options.workspaceDir,
+        state.head,
+        state.history,
+        new Set(plan.invalidatedNodeIds),
+      );
+    } else if (plan.compensatedEffectIds.length) throw new Error('Missing file evidence');
     // 1. Reverse compensatable effects in LIFO order
     for (const effectId of plan.compensatedEffectIds) {
       const eff = graph.effects.find((e) => e.id === effectId);
       if (!eff) continue;
-      const compRes = await compensateEffect(options.workspaceDir, eff);
+      const compRes =
+        eff.compensation?.kind === 'fs_restore'
+          ? { ok: true, error: undefined }
+          : await compensateEffect(options.workspaceDir, eff);
+      if (!compRes.ok) throw new Error(compRes.error ?? 'Compensation failed');
       eff.status = compRes.ok ? 'compensated' : 'compensation_failed';
       eff.updatedAt = new Date().toISOString();
       this.kernel.events.append({
@@ -562,20 +631,7 @@ export class ReActDagEngine {
       });
     }
 
-    // 2. Restore parent checkpoint if rolling back or spawning branch
-    if (
-      (plan.action === 'parent_rollback' || plan.action === 'branch_spawn') &&
-      plan.targetCheckpointId
-    ) {
-      const ckpt = graph.checkpoints[plan.targetCheckpointId];
-      if (ckpt) {
-        await restoreWorkspaceSnapshot(
-          options.workspaceDir,
-          ckpt.workspaceSnapshot,
-          ckpt.workspaceTreeHash,
-        );
-      }
-    }
+    // File effects were already reverted as a verified set. Never restore a shared ancestor tree.
 
     // 3. Apply graph state transitions strictly inside the Minimal Invalidation Closure
     for (const invId of plan.invalidatedNodeIds) {
@@ -606,9 +662,7 @@ export class ReActDagEngine {
       plan.action === 'branch_spawn' ||
       plan.action === 'parent_rollback'
     ) {
-      const patch = options.onRewriteNode
-        ? await options.onRewriteNode({ graph, failedNode, plan })
-        : null;
+      const patch = options.onRewriteNode ? await options.onRewriteNode({ graph, failedNode, plan }) : null;
       if (patch) {
         this.spawnRewrittenNode(graph, failedNode, plan, patch);
       } else {
@@ -645,10 +699,7 @@ export class ReActDagEngine {
       goal: patch.goal ?? failedNode.goal,
       toolName: patch.toolName ?? failedNode.toolName,
       toolArgs: patch.toolArgs ?? failedNode.toolArgs,
-      antiConstraints: [
-        ...failedNode.antiConstraints,
-        ...(plan.antiConstraint ? [plan.antiConstraint] : []),
-      ],
+      antiConstraints: [...failedNode.antiConstraints, ...(plan.antiConstraint ? [plan.antiConstraint] : [])],
       status: 'pending',
       output: undefined,
       outputDigest: undefined,

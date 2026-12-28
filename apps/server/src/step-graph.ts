@@ -1,4 +1,38 @@
+import {
+  fileDependencies,
+  revertSteps,
+  type StepEvidence,
+  type WorkspaceManifest,
+  type WorkspaceCAS,
+} from '@harness/dag';
 import type { PlanStep } from './store.js';
+
+export async function rewriteWorkspace(params: {
+  root: string;
+  cas: WorkspaceCAS;
+  head: WorkspaceManifest;
+  history: StepEvidence[];
+  steps: PlanStep[];
+  targetStepId: string;
+  instruction: string;
+}) {
+  const prepared = prepareSurgicalStepRewrite(params);
+  for (const id of [...prepared.preservedDoneIds, ...prepared.invalidatedIds]) {
+    if (
+      params.steps.some((s) => s.id === id && s.status === 'done') &&
+      !params.history.some((h) => h.stepId === id)
+    )
+      throw new Error('Missing step evidence: ' + id);
+  }
+  const head = await revertSteps(
+    params.cas,
+    params.root,
+    params.head,
+    params.history,
+    new Set(prepared.invalidatedIds),
+  );
+  return { ...prepared, head };
+}
 
 export interface StepClosureResult {
   invalidatedIds: string[];
@@ -13,10 +47,12 @@ export interface StepClosureResult {
 export function computeStepInvalidationClosure(
   steps: PlanStep[],
   targetStepId: string,
+  history: StepEvidence[] = [],
 ): StepClosureResult {
+  const fileDeps = fileDependencies(history);
   const dependents = new Map<string, string[]>();
   for (const s of steps) {
-    for (const dep of s.dependsOn ?? []) {
+    for (const dep of new Set([...(s.dependsOn ?? []), ...(fileDeps.get(s.id) ?? [])])) {
       const list = dependents.get(dep) ?? [];
       list.push(s.id);
       dependents.set(dep, list);
@@ -38,9 +74,7 @@ export function computeStepInvalidationClosure(
   }
 
   const invalidatedIds = Array.from(visited);
-  const preservedDoneIds = steps
-    .filter((s) => s.status === 'done' && !visited.has(s.id))
-    .map((s) => s.id);
+  const preservedDoneIds = steps.filter((s) => s.status === 'done' && !visited.has(s.id)).map((s) => s.id);
 
   return { invalidatedIds, preservedDoneIds };
 }
@@ -48,10 +82,7 @@ export function computeStepInvalidationClosure(
 /**
  * Finds the nearest committed upstream checkpoint before `targetStepId` for surgical rollback.
  */
-export function findNearestUpstreamCheckpoint(
-  steps: PlanStep[],
-  targetStepId: string,
-): string | null {
+export function findNearestUpstreamCheckpoint(steps: PlanStep[], targetStepId: string): string | null {
   const byId = new Map(steps.map((s) => [s.id, s]));
   const target = byId.get(targetStepId);
   if (!target) return null;
@@ -85,6 +116,7 @@ export function prepareSurgicalStepRewrite(params: {
   steps: PlanStep[];
   targetStepId: string;
   instruction: string;
+  history?: StepEvidence[];
 }): {
   updatedSteps: PlanStep[];
   invalidatedIds: string[];
@@ -98,9 +130,13 @@ export function prepareSurgicalStepRewrite(params: {
     throw new Error(`步骤 "${targetStepId}" 不存在`);
   }
 
-  const { invalidatedIds, preservedDoneIds } = computeStepInvalidationClosure(steps, targetStepId);
+  const { invalidatedIds, preservedDoneIds } = computeStepInvalidationClosure(
+    steps,
+    targetStepId,
+    params.history,
+  );
   const invalidatedSet = new Set(invalidatedIds);
-  const upstreamCheckpointId = findNearestUpstreamCheckpoint(steps, targetStepId);
+  const upstreamCheckpointId = params.history ? null : findNearestUpstreamCheckpoint(steps, targetStepId);
   const now = new Date().toISOString();
 
   const updatedSteps: PlanStep[] = steps.map((s) => {
@@ -141,12 +177,8 @@ export function prepareSurgicalStepRewrite(params: {
   const rewritePrompt = [
     `请对任务步骤 [${target.id}]「${target.title}」执行局部重写（第 ${(target.revision ?? 1) + 1} 版）。`,
     `用户修订要求：${instruction.trim() || '请重新审视并修正该步骤的实现'}`,
-    preservedList
-      ? `\n以下独立步骤已经验证完成，**请勿重复执行或破坏它们的成果**：\n${preservedList}`
-      : '',
-    downstreamList
-      ? `\n完成当前步骤后，请顺次重新执行受影响的下游步骤：\n${downstreamList}`
-      : '',
+    preservedList ? `\n以下独立步骤已经验证完成，**请勿重复执行或破坏它们的成果**：\n${preservedList}` : '',
+    downstreamList ? `\n完成当前步骤后，请顺次重新执行受影响的下游步骤：\n${downstreamList}` : '',
     '\n执行过程中请使用 update_plan 同步每步状态与完成摘要。',
   ]
     .filter(Boolean)

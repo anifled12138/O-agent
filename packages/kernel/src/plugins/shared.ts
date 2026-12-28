@@ -1,3 +1,45 @@
+import { randomUUID } from 'node:crypto';
+import { sha256Hex } from '@harness/protocol';
+
+/** Stage new bytes first. Use exclusive links so a concurrent creator always wins. */
+export async function replaceWorkspaceFile(
+  file: string,
+  data: Buffer | undefined,
+  expected?: string,
+  mtimeMs?: number,
+) {
+  const suffix = '.' + randomUUID();
+  const backup = file + suffix + '.bak';
+  const stage = file + suffix + '.tmp';
+  const stat = expected ? await fs.stat(file) : undefined;
+  if (mtimeMs !== undefined && stat?.mtimeMs !== mtimeMs) throw new Error('File conflict: ' + file);
+  if (data) await fs.writeFile(stage, data, { flag: 'wx', flush: true, mode: stat?.mode ?? 0o600 });
+  try {
+    if (expected) await fs.rename(file, backup);
+    try {
+      if (
+        expected &&
+        (sha256Hex(await fs.readFile(backup)) !== expected ||
+          (await fs.stat(backup)).mtimeMs !== stat?.mtimeMs)
+      )
+        throw new Error('File conflict: ' + file);
+      if (data) await fs.link(stage, file);
+    } catch (err) {
+      if (expected) {
+        try {
+          await fs.link(backup, file);
+        } catch (conflict) {
+          throw new AggregateError([err, conflict], 'Concurrent write, original retained at ' + backup);
+        }
+        await fs.unlink(backup);
+      }
+      throw err;
+    }
+    if (expected) await fs.unlink(backup);
+  } finally {
+    if (data) await fs.unlink(stage);
+  }
+}
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { computeDigest, type CapabilityContract } from '@harness/protocol';
@@ -49,7 +91,12 @@ export async function safeResolveReal(workspaceDir: string, relativePath: string
     try {
       realAnchor = await fs.realpath(cursor);
       break;
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      const entry = await fs.lstat(cursor).catch((e) => {
+        if (e.code !== 'ENOENT') throw e;
+      });
+      if (entry?.isSymbolicLink()) throw new Error('Dangling symlink blocked');
       const parent = path.dirname(cursor);
       if (parent === cursor) break;
       missingTail.unshift(path.basename(cursor));
@@ -120,7 +167,12 @@ export interface StructuredDiff {
 /**
  * Lightweight, zero-dependency line diff generator (LCS for small/medium files, prefix/suffix fallback for huge files).
  */
-export function computeStructuredDiff(filePath: string, before: string, after: string, maxLines = 120): StructuredDiff {
+export function computeStructuredDiff(
+  filePath: string,
+  before: string,
+  after: string,
+  maxLines = 120,
+): StructuredDiff {
   const oldLines = before === '' ? [] : before.split(/\r?\n/);
   const newLines = after === '' ? [] : after.split(/\r?\n/);
 

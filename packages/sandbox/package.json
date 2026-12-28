@@ -11,6 +11,7 @@
     }
   },
   "dependencies": {
+    "@harness/kernel": "2.0.0",
     "@harness/protocol": "2.0.0"
   },
   "scripts": {
