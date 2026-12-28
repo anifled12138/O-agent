@@ -112,4 +112,46 @@ describe('Microkernel Spatio-Temporal Scope & 2PC Atomic Hot-Swap', () => {
     expect(resC.output.version).toBe('v1');
     await leaseC.release();
   });
+
+  it('isolates branch-scoped overlay capabilities from global/other branches and disposes cleanly on abort', async () => {
+    const kernel = new Microkernel('rt_branch');
+    const branchScope = kernel.rootScope.fork('branch:exp_1');
+    kernel.registerBranchCapability(
+      'exp_1',
+      branchScope,
+      makeCap('cap.staged', 'staged_calc', '0.1.0-branch'),
+      async () => ({ output: { from: 'exp_1' } }),
+    );
+
+    // Invisible to global lease and other branches
+    expect(kernel.listActiveCapabilities().some((c) => c.name === 'staged_calc')).toBe(false);
+    expect(kernel.listActiveCapabilities('exp_2').some((c) => c.name === 'staged_calc')).toBe(false);
+    // Visible to branch exp_1
+    expect(kernel.listActiveCapabilities('exp_1').some((c) => c.name === 'staged_calc')).toBe(true);
+
+    const leaseExp1 = kernel.acquireLease({ branchId: 'exp_1' });
+    const leaseGlobal = kernel.acquireLease();
+    try {
+      const r = await leaseExp1.invoke(
+        'staged_calc',
+        {},
+        { taskId: 't', nodeId: 'n', toolCallId: 'c1', workspaceDir: '.', runtimeId: 'rt' },
+      );
+      expect(r.output.from).toBe('exp_1');
+      await expect(
+        leaseGlobal.invoke(
+          'staged_calc',
+          {},
+          { taskId: 't', nodeId: 'n', toolCallId: 'c2', workspaceDir: '.', runtimeId: 'rt' },
+        ),
+      ).rejects.toThrow(/not found/);
+    } finally {
+      await leaseExp1.release();
+      await leaseGlobal.release();
+    }
+
+    // Disposing branch scope atomically removes staged capability
+    await branchScope.dispose();
+    expect(kernel.listActiveCapabilities('exp_1').some((c) => c.name === 'staged_calc')).toBe(false);
+  });
 });

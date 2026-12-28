@@ -60,6 +60,8 @@ export interface RuntimeToolExecResult {
 export interface RunAgentParams {
   runId?: string;
   parentRunId?: string | null;
+  branchId?: string;
+  resolveStepId?: () => string;
   sessionId: string;
   workspaceDir: string;
   userPrompt: string;
@@ -126,6 +128,8 @@ function inferMutatedPath(toolName: string, args: Record<string, unknown>): stri
  */
 export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentResult> {
   const runId = params.runId ?? newId('run');
+  const branchId = params.branchId ?? 'main';
+  const getActiveStepId = () => params.resolveStepId?.() || `turn_${runId}`;
   const now = new Date().toISOString();
   const sm = new RunStateMachine('created');
   const budgetTracker = new BudgetTracker(params.budget);
@@ -200,6 +204,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
     sessionId: params.sessionId,
     workspaceDir: params.workspaceDir,
     stepIndex: 0,
+    stepId: getActiveStepId(),
+    branchId,
     userPrompt: params.userPrompt,
   });
 
@@ -217,6 +223,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
     runId,
     sessionId: params.sessionId,
     stepIndex: 0,
+    stepId: getActiveStepId(),
+    branchId,
     role: 'user',
     content: params.userPrompt,
     createdAt: new Date().toISOString(),
@@ -263,6 +271,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             runId,
             sessionId: params.sessionId,
             stepIndex,
+            stepId: getActiveStepId(),
+            branchId,
             role: 'steering',
             content: s.content,
             createdAt: s.consumedAt ?? new Date().toISOString(),
@@ -329,8 +339,11 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         });
       }
 
-      const lease = params.kernel.acquireLease();
+      const lease = params.kernel.acquireLease({
+        branchId: params.branchId,
+      });
       try {
+        const currentStepId = getActiveStepId();
         const kernelTools = lease
           .listContracts()
           .filter((c) => !params.excludeKernelTools?.has(c.name));
@@ -341,14 +354,30 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           sessionId: params.sessionId,
           workspaceDir: params.workspaceDir,
           stepIndex,
+          stepId: currentStepId,
+          branchId,
           messages: llmMessages,
           tools: exposedTools,
         });
+        if (params.hooks) {
+          llmMessages = await params.hooks.runRebuildContext({
+            runId,
+            sessionId: params.sessionId,
+            workspaceDir: params.workspaceDir,
+            stepIndex,
+            stepId: currentStepId,
+            branchId,
+            messages: llmMessages,
+            tools: exposedTools,
+          });
+        }
         await params.hooks?.emit('beforeModelRequest', {
           runId,
           sessionId: params.sessionId,
           workspaceDir: params.workspaceDir,
           stepIndex,
+          stepId: currentStepId,
+          branchId,
           messages: llmMessages,
           tools: exposedTools,
         });
@@ -411,6 +440,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           runId,
           sessionId: params.sessionId,
           stepIndex,
+          stepId: currentStepId,
+          branchId,
           role: 'assistant',
           content: response.content,
           reasoning: response.reasoning,
@@ -517,6 +548,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         const executeSingleTool = async (tc: ToolCallRequest) => {
           const startedMs = performance.now();
           const startedIso = new Date().toISOString();
+          const toolStepId = getActiveStepId();
           const cap = lease.getCapability(tc.name)?.contract;
           const effectClass: EffectClass = cap?.effectClass ?? 'idempotent';
 
@@ -528,6 +560,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               sessionId: params.sessionId,
               workspaceDir: params.workspaceDir,
               stepIndex,
+              stepId: toolStepId,
+              branchId,
               toolCall: tc,
             });
             if (!hookDecision.allowed) {
@@ -555,6 +589,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               stepFailureCount++;
               return {
                 tc,
+                stepId: toolStepId,
                 content: JSON.stringify({
                   error: hookDecision.reason ?? 'Blocked by runtime hook',
                   failureClass: 'permission_denied',
@@ -592,6 +627,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             stepFailureCount++;
             return {
               tc,
+              stepId: toolStepId,
               content: JSON.stringify({
                 error: errMsg,
                 failureClass: 'invalid_args',
@@ -641,6 +677,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               stepFailureCount++;
               return {
                 tc,
+                stepId: toolStepId,
                 content: JSON.stringify({
                   error: reason,
                   failureClass: 'permission_denied',
@@ -656,6 +693,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             runId,
             sessionId: params.sessionId,
             turnId: assistantTurn.id,
+            stepId: toolStepId,
+            branchId,
             toolCallId: tc.id,
             toolName: tc.name,
             argsDigest: computeDigest(effectiveArgs),
@@ -684,9 +723,9 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             return { output: res.output, summary: res.summary };
           };
 
-          try {
-            const execRes = params.toolExecutor
-              ? await params.toolExecutor(
+          const baseExec = () =>
+            params.toolExecutor
+              ? params.toolExecutor(
                   { ...tc, arguments: effectiveArgs },
                   {
                     runId,
@@ -697,7 +736,26 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                     invokeKernel,
                   },
                 )
-              : await invokeKernel(tc.name, effectiveArgs);
+              : invokeKernel(tc.name, effectiveArgs);
+
+          try {
+            const execRes = params.hooks
+              ? await params.hooks.runAroundToolExecution(
+                  {
+                    runId,
+                    sessionId: params.sessionId,
+                    workspaceDir: params.workspaceDir,
+                    stepIndex,
+                    stepId: toolStepId,
+                    branchId,
+                    toolCall: { ...tc, arguments: effectiveArgs },
+                    lease,
+                    isWorkspaceLocal: params.isWorkspaceLocal !== false,
+                    signal: params.signal,
+                  },
+                  baseExec,
+                )
+              : await baseExec();
 
             const mutatedPath = execRes.mutatedPath ?? inferMutatedPath(tc.name, effectiveArgs);
             if (mutatedPath) {
@@ -763,7 +821,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               },
             });
 
-            return { tc, content: spilled.inlineContent };
+            return { tc, stepId: toolStepId, content: spilled.inlineContent };
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
             const failureClass: RuntimeFailureClass = classifyToolFailure(errMsg, tc.name);
@@ -798,6 +856,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
 
             return {
               tc,
+              stepId: toolStepId,
               content: JSON.stringify({
                 error: errMsg,
                 failureClass,
@@ -822,7 +881,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         const toolResults = canParallel
           ? await Promise.all(response.toolCalls.map((tc) => executeSingleTool(tc)))
           : await (async () => {
-              const out: Array<{ tc: ToolCallRequest; content: string }> = [];
+              const out: Array<{ tc: ToolCallRequest; stepId?: string; content: string }> = [];
               for (const tc of response.toolCalls) {
                 out.push(await executeSingleTool(tc));
               }
@@ -841,6 +900,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             runId,
             sessionId: params.sessionId,
             stepIndex,
+            stepId: item.stepId ?? currentStepId,
+            branchId,
             role: 'tool',
             toolCallId: item.tc.id,
             toolName: item.tc.name,

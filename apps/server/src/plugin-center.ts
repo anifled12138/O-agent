@@ -20,7 +20,9 @@ import {
   type WebSearchProviderKind,
 } from '@harness/kernel';
 import type { SecretVault } from '@harness/provider';
+import type { RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from './store.js';
+import { createWorkspaceAttributionPlugin } from './plugins/workspace-attribution.js';
 
 export interface WebSearchPublicSettings {
   provider: WebSearchProviderKind;
@@ -104,6 +106,7 @@ export class PluginCenter {
     private readonly kernel: Microkernel,
     private readonly store: HarnessStore,
     private readonly vault: SecretVault,
+    private readonly runtimeHooks?: RuntimeHookRegistry,
   ) {
     this.registerSpec({
       id: 'core:workspace-fs',
@@ -225,6 +228,25 @@ export class PluginCenter {
         },
       }),
     });
+
+    if (this.runtimeHooks) {
+      const hooks = this.runtimeHooks;
+      this.registerSpec({
+        id: 'core:workspace-attribution',
+        name: '工作区读写归因与选择性恢复',
+        description:
+          '通过 Runtime 中间件自动记录每步真实文件读写依赖，支持交错 DAG 的文件+上下文联合局部恢复与冲突保护。',
+        category: 'runtime',
+        defaultEnabled: true,
+        tools: [],
+        factory: () =>
+          createWorkspaceAttributionPlugin({
+            store: this.store,
+            hooks,
+            runtimeId: this.kernel.runtimeId,
+          }),
+      });
+    }
   }
 
   registerSpec(spec: RegisteredPluginSpec): void {

@@ -203,6 +203,7 @@ Usage:
         bootstrapEnabled: harness.pluginCenter.isEnabled('core:bootstrap'),
         uiArtifactsEnabled: harness.pluginCenter.isEnabled('core:ui-artifacts'),
         globalDataDir: dataDir,
+        hooks: harness.runtimeHooks,
         budget,
         store: harness.store,
         signal: abort.signal,

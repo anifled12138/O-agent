@@ -153,6 +153,7 @@ export class Microkernel {
 
   private epoch = 0;
   private activeMap = new Map<string, MountedCapability>();
+  private readonly branchOverlays = new Map<string, Map<string, MountedCapability>>();
   private readonly historyBundles = new Map<string, Map<string, MountedCapability>>();
   private readonly activeLeases = new Map<string, TurnLease>();
   private readonly drainingQueue: DrainingEntry[] = [];
@@ -190,19 +191,67 @@ export class Microkernel {
     return [...this.hotSwapHistory];
   }
 
-  listActiveCapabilities(): CapabilityContract[] {
-    return Array.from(this.activeMap.values()).map((m) => m.contract);
+  listActiveCapabilities(branchId?: string): CapabilityContract[] {
+    const merged = new Map(this.activeMap);
+    if (branchId) {
+      const overlay = this.branchOverlays.get(branchId);
+      if (overlay) {
+        for (const [id, entry] of overlay.entries()) {
+          merged.set(id, entry);
+        }
+      }
+    }
+    return Array.from(merged.values()).map((m) => m.contract);
   }
 
-  /** Acquire an immutable TurnLease pinned to the current registry epoch. */
-  acquireLease(): TurnLease {
+  /** Acquire an immutable TurnLease pinned to the current registry epoch (and optional branch overlay). */
+  acquireLease(options?: { branchId?: string }): TurnLease {
     const pinnedSnapshot = new Map(this.activeMap);
+    if (options?.branchId) {
+      const overlay = this.branchOverlays.get(options.branchId);
+      if (overlay) {
+        for (const [id, entry] of overlay.entries()) {
+          pinnedSnapshot.set(id, entry);
+        }
+      }
+    }
     const lease = new TurnLease(newId('lease'), this.epoch, pinnedSnapshot, async (released) => {
       this.activeLeases.delete(released.id);
       await this.drainEligible();
     });
     this.activeLeases.set(lease.id, lease);
     return lease;
+  }
+
+  /**
+   * Registers an ephemeral branch-scoped capability inside a branch overlay.
+   * Invisible to global leases and other branches; atomically removed when `scope` disposes.
+   */
+  registerBranchCapability(
+    branchId: string,
+    scope: Scope,
+    contract: CapabilityContract,
+    handler: CapabilityHandler,
+  ): void {
+    const cleanBranch = branchId.trim();
+    if (!cleanBranch) throw new Error('branchId 不能为空');
+    const existingOverlay = this.branchOverlays.get(cleanBranch) ?? new Map<string, MountedCapability>();
+    const nextOverlay = new Map(existingOverlay);
+    const mounted: MountedCapability = { contract, handler, scope };
+    nextOverlay.set(contract.id, mounted);
+    this.branchOverlays.set(cleanBranch, nextOverlay);
+
+    scope.effect(`unregister-branch-capability:${cleanBranch}:${contract.id}`, () => {
+      const curOverlay = this.branchOverlays.get(cleanBranch);
+      if (!curOverlay) return;
+      const cur = curOverlay.get(contract.id);
+      if (cur && cur.contract.digest === contract.digest) {
+        const updated = new Map(curOverlay);
+        updated.delete(contract.id);
+        if (updated.size === 0) this.branchOverlays.delete(cleanBranch);
+        else this.branchOverlays.set(cleanBranch, updated);
+      }
+    });
   }
 
   /** Mount a kernel plugin inside its own disposable Scope. */

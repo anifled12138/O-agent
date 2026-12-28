@@ -1,23 +1,42 @@
 import type {
   CapabilityContract,
   ChatMessage,
+  EffectClass,
   RuntimeFailureClass,
   RunStatus,
   ToolCallRequest,
   VerificationReport,
 } from '@harness/protocol';
+import type { TurnLease } from '@harness/kernel';
 
 export interface HookBaseContext {
   runId: string;
   sessionId: string;
   workspaceDir: string;
   stepIndex: number;
+  stepId?: string;
+  branchId?: string;
 }
 
 export interface BeforeToolCallResult {
   action?: 'allow' | 'deny' | 'modify';
   reason?: string;
   modifiedArgs?: Record<string, unknown>;
+}
+
+export interface HookToolExecResult {
+  output: unknown;
+  summary?: string;
+  mutatedPath?: string;
+  effectClass?: EffectClass;
+  llmOverrideOutput?: unknown;
+}
+
+export interface AroundToolContext extends HookBaseContext {
+  toolCall: ToolCallRequest;
+  lease: TurnLease;
+  isWorkspaceLocal: boolean;
+  signal?: AbortSignal;
 }
 
 export interface RuntimeLifecycleHook {
@@ -29,6 +48,9 @@ export interface RuntimeLifecycleHook {
   beforeContextBuild?: (
     ctx: HookBaseContext & { messages: ChatMessage[]; tools: CapabilityContract[] },
   ) => void | Promise<void>;
+  rebuildContext?: (
+    ctx: HookBaseContext & { messages: ChatMessage[]; tools: CapabilityContract[] },
+  ) => ChatMessage[] | void | Promise<ChatMessage[] | void>;
   beforeModelRequest?: (
     ctx: HookBaseContext & { messages: ChatMessage[]; tools: CapabilityContract[] },
   ) => void | Promise<void>;
@@ -38,6 +60,10 @@ export interface RuntimeLifecycleHook {
   beforeToolCall?: (
     ctx: HookBaseContext & { toolCall: ToolCallRequest },
   ) => BeforeToolCallResult | void | Promise<BeforeToolCallResult | void>;
+  aroundToolExecution?: (
+    ctx: AroundToolContext,
+    next: () => Promise<HookToolExecResult>,
+  ) => Promise<HookToolExecResult>;
   afterToolCall?: (
     ctx: HookBaseContext & {
       toolCall: ToolCallRequest;
@@ -61,7 +87,8 @@ export interface RuntimeLifecycleHook {
 
 /**
  * Ordered, error-isolated Runtime Lifecycle Hook Registry.
- * Decouples policy gates, telemetry, auto-linting, verification, and extensions from the agent loop.
+ * Decouples workspace attribution, recovery policies, policy gates, telemetry,
+ * and immunity plugins from the core agent loop.
  */
 export class RuntimeHookRegistry {
   private readonly hooks: RuntimeLifecycleHook[] = [];
@@ -82,6 +109,52 @@ export class RuntimeHookRegistry {
 
   listIds(): string[] {
     return this.hooks.map((h) => h.id);
+  }
+
+  async runRebuildContext(
+    ctx: HookBaseContext & { messages: ChatMessage[]; tools: CapabilityContract[] },
+  ): Promise<ChatMessage[]> {
+    let current = ctx.messages;
+    for (const hook of [...this.hooks]) {
+      if (!hook.rebuildContext) continue;
+      try {
+        const next = await hook.rebuildContext({ ...ctx, messages: current });
+        if (Array.isArray(next)) {
+          current = next;
+        }
+      } catch (err) {
+        if (hook.failClosed) throw err;
+      }
+    }
+    return current;
+  }
+
+  async runAroundToolExecution(
+    ctx: AroundToolContext,
+    baseExecutor: () => Promise<HookToolExecResult>,
+  ): Promise<HookToolExecResult> {
+    const middlewares = [...this.hooks].filter((h) => typeof h.aroundToolExecution === 'function');
+    if (middlewares.length === 0) {
+      return baseExecutor();
+    }
+    const dispatch = (index: number): Promise<HookToolExecResult> => {
+      if (index >= middlewares.length) {
+        return baseExecutor();
+      }
+      const hook = middlewares[index];
+      let nextCalled = false;
+      const next = () => {
+        nextCalled = true;
+        return dispatch(index + 1);
+      };
+      return hook.aroundToolExecution!(ctx, next).catch((err) => {
+        if (nextCalled || hook.failClosed) {
+          throw err;
+        }
+        return dispatch(index + 1);
+      });
+    };
+    return dispatch(0);
   }
 
   async runBeforeToolCall(
@@ -116,7 +189,10 @@ export class RuntimeHookRegistry {
   }
 
   async emit<
-    K extends Exclude<keyof RuntimeLifecycleHook, 'id' | 'priority' | 'failClosed' | 'beforeToolCall'>,
+    K extends Exclude<
+      keyof RuntimeLifecycleHook,
+      'id' | 'priority' | 'failClosed' | 'beforeToolCall' | 'aroundToolExecution' | 'rebuildContext'
+    >,
   >(
     stage: K,
     ctx: Parameters<NonNullable<RuntimeLifecycleHook[K]>>[0],

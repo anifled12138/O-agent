@@ -120,6 +120,8 @@ export interface TurnRecord {
   runId: string;
   sessionId: string;
   stepIndex: number;
+  stepId?: string;
+  branchId?: string;
   role: 'user' | 'assistant' | 'tool' | 'steering' | 'verification';
   content: string;
   reasoning?: string;
@@ -136,6 +138,8 @@ export interface ToolInvocationRecord {
   runId: string;
   sessionId: string;
   turnId?: string;
+  stepId?: string;
+  branchId?: string;
   toolCallId: string;
   toolName: string;
   argsDigest: string;
@@ -203,4 +207,24 @@ export interface RunLeaseRecord {
   acquiredAt: string;
   heartbeatAt: string;
   expiresAt: string;
+}
+
+export type RecoveryPolicyId =
+  | 'policy:full-restart'
+  | 'policy:checkpoint-only'
+  | 'policy:selective-joint';
+
+export interface ContextRecoveryReport {
+  policyId: RecoveryPolicyId;
+  targetStepId: string;
+  invalidatedStepIds: string[];
+  preservedStepIds: string[];
+  preservedFiles: string[];
+  originalTurnCount: number;
+  retainedPrefixTurns: number;
+  prunedTurns: number;
+  foldedPreservedTurns: number;
+  beforeEstimatedTokens: number;
+  afterEstimatedTokens: number;
+  savedTokens: number;
 }

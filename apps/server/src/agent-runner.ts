@@ -4,6 +4,7 @@ import {
   newId,
   type CapabilityContract,
   type ChatMessage,
+  type ContextRecoveryReport,
   type MessageAttachment,
   type ModelUsage,
   type RunArtifactRecord,
@@ -38,6 +39,10 @@ import {
   buildBootstrapMetaContracts,
   executeBootstrapMetaTool,
 } from './bootstrap-tools.js';
+import {
+  resolveActivePlanStepId,
+  syncExternalUserEditsBeforeTurn,
+} from './plugins/workspace-attribution.js';
 import type { CronScheduler } from './scheduler.js';
 import type { ToolWorkshopManager } from './tool-manager.js';
 import type {
@@ -66,6 +71,7 @@ export type StreamEvent =
   | { type: 'tool_result'; tool: ToolCallTrace }
   | { type: 'artifact_created'; artifact: RunArtifactRecord }
   | { type: 'verification_completed'; report: VerificationReport }
+  | { type: 'recovery_applied'; report: ContextRecoveryReport }
   | { type: 'capability_created'; capability: CapabilityContract }
   | { type: 'done'; message: StoredMessage; runStatus?: RunStatus; runId?: string }
   | { type: 'error'; error: string };
@@ -520,6 +526,8 @@ export async function runRealAgentTurn(params: {
   verifiers?: VerificationSpec[];
   maxVerificationAttempts?: number;
   parentRunId?: string | null;
+  branchId?: string;
+  priorMessagesOverride?: ChatMessage[];
   store: HarnessStore;
   signal: AbortSignal;
   emit: (event: StreamEvent) => void;
@@ -547,6 +555,8 @@ export async function runRealAgentTurn(params: {
     verifiers,
     maxVerificationAttempts,
     parentRunId,
+    branchId,
+    priorMessagesOverride,
     store,
     signal,
     emit,
@@ -578,9 +588,10 @@ export async function runRealAgentTurn(params: {
   session.updatedAt = new Date().toISOString();
   store.saveSession(session);
 
-  // 2. Capture real pre-turn workspace checkpoint for surgical rewind (local execution only)
+  // 2. Sync any legitimate between-turn user edits into WorkspaceStore & capture pre-turn checkpoint
   let checkpointId: string | undefined;
   if (!remoteToolExecutor) {
+    await syncExternalUserEditsBeforeTurn(store, session.id, session.workspaceDir).catch(() => false);
     const snap = await captureWorkspaceSnapshot(session.workspaceDir);
     if (snap.captureStatus === 'complete') {
       checkpointId = newId('ckpt');
@@ -639,7 +650,9 @@ export async function runRealAgentTurn(params: {
 
   let priorChatMessages: ChatMessage[];
   const hasAttachmentsInHistory = messagesToSend.some((m) => (m.attachments?.length ?? 0) > 0);
-  if (activePersistedTurns.length > 0 && !hasAttachmentsInHistory) {
+  if (priorMessagesOverride !== undefined) {
+    priorChatMessages = [...priorMessagesOverride];
+  } else if (activePersistedTurns.length > 0 && !hasAttachmentsInHistory) {
     priorChatMessages = hydrateTurnsToMessages(activePersistedTurns);
   } else {
     priorChatMessages = [];
@@ -677,9 +690,13 @@ export async function runRealAgentTurn(params: {
     totalTokens: 0,
   };
 
+  const turnFallbackStepId = `turn_${userMsg.id}`;
+
   try {
     const result = await runAgentRuntime({
       parentRunId: parentRunId ?? latestRun?.id ?? null,
+      branchId,
+      resolveStepId: () => resolveActivePlanStepId(session.planSteps, turnFallbackStepId),
       sessionId: session.id,
       workspaceDir: session.workspaceDir,
       userPrompt: hydratedCurrentUser.content,

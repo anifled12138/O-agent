@@ -144,6 +144,18 @@ export class RuntimeStore implements RuntimePersistencePort {
         expires_at TEXT NOT NULL
       );
     `);
+    this.ensureColumn('turns', 'step_id', 'TEXT');
+    this.ensureColumn('turns', 'branch_id', 'TEXT');
+    this.ensureColumn('turns', 'superseded_by', 'TEXT');
+    this.ensureColumn('tool_invocations', 'step_id', 'TEXT');
+    this.ensureColumn('tool_invocations', 'branch_id', 'TEXT');
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   saveRun(run: RunRecord): void {
@@ -208,16 +220,18 @@ export class RuntimeStore implements RuntimePersistencePort {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO turns (
-           id, run_id, session_id, step_index, role, content, reasoning,
+           id, run_id, session_id, step_index, step_id, branch_id, role, content, reasoning,
            tool_calls_json, tool_call_id, tool_name, usage_json, finish_reason, created_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         turn.id,
         turn.runId,
         turn.sessionId,
         turn.stepIndex,
+        turn.stepId ?? null,
+        turn.branchId ?? null,
         turn.role,
         turn.content,
         turn.reasoning ?? null,
@@ -230,15 +244,37 @@ export class RuntimeStore implements RuntimePersistencePort {
       );
   }
 
-  listTurnsBySession(sessionId: string, limit = 300): TurnRecord[] {
+  listTurnsBySession(
+    sessionId: string,
+    limit = 300,
+    options?: { includeSuperseded?: boolean },
+  ): TurnRecord[] {
+    const filter = options?.includeSuperseded ? '' : 'AND superseded_by IS NULL';
     const rows = this.db
       .prepare(
         `SELECT * FROM (
-           SELECT rowid AS _rid, * FROM turns WHERE session_id = ? ORDER BY rowid DESC LIMIT ?
+           SELECT rowid AS _rid, * FROM turns WHERE session_id = ? ${filter} ORDER BY rowid DESC LIMIT ?
          ) ORDER BY _rid ASC`,
       )
       .all(sessionId, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapTurn(r));
+  }
+
+  /**
+   * Marks turns belonging to invalidated steps as superseded for active context hydration
+   * without deleting any immutable audit records from SQLite.
+   */
+  markStepsSuperseded(sessionId: string, stepIds: string[], markerId: string): number {
+    if (stepIds.length === 0) return 0;
+    const placeholders = stepIds.map(() => '?').join(', ');
+    const res = this.db
+      .prepare(
+        `UPDATE turns
+         SET superseded_by = ?
+         WHERE session_id = ? AND step_id IN (${placeholders}) AND superseded_by IS NULL`,
+      )
+      .run(markerId, sessionId, ...stepIds);
+    return Number(res.changes ?? 0);
   }
 
   listTurnsByRun(runId: string): TurnRecord[] {
@@ -252,11 +288,11 @@ export class RuntimeStore implements RuntimePersistencePort {
     this.db
       .prepare(
         `INSERT INTO tool_invocations (
-           id, run_id, session_id, turn_id, tool_call_id, tool_name, args_digest,
+           id, run_id, session_id, turn_id, step_id, branch_id, tool_call_id, tool_name, args_digest,
            args_json, effect_class, status, failure_class, summary,
            result_artifact_path, error, duration_ms, started_at, finished_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            status = excluded.status,
            failure_class = excluded.failure_class,
@@ -271,6 +307,8 @@ export class RuntimeStore implements RuntimePersistencePort {
         inv.runId,
         inv.sessionId,
         inv.turnId ?? null,
+        inv.stepId ?? null,
+        inv.branchId ?? null,
         inv.toolCallId,
         inv.toolName,
         inv.argsDigest,
@@ -590,6 +628,8 @@ export class RuntimeStore implements RuntimePersistencePort {
       runId: String(r.run_id),
       sessionId: String(r.session_id),
       stepIndex: Number(r.step_index),
+      stepId: r.step_id ? String(r.step_id) : undefined,
+      branchId: r.branch_id ? String(r.branch_id) : undefined,
       role: String(r.role) as TurnRecord['role'],
       content: String(r.content),
       reasoning: r.reasoning ? String(r.reasoning) : undefined,
@@ -612,6 +652,8 @@ export class RuntimeStore implements RuntimePersistencePort {
       runId: String(r.run_id),
       sessionId: String(r.session_id),
       turnId: r.turn_id ? String(r.turn_id) : undefined,
+      stepId: r.step_id ? String(r.step_id) : undefined,
+      branchId: r.branch_id ? String(r.branch_id) : undefined,
       toolCallId: String(r.tool_call_id),
       toolName: String(r.tool_name),
       argsDigest: String(r.args_digest),

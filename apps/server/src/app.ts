@@ -12,6 +12,7 @@ import {
   type CapabilityContract,
   type MessageAttachment,
   type PermissionManifest,
+  type RecoveryPolicyId,
   type RuntimeNodeInfo,
   type WsControlMessage,
 } from '@harness/protocol';
@@ -32,6 +33,7 @@ import {
 } from '@harness/provider';
 import { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
+import { RuntimeHookRegistry } from '@harness/runtime';
 import {
   ApprovalBroker,
   type ApprovalDecision,
@@ -63,6 +65,7 @@ import {
 import { InteractionBroker } from './interaction.js';
 import { ActiveRunManager } from './run-manager.js';
 import { CloudLinkClient, normalizeCloudHttpUrl, type CloudLinkConfig } from './cloud-link.js';
+import { reconstructContextForRecovery } from './plugins/workspace-attribution.js';
 
 export interface SessionTransferBundle {
   bundleVersion: 2;
@@ -116,6 +119,7 @@ const IGNORED_FS = new Set(['.git', 'node_modules', 'dist', '.cache']);
 export class HarnessServerApp {
   public readonly app: Hono;
   public readonly kernel: Microkernel;
+  public readonly runtimeHooks: RuntimeHookRegistry;
   public readonly bootstrap: BootstrapEngine;
   public readonly pluginCenter: PluginCenter;
   public readonly mcpManager: McpManager;
@@ -153,8 +157,9 @@ export class HarnessServerApp {
         // Non-fatal
       }
     });
+    this.runtimeHooks = new RuntimeHookRegistry();
     this.bootstrap = new BootstrapEngine(this.kernel);
-    this.pluginCenter = new PluginCenter(this.kernel, this.store, this.vault);
+    this.pluginCenter = new PluginCenter(this.kernel, this.store, this.vault, this.runtimeHooks);
     this.mcpManager = new McpManager(this.kernel, this.store, this.vault);
     this.toolManager = new ToolWorkshopManager(
       this.kernel,
@@ -230,6 +235,7 @@ export class HarnessServerApp {
             uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
             globalDataDir: this.config.dataDir,
             steeringQueue: this.runManager.steeringQueue,
+            hooks: this.runtimeHooks,
             store: this.store,
             signal,
             emit: (ev) => {
@@ -277,6 +283,7 @@ export class HarnessServerApp {
           uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
           globalDataDir: this.config.dataDir,
           steeringQueue: this.runManager.steeringQueue,
+          hooks: this.runtimeHooks,
           store: this.store,
           signal,
           emit,
@@ -1266,6 +1273,7 @@ export class HarnessServerApp {
             uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
             globalDataDir: this.config.dataDir,
             steeringQueue: this.runManager.steeringQueue,
+            hooks: this.runtimeHooks,
             store: this.store,
             signal,
             emit,
@@ -1482,12 +1490,27 @@ export class HarnessServerApp {
       });
     });
 
-    // Surgical step rewrite: invalidates only dependent downstream steps, preserves independent done steps, streams continuation
+    // Surgical step rewrite: invalidates only dependent downstream steps, preserves independent done steps & reconstructs context
     this.app.post('/api/v2/sessions/:id/steps/:stepId/rewrite', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
       const stepId = c.req.param('stepId');
-      const body = (await c.req.json().catch(() => ({}))) as { instruction?: string; restoreCheckpoint?: boolean };
+      const body = (await c.req.json().catch(() => ({}))) as {
+        instruction?: string;
+        restoreCheckpoint?: boolean;
+        recoveryPolicy?: RecoveryPolicyId;
+      };
+
+      const workspaceHistory = this.store.workspace.history(session.id);
+      const preservedFilesByStep = new Map<string, string[]>();
+      for (const h of workspaceHistory) {
+        if (!h.evidence) continue;
+        const list = preservedFilesByStep.get(h.stepId) ?? [];
+        for (const f of h.evidence.writes) {
+          if (!list.includes(f)) list.push(f);
+        }
+        preservedFilesByStep.set(h.stepId, list);
+      }
 
       let prepared: {
         updatedSteps: typeof session.planSteps;
@@ -1496,12 +1519,13 @@ export class HarnessServerApp {
         upstreamCheckpointId: string | null;
         rewritePrompt: string;
       };
-      const hasWorkspaceHistory = this.store.workspace.history(session.id).length > 0;
+      const hasWorkspaceHistory = workspaceHistory.length > 0;
+      const rewriteOpId = newId('rew');
       if (hasWorkspaceHistory && body.restoreCheckpoint !== false) {
         try {
           const rw = await this.store.workspace.rewrite(
             session.id,
-            newId('rew'),
+            rewriteOpId,
             session.workspaceDir,
             session.planSteps,
             stepId,
@@ -1556,6 +1580,22 @@ export class HarnessServerApp {
         }
       }
 
+      // Pluggable Selective Context Reconstruction (prunes invalidated turns, preserves prefix & sibling anchors)
+      const activeTurns = this.store.runtime.listTurnsBySession(session.id, 300);
+      const recovery = reconstructContextForRecovery({
+        policyId: body.recoveryPolicy ?? 'policy:selective-joint',
+        turns: activeTurns,
+        planSteps: session.planSteps,
+        targetStepId: stepId,
+        invalidatedStepIds: prepared.invalidatedIds,
+        preservedStepIds: prepared.preservedDoneIds,
+        preservedFilesByStep,
+        instruction: body.instruction ?? '',
+      });
+      if (recovery.report.policyId === 'policy:selective-joint' && recovery.report.prunedTurns > 0) {
+        this.store.runtime.markStepsSuperseded(session.id, prepared.invalidatedIds, rewriteOpId);
+      }
+
       session.planSteps = prepared.updatedSteps;
       session.updatedAt = new Date().toISOString();
       this.store.saveSession(session);
@@ -1563,9 +1603,11 @@ export class HarnessServerApp {
       try {
         this.runManager.startRun(session.id, async ({ signal, emit }) => {
           emit({ type: 'plan_update', steps: session.planSteps });
+          emit({ type: 'recovery_applied', report: recovery.report });
           await runRealAgentTurn({
             session,
             userContent: prepared.rewritePrompt,
+            priorMessagesOverride: activeTurns.length > 0 ? recovery.messages : undefined,
             modelClient,
             kernel: this.kernel,
             bootstrap: this.bootstrap,
@@ -1580,6 +1622,7 @@ export class HarnessServerApp {
             uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
             globalDataDir: this.config.dataDir,
             steeringQueue: this.runManager.steeringQueue,
+            hooks: this.runtimeHooks,
             store: this.store,
             signal,
             emit,
