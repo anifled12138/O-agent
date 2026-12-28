@@ -1,3 +1,4 @@
+import { graphWorkspace, fileDependencies } from './history.js';
 import {
   newId,
   type AntiConstraint,
@@ -28,6 +29,9 @@ export function computeMinimalInvalidationClosure(
     adjacency.set(edge.from, list);
   }
 
+  for (const [to, parents] of fileDependencies(graphWorkspace(graph).history)) {
+    for (const from of parents) adjacency.set(from, [...(adjacency.get(from) ?? []), to]);
+  }
   const visited = new Set<string>();
   const queue: string[] = [rootNodeId];
   visited.add(rootNodeId);
@@ -59,12 +63,16 @@ export function classifyFailure(params: {
   nodeEffects: EffectRecord[];
 }): FailureClass {
   const msg = params.errorMessage.toLowerCase();
+  if (
+    msg.includes('unknown_external_effect') ||
+    msg.includes('workspace conflict') ||
+    msg.includes('incomplete step evidence')
+  )
+    return 'unknown_external_effect';
 
   if (
     params.nodeEffects.some(
-      (e) =>
-        e.effectClass === 'irreversible' &&
-        (e.status === 'pending' || e.status === 'unknown'),
+      (e) => e.effectClass === 'irreversible' && (e.status === 'pending' || e.status === 'unknown'),
     )
   ) {
     return 'unknown_external_effect';
@@ -94,11 +102,7 @@ export function classifyFailure(params: {
   ) {
     return 'upstream_pollution';
   }
-  if (
-    params.nodeEffects.some(
-      (e) => e.effectClass === 'compensatable' && e.status === 'applied',
-    )
-  ) {
+  if (params.nodeEffects.some((e) => e.effectClass === 'compensatable' && e.status === 'applied')) {
     return 'local_compensatable';
   }
   return 'param_or_prompt';
@@ -119,9 +123,7 @@ export function findNearestParentCheckpoint(
     }
   }
   // Fallback: latest committed checkpoint across non-invalidated predecessors
-  const checkpoints = Object.values(graph.checkpoints).sort((a, b) =>
-    b.createdAt.localeCompare(a.createdAt),
-  );
+  const checkpoints = Object.values(graph.checkpoints).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   if (checkpoints.length > 0) {
     return { parentNodeId: checkpoints[0].nodeId, checkpointId: checkpoints[0].id };
   }
@@ -145,9 +147,7 @@ export function buildRecoveryPlan(params: {
   // If upstream pollution, roll back from immediate upstream parent if available
   const parentInfo = findNearestParentCheckpoint(graph, failedNodeId);
   const closureRoot =
-    failureClass === 'upstream_pollution' && parentInfo
-      ? parentInfo.parentNodeId
-      : failedNodeId;
+    failureClass === 'upstream_pollution' && parentInfo ? parentInfo.parentNodeId : failedNodeId;
 
   const { invalidatedNodeIds, preservedSucceededNodeIds } = computeMinimalInvalidationClosure(
     graph,
@@ -158,11 +158,7 @@ export function buildRecoveryPlan(params: {
   // Safety gate: check for irreversible or unknown effects inside the invalidated subgraph
   const impactedEffects = graph.effects.filter((e) => invalidatedSet.has(e.nodeId));
   const blockedIrreversibleEffectIds = impactedEffects
-    .filter(
-      (e) =>
-        e.effectClass === 'irreversible' &&
-        e.status !== 'confirmed_not_applied',
-    )
+    .filter((e) => e.effectClass === 'irreversible' && e.status !== 'confirmed_not_applied')
     .map((e) => e.id);
 
   if (failureClass === 'unknown_external_effect' || blockedIrreversibleEffectIds.length > 0) {

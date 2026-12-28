@@ -10,12 +10,14 @@ const execFileAsync = promisify(execFile);
 export type TerminalSandboxMode = 'auto' | 'bwrap' | 'host';
 
 export interface TerminalSandboxConfig {
+  maxTimeoutMs?: number;
   sandboxMode: TerminalSandboxMode;
   networkIsolated: boolean;
   failClosed: boolean;
 }
 
 interface ManagedBgProcess {
+  owner: string;
   id: string;
   command: string;
   cwd: string;
@@ -29,7 +31,8 @@ interface ManagedBgProcess {
 
 const MAX_BUFFER_CHARS = 32_768;
 
-const SENSITIVE_ENV_RE = /(HARNESS_AUTH_TOKEN|HARNESS_MASTER_SECRET|_API_KEY$|_SECRET$|_TOKEN$|PASSWORD$)/i;
+const SENSITIVE_ENV_RE =
+  /(^NODE_OPTIONS$|^NODE_PATH$|^BASH_ENV$|^ENV$|^LD_PRELOAD$|^DYLD_|^O_AGENT_CAS_DIR$|API_?KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY)/i;
 
 export function buildSanitizedEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const clean: Record<string, string> = {};
@@ -39,6 +42,18 @@ export function buildSanitizedEnv(sourceEnv: NodeJS.ProcessEnv = process.env): R
     clean[k] = v;
   }
   return clean;
+}
+
+async function stopAndWait(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('Process termination not confirmed')), 5000);
+    child.once('close', () => {
+      clearTimeout(timeout);
+      resolve();
+    });
+    killProcessTree(child);
+  });
 }
 
 function killProcessTree(child: ChildProcess): void {
@@ -135,6 +150,17 @@ export function buildBwrapArgs(command: string, workspaceDir: string, networkIso
   return args;
 }
 
+export function terminalIsolation(cfg: TerminalSandboxConfig) {
+  const available = detectBwrapAvailable();
+  const isolated = cfg.sandboxMode !== 'host' && available;
+  const blocked = !isolated && (cfg.sandboxMode === 'bwrap' || cfg.networkIsolated || cfg.failClosed);
+  return {
+    platform: process.platform,
+    backend: blocked ? 'unavailable' : isolated ? 'bwrap' : 'host',
+    networkIsolated: isolated && cfg.networkIsolated,
+  };
+}
+
 function resolveTerminalExecution(
   command: string,
   workspaceDir: string,
@@ -167,6 +193,8 @@ function resolveTerminalExecution(
       );
     }
   }
+  if (cfg.networkIsolated || cfg.failClosed)
+    throw new Error('SANDBOX_UNAVAILABLE: requested isolation requires bwrap');
   // Host shell execution
   if (process.platform === 'win32') {
     return {
@@ -195,10 +223,10 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
     setup(kernel, scope) {
       const processes = new Map<string, ManagedBgProcess>();
 
-      scope.effect('kill-all-managed-processes', () => {
+      scope.effect('kill-all-managed-processes', async () => {
         for (const p of processes.values()) {
           if (p.status === 'running') {
-            killProcessTree(p.child);
+            await stopAndWait(p.child);
           }
         }
         processes.clear();
@@ -221,29 +249,42 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             type: 'object',
             properties: {
               command: { type: 'string', description: '要执行的命令字符串' },
-              timeoutMs: { type: 'integer', description: '超时时间（毫秒），默认 20000，最大 60000' },
+              timeoutMs: {
+                type: 'integer',
+                description:
+                  'Timeout in ms, default 20000, configured maximum ' + (readCfg().maxTimeoutMs ?? 600000),
+              },
             },
             required: ['command'],
           },
-          timeoutMs: 60000,
+          timeoutMs: readCfg().maxTimeoutMs ?? 600000,
         }),
         async (args, ctx) => {
           const command = String(args.command ?? '').trim();
           if (!command) throw new Error('command 不能为空');
-          const timeout = Math.min(Math.max(Number(args.timeoutMs ?? 20000), 1000), 60000);
+          const timeout = Number(args.timeoutMs ?? 20000);
+          if (timeout < 1000 || timeout > (readCfg().maxTimeoutMs ?? 600000) || timeout > 2147483647)
+            throw new Error('Timeout outside configured bounds');
           const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, readCfg());
 
           try {
-            const { stdout, stderr } = await execFileAsync(execSpec.file, execSpec.args, {
+            const pending = execFileAsync(execSpec.file, execSpec.args, {
               cwd: ctx.workspaceDir,
               env: buildSanitizedEnv(),
+              signal: ctx.signal,
+              windowsHide: true,
               timeout,
-              maxBuffer: 1024 * 1024,
+              maxBuffer: 4 * 1024 * 1024,
             });
+            for (const stream of ['stdout', 'stderr'] as const) {
+              pending.child[stream]?.setEncoding('utf8').on('data', (chunk) => ctx.onOutput?.(stream, chunk));
+            }
+            const { stdout, stderr } = await pending;
             return {
               output: {
                 command,
                 sandboxBackend: execSpec.backend,
+                platform: process.platform,
                 exitCode: 0,
                 stdout: stdout.slice(0, 16384),
                 stderr: stderr.slice(0, 8192),
@@ -251,11 +292,13 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               summary: `执行命令成功 [${execSpec.backend}]：${command.slice(0, 56)}`,
             };
           } catch (err) {
+            ctx.signal?.throwIfAborted();
             const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
             return {
               output: {
                 command,
                 sandboxBackend: execSpec.backend,
+                platform: process.platform,
                 exitCode: typeof e.code === 'number' ? e.code : 1,
                 stdout: String(e.stdout ?? '').slice(0, 12000),
                 stderr: String(e.stderr ?? e.message ?? '').slice(0, 8192),
@@ -287,13 +330,13 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
         async (args, ctx) => {
           const command = String(args.command ?? '').trim();
           if (!command) throw new Error('command 不能为空');
-          if (processes.size >= 8) {
-            for (const [k, v] of processes.entries()) {
-              if (v.status === 'exited') processes.delete(k);
-            }
-            if (processes.size >= 8) {
-              throw new Error('当前后台进程数已达上限（8 个），请先停止不需要的进程');
-            }
+          const owner = ctx.sessionId ?? ctx.taskId;
+          if (!owner) throw new Error('Missing session');
+          const owned = [...processes.entries()].filter(([, p]) => p.owner === owner);
+          if (owned.length >= 8) {
+            for (const [k, v] of owned) if (v.status === 'exited') processes.delete(k);
+            if (owned.every(([, v]) => v.status === 'running'))
+              throw new Error('Session process limit reached');
           }
 
           const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, readCfg());
@@ -305,6 +348,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           });
           const id = newId('proc');
           const entry: ManagedBgProcess = {
+            owner,
             id,
             command,
             cwd: ctx.workspaceDir,
@@ -368,10 +412,11 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             required: ['processId'],
           },
         }),
-        async (args) => {
+        async (args, ctx) => {
           const id = String(args.processId ?? '');
           const entry = processes.get(id);
-          if (!entry) throw new Error(`后台进程不存在: ${id}`);
+          if (!entry || entry.owner !== (ctx.sessionId ?? ctx.taskId))
+            throw new Error('Unknown background process');
           const tail = Math.min(Math.max(Number(args.tailChars ?? 6000), 200), MAX_BUFFER_CHARS);
           return {
             output: {
@@ -404,12 +449,13 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             required: ['processId'],
           },
         }),
-        async (args) => {
+        async (args, ctx) => {
           const id = String(args.processId ?? '');
           const entry = processes.get(id);
-          if (!entry) throw new Error(`后台进程不存在: ${id}`);
+          if (!entry || entry.owner !== (ctx.sessionId ?? ctx.taskId))
+            throw new Error('Unknown background process');
           if (entry.status === 'running') {
-            killProcessTree(entry.child);
+            await stopAndWait(entry.child);
             entry.status = 'exited';
           }
           return {

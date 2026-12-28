@@ -59,7 +59,8 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           name: 'glob_files',
           pluginId,
           effectClass: 'read_only',
-          description: '按通配符模式快速查找工作区文件（如 "**/*.ts"、"src/*.tsx"、"*config*"），自动忽略 node_modules/.git/dist。',
+          description:
+            '按通配符模式快速查找工作区文件（如 "**/*.ts"、"src/*.tsx"、"*config*"），自动忽略 node_modules/.git/dist。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -75,7 +76,9 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           if (!pattern) throw new Error('pattern 不能为空');
           const relRoot = String(args.path ?? '.');
           const maxResults = Math.min(Math.max(Number(args.maxResults ?? 80), 1), 200);
-          const wsRoot = await fs.realpath(path.resolve(ctx.workspaceDir)).catch(() => path.resolve(ctx.workspaceDir));
+          const wsRoot = await fs
+            .realpath(path.resolve(ctx.workspaceDir))
+            .catch(() => path.resolve(ctx.workspaceDir));
           const startDir = await safeResolveReal(ctx.workspaceDir, relRoot);
           const regex = globToRegExp(pattern.includes('/') ? pattern : `**/${pattern}`);
           const baseRegex = globToRegExp(pattern);
@@ -94,6 +97,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
                 const relPath = path.relative(wsRoot, full).split(path.sep).join('/');
                 if (regex.test(relPath) || baseRegex.test(entry.name)) {
                   const st = await fs.stat(full).catch(() => null);
+                  ctx.onAccess?.('read', relPath);
                   matches.push({ path: relPath, size: st?.size ?? 0 });
                 }
               }
@@ -147,7 +151,9 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
             throw new Error(`无效的正则表达式: ${err instanceof Error ? err.message : String(err)}`);
           }
 
-          const wsRoot = await fs.realpath(path.resolve(ctx.workspaceDir)).catch(() => path.resolve(ctx.workspaceDir));
+          const wsRoot = await fs
+            .realpath(path.resolve(ctx.workspaceDir))
+            .catch(() => path.resolve(ctx.workspaceDir));
           const target = await safeResolveReal(ctx.workspaceDir, relStart);
           const matches: Array<{ path: string; line: number; text: string }> = [];
           let scannedFiles = 0;
@@ -160,6 +166,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
             }
             const st = await fs.stat(fullPath).catch(() => null);
             if (!st || !st.isFile() || st.size > 1024 * 1024) return;
+            ctx.onAccess?.('read', relPath);
             const buf = await fs.readFile(fullPath).catch(() => null);
             if (!buf || isLikelyBinary(buf)) return;
             scannedFiles++;

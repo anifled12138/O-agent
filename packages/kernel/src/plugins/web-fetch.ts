@@ -1,3 +1,69 @@
+import http from 'node:http';
+import https from 'node:https';
+import { Readable } from 'node:stream';
+
+// Resolve and validate once per socket. Connect by literal address, retaining original TLS identity.
+export async function pinnedFetch(
+  url: URL,
+  init: {
+    method: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal: AbortSignal;
+    redirect: 'manual' | 'error';
+  },
+) {
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password)
+    throw new Error('Invalid target');
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (!/^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/i.test(init.method))
+    throw new Error('Unsupported HTTP method');
+  const records = await dns.lookup(host, { all: true });
+  if (!records.length || records.some((r) => isPrivateIp(r.address)))
+    throw new Error('Blocked non-public address');
+  init.signal.throwIfAborted();
+  const headers = new Headers(init.headers);
+  headers.set('host', url.host);
+  headers.set('accept-encoding', 'identity');
+  for (const key of ['transfer-encoding', 'connection', 'content-length', 'upgrade', 'proxy-authorization'])
+    headers.delete(key);
+  if (init.body) headers.set('content-length', String(Buffer.byteLength(init.body)));
+  const secure = url.protocol === 'https:';
+  return new Promise<Response>((resolve, reject) => {
+    const req = (secure ? https : http).request(
+      {
+        hostname: records[0].address,
+        port: url.port || (secure ? 443 : 80),
+        servername: net.isIP(host) ? undefined : host,
+        agent: false,
+        path: url.pathname + url.search,
+        method: init.method,
+        signal: init.signal,
+        headers: Object.fromEntries(headers.entries()),
+      },
+      (res) => {
+        const status = res.statusCode ?? 500;
+        if (status >= 300 && status < 400 && init.redirect === 'error') {
+          res.destroy();
+          reject(new Error('Redirect blocked'));
+          return;
+        }
+        const empty = [204, 205, 304].includes(status) || init.method === 'HEAD';
+        if (empty) res.resume();
+        const out = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) if (v) out.set(k, String(v));
+        resolve(
+          new Response(
+            empty ? null : (Readable.toWeb(res) as unknown as ConstructorParameters<typeof Response>[0]),
+            { status, headers: out },
+          ),
+        );
+      },
+    );
+    req.on('error', reject);
+    req.end(init.body);
+  });
+}
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { KernelPlugin } from '../microkernel.js';
@@ -24,12 +90,16 @@ function isPrivateIpv4(ip: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
+  if ((a === 198 && (b === 18 || b === 19)) || (a === 192 && b === 0)) return true;
   if (a >= 224) return true; // Multicast / reserved
   return false;
 }
 
 export function isPrivateIp(rawIp: string): boolean {
-  const ip = rawIp.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  const ip = rawIp
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .toLowerCase();
   if (net.isIPv4(ip)) return isPrivateIpv4(ip);
   if (net.isIPv6(ip)) {
     if (ip === '::1' || ip === '::' || ip.startsWith('fc') || ip.startsWith('fd')) return true;
@@ -45,7 +115,7 @@ export function isPrivateIp(rawIp: string): boolean {
       const lo = parseInt(hexMapped[2], 16);
       return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
     }
-    return false;
+    return !/^[23][0-9a-f]{3}:/.test(ip) || /^2002:|^2001:(?:0*:|db8:|[12][0-9a-f]:)/.test(ip);
   }
   return true;
 }
@@ -194,7 +264,7 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
     let currentUrl = parsed;
     let res: Response | null = null;
     for (let hop = 0; hop < 6; hop++) {
-      res = await fetch(currentUrl.toString(), {
+      res = await pinnedFetch(currentUrl, {
         method: 'GET',
         headers: {
           Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.8',

@@ -1,3 +1,18 @@
+import { Ajv } from 'ajv';
+const compiled = new WeakMap<object, ReturnType<Ajv['compile']>>();
+function schemaFor(schema: object) {
+  const cached = compiled.get(schema);
+  if (cached) return cached;
+  const validate = new Ajv({
+    strictSchema: true,
+    strictTypes: false,
+    ownProperties: true,
+    addUsedSchema: false,
+    validateFormats: false,
+  }).compile(schema);
+  compiled.set(schema, validate);
+  return validate;
+}
 import {
   newId,
   type CapabilityContract,
@@ -16,6 +31,11 @@ export interface CapabilityExecutionContext {
   epoch: number;
   runtimeId: string;
   signal?: AbortSignal;
+  sessionId?: string;
+  source?: 'agent' | 'cron' | 'subagent';
+  onOutput?: (stream: 'stdout' | 'stderr', text: string) => void;
+  onAccess?: (kind: 'read' | 'write', path: string) => void;
+  authorize?: (contract: CapabilityContract, args: Record<string, unknown>) => Promise<boolean>;
 }
 
 export interface CapabilityExecutionResult {
@@ -85,7 +105,27 @@ export class TurnLease {
     if (!mounted) {
       throw new Error(`Capability "${nameOrId}" not found in pinned epoch ${this.epoch}`);
     }
-    return mounted.handler(args, { ...ctx, epoch: this.epoch });
+    if (
+      ctx.source === 'cron' &&
+      !ctx.authorize &&
+      (mounted.contract.effectClass !== 'read_only' || mounted.contract.tier !== 'BUILTIN')
+    )
+      throw new Error('Scheduled calls require explicit authorization');
+    if (
+      (ctx.source === 'subagent' || ctx.taskId.endsWith(':sub')) &&
+      (mounted.contract.effectClass !== 'read_only' || mounted.contract.tier !== 'BUILTIN')
+    )
+      throw new Error('Subagent requires a read-only builtin');
+    const validate = schemaFor(mounted.contract.inputSchema);
+    const input = structuredClone(args);
+    if (!validate(input))
+      throw new Error(
+        'Invalid inputSchema: ' + validate.errors?.map((e) => e.instancePath + ' ' + e.message).join(', '),
+      );
+    if (ctx.authorize && !(await ctx.authorize(mounted.contract, input)))
+      throw new Error('Permission denied');
+    ctx.signal?.throwIfAborted();
+    return mounted.handler(input, { ...ctx, epoch: this.epoch });
   }
 
   async release(): Promise<void> {
@@ -157,15 +197,10 @@ export class Microkernel {
   /** Acquire an immutable TurnLease pinned to the current registry epoch. */
   acquireLease(): TurnLease {
     const pinnedSnapshot = new Map(this.activeMap);
-    const lease = new TurnLease(
-      newId('lease'),
-      this.epoch,
-      pinnedSnapshot,
-      async (released) => {
-        this.activeLeases.delete(released.id);
-        await this.drainEligible();
-      },
-    );
+    const lease = new TurnLease(newId('lease'), this.epoch, pinnedSnapshot, async (released) => {
+      this.activeLeases.delete(released.id);
+      await this.drainEligible();
+    });
     this.activeLeases.set(lease.id, lease);
     return lease;
   }
@@ -200,11 +235,12 @@ export class Microkernel {
    * Direct capability registration bound to a caller's Scope (for built-ins & L1 ephemeral extensions).
    * Automatically removes capability and advances epoch when scope disposes!
    */
-  registerScopedCapability(
-    scope: Scope,
-    contract: CapabilityContract,
-    handler: CapabilityHandler,
-  ): void {
+  registerScopedCapability(scope: Scope, contract: CapabilityContract, handler: CapabilityHandler): void {
+    if (
+      this.activeMap.has(contract.id) ||
+      [...this.activeMap.values()].some((c) => c.contract.name === contract.name)
+    )
+      throw new Error('Duplicate capability: ' + contract.name);
     const mounted: MountedCapability = { contract, handler, scope };
     const nextMap = new Map(this.activeMap);
     nextMap.set(contract.id, mounted);

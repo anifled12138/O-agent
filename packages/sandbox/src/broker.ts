@@ -1,7 +1,7 @@
+import net from 'node:net';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import dns from 'node:dns/promises';
-import net from 'node:net';
+import { pinnedFetch, isPrivateIp, safeResolveReal } from '@harness/kernel';
 import type { PermissionManifest } from '@harness/protocol';
 
 export interface BrokerViolationEvent {
@@ -12,39 +12,7 @@ export interface BrokerViolationEvent {
   timestamp: string;
 }
 
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
-  const [a, b] = parts;
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a >= 224) return true;
-  return false;
-}
-
-export function isPrivateIp(rawIp: string): boolean {
-  const ip = rawIp.trim().replace(/^\[|\]$/g, '').toLowerCase();
-  if (net.isIPv4(ip)) {
-    return isPrivateIpv4(ip);
-  }
-  if (net.isIPv6(ip)) {
-    if (ip === '::1' || ip === '::' || ip.startsWith('fc') || ip.startsWith('fd')) return true;
-    if (/^fe[89ab][0-9a-f]:/.test(ip)) return true;
-    const dottedMapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (dottedMapped) return isPrivateIpv4(dottedMapped[1]);
-    const hexMapped = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (hexMapped) {
-      const hi = parseInt(hexMapped[1], 16);
-      const lo = parseInt(hexMapped[2], 16);
-      return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
-    }
-    return false;
-  }
-  return true;
-}
+export { isPrivateIp } from '@harness/kernel';
 
 /**
  * Zero-Trust Host Resource Broker.
@@ -89,7 +57,7 @@ export class HostResourceBroker {
       this.deny(resource, relPath, `Capability has no ${resource} grants in manifest`);
     }
     const workspaceAbs = await fs.realpath(path.resolve(this.workspaceRoot));
-    const candidate = path.resolve(workspaceAbs, relPath);
+    const candidate = await safeResolveReal(workspaceAbs, relPath);
 
     // Check symlink-resolved realpath (or parent realpath for new files)
     let realCandidate: string;
@@ -156,17 +124,7 @@ export class HostResourceBroker {
     if (net.isIP(host) && isPrivateIp(host)) {
       this.deny('http.fetch', rawUrl, `Direct private/loopback IP "${host}" blocked`);
     }
-    const records = await dns.lookup(host, { all: true }).catch(() => []);
-    if (records.length === 0) {
-      this.deny('http.fetch', rawUrl, `DNS resolution failed for "${host}"`);
-    }
-    for (const rec of records) {
-      if (isPrivateIp(rec.address)) {
-        this.deny('http.fetch', rawUrl, `Resolved private IP ${rec.address} blocked (SSRF defense)`);
-      }
-    }
-
-    const res = await fetch(parsed.toString(), {
+    const res = await pinnedFetch(parsed, {
       method: init?.method ?? 'GET',
       headers: init?.headers,
       body: init?.body,

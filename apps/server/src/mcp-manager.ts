@@ -67,11 +67,7 @@ interface McpRpcClient {
   close(): void;
 }
 
-function createStdioMcpClient(
-  command: string,
-  args: string[],
-  env: Record<string, string>,
-): McpRpcClient {
+function createStdioMcpClient(command: string, args: string[], env: Record<string, string>): McpRpcClient {
   const child: ChildProcessWithoutNullStreams = spawn(command, args, {
     env: { ...buildSanitizedEnv(), ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -82,7 +78,10 @@ function createStdioMcpClient(
   let stderrTail = '';
   const MAX_STDOUT_BUFFER = 4 * 1024 * 1024;
   const MAX_STDERR_TAIL = 8192;
-  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  const pending = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
 
   const rejectAll = (err: Error) => {
     for (const [, p] of pending) {
@@ -424,11 +423,22 @@ export class McpManager {
       };
       const rawTools = Array.isArray(listRes?.tools) ? listRes.tools : [];
       const activeNames = new Set(this.kernel.listActiveCapabilities().map((c) => c.name));
-      const safePrefix = srv.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'mcp';
+      const safePrefix =
+        srv.name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_|_$/g, '') || 'mcp';
 
       const discovered: McpDiscoveredTool[] = rawTools.map((t) => {
         const cleanRaw = t.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-        const registeredName = activeNames.has(cleanRaw) ? `mcp_${safePrefix}_${cleanRaw}` : cleanRaw;
+        const reserved =
+          /^(core\.|list_files$|read_file$|write_file$|edit_file$|fs_write$|grep_search$|glob_files$|read_background_output$|update_plan$|ask_user$|spawn_subagent$|inspect_tool$|render_ui$|create_tool$|promote_tool$|update_tool$|save_skill$|register_automation$|run_command$|start_background_command$|web_fetch$|web_search$)/;
+        const registeredName =
+          activeNames.has(cleanRaw) || reserved.test(cleanRaw)
+            ? 'mcp_' + safePrefix + '_' + cleanRaw
+            : cleanRaw;
+        if (!registeredName || activeNames.has(registeredName)) throw new Error('Duplicate MCP tool name');
+        activeNames.add(registeredName);
         return {
           name: t.name,
           registeredName,
@@ -454,7 +464,7 @@ export class McpManager {
               tier: 'L3_RELEASE',
               digest: computeDigest({ mcp: srv.id, name: tool.name, schema: tool.inputSchema }),
               runtimeScope: srv.transport === 'stdio' ? 'local-only' : 'portable',
-              effectClass: 'idempotent',
+              effectClass: 'irreversible',
               description: `[MCP:${srv.name}] ${tool.description}`,
               tags: ['mcp', srv.name],
               inputSchema: tool.inputSchema,
@@ -479,7 +489,8 @@ export class McpManager {
                 arguments: args,
               })) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
               if (callRes?.isError) {
-                const errText = (callRes.content ?? []).map((c) => c.text ?? '').join('\n') || 'MCP 工具返回错误';
+                const errText =
+                  (callRes.content ?? []).map((c) => c.text ?? '').join('\n') || 'MCP 工具返回错误';
                 throw new Error(errText);
               }
               return {

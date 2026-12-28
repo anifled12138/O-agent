@@ -1,7 +1,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '@harness/protocol';
-import type { KernelPlugin } from '../microkernel.js';
+import type { KernelPlugin, CapabilityExecutionContext } from '../microkernel.js';
+import { replaceWorkspaceFile } from './shared.js';
 import { computeStructuredDiff, IGNORED_DIRS, makeCoreContract, safeResolveReal } from './shared.js';
 
 const MAX_READ_BYTES = 10 * 1024 * 1024;
@@ -16,6 +17,10 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
     id: pluginId,
     name: '工作区文件读写',
     setup(kernel, scope) {
+      const versions = new Map<string, { digest: string; mtimeMs: number }>();
+      const versionKey = (ctx: CapabilityExecutionContext, file: string) =>
+        JSON.stringify([ctx.sessionId ?? ctx.taskId, file]);
+      scope.effect('forget-versions', () => versions.clear());
       // 1. list_files
       kernel.registerScopedCapability(
         scope,
@@ -36,7 +41,9 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         async (args, ctx) => {
           const rel = String(args.path ?? '.');
           const maxDepth = Math.min(Math.max(Number(args.depth ?? 2), 1), 4);
-          const root = await fs.realpath(path.resolve(ctx.workspaceDir)).catch(() => path.resolve(ctx.workspaceDir));
+          const root = await fs
+            .realpath(path.resolve(ctx.workspaceDir))
+            .catch(() => path.resolve(ctx.workspaceDir));
           const startDir = await safeResolveReal(ctx.workspaceDir, rel);
           const items: Array<{ path: string; type: 'file' | 'dir'; size?: number }> = [];
 
@@ -53,6 +60,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
                 await walk(full, d + 1);
               } else if (entry.isFile()) {
                 const st = await fs.stat(full).catch(() => null);
+                ctx.onAccess?.('read', relPath);
                 items.push({ path: relPath, type: 'file', size: st?.size });
               }
             }
@@ -93,6 +101,9 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
             throw new Error(`文件 "${rel}" 体积超过 10 MiB 读取上限 (${st.size} bytes)`);
           }
           const content = await fs.readFile(target, 'utf8');
+          const digest = 'sha256:' + sha256Hex(content);
+          versions.set(versionKey(ctx, target), { digest, mtimeMs: st.mtimeMs });
+          ctx.onAccess?.('read', rel);
           const lines = content.split(/\r?\n/);
           const start = Math.max(1, Number(args.startLine ?? 1));
           const end = Math.min(lines.length, Number(args.endLine ?? start + 399));
@@ -100,6 +111,8 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           return {
             output: {
               path: rel,
+              digest,
+              mtimeMs: st.mtimeMs,
               totalLines: lines.length,
               startLine: start,
               endLine: end,
@@ -112,7 +125,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
       );
 
       // 3. write_file
-      const writeHandler = async (args: Record<string, unknown>, ctx: { workspaceDir: string }) => {
+      const writeHandler = async (args: Record<string, unknown>, ctx: CapabilityExecutionContext) => {
         const rel = String(args.path ?? '');
         const content = String(args.content ?? '');
         const target = await safeResolveReal(ctx.workspaceDir, rel);
@@ -126,12 +139,20 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
             prevBase64 = existing.toString('base64');
             prevDigest = `sha256:${sha256Hex(existing)}`;
             prevStr = existing.toString('utf8');
-          }
-        } catch {
-          // New file
+          } else throw new Error('File exceeds safe write size');
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
         }
         await fs.mkdir(path.dirname(target), { recursive: true });
-        await fs.writeFile(target, content, 'utf8');
+        const key = versionKey(ctx, target);
+        const observed = versions.get(key);
+        if (observed && observed.digest !== prevDigest) throw new Error('File conflict: re-read ' + rel);
+        await replaceWorkspaceFile(target, Buffer.from(content), prevDigest?.slice(7), observed?.mtimeMs);
+        versions.set(key, {
+          digest: 'sha256:' + sha256Hex(content),
+          mtimeMs: (await fs.stat(target)).mtimeMs,
+        });
+        ctx.onAccess?.('write', rel);
         const diff = computeStructuredDiff(rel, prevStr, content);
         return {
           output: {
@@ -197,11 +218,14 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           name: 'edit_file',
           pluginId,
           effectClass: 'compensatable',
-          description: '对工作区文件中的精确文本片段进行局部替换，自动保存撤回快照并生成行级 Diff。',
+          description:
+            '替换唯一匹配的 UTF-8 片段。建议先 read_file 并提供 expectedDigest 和 expectedMtimeMs，版本冲突时重新读取。',
           inputSchema: {
             type: 'object',
             properties: {
               path: { type: 'string', description: '相对工作区的文件路径' },
+              expectedDigest: { type: 'string' },
+              expectedMtimeMs: { type: 'number' },
               target: { type: 'string', description: '文件中原样存在的待替换文本' },
               replacement: { type: 'string', description: '替换后的新文本' },
             },
@@ -222,12 +246,28 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           }
           const existingBuf = await fs.readFile(fullPath);
           const existingStr = existingBuf.toString('utf8');
+          if (!Buffer.from(existingStr).equals(existingBuf)) throw new Error('Cannot edit non-UTF8 file');
           if (!existingStr.includes(targetText)) {
             throw new Error(`在 ${rel} 中未找到待替换的目标文本`);
           }
           // Use callback replacement so `$&`, `$$`, `$'` sequences in code are preserved literally
           const updated = existingStr.replace(targetText, () => replacement);
-          await fs.writeFile(fullPath, updated, 'utf8');
+          if (existingStr.indexOf(targetText, existingStr.indexOf(targetText) + 1) >= 0)
+            throw new Error('Ambiguous edit: target must be unique');
+          const digest = 'sha256:' + sha256Hex(existingBuf);
+          const key = versionKey(ctx, fullPath);
+          const observed = versions.get(key);
+          if (
+            (args.expectedDigest ?? observed?.digest ?? digest) !== digest ||
+            (args.expectedMtimeMs ?? observed?.mtimeMs ?? st.mtimeMs) !== st.mtimeMs
+          )
+            throw new Error('File conflict: re-read ' + rel);
+          await replaceWorkspaceFile(fullPath, Buffer.from(updated), digest.slice(7), st.mtimeMs);
+          versions.set(key, {
+            digest: 'sha256:' + sha256Hex(updated),
+            mtimeMs: (await fs.stat(fullPath)).mtimeMs,
+          });
+          ctx.onAccess?.('write', rel);
           const diff = computeStructuredDiff(rel, existingStr, updated);
           return {
             output: {

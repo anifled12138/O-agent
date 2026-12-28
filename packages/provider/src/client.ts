@@ -1,11 +1,13 @@
-import type {
-  CapabilityContract,
-  ChatMessage,
-  ModelUsage,
-  ToolCallRequest,
-} from '@harness/protocol';
+import type { CapabilityContract, ChatMessage, ModelUsage, ToolCallRequest } from '@harness/protocol';
 
-export type ProviderKind = 'deepseek' | 'openai' | 'anthropic' | 'ollama' | 'gemini' | 'openai-compatible' | 'mock';
+export type ProviderKind =
+  | 'deepseek'
+  | 'openai'
+  | 'anthropic'
+  | 'ollama'
+  | 'gemini'
+  | 'openai-compatible'
+  | 'mock';
 
 export interface ModelOption {
   /** Exact API model ID sent to the upstream endpoint (can be renamed anytime) */
@@ -39,7 +41,8 @@ export function inferModelDefaults(modelId: string): Omit<ModelOption, 'id' | 'e
     return {
       contextWindow: 1000000,
       supportsVision: true,
-      supportsReasoning: lower.includes('2.5') || lower.includes('3') || lower.includes('4') || lower.includes('think'),
+      supportsReasoning:
+        lower.includes('2.5') || lower.includes('3') || lower.includes('4') || lower.includes('think'),
     };
   }
   if (lower.includes('deepseek')) {
@@ -56,7 +59,11 @@ export function inferModelDefaults(modelId: string): Omit<ModelOption, 'id' | 'e
     return { contextWindow: 128000, supportsVision: true, supportsReasoning: false };
   }
   if (/^(o1|o3|o4)\b/.test(lower) || lower.includes('qwq') || lower.includes('thinking')) {
-    return { contextWindow: 200000, supportsVision: lower.includes('o3') || lower.includes('o4'), supportsReasoning: true };
+    return {
+      contextWindow: 200000,
+      supportsVision: lower.includes('o3') || lower.includes('o4'),
+      supportsReasoning: true,
+    };
   }
   return { contextWindow: 128000, supportsVision: false, supportsReasoning: false };
 }
@@ -101,6 +108,87 @@ export interface ModelClient {
   readonly config: ProviderConfig;
   complete(request: CompletionRequest): Promise<CompletionResponse>;
   streamComplete?(request: CompletionRequest, callbacks: StreamCallbacks): Promise<CompletionResponse>;
+}
+interface AnthropicBlock {
+  type: string;
+  text?: string;
+  thinking?: string;
+  id?: string;
+  name?: string;
+  input?: Record<string, unknown>;
+}
+interface AnthropicMessage {
+  model?: string;
+  stop_reason?: string;
+  content?: AnthropicBlock[];
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
+}
+
+async function consumeAnthropic(res: Response, cb: StreamCallbacks): Promise<AnthropicMessage> {
+  if (!res.body) throw new Error('Empty Anthropic stream');
+  const blocks: AnthropicBlock[] = [];
+  const args = new Map<number, string>();
+  let message: AnthropicMessage | undefined;
+  let pending = '';
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      if (done) pending += '\n\n';
+      const frames = pending.split(/\r?\n\r?\n/);
+      pending = frames.pop()!;
+      for (const frame of frames) {
+        const data = frame
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5))
+          .join('\n');
+        if (!data) continue;
+        const e = JSON.parse(data);
+        const i = e.index;
+        const d = e.delta;
+        if (e.type === 'error') throw new Error(e.error?.message ?? 'Anthropic SSE error');
+        if (e.type === 'message_start') message = e.message;
+        if (e.type === 'content_block_start') blocks[i] = e.content_block;
+        if (e.type === 'content_block_delta') {
+          const b = blocks[i];
+          if (!b) throw new Error('Missing content block');
+          if (d.type === 'text_delta') {
+            b.text = (b.text ?? '') + d.text;
+            cb.onTextDelta?.(d.text);
+          } else if (d.type === 'thinking_delta') {
+            b.thinking = (b.thinking ?? '') + d.thinking;
+            cb.onReasoningDelta?.(d.thinking);
+          } else if (d.type === 'input_json_delta') {
+            args.set(i, (args.get(i) ?? '') + d.partial_json);
+          }
+        }
+        if (e.type === 'message_delta' && message) {
+          message.stop_reason = d.stop_reason;
+          message.usage = { ...message.usage, ...e.usage };
+        }
+        if (e.type === 'message_stop' && message?.stop_reason) {
+          if (
+            message.stop_reason !== 'max_tokens' &&
+            message.stop_reason !== 'model_context_window_exceeded'
+          ) {
+            for (const [idx, json] of args) blocks[idx].input = JSON.parse(json || '{}');
+          }
+          return { ...message, content: blocks };
+        }
+      }
+      if (done) throw new Error('Interrupted Anthropic stream');
+    }
+  } finally {
+    await reader.cancel();
+  }
 }
 
 function normalizeOpenAITools(tools?: CapabilityContract[]) {
@@ -223,22 +311,26 @@ async function fetchWithRetry(
  */
 export class HttpModelClient implements ModelClient {
   constructor(public readonly config: ProviderConfig) {}
+  private checkProtocol() {
+    if (this.config.kind === 'gemini' && !/\/openai\/?$/.test(this.config.baseUrl)) {
+      throw new Error(
+        'Native Gemini generateContent unsupported. Configure the Gemini /openai compatibility endpoint.',
+      );
+    }
+  }
 
   async complete(request: CompletionRequest): Promise<CompletionResponse> {
+    this.checkProtocol();
     if (this.config.kind === 'anthropic') {
       return this.completeAnthropic(request);
     }
     return this.completeOpenAICompatible(request);
   }
 
-  async streamComplete(
-    request: CompletionRequest,
-    callbacks: StreamCallbacks,
-  ): Promise<CompletionResponse> {
+  async streamComplete(request: CompletionRequest, callbacks: StreamCallbacks): Promise<CompletionResponse> {
+    this.checkProtocol();
     if (this.config.kind === 'anthropic') {
-      const res = await this.completeAnthropic(request);
-      if (res.content) callbacks.onTextDelta?.(res.content);
-      return res;
+      return this.completeAnthropic(request, callbacks);
     }
     return this.streamOpenAICompatible(request, callbacks);
   }
@@ -359,9 +451,7 @@ export class HttpModelClient implements ModelClient {
           promptTokens,
           completionTokens,
           cachedPromptTokens:
-            chunk.usage.prompt_cache_hit_tokens ??
-            chunk.usage.prompt_tokens_details?.cached_tokens ??
-            0,
+            chunk.usage.prompt_cache_hit_tokens ?? chunk.usage.prompt_tokens_details?.cached_tokens ?? 0,
           totalTokens: chunk.usage.total_tokens ?? promptTokens + completionTokens,
         };
       }
@@ -369,7 +459,7 @@ export class HttpModelClient implements ModelClient {
       const choice = chunk.choices?.[0];
       if (!choice) return;
       if (choice.finish_reason === 'length') finishReason = 'length';
-      if (choice.finish_reason === 'tool_calls') finishReason = 'tool_calls';
+      if (choice.finish_reason === 'tool_calls' && finishReason !== 'length') finishReason = 'tool_calls';
 
       const delta = choice.delta;
       if (delta?.reasoning_content) {
@@ -413,15 +503,18 @@ export class HttpModelClient implements ModelClient {
       reader.releaseLock();
     }
 
-    const toolCalls: ToolCallRequest[] = Array.from(toolAcc.entries())
-      .sort(([a], [b]) => a - b)
-      .map(([, v]) => ({
-        id: v.id,
-        name: v.name,
-        arguments: parseJsonArgs(v.args),
-      }));
+    const toolCalls: ToolCallRequest[] =
+      (finishReason as string) === 'length'
+        ? []
+        : Array.from(toolAcc.entries())
+            .sort(([a], [b]) => a - b)
+            .map(([, v]) => ({
+              id: v.id,
+              name: v.name,
+              arguments: parseJsonArgs(v.args),
+            }));
 
-    if (toolCalls.length > 0) finishReason = 'tool_calls';
+    if (toolCalls.length && (finishReason as string) !== 'length') finishReason = 'tool_calls';
 
     return {
       content,
@@ -494,7 +587,9 @@ export class HttpModelClient implements ModelClient {
 
     const choice = data.choices?.[0];
     const msg = choice?.message;
-    const toolCalls: ToolCallRequest[] = (msg?.tool_calls ?? []).map((tc) => ({
+    const toolCalls: ToolCallRequest[] = (
+      choice?.finish_reason === 'length' ? [] : (msg?.tool_calls ?? [])
+    ).map((tc) => ({
       id: tc.id,
       name: tc.function.name,
       arguments: parseJsonArgs(tc.function.arguments),
@@ -503,9 +598,7 @@ export class HttpModelClient implements ModelClient {
     const promptTokens = data.usage?.prompt_tokens ?? 0;
     const completionTokens = data.usage?.completion_tokens ?? 0;
     const cachedPromptTokens =
-      data.usage?.prompt_cache_hit_tokens ??
-      data.usage?.prompt_tokens_details?.cached_tokens ??
-      0;
+      data.usage?.prompt_cache_hit_tokens ?? data.usage?.prompt_tokens_details?.cached_tokens ?? 0;
 
     return {
       content: msg?.content ?? '',
@@ -517,16 +610,23 @@ export class HttpModelClient implements ModelClient {
         cachedPromptTokens,
         totalTokens: data.usage?.total_tokens ?? promptTokens + completionTokens,
       },
-      finishReason: toolCalls.length > 0 ? 'tool_calls' : choice?.finish_reason === 'length' ? 'length' : 'stop',
+      finishReason: choice?.finish_reason === 'length' ? 'length' : toolCalls.length ? 'tool_calls' : 'stop',
       model: data.model ?? this.config.model,
       latencyMs: Math.round(performance.now() - started),
     };
   }
 
-  private async completeAnthropic(request: CompletionRequest): Promise<CompletionResponse> {
+  private async completeAnthropic(
+    request: CompletionRequest,
+    callbacks?: StreamCallbacks,
+  ): Promise<CompletionResponse> {
     const started = performance.now();
     const base = this.config.baseUrl.replace(/\/+$/, '');
-    const url = base.endsWith('/messages') ? base : `${base}/v1/messages`;
+    const url = base.endsWith('/messages')
+      ? base
+      : base.endsWith('/v1')
+        ? `${base}/messages`
+        : `${base}/v1/messages`;
     const systemMsg = request.messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
@@ -564,7 +664,9 @@ export class HttpModelClient implements ModelClient {
         continue;
       }
       if (m.role === 'user' && this.config.supportsVision) {
-        const imgs = (m.attachments ?? []).filter((a) => a.kind === 'image' && a.dataUrl?.startsWith('data:'));
+        const imgs = (m.attachments ?? []).filter(
+          (a) => a.kind === 'image' && a.dataUrl?.startsWith('data:'),
+        );
         if (imgs.length > 0) {
           nonSystem.push({
             role: 'user',
@@ -600,6 +702,7 @@ export class HttpModelClient implements ModelClient {
         ? [{ type: 'text', text: systemMsg, cache_control: { type: 'ephemeral' } }]
         : undefined,
       messages: nonSystem,
+      stream: Boolean(callbacks),
       tools: anthropicTools,
     };
 
@@ -620,31 +723,38 @@ export class HttpModelClient implements ModelClient {
       const errText = await res.text().catch(() => '');
       throw new Error(`Anthropic ${this.config.name} HTTP ${res.status}: ${errText.slice(0, 400)}`);
     }
-    const data = (await res.json()) as {
-      model?: string;
-      stop_reason?: string;
-      content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
-      usage?: {
-        input_tokens?: number;
-        output_tokens?: number;
-        cache_read_input_tokens?: number;
-      };
-    };
+    const streamed = res.headers.get('content-type')?.includes('text/event-stream');
+    const data: AnthropicMessage = streamed
+      ? await consumeAnthropic(res, callbacks ?? {})
+      : ((await res.json()) as AnthropicMessage);
 
+    const truncated = ['max_tokens', 'model_context_window_exceeded'].includes(data.stop_reason ?? '');
+    const thinking = data.content
+      ?.filter((b) => b.type === 'thinking')
+      .map((b) => b.thinking)
+      .join('');
     const textParts: string[] = [];
     const toolCalls: ToolCallRequest[] = [];
     for (const block of data.content ?? []) {
       if (block.type === 'text' && block.text) textParts.push(block.text);
-      if (block.type === 'tool_use' && block.id && block.name) {
+      if (!truncated && block.type === 'tool_use' && block.id && block.name) {
         toolCalls.push({ id: block.id, name: block.name, arguments: block.input ?? {} });
       }
     }
-    const promptTokens = data.usage?.input_tokens ?? 0;
+    if (!streamed) {
+      if (thinking) callbacks?.onReasoningDelta?.(thinking);
+      if (textParts.length) callbacks?.onTextDelta?.(textParts.join(''));
+    }
+    const promptTokens =
+      (data.usage?.input_tokens ?? 0) +
+      (data.usage?.cache_read_input_tokens ?? 0) +
+      (data.usage?.cache_creation_input_tokens ?? 0);
     const completionTokens = data.usage?.output_tokens ?? 0;
     const cachedPromptTokens = data.usage?.cache_read_input_tokens ?? 0;
 
     return {
-      content: textParts.join('\n'),
+      content: textParts.join(''),
+      reasoning: thinking || undefined,
       toolCalls,
       usage: {
         promptTokens,
@@ -652,7 +762,7 @@ export class HttpModelClient implements ModelClient {
         cachedPromptTokens,
         totalTokens: promptTokens + completionTokens,
       },
-      finishReason: toolCalls.length > 0 ? 'tool_calls' : data.stop_reason === 'max_tokens' ? 'length' : 'stop',
+      finishReason: truncated ? 'length' : toolCalls.length ? 'tool_calls' : 'stop',
       model: data.model ?? this.config.model,
       latencyMs: Math.round(performance.now() - started),
     };
@@ -686,10 +796,7 @@ export class MockModelClient implements ModelClient {
     return this.responder(request, this.callIndex++);
   }
 
-  async streamComplete(
-    request: CompletionRequest,
-    callbacks: StreamCallbacks,
-  ): Promise<CompletionResponse> {
+  async streamComplete(request: CompletionRequest, callbacks: StreamCallbacks): Promise<CompletionResponse> {
     const res = await this.complete(request);
     if (res.content) callbacks.onTextDelta?.(res.content);
     return res;
@@ -771,7 +878,11 @@ export async function fetchProviderModels(params: {
     return Array.from(
       new Set(
         (data.models ?? [])
-          .map((m) => String(m.name ?? '').replace(/^models\//, '').trim())
+          .map((m) =>
+            String(m.name ?? '')
+              .replace(/^models\//, '')
+              .trim(),
+          )
           .filter(Boolean),
       ),
     ).sort();
@@ -830,7 +941,9 @@ export async function fetchProviderModels(params: {
   }
 
   if (lastStatus === 404 || lastStatus === 405) {
-    throw new Error('该接口未开放 /models 模型列表（如火山方舟/Azure/部分代理），请直接使用右侧「手动添加模型 ID」');
+    throw new Error(
+      '该接口未开放 /models 模型列表（如火山方舟/Azure/部分代理），请直接使用右侧「手动添加模型 ID」',
+    );
   }
   throw new Error(`拉取模型列表失败${lastStatus ? ` (${lastStatus})` : ''}: ${lastErrorText.slice(0, 240)}`);
 }
