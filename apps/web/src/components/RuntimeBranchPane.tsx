@@ -53,6 +53,7 @@ const RUN_STATUS_META: Record<
   verifying: { label: '验证中', badgeClass: 'bg-violet-500/15 text-violet-700 dark:text-violet-300' },
   completed: { label: '已完成', badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' },
   budget_exhausted: { label: '预算耗尽', badgeClass: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
+  needs_reconciliation: { label: '待核实外部操作', badgeClass: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
   interrupted: { label: '已中断', badgeClass: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
   failed: { label: '执行失败', badgeClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300' },
   cancelled: { label: '已取消', badgeClass: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-500' },

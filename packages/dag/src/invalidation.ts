@@ -3,38 +3,54 @@ import { fileDependencies } from './history.js';
 
 export type InvalidationCause =
   | { kind: 'step' | 'artifact'; id: string }
-  | { kind: 'capability' | 'wiki' | 'immunity'; id: string; digest: string };
+  | { kind: 'capability' | 'wiki' | 'immunity' | 'note'; id: string; digest: string };
 
-/** One execution per ID, in commit order. Artifacts have immutable, unique IDs. */
-export function executionClosure(history: ExecutionEvidence[], cause: InvalidationCause) {
-  const deps = fileDependencies(history);
-  if (deps.size !== history.length) throw new Error('Duplicate execution ID');
+type ResourceEvidence = Pick<ExecutionEvidence,
+  'stepId' | 'consumedArtifactIds' | 'producedArtifactIds' | 'usedCapabilities' | 'consumedKnowledge'>;
+
+/** A plan step may own several calls. Link artifacts in execution order, never by filename alone. */
+export function indexResourceDependencies(history: ResourceEvidence[], cause: InvalidationCause) {
   const producers = new Map<string, string>();
-  const children = new Map<string, Set<string>>();
-  const invalid = new Set<string>();
+  const seeds = new Set<string>();
+  const parents = new Map<string, Set<string>>();
   for (const h of history) {
-    const parents = deps.get(h.stepId)!;
-    for (const id of h.dependsOn) parents.add(id);
     for (const id of h.consumedArtifactIds) {
       const producer = producers.get(id);
       if (!producer) throw new Error('Missing upstream artifact: ' + id);
-      parents.add(producer);
+      if (producer === h.stepId) continue;
+      const deps = parents.get(h.stepId) ?? new Set<string>();
+      deps.add(producer);
+      parents.set(h.stepId, deps);
     }
     for (const id of h.producedArtifactIds) {
       if (producers.has(id)) throw new Error('Duplicate artifact: ' + id);
       producers.set(id, h.stepId);
     }
+    if (cause.kind === 'step' ? cause.id === h.stepId :
+        cause.kind === 'artifact' ? h.producedArtifactIds.includes(cause.id) :
+        cause.kind === 'capability' ? h.usedCapabilities.some(k => k.id === cause.id && k.digest === cause.digest) :
+        h.consumedKnowledge.some(k => k.kind === cause.kind && k.id === cause.id && k.digest === cause.digest)) {
+      seeds.add(h.stepId);
+    }
+  }
+  return { seeds, parents };
+}
+
+/** One execution per ID, in commit order. Artifacts have immutable, unique IDs. */
+export function executionClosure(history: ExecutionEvidence[], cause: InvalidationCause) {
+  const deps = fileDependencies(history);
+  if (deps.size !== history.length) throw new Error('Duplicate execution ID');
+  const { seeds: invalid, parents: artifactParents } = indexResourceDependencies(history, cause);
+  const children = new Map<string, Set<string>>();
+  for (const h of history) {
+    const parents = deps.get(h.stepId)!;
+    for (const id of h.dependsOn) parents.add(id);
+    for (const id of artifactParents.get(h.stepId) ?? []) parents.add(id);
     for (const parent of parents) {
       if (!deps.has(parent)) throw new Error('Missing dependency: ' + parent);
       const next = children.get(parent) ?? new Set<string>();
       next.add(h.stepId);
       children.set(parent, next);
-    }
-    if (cause.kind === 'step' ? cause.id === h.stepId :
-        cause.kind === 'artifact' ? h.producedArtifactIds.includes(cause.id) :
-        cause.kind === 'capability' ? h.usedCapabilities.some(k => k.id === cause.id && k.digest === cause.digest) :
-        h.consumedKnowledge.some(k => k.kind === cause.kind && k.id === cause.id && k.digest === cause.digest)) {
-      invalid.add(h.stepId);
     }
   }
   if (!invalid.size) throw new Error('No matching execution evidence');

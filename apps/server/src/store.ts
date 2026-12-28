@@ -63,6 +63,7 @@ export interface ChatSession {
     | 'verifying'
     | 'budget_exhausted'
     | 'interrupted'
+    | 'needs_reconciliation'
     | 'error';
   planSteps: PlanStep[];
   activeBranchId?: string | null;

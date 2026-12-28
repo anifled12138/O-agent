@@ -12,6 +12,7 @@ export type RunStatus =
   | 'completed'
   | 'budget_exhausted'
   | 'interrupted'
+  | 'needs_reconciliation'
   | 'failed'
   | 'cancelled';
 
@@ -19,6 +20,7 @@ export type TerminalRunStatus =
   | 'completed'
   | 'budget_exhausted'
   | 'interrupted'
+  | 'needs_reconciliation'
   | 'failed'
   | 'cancelled';
 
@@ -26,6 +28,7 @@ export const TERMINAL_RUN_STATUSES: ReadonlySet<RunStatus> = new Set<RunStatus>(
   'completed',
   'budget_exhausted',
   'interrupted',
+  'needs_reconciliation',
   'failed',
   'cancelled',
 ]);
@@ -134,6 +137,15 @@ export interface TurnRecord {
   createdAt: string;
 }
 
+export interface InvocationEvidence {
+  epoch: number;
+  capability?: import('./execution-evidence.js').ResourceRevision;
+  knowledge: import('./execution-evidence.js').KnowledgeUse[];
+  producedArtifactId?: string;
+  consumedArtifactId?: string;
+  outcome: import('./execution-evidence.js').ExecutionEvidence['outcome'];
+}
+
 export interface ToolInvocationRecord {
   id: string;
   runId: string;
@@ -143,6 +155,8 @@ export interface ToolInvocationRecord {
   branchId?: string;
   toolCallId: string;
   toolName: string;
+  evidence?: InvocationEvidence;
+  resolution?: { outcome: 'confirmed_success' | 'confirmed_failure'; note: string; at: string };
   argsDigest: string;
   argsJson: string;
   effectClass: EffectClass;

@@ -250,6 +250,7 @@ export type RunStatus =
   | 'completed'
   | 'budget_exhausted'
   | 'interrupted'
+  | 'needs_reconciliation'
   | 'failed'
   | 'cancelled';
 
@@ -549,6 +550,7 @@ export interface ChatSession {
     | 'verifying'
     | 'budget_exhausted'
     | 'interrupted'
+    | 'needs_reconciliation'
     | 'error';
   planSteps: PlanStep[];
   messageCount?: number;

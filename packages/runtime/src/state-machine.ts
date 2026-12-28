@@ -18,6 +18,7 @@ const ALLOWED_TRANSITIONS: Readonly<Record<RunStatus, ReadonlySet<RunStatus>>> =
     'completed',
     'budget_exhausted',
     'interrupted',
+    'needs_reconciliation',
     'failed',
     'cancelled',
   ]),
@@ -28,6 +29,7 @@ const ALLOWED_TRANSITIONS: Readonly<Record<RunStatus, ReadonlySet<RunStatus>>> =
   completed: new Set([]),
   budget_exhausted: new Set([]),
   interrupted: new Set([]),
+  needs_reconciliation: new Set([]),
   failed: new Set([]),
   cancelled: new Set([]),
 };

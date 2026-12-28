@@ -18,6 +18,9 @@ it('runs isolated pairs, records actual injection and checks files independently
     expect(rows.map(r => r.actual)).toEqual(['[0,3,8]', '[0,3,8]', '4', '4']);
     for (const r of rows) {
       expect(r.metrics.succeeded).toBe(true);
+      expect(r.calls[0].evidence.capability.id).toBe('core.read_file');
+      expect(r.calls[0].evidence.knowledge).toEqual(r.requests[0].knowledge);
+      expect(r.calls[1].evidence.knowledge).toEqual(r.requests[1].knowledge);
       expect(r.calls).toMatchObject([{ tool: 'read_file', status: 'done' }, { tool: 'write_file', status: 'done' }]);
     }
     const silent = (name: string) => new MockModelClient(() => ({

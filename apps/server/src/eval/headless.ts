@@ -6,7 +6,7 @@ import { createWorkspaceFsPlugin, Microkernel } from '@harness/kernel';
 import { EvolutionEvalEngine, type TrialRunner } from '@harness/eval';
 import { computeDigest, type EvalCase, type WikiEntry, type KnowledgeUse } from '@harness/protocol';
 import { MockModelClient, type ModelClient } from '@harness/provider';
-import { runAgentRuntime, RuntimeHookRegistry } from '@harness/runtime';
+import { runAgentRuntime, RuntimeHookRegistry, withKnowledge } from '@harness/runtime';
 import { DomainWikiEngine } from '@harness/wiki';
 
 const tasks = [
@@ -93,7 +93,8 @@ export async function runHeadless(outputRoot: string, makeClient: () => ModelCli
       hooks.register({
         id: 'eval:wiki',
         rebuildContext: ({ messages }) => messages.map((m, i) => i === 0 && notes
-          ? { ...m, content: gen.systemPromptTemplate + '\n' + notes } : m),
+          ? withKnowledge({ ...m, content: gen.systemPromptTemplate + '\n' + notes },
+            hits.map(({ entry: e }) => ({ kind: 'wiki', id: e.id, version: String(e.version), digest: computeDigest(e) }))) : m),
         beforeModelRequest: ({ messages, stepIndex }) => {
           const knowledge = hits.filter(h => messages[0].content.includes(h.entry.sopSteps[0].goal))
             .map(({ entry: e }) => ({ kind: 'wiki' as const, id: e.id, version: String(e.version), digest: computeDigest(e) }));
@@ -120,7 +121,7 @@ export async function runHeadless(outputRoot: string, makeClient: () => ModelCli
       const trace = { caseId: c.id, generation: gen.digest, config, env, tools, model, kind, contextWindow,
         inputDigest: computeDigest(input), requests, actual, status: result.run.status, reason: result.run.stopReason,
         verification: result.verification, usage: result.run.usage, metrics: row,
-        calls: result.invocations.map(i => ({ tool: i.toolName, argsDigest: i.argsDigest, status: i.status, error: i.error })) };
+        calls: result.invocations.map(i => ({ tool: i.toolName, evidence: i.evidence, argsDigest: i.argsDigest, status: i.status, error: i.error })) };
       await fs.appendFile(path.join(dir, 'trials.jsonl'), JSON.stringify(trace) + '\n');
       return row;
     } finally {

@@ -69,6 +69,7 @@ import {
 import { InteractionBroker } from './interaction.js';
 import { ActiveRunManager } from './run-manager.js';
 import { CloudLinkClient, normalizeCloudHttpUrl, type CloudLinkConfig } from './cloud-link.js';
+import { inspectRecovery } from './recovery-evidence.js';
 import { reconstructContextForRecovery } from './plugins/workspace-attribution.js';
 import { BranchStagingManager } from './plugins/branch-staging.js';
 import { computeWorkspaceHash } from './plugins/failure-immunity.js';
@@ -289,7 +290,7 @@ export class HarnessServerApp {
     // Reactive Wakeup Dispatcher: automatically resumes idle/waiting_async sessions when background tasks finish
     this.asyncCoordinator.setWakeupDispatcher(async (sessionId, notificationPrompt, ids) => {
       const latestSession = this.store.getSession(sessionId);
-      if (!latestSession) return;
+      if (!latestSession || this.store.runtime.pendingEffects(sessionId).length) return;
       let modelClient;
       try {
         modelClient = this.resolveModelClient(latestSession.providerId, latestSession.model);
@@ -350,11 +351,12 @@ export class HarnessServerApp {
       };
     });
     this.runManager.onIdle = id => {
+      if (this.store.runtime.pendingEffects(id).length) return;
       if (this.pluginCenter.isEnabled('core:async-tasks')) this.asyncCoordinator.scheduleWakeup(id);
     };
     this.runManager.setFollowUpDispatcher(async (sessionId, content, inboxId) => {
       const latestSession = this.store.getSession(sessionId);
-      if (!latestSession) return;
+      if (!latestSession || this.store.runtime.pendingEffects(sessionId).length) return;
       const modelClient = this.resolveModelClient(latestSession.providerId, latestSession.model);
       this.runManager.startRun(sessionId, async ({ signal, emit }) => {
         await runRealAgentTurn({
@@ -451,7 +453,9 @@ export class HarnessServerApp {
     }
     if (!options?.readOnly && options?.resumeInbox !== false) {
       for (const id of this.store.async.pendingSessions()) {
-        if (!this.store.runtime.getActiveLease(id) && this.store.getSession(id)) this.runManager.resumePending(id);
+        if (!this.store.runtime.getActiveLease(id) && this.store.getSession(id) && !this.store.runtime.pendingEffects(id).length) {
+          this.runManager.resumePending(id);
+        }
       }
     }
   }
@@ -1268,6 +1272,8 @@ export class HarnessServerApp {
         messages,
         isRunning: this.runManager.isRunning(session.id),
         pendingApprovals: this.approvalBroker.listBySession(session.id),
+        pendingEffects: this.store.runtime.pendingEffects(session.id).map(({ id, toolName, startedAt, argsDigest }) =>
+          ({ id, toolName, startedAt, argsDigest })),
         pendingQuestions: this.interactionBroker.listBySession(session.id),
         contextStats: {
           estimatedTokens,
@@ -1326,7 +1332,44 @@ export class HarnessServerApp {
     });
 
     // 5. Detached Background Streaming Chat Turn (SSE with disconnect resilience)
+    this.app.post('/api/v2/sessions/:id/effects/:invocation/resolve', async c => {
+      const id = c.req.param('id');
+      if (!this.store.getSession(id)) return c.json({ error: '会话不存在' }, 404);
+      const body = await c.req.json().catch(() => null);
+      if (!['confirmed_success','confirmed_failure'].includes(body?.outcome) ||
+          typeof body.note !== 'string' || !body.note.trim() || body.note.length > 1000) {
+        return c.json({ error: '请提供核实结果和核实依据' }, 400);
+      }
+      try {
+        const result = await this.runManager.withIdleSession(id, async () =>
+          this.store.runtime.resolveEffect(id, c.req.param('invocation'), body.outcome, body.note.trim()));
+        return c.json(result);
+      } catch (error) {
+        return c.json({ error: String(error) }, 409);
+      }
+    });
+
+    this.app.post('/api/v2/sessions/:id/recovery/preview', async c => {
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const cause = await c.req.json().catch(() => null);
+      if (!['step','artifact','capability','wiki','immunity','note'].includes(cause?.kind) ||
+          typeof cause.id !== 'string' || !cause.id ||
+          (!['step','artifact'].includes(cause.kind) && typeof cause.digest !== 'string')) {
+        return c.json({ error: '缺少依赖类型、资源或版本摘要' }, 400);
+      }
+      try {
+        const { invalidatedIds, blockedInvocationIds } = inspectRecovery(this.store, session, cause);
+        return c.json({ invalidatedIds, blockedInvocationIds });
+      } catch (error) {
+        return c.json({ error: String(error) }, 409);
+      }
+    });
+
     this.app.post('/api/v2/sessions/:id/chat', async (c) => {
+      if (this.store.runtime.pendingEffects(c.req.param('id')).length && !this.runManager.isRunning(c.req.param('id'))) {
+        return c.json({ error: 'needs_reconciliation: 请先核实外部操作结果' }, 409);
+      }
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
       const body = (await c.req.json()) as {
@@ -1571,14 +1614,20 @@ export class HarnessServerApp {
       if (session.activeBranchId || this.runManager.isRunning(session.id)) {
         return c.json({ error: 'Finish the active run or exploration branch before rollback' }, 409);
       }
-      const { invalidatedIds, preservedDoneIds } = computeStepInvalidationClosure(session.planSteps, stepId);
+      let review;
+      try {
+        this.store.runtime.assertReconciled(session.id);
+        review = inspectRecovery(this.store, session, { kind: 'step', id: stepId });
+      } catch (error) { return c.json({ error: String(error) }, 409); }
+      if (review.blockedInvocationIds.length) return c.json({ error: 'needs_reconciliation', blockedInvocationIds: review.blockedInvocationIds }, 409);
+      const { invalidatedIds, preservedDoneIds } = computeStepInvalidationClosure(review.steps, stepId);
       if (this.store.workspace.history(session.id).length) {
         try {
           const op = newId('rollback');
           const result = await this.runManager.withIdleSession(session.id, () =>
-            this.store.workspace.rewrite(session.id, op, session.workspaceDir, session.planSteps, stepId, '', true),
+            this.store.workspace.rewrite(session.id, op, session.workspaceDir, review.steps, stepId, '', true),
           );
-          session.planSteps = result.updatedSteps;
+          session.planSteps = result.updatedSteps.map((s, i) => ({ ...s, dependsOn: session.planSteps[i].dependsOn }));
           session.lastWorkspaceManifest = result.head;
           session.updatedAt = new Date().toISOString();
           this.store.runtime.markStepsSuperseded(session.id, result.invalidatedIds, op);
@@ -1643,6 +1692,12 @@ export class HarnessServerApp {
         recoveryPolicy?: RecoveryPolicyId;
       };
 
+      let review;
+      try {
+        this.store.runtime.assertReconciled(session.id);
+        review = inspectRecovery(this.store, session, { kind: 'step', id: stepId });
+      } catch (error) { return c.json({ error: String(error) }, 409); }
+      if (review.blockedInvocationIds.length) return c.json({ error: 'needs_reconciliation', blockedInvocationIds: review.blockedInvocationIds }, 409);
       const workspaceHistory = this.store.workspace.history(session.id);
       const preservedFilesByStep = new Map<string, string[]>();
       for (const h of workspaceHistory) {
@@ -1669,7 +1724,7 @@ export class HarnessServerApp {
             session.id,
             rewriteOpId,
             session.workspaceDir,
-            session.planSteps,
+            review.steps,
             stepId,
             body.instruction ?? '',
           );
@@ -1685,7 +1740,7 @@ export class HarnessServerApp {
       } else {
         try {
           prepared = prepareSurgicalStepRewrite({
-            steps: session.planSteps,
+            steps: review.steps,
             targetStepId: stepId,
             instruction: body.instruction ?? '',
           });
@@ -1738,7 +1793,7 @@ export class HarnessServerApp {
         this.store.runtime.markStepsSuperseded(session.id, prepared.invalidatedIds, rewriteOpId);
       }
 
-      session.planSteps = prepared.updatedSteps;
+      session.planSteps = prepared.updatedSteps.map((s, i) => ({ ...s, dependsOn: session.planSteps[i].dependsOn }));
       session.updatedAt = new Date().toISOString();
       this.store.saveSession(session);
 

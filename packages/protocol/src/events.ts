@@ -3,6 +3,7 @@ export type EventKind =
   | 'task.completed'
   | 'task.budget_exhausted'
   | 'task.interrupted'
+  | 'task.needs_reconciliation'
   | 'task.cancelled'
   | 'task.verifying'
   | 'task.failed'

@@ -78,6 +78,7 @@ const SESSION_STATUS_BADGE: Partial<
   waiting_user: { label: '待回复', className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
   waiting_async: { label: '等待后台任务', className: 'bg-sky-500/15 text-sky-600 dark:text-sky-300 animate-pulse' },
   budget_exhausted: { label: '预算已耗尽', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
+  needs_reconciliation: { label: '待核实外部操作', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
   interrupted: { label: '中断待恢复', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
   error: { label: '异常', className: 'bg-rose-500/15 text-rose-700 dark:text-rose-300' },
 };
@@ -89,6 +90,7 @@ function mapRunStatusToSessionStatus(status: string): ChatSession['status'] {
     status === 'waiting_user' ||
     status === 'verifying' ||
     status === 'budget_exhausted' ||
+    status === 'needs_reconciliation' ||
     status === 'interrupted'
   ) {
     return status;
@@ -106,7 +108,11 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+type PendingEffect = { id: string; toolName: string; startedAt: string; argsDigest: string };
+
 export default function App() {
+  const [effects, setEffects] = useState<{ session: string; rows: PendingEffect[] }>();
+  const [resolving, setResolving] = useState(false);
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('o_agent_theme') === 'dark');
   const [page, setPage] = useState<PageKey>('chat');
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
@@ -370,12 +376,14 @@ export default function App() {
           messages: ChatMessageItem[];
           isRunning?: boolean;
           pendingApprovals?: PendingApproval[];
+          pendingEffects?: PendingEffect[];
           pendingQuestions?: PendingQuestion[];
           contextStats?: ContextStats;
         }>(`/api/v2/sessions/${id}`);
         if (seq !== loadSeqRef.current || activeSessionIdRef.current !== id) return;
         setMessages(res.messages);
         setPendingApprovals(res.pendingApprovals ?? []);
+        setEffects({ session: id, rows: res.pendingEffects ?? [] });
         setPendingQuestions(res.pendingQuestions ?? []);
         setContextStats(res.contextStats ?? null);
         setSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
@@ -671,6 +679,22 @@ export default function App() {
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function resolveEffect(id: string, invocation: string, outcome: string, note: string) {
+    if (!note.trim() || !outcome) return;
+    setResolving(true);
+    try {
+      await apiFetch(`/api/v2/sessions/${id}/effects/${invocation}/resolve`, {
+        method: 'POST', body: JSON.stringify({ outcome, note }),
+      });
+      if (activeSessionIdRef.current === id) await loadSessionDetail(id);
+      showToast('已记录核实结果，未自动重试');
+    } catch (error) {
+      showToast(String(error), true);
+    } finally {
+      setResolving(false);
     }
   }
 
@@ -1441,7 +1465,28 @@ export default function App() {
                     </div>
                   )}
 
-                <ChatComposer
+                {activeSession?.status === 'needs_reconciliation' && effects?.session === activeSession.id &&
+                  effects.rows.slice(0, 1).map(item => (
+                    <form key={item.id} className="mx-auto w-full max-w-3xl p-4 text-sm space-y-2" onSubmit={e => {
+                      e.preventDefault();
+                      const data = new FormData(e.currentTarget);
+                      void resolveEffect(activeSession.id, item.id, String(data.get('outcome')), String(data.get('note')));
+                    }}>
+                      <strong>请先核实外部操作 · {item.toolName}</strong>
+                      <p>请在目标系统查询执行结果。未核实前请勿重试。确认已生效后，本会话将阻止相同参数的重复调用。</p>
+                      <p className="text-xs break-all">{new Date(item.startedAt).toLocaleString()} · {item.id} · {item.argsDigest}</p>
+                      <input name="note" aria-label="核实依据" className="w-full rounded border p-2 bg-transparent" required maxLength={1000} pattern=".*\S.*" placeholder="填写核实依据，例如外部系统记录编号" />
+                      <div className="flex gap-3">
+                        <select required name="outcome" aria-label="操作结果" defaultValue="" className="rounded border bg-transparent p-2">
+                          <option value="" disabled>选择核实结果</option>
+                          <option value="confirmed_success">已生效，禁止重复</option>
+                          <option value="confirmed_failure">未生效，允许重试</option>
+                        </select>
+                        <button type="submit" disabled={resolving} className="rounded bg-amber-700 text-white px-3">保存核实结果</button>
+                      </div>
+                    </form>
+                  ))}
+                {activeSession?.status !== 'needs_reconciliation' && <ChatComposer
                   input={input}
                   onInputChange={setInput}
                   attachments={attachments}
@@ -1473,7 +1518,7 @@ export default function App() {
                   onStop={() => void handleStop()}
                   onSteer={handleSteer}
                   pendingSteerCount={pendingSteerCount}
-                />
+                />}
               </div>
             )}
           </div>

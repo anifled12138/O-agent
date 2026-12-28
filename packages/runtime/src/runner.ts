@@ -6,6 +6,7 @@ import {
   type EffectClass,
   type RuntimeFailureClass,
   type ModelUsage,
+  type KnowledgeUse,
   type RunArtifactRecord,
   type RunBudget,
   type RunRecord,
@@ -69,6 +70,7 @@ export interface RunAgentParams {
   userMessage?: ChatMessage;
   userMessageId?: string;
   systemPrompt: string;
+  knowledge?: KnowledgeUse[];
   priorMessages?: ChatMessage[];
   initialTaskState?: TaskState;
   modelClient: ModelClient;
@@ -118,6 +120,16 @@ export interface RunAgentResult {
   artifacts: RunArtifactRecord[];
   verification?: VerificationReport;
 }
+
+const knowledgeByMessage = new WeakMap<ChatMessage, KnowledgeUse[]>();
+
+/** Keep provenance out of model payloads; discarded messages do not count as injections. */
+export function withKnowledge(message: ChatMessage, knowledge: KnowledgeUse[]): ChatMessage {
+  knowledgeByMessage.set(message, structuredClone(knowledge));
+  return message;
+}
+
+class ReconciliationRequired extends Error {}
 
 const MUTATING_TOOL_NAMES = new Set(['write_file', 'edit_file', 'fs_write', 'run_command']);
 
@@ -283,7 +295,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
     } else params.persistence?.appendTurn(userTurn);
 
     let llmMessages: ChatMessage[] = [
-      { role: 'system', content: params.systemPrompt },
+      withKnowledge({ role: 'system', content: params.systemPrompt }, params.knowledge ?? []),
       ...baseHistory,
       params.userMessage ?? { role: 'user', content: params.userPrompt },
     ];
@@ -418,6 +430,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           tools: exposedTools,
         });
 
+        const knowledge = llmMessages.flatMap(m => knowledgeByMessage.get(m) ?? []);
         let stepText = '';
         let stepReasoning = '';
         const response = params.modelClient.streamComplete
@@ -738,6 +751,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             };
           }
 
+          if (params.persistence?.confirmedEffect?.(params.sessionId, tc.name, computeDigest(effectiveArgs))) {
+            throw new Error('已人工核实该操作生效，禁止重复执行：' + tc.name);
+          }
+
           // Interactive / Policy Approval Gate
           if (params.approvalGate) {
             const approval = await (async () => {
@@ -806,6 +823,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             argsJson: JSON.stringify(effectiveArgs).slice(0, 4000),
             effectClass,
             status: 'running',
+            evidence: {
+              epoch: lease.epoch, knowledge, outcome: 'unknown',
+              capability: cap && { id: cap.id, version: cap.version, digest: cap.digest },
+            },
             startedAt: startedIso,
           };
           invocations.push(invocation);
@@ -832,8 +853,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             return { output: res.output, summary: res.summary };
           };
 
-          const baseExec = () =>
-            params.toolExecutor
+          let dispatched = false;
+          const baseExec = () => {
+            dispatched = true;
+            return params.toolExecutor
               ? params.toolExecutor(
                   { ...tc, arguments: effectiveArgs },
                   {
@@ -846,6 +869,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                   },
                 )
               : invokeKernel(tc.name, effectiveArgs);
+          };
 
           try {
             const execRes = params.hooks
@@ -872,10 +896,19 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             if (tc.name === 'run_command') {
               const result = execRes.output as { exitCode?: number; stderr?: string; stdout?: string } | null;
               if (result?.exitCode !== 0) {
+                if (typeof result?.exitCode === 'number') invocation.evidence!.outcome = 'confirmed_failure';
                 const detail = [result?.stderr, result?.stdout].filter(Boolean).join('\n').slice(-4000);
                 throw new Error(`Command failed (exitCode=${result?.exitCode ?? 'unknown'}): ${detail}`);
               }
               commandFailures.delete(commandKey);
+            }
+            if (tc.name === 'read_file' && typeof effectiveArgs.path === 'string') {
+              const digest = (execRes.output as { digest?: string } | null)?.digest;
+              const rel = effectiveArgs.path.replaceAll('\\', '/').replace(/^\.\//, '');
+              if (digest && rel.startsWith('.o-artifacts/')) {
+                invocation.evidence!.consumedArtifactId = artifacts.find(a => a.relPath === rel && a.digest === digest)?.id
+                  ?? params.persistence?.findArtifactId?.(params.sessionId, rel, digest);
+              }
             }
             const mutatedPath = execRes.mutatedPath ?? inferMutatedPath(tc.name, effectiveArgs);
             if (mutatedPath) {
@@ -909,8 +942,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               params.persistence?.saveArtifact(spilled.artifact);
               params.emit?.({ type: 'artifact_created', artifact: spilled.artifact });
               invocation.resultArtifactPath = spilled.artifact.relPath;
+              invocation.evidence!.producedArtifactId = spilled.artifact.id;
             }
 
+            invocation.evidence!.outcome = 'confirmed_success';
             invocation.status = 'done';
             invocation.summary = execRes.summary ?? `完成 ${tc.name}`;
             invocation.durationMs = Math.round(performance.now() - startedMs);
@@ -942,6 +977,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             const failureClass: RuntimeFailureClass = classifyToolFailure(errMsg, tc.name);
             fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'error', errMsg]));
 
+            if (!dispatched) invocation.evidence!.outcome = 'not_started';
             invocation.status = 'error';
             invocation.failureClass = failureClass;
             invocation.error = errMsg;
@@ -952,6 +988,9 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             recordToolEvent(invocation);
             params.emit?.({ type: 'tool_result', invocation });
 
+            if (effectClass === 'irreversible' && invocation.evidence!.outcome === 'unknown') {
+              throw new ReconciliationRequired('工具 ' + tc.name + ' 的外部操作结果未知，请核实后再继续。');
+            }
             if (err instanceof HookTimeoutError) throw err;
             taskState.failedApproaches.push(`${tc.name}(${failureClass}): ${errMsg.slice(0, 120)}`);
             stepFailureCount++;
@@ -986,6 +1025,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           response.toolCalls.every(
             (tc) =>
               params.parallelReadOnlyTools!.has(tc.name) &&
+              (lease.getCapability(tc.name)?.contract ?? params.extraTools?.find(t => t.name === tc.name))?.effectClass === 'read_only' &&
               (params.canRunToolWithoutApproval ? params.canRunToolWithoutApproval(tc) : true),
           );
 
@@ -1080,14 +1120,16 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
     }
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    if (!sm.isTerminal) {
+    if (err instanceof ReconciliationRequired) {
+      transitionTo('needs_reconciliation', errMsg);
+    } else if (!sm.isTerminal) {
       if (params.signal?.aborted) {
         transitionTo('cancelled', '用户主动停止生成');
       } else {
         transitionTo('failed', errMsg);
       }
     }
-    throw err;
+    if (!(err instanceof ReconciliationRequired)) throw err;
   } finally {
     try {
       runRecord.usage = { ...budgetTracker.usage };
@@ -1103,6 +1145,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             ? 'task.budget_exhausted'
             : runRecord.status === 'cancelled'
               ? 'task.cancelled'
+              : runRecord.status === 'needs_reconciliation'
+                ? 'task.needs_reconciliation'
               : runRecord.status === 'interrupted'
                 ? 'task.interrupted'
                 : 'task.failed';
@@ -1141,6 +1185,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
     finalText = `${combinedText ? `${combinedText}\n\n` : ''}> ⚠️ 任务尚未完成（状态：\`budget_exhausted\`）：${
       runRecord.stopReason ?? '已达到运行预算上限'
     }。如需继续，请回复「继续」或调整预算。`;
+  } else if (runRecord.status === 'needs_reconciliation') {
+    finalText = '任务已暂停。' + runRecord.stopReason;
   } else if (runRecord.status === 'cancelled') {
     finalText = `${combinedText ? `${combinedText}\n\n` : ''}_（已由用户手动停止生成）_`;
   } else if (runRecord.status === 'failed') {

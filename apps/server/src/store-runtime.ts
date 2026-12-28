@@ -149,6 +149,8 @@ export class RuntimeStore implements RuntimePersistencePort {
     this.ensureColumn('turns', 'superseded_by', 'TEXT');
     this.ensureColumn('tool_invocations', 'step_id', 'TEXT');
     this.ensureColumn('tool_invocations', 'branch_id', 'TEXT');
+    this.ensureColumn('tool_invocations', 'evidence_json', 'TEXT');
+    this.ensureColumn('tool_invocations', 'resolution_json', 'TEXT');
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -301,11 +303,12 @@ export class RuntimeStore implements RuntimePersistencePort {
         `INSERT INTO tool_invocations (
            id, run_id, session_id, turn_id, step_id, branch_id, tool_call_id, tool_name, args_digest,
            args_json, effect_class, status, failure_class, summary,
-           result_artifact_path, error, duration_ms, started_at, finished_at
+           result_artifact_path, error, duration_ms, started_at, finished_at, evidence_json
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            status = excluded.status,
+           evidence_json = excluded.evidence_json,
            failure_class = excluded.failure_class,
            summary = excluded.summary,
            result_artifact_path = excluded.result_artifact_path,
@@ -333,7 +336,58 @@ export class RuntimeStore implements RuntimePersistencePort {
         inv.durationMs ?? null,
         inv.startedAt,
         inv.finishedAt ?? null,
+        inv.evidence ? JSON.stringify(inv.evidence) : null,
       );
+  }
+
+  findArtifactId(sessionId: string, relPath: string, digest: string) {
+    const row = this.db.prepare('SELECT id FROM run_artifacts WHERE session_id=? AND rel_path=? AND digest=? ORDER BY rowid DESC LIMIT 1')
+      .get(sessionId, relPath, digest);
+    return row ? String(row.id) : undefined;
+  }
+
+  listExecutionTrace(sessionId: string) {
+    return this.db.prepare("SELECT i.* FROM tool_invocations i LEFT JOIN turns t ON i.turn_id=t.id WHERE i.session_id=? AND i.status != 'denied' AND t.superseded_by IS NULL ORDER BY i.rowid")
+      .all(sessionId).map(r => this.mapInvocation(r));
+  }
+
+  pendingEffects(sessionId: string) {
+    return this.db.prepare(`SELECT * FROM tool_invocations WHERE session_id=? AND effect_class='irreversible'
+      AND resolution_json IS NULL AND (status IN ('running','pending','interrupted')
+      OR (status='error' AND json_extract(evidence_json,'$.outcome')='unknown')) ORDER BY rowid`)
+      .all(sessionId).map(r => this.mapInvocation(r));
+  }
+
+  assertReconciled(sessionId: string) {
+    if (this.pendingEffects(sessionId).length) throw new Error('needs_reconciliation: 请先核实外部操作结果');
+  }
+
+  confirmedEffect(sessionId: string, name: string, argsDigest: string) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM tool_invocations WHERE session_id=? AND tool_name=? AND args_digest=?
+      AND json_extract(resolution_json,'$.outcome')='confirmed_success' LIMIT 1`).get(sessionId, name, argsDigest));
+  }
+
+  resolveEffect(sessionId: string, id: string, outcome: 'confirmed_success' | 'confirmed_failure', note: string) {
+    this.db.exec('SAVEPOINT resolve_effect');
+    try {
+      if (this.getActiveLease(sessionId) || !this.pendingEffects(sessionId).some(i => i.id === id)) {
+        throw new Error('外部操作已核实、正在执行或不属于当前会话');
+      }
+      const at = new Date().toISOString();
+      const row = this.db.prepare('UPDATE tool_invocations SET resolution_json=? WHERE session_id=? AND id=? AND resolution_json IS NULL')
+        .run(JSON.stringify({ outcome, note, at }), sessionId, id);
+      if (!row.changes) throw new Error('操作已被核实');
+      const pending = this.pendingEffects(sessionId);
+      this.db.prepare('UPDATE sessions SET status=?, updated_at=? WHERE id=?')
+        .run(pending.length ? 'needs_reconciliation' : 'interrupted', at, sessionId);
+      const saved = this.db.prepare('SELECT resolution_json FROM tool_invocations WHERE session_id=? AND id=?').get(sessionId, id);
+      if (!saved?.resolution_json) throw new Error('复核记录保存失败');
+      this.db.exec('RELEASE resolve_effect');
+      return { resolution: JSON.parse(String(saved.resolution_json)), remaining: pending.length };
+    } catch (error) {
+      this.db.exec('ROLLBACK TO resolve_effect; RELEASE resolve_effect');
+      throw error;
+    }
   }
 
   listToolInvocationsByRun(runId: string): ToolInvocationRecord[] {
@@ -420,6 +474,7 @@ export class RuntimeStore implements RuntimePersistencePort {
   }
 
   acquireRunLease(lease: RunLeaseRecord): boolean {
+    this.assertReconciled(lease.sessionId);
     const existing = this.db
       .prepare('SELECT * FROM run_leases WHERE session_id = ?')
       .get(lease.sessionId) as Record<string, unknown> | undefined;
@@ -534,16 +589,18 @@ export class RuntimeStore implements RuntimePersistencePort {
         continue;
       }
 
+      const unsafe = this.pendingEffects(sessionId).some(inv => inv.runId === runId);
+      const recoveredStatus = unsafe ? 'needs_reconciliation' : 'interrupted';
       this.db
         .prepare(
           `UPDATE runs
-           SET status = 'interrupted',
-               stop_reason = '运行实例意外退出或重启，任务已标记为中断（interrupted），可基于持久化轨迹恢复',
+           SET status = ?,
+               stop_reason = ?,
                updated_at = ?,
                completed_at = ?
            WHERE id = ?`,
         )
-        .run(nowIso, nowIso, runId);
+        .run(recoveredStatus, unsafe ? '外部操作结果未知，请先核实' : '任务已中断，可基于持久化轨迹恢复', nowIso, nowIso, runId);
 
       const invRes = this.db
         .prepare(
@@ -558,8 +615,8 @@ export class RuntimeStore implements RuntimePersistencePort {
 
       this.db.prepare('DELETE FROM run_leases WHERE run_id = ?').run(runId);
       this.db
-        .prepare("UPDATE sessions SET status = 'interrupted', updated_at = ? WHERE id = ?")
-        .run(nowIso, sessionId);
+        .prepare('UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?')
+        .run(this.pendingEffects(sessionId).length ? 'needs_reconciliation' : 'interrupted', nowIso, sessionId);
 
       recoveredRunIds.push(runId);
       interruptedSessionIds.add(sessionId);
@@ -586,6 +643,18 @@ export class RuntimeStore implements RuntimePersistencePort {
       interruptedSessionIds.add(s.id);
     }
 
+    // A crash may also occur after the terminal run write and before lease release.
+    const terminalLeases = this.db.prepare(`SELECT l.* FROM run_leases l JOIN runs r ON r.id=l.run_id
+      WHERE r.status='needs_reconciliation'`).all();
+    for (const lease of terminalLeases) {
+      if (!isLocalPidAlive(Number(lease.owner_pid))) {
+        this.releaseRunLease(String(lease.run_id), String(lease.owner_runtime_id));
+      }
+    }
+    this.db.exec(`UPDATE sessions SET status='needs_reconciliation' WHERE id IN (
+      SELECT session_id FROM tool_invocations WHERE effect_class='irreversible' AND resolution_json IS NULL
+      AND (status='interrupted' OR (status='error' AND json_extract(evidence_json,'$.outcome')='unknown'))
+    ) AND id NOT IN (SELECT session_id FROM run_leases)`);
     return {
       recoveredRunIds,
       interruptedSessionIds: Array.from(interruptedSessionIds),
@@ -670,6 +739,8 @@ export class RuntimeStore implements RuntimePersistencePort {
       argsDigest: String(r.args_digest),
       argsJson: String(r.args_json),
       effectClass: String(r.effect_class) as EffectClass,
+      evidence: r.evidence_json ? JSON.parse(String(r.evidence_json)) : undefined,
+      resolution: r.resolution_json ? JSON.parse(String(r.resolution_json)) : undefined,
       status: String(r.status) as ToolInvocationRecord['status'],
       failureClass: r.failure_class ? (String(r.failure_class) as RuntimeFailureClass) : undefined,
       summary: r.summary ? String(r.summary) : undefined,

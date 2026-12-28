@@ -22,6 +22,8 @@ export interface RuntimePersistencePort {
   saveToolInvocation(inv: ToolInvocationRecord): void;
   listToolInvocationsByRun(runId: string): ToolInvocationRecord[];
 
+  confirmedEffect?(sessionId: string, name: string, argsDigest: string): boolean;
+  findArtifactId?(sessionId: string, relPath: string, digest: string): string | undefined;
   saveArtifact(artifact: RunArtifactRecord): void;
   listArtifactsBySession(sessionId: string): RunArtifactRecord[];
 

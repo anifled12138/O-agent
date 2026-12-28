@@ -330,11 +330,10 @@ export async function runIsolatedSubagentTurn(params: {
 
 function buildSystemPrompt(
   session: ChatSession,
-  notes: ExperienceNote[],
+  activeNotes: ExperienceNote[],
   projectContextBlock = '',
   priorTaskStateBlock = '',
 ): string {
-  const activeNotes = notes.filter((n) => n.enabled).slice(0, 5);
   const notesBlock =
     activeNotes.length > 0
       ? `\n\n## 历史经验笔记（可直接参考）\n${activeNotes.map((n) => `### ${n.title}\n${n.content}`).join('\n\n')}`
@@ -539,6 +538,8 @@ function mapRunStatusToSessionStatus(status: RunStatus): ChatSession['status'] {
       return 'idle';
     case 'budget_exhausted':
       return 'budget_exhausted';
+    case 'needs_reconciliation':
+      return 'needs_reconciliation';
     case 'interrupted':
       return 'interrupted';
     case 'waiting_approval':
@@ -633,6 +634,7 @@ export async function runRealAgentTurn(params: {
   } = params;
   const now = new Date().toISOString();
 
+  store.runtime.assertReconciled(session.id);
   // 1. Save user message (strip large dataUrl from DB when relPath exists on disk)
   const priorMessages = store.listMessages(session.id);
   const storedAttachments = (attachments ?? []).map((a) => ({
@@ -752,7 +754,7 @@ export async function runRealAgentTurn(params: {
     { ...userMsg, attachments: attachments ?? userMsg.attachments }, session.workspaceDir, supportsVision,
   );
 
-  const notes = store.listNotes();
+  const notes = store.listNotes().filter(n => n.enabled).slice(0, 5);
   const projectCtxBlock = !remoteToolExecutor
     ? formatProjectContextForPrompt(
         await loadWorkspaceProjectContext(session.workspaceDir, globalDataDir).catch(() => ({ skills: [] })),
@@ -829,6 +831,9 @@ export async function runRealAgentTurn(params: {
       persistInboxMessage: () => store.saveMessage(userMsg),
       onInboxAccepted: () => emit({ type: 'user_message', message: userMsg }),
       systemPrompt,
+      knowledge: notes.map(n => ({
+        kind: 'note', id: n.id, version: n.updatedAt, digest: computeDigest([n.title, n.content]),
+      })),
       priorMessages: priorChatMessages,
       initialTaskState: previousState,
       modelClient,

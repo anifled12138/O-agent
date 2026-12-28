@@ -28,7 +28,7 @@ These instructions apply to the whole repository (branch `v2/harness` and derive
 | `packages/provider` | Multi-provider LLM streaming clients & `SecretVault` | Authoritative (Track B) |
 | `packages/bootstrap` | 3-tier capability self-bootstrapping & replay verification | Authoritative |
 | `apps/server` | Thin HTTP/SSE/WS Control Plane, SQLite store, CLI, Scheduler | Active |
-| `apps/web` | React 19 + Vite 6 + Tailwind v4 Web UI (owned by Antigravity) | Active |
+| `apps/web` | React 19 + Vite 6 + Tailwind v4 Web UI | Active |
 | `apps/desktop` | Electron wrapper for Windows desktop | Active |
 | `packages/wiki` | Structured SOP knowledge and revision history. ExperienceNote migration pending. ImmunityCard remains a separate fingerprint layer. | Active research |
 | `packages/eval` | Paired experiments and headless evaluation | Active research |
@@ -36,10 +36,10 @@ These instructions apply to the whole repository (branch `v2/harness` and derive
 
 ## Multi-Agent Parallel Development Guardrails
 
-When multiple coding agents (e.g. Antigravity + GPT Codex) work concurrently:
+Codex handles development across all packages and apps, including the Web UI. Antigravity handles discussion with the user. If the user delegates concurrent coding work again:
 1. Always work on separate git branches / worktrees branched from `v2/harness` (never share a single dirty checkout).
 2. Respect file-ownership locks: never edit shared aggregation files (`apps/server/src/app.ts`, `apps/server/src/store.ts`, `packages/protocol/src/index.ts`) simultaneously across parallel tracks. Place new schemas/DAOs in dedicated files (`packages/protocol/src/runtime.ts`, `packages/protocol/src/workspace-policy.ts`, `apps/server/src/store-runtime.ts`, `apps/server/src/store-workspace.ts`).
-3. Frontend UI (`apps/web/**`) design and implementation are owned exclusively by Antigravity unless explicitly delegated.
+3. Coordinate shared protocol changes with the corresponding server and Web UI consumers.
 4. Ignore untracked legacy V1 directories (`/backend/`, `/frontend/`, `/desktop/`) if present locally — they are obsolete and gitignored.
 
 ## Verification

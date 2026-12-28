@@ -202,7 +202,7 @@ export class CronScheduler {
       latest.sessionId = res.sessionId;
       if (res.runStatus === 'budget_exhausted') {
         latest.lastStatus = 'budget_exhausted';
-      } else if (res.runStatus === 'interrupted') {
+      } else if (res.runStatus === 'interrupted' || res.runStatus === 'needs_reconciliation') {
         latest.lastStatus = 'interrupted';
       } else if (res.runStatus === 'failed' || res.runStatus === 'cancelled') {
         latest.lastStatus = 'error';

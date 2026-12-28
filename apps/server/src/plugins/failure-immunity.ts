@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { newId, sha256Hex, type RuntimeFailureClass } from '@harness/protocol';
 import type { KernelPlugin } from '@harness/kernel';
-import type { RuntimeHookRegistry } from '@harness/runtime';
+import { withKnowledge, type RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
 import type { ImmunityCard } from '../store-evolution.js';
 
@@ -222,7 +222,8 @@ export function createFailureImmunityPlugin(params: {
           if (!hints || hints.length === 0) return;
           pendingHintsBySession.delete(ctx.sessionId);
           const hintBlock = hints.map((h) => h.text).join('\n');
-          return [...ctx.messages, { role: 'user' as const, content: hintBlock }];
+          return [...ctx.messages, withKnowledge({ role: 'user', content: hintBlock },
+            hints.map(h => ({ kind: 'immunity', id: h.cardId, version: 'hint-v1', digest: 'sha256:' + sha256Hex(h.text) })))];
         },
         onRunEnd: ({ sessionId }) => {
           recentFailures.delete(sessionId);

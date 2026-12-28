@@ -39,6 +39,18 @@ export class WorkspaceStore {
     return data;
   }
 
+  retainedHistory(session: string): StepEvidence[] {
+    const rows = this.db.prepare(`SELECT w.evidence_json,r.retained FROM workspace_effects w
+      LEFT JOIN workspace_rebases r USING(seq) WHERE session=? ORDER BY seq`).all(session);
+    let history: StepEvidence[] = [];
+    for (const row of rows) {
+      if (row.retained) history = JSON.parse(String(row.retained));
+      else if (row.evidence_json) history.push(JSON.parse(String(row.evidence_json)));
+      else throw new Error('Missing or uncertain workspace head');
+    }
+    return history;
+  }
+
   async rewrite(
     session: string,
     invocation: string,
@@ -48,20 +60,10 @@ export class WorkspaceStore {
     instruction: string,
     keepTarget = false,
   ) {
-    const rows = this.db
-      .prepare(
-        `SELECT w.*,r.retained FROM workspace_effects w
-      LEFT JOIN workspace_rebases r USING(seq) WHERE session=? ORDER BY seq`,
-      )
-      .all(session);
-    const last = rows.at(-1);
+    const last = this.db.prepare('SELECT after_json FROM workspace_effects WHERE session=? ORDER BY seq DESC LIMIT 1').get(session);
     if (!last?.after_json) throw new Error('Missing or uncertain workspace head');
     const head = this.loadManifest(last.after_json);
-    let history: StepEvidence[] = [];
-    for (const row of rows) {
-      if (row.retained) history = JSON.parse(String(row.retained));
-      else history.push(JSON.parse(String(row.evidence_json)));
-    }
+    const history = this.retainedHistory(session);
     const live = await this.cas.capture(root, true);
     if (live.captureStatus !== 'complete' || live.workspaceTreeHash !== head.workspaceTreeHash)
       throw new Error('Workspace conflict before rewrite');

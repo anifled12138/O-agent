@@ -7,7 +7,7 @@ export interface ResourceRevision {
   digest: string;
 }
 export interface KnowledgeUse extends ResourceRevision {
-  kind: 'wiki' | 'immunity';
+  kind: 'wiki' | 'immunity' | 'note';
 }
 
 /** Observed dependencies only. Free-form conversation is not a hard dependency. */
