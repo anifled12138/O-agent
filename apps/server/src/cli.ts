@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { newId } from '@harness/protocol';
+import { newId, type RunBudget, type RunStatus } from '@harness/protocol';
 import { loadOrCreateMasterSecret } from '@harness/provider';
 import { HarnessServerApp } from './app.js';
 import { runRealAgentTurn } from './agent-runner.js';
-import { exportDeclarativeProfile, importDeclarativeProfile, type DeclarativeOAgentProfile } from './profile.js';
+import {
+  exportDeclarativeProfile,
+  importDeclarativeProfile,
+  type DeclarativeOAgentProfile,
+} from './profile.js';
 
 function parseArgs(argv: string[]): { command: string; flags: Record<string, string | boolean> } {
   const [command = 'help', ...rest] = argv;
@@ -26,6 +30,13 @@ function parseArgs(argv: string[]): { command: string; flags: Record<string, str
   return { command, flags };
 }
 
+export function exitCodeForRunStatus(status?: RunStatus): number {
+  if (status === 'completed') return 0;
+  if (status === 'budget_exhausted') return 2;
+  if (status === 'waiting_approval' || status === 'waiting_user') return 3;
+  return 1;
+}
+
 async function main() {
   const { command, flags } = parseArgs(process.argv.slice(2));
   const dataDir = path.resolve(
@@ -35,12 +46,16 @@ async function main() {
   if (command === 'help' || command === '--help') {
     console.log(`O-Agent Headless CLI (V2)
 Usage:
-  o-agent run --prompt "<task>" [--workspace <dir>] [--provider <id>] [--model <name>] [--json] [--data-dir <dir>]
+  o-agent run --prompt "<task>" [--session <id>|--resume <id>] [--workspace <dir>] [--provider <id>] [--model <name>] [--max-steps <n>] [--max-tokens <n>] [--json|--jsonl] [--allow-all] [--data-dir <dir>]
   o-agent events [--verify] [--limit 50] [--data-dir <dir>]
+  o-agent runs --session <id> [--data-dir <dir>]
   o-agent profile-export --out <file.json> [--data-dir <dir>]
   o-agent profile-import --in <file.json> [--data-dir <dir>]`);
     return;
   }
+
+  const isReadOnlyCommand =
+    command === 'events' || command === 'runs' || command === 'profile-export';
 
   const { masterSecret, fallbackSecrets } = loadOrCreateMasterSecret(
     dataDir,
@@ -48,13 +63,14 @@ Usage:
   );
   const harness = new HarnessServerApp({
     dataDir,
-    runtimeId: 'cli_headless',
+    runtimeId: `cli_headless_${process.pid}`,
     runtimeName: 'O-Agent CLI',
     runtimeKind: 'local',
     masterSecret,
     fallbackMasterSecrets: fallbackSecrets,
   });
-  await harness.init();
+  // Read-only commands NEVER trigger boot crash-recovery or start background schedulers!
+  await harness.init({ readOnly: isReadOnlyCommand });
   harness.scheduler.stop();
   harness.cloudLink.stop();
 
@@ -68,6 +84,15 @@ Usage:
       if (flags.verify && !chain.valid) {
         process.exitCode = 1;
       }
+      return;
+    }
+
+    if (command === 'runs') {
+      const sid = typeof flags.session === 'string' ? flags.session : '';
+      if (!sid) throw new Error('请通过 --session <id> 指定会话 ID');
+      const runs = harness.store.runtime.listRunsBySession(sid, Number(flags.limit || 20));
+      const artifacts = harness.store.runtime.listArtifactsBySession(sid);
+      console.log(JSON.stringify({ sessionId: sid, runs, artifacts }, null, 2));
       return;
     }
 
@@ -108,32 +133,60 @@ Usage:
     if (command === 'run') {
       const prompt = typeof flags.prompt === 'string' ? flags.prompt.trim() : '';
       if (!prompt) throw new Error('请通过 --prompt "..." 提供执行任务');
-      const workspaceDir = path.resolve(typeof flags.workspace === 'string' ? flags.workspace : process.cwd());
-      await fs.mkdir(workspaceDir, { recursive: true });
+
+      const resumeId =
+        typeof flags.resume === 'string'
+          ? flags.resume
+          : typeof flags.session === 'string'
+            ? flags.session
+            : undefined;
 
       const providerId = typeof flags.provider === 'string' ? flags.provider : undefined;
       const model = typeof flags.model === 'string' ? flags.model : undefined;
       const defaultProv = harness.store.listProviders()[0];
-      const now = new Date().toISOString();
-      const session = {
-        id: newId('sess'),
-        title: `[CLI] ${prompt.slice(0, 28)}`,
-        providerId: providerId ?? defaultProv?.id ?? null,
-        model: model ?? defaultProv?.model ?? null,
-        executionNodeId: harness.config.runtimeId,
-        workspaceDir,
-        permissionProfile: 'workspace_auto' as const,
-        status: 'idle' as const,
-        planSteps: [],
-        createdAt: now,
-        updatedAt: now,
-      };
-      harness.store.saveSession(session);
 
-      const modelClient = harness.resolveModelClientForCli(session.providerId, session.model);
+      let session = resumeId ? harness.store.getSession(resumeId) : undefined;
+      if (resumeId && !session) {
+        throw new Error(`未找到要恢复的会话: ${resumeId}`);
+      }
+      if (!session) {
+        const workspaceDir = path.resolve(
+          typeof flags.workspace === 'string' ? flags.workspace : process.cwd(),
+        );
+        await fs.mkdir(workspaceDir, { recursive: true });
+        const now = new Date().toISOString();
+        session = {
+          id: newId('sess'),
+          title: `[CLI] ${prompt.slice(0, 28)}`,
+          providerId: providerId ?? defaultProv?.id ?? null,
+          model: model ?? defaultProv?.model ?? null,
+          executionNodeId: harness.config.runtimeId,
+          workspaceDir,
+          permissionProfile: 'workspace_auto' as const,
+          status: 'idle' as const,
+          planSteps: [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        harness.store.saveSession(session);
+      }
+
+      const budget: Partial<RunBudget> = {};
+      if (typeof flags['max-steps'] === 'string' && Number(flags['max-steps']) > 0) {
+        budget.maxSteps = Number(flags['max-steps']);
+      }
+      if (typeof flags['max-tokens'] === 'string' && Number(flags['max-tokens']) > 0) {
+        budget.maxTotalTokens = Number(flags['max-tokens']);
+      }
+
+      const modelClient = harness.resolveModelClientForCli(
+        providerId ?? session.providerId,
+        model ?? session.model,
+      );
       const started = performance.now();
       const abort = new AbortController();
       const jsonMode = Boolean(flags.json);
+      const jsonlMode = Boolean(flags.jsonl);
 
       const msg = await runRealAgentTurn({
         session,
@@ -150,13 +203,18 @@ Usage:
         bootstrapEnabled: harness.pluginCenter.isEnabled('core:bootstrap'),
         uiArtifactsEnabled: harness.pluginCenter.isEnabled('core:ui-artifacts'),
         globalDataDir: dataDir,
+        budget,
         store: harness.store,
         signal: abort.signal,
         emit: (ev) => {
           if (ev.type === 'approval_required') {
-            // Auto-deny dangerous commands in unattended headless mode unless --allow-all is set
             harness.approvalBroker.resolve(ev.approval.id, flags['allow-all'] ? 'allow' : 'deny');
-          } else if (!jsonMode && ev.type === 'text_delta') {
+          }
+          if (jsonlMode) {
+            process.stdout.write(`${JSON.stringify(ev)}\n`);
+            return;
+          }
+          if (!jsonMode && ev.type === 'text_delta') {
             process.stdout.write(ev.delta);
           } else if (!jsonMode && ev.type === 'tool_result') {
             process.stderr.write(`\n[tool] ${ev.tool.name}: ${ev.tool.summary ?? ev.tool.status}\n`);
@@ -165,23 +223,34 @@ Usage:
       });
 
       const durationMs = Math.round(performance.now() - started);
+      const runStatus = msg.run?.status ?? 'failed';
+      const succeeded = runStatus === 'completed';
+      process.exitCode = exitCodeForRunStatus(runStatus);
+
       if (jsonMode) {
         console.log(
           JSON.stringify(
             {
-              ok: true,
+              ok: succeeded,
+              status: runStatus,
+              stopReason: msg.run?.stopReason,
+              budgetExhaustionReason: msg.run?.budgetExhaustionReason,
+              runId: msg.run?.id,
               sessionId: session.id,
               durationMs,
               usage: msg.usage,
               toolCalls: msg.toolCalls.length,
+              verification: msg.verification,
               content: msg.content,
             },
             null,
             2,
           ),
         );
-      } else {
-        console.log(`\n\n--- Done in ${durationMs}ms (${msg.toolCalls.length} tool calls) ---`);
+      } else if (!jsonlMode) {
+        console.log(
+          `\n\n--- Finished [${runStatus}] in ${durationMs}ms (${msg.toolCalls.length} tool calls) ---`,
+        );
       }
       return;
     }
@@ -193,7 +262,11 @@ Usage:
   }
 }
 
-main().catch((err) => {
-  console.error(`[o-agent cli] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+const isEntrypoint =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(`[o-agent cli] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

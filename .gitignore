@@ -17,6 +17,7 @@ release/
 work/
 aisi/
 *.log
+*.tsbuildinfo
 *.db
 *.db-wal
 *.db-shm

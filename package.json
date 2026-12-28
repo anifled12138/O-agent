@@ -11,8 +11,8 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm -w @harness/protocol run build && npm -w @harness/kernel -w @harness/provider -w @harness/sandbox run build && npm -w @harness/bootstrap -w @harness/dag -w @harness/eval run build && npm -w @harness/wiki -w @harness/sync run build && npm -w @harness/server -w @harness/local-daemon -w @harness/web run build",
-    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "build": "npm -w @harness/protocol run build && npm -w @harness/kernel -w @harness/provider -w @harness/sandbox run build && npm -w @harness/bootstrap -w @harness/dag -w @harness/eval run build && npm -w @harness/runtime -w @harness/wiki -w @harness/sync run build && npm -w @harness/server -w @harness/local-daemon -w @harness/web run build",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json && tsc --noEmit -p apps/web/tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "dev:server": "npm --workspace @harness/server run dev",

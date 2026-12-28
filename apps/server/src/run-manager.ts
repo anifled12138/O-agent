@@ -1,3 +1,5 @@
+import type { SteeringMessage } from '@harness/protocol';
+import { SteeringQueue } from '@harness/runtime';
 import type { StreamEvent } from './agent-runner.js';
 
 type EventListener = (event: StreamEvent, index: number) => void;
@@ -8,19 +10,26 @@ interface ActiveRun {
   events: StreamEvent[];
   subscribers: Set<EventListener>;
   finished: boolean;
+  stoppedByUser: boolean;
   startedAt: string;
   promise: Promise<void>;
 }
 
 /**
- * Detached Server-Side Run Manager with Event Replay.
- * Agent turns run independently of any single browser SSE connection:
- * - Closing the browser / switching apps does NOT cancel long-horizon tasks.
+ * Detached Server-Side Run Manager with Event Replay, Mid-Run Steering, and Follow-Up Queue.
+ * - Agent turns run independently of any single browser SSE connection.
  * - Reconnecting clients subscribe via GET /api/v2/sessions/:id/stream and replay missed events.
- * - Only an explicit stop() call aborts the run.
+ * - Mid-run `steer()` injects user constraints at the next safe tool boundary.
+ * - `enqueueFollowUp()` queues a next turn that runs automatically after the current run finishes.
  */
 export class ActiveRunManager {
   private readonly runs = new Map<string, ActiveRun>();
+  public readonly steeringQueue = new SteeringQueue();
+  private followUpDispatcher?: (sessionId: string, content: string) => void | Promise<void>;
+
+  setFollowUpDispatcher(handler: (sessionId: string, content: string) => void | Promise<void>): void {
+    this.followUpDispatcher = handler;
+  }
 
   isRunning(sessionId: string): boolean {
     const r = this.runs.get(sessionId);
@@ -35,13 +44,21 @@ export class ActiveRunManager {
     return ids;
   }
 
+  steer(sessionId: string, content: string, mode: 'steer' | 'follow_up' = 'steer'): SteeringMessage {
+    return this.steeringQueue.enqueue({ sessionId, mode, content });
+  }
+
+  listPendingSteering(sessionId: string): SteeringMessage[] {
+    return this.steeringQueue.listPending(sessionId);
+  }
+
   startRun(
     sessionId: string,
     executor: (ctx: { signal: AbortSignal; emit: (ev: StreamEvent) => void }) => Promise<void>,
   ): ActiveRun {
     const existing = this.runs.get(sessionId);
     if (existing && !existing.finished) {
-      throw new Error('该会话当前已有正在执行的任务，请等待完成或先点击停止');
+      throw new Error('该会话当前已有正在执行的任务，可使用 steer 插入引导或等待完成');
     }
 
     const abortController = new AbortController();
@@ -51,6 +68,7 @@ export class ActiveRunManager {
       events: [],
       subscribers: new Set(),
       finished: false,
+      stoppedByUser: false,
       startedAt: new Date().toISOString(),
       promise: Promise.resolve(),
     };
@@ -78,7 +96,16 @@ export class ActiveRunManager {
           if (this.runs.get(sessionId) === run) {
             this.runs.delete(sessionId);
           }
-        }, 30_000);
+        }, 30_000).unref?.();
+
+        if (!run.stoppedByUser && this.followUpDispatcher) {
+          const nextFollowUp = this.steeringQueue.shiftFollowUp(sessionId);
+          if (nextFollowUp) {
+            queueMicrotask(() => {
+              void Promise.resolve(this.followUpDispatcher?.(sessionId, nextFollowUp.content)).catch(() => {});
+            });
+          }
+        }
       });
 
     this.runs.set(sessionId, run);
@@ -88,6 +115,8 @@ export class ActiveRunManager {
   stopRun(sessionId: string): boolean {
     const run = this.runs.get(sessionId);
     if (!run || run.finished) return false;
+    run.stoppedByUser = true;
+    this.steeringQueue.clear(sessionId);
     run.abortController.abort();
     return true;
   }

@@ -1,4 +1,4 @@
-import { newId } from '@harness/protocol';
+import { newId, type RunStatus } from '@harness/protocol';
 import type { HarnessStore, ScheduledJob } from './store.js';
 
 function parseCronField(field: string, min: number, max: number): Set<number> {
@@ -87,7 +87,9 @@ export class CronScheduler {
 
   constructor(
     private readonly store: HarnessStore,
-    private readonly executeJob: (job: ScheduledJob) => Promise<{ sessionId: string; summary: string }>,
+    private readonly executeJob: (
+      job: ScheduledJob,
+    ) => Promise<{ sessionId: string; summary: string; runStatus?: RunStatus }>,
   ) {}
 
   start(): void {
@@ -198,7 +200,15 @@ export class CronScheduler {
       const res = await this.executeJob(job);
       const latest = this.store.getScheduledJob(id) ?? job;
       latest.sessionId = res.sessionId;
-      latest.lastStatus = 'ok';
+      if (res.runStatus === 'budget_exhausted') {
+        latest.lastStatus = 'budget_exhausted';
+      } else if (res.runStatus === 'interrupted') {
+        latest.lastStatus = 'interrupted';
+      } else if (res.runStatus === 'failed' || res.runStatus === 'cancelled') {
+        latest.lastStatus = 'error';
+      } else {
+        latest.lastStatus = 'ok';
+      }
       latest.lastOutput = res.summary.slice(0, 600);
       latest.runCount = (latest.runCount ?? 0) + 1;
       latest.updatedAt = new Date().toISOString();

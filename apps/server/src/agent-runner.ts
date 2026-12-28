@@ -1,5 +1,4 @@
 import { promises as fs } from 'node:fs';
-import path from 'node:path';
 import {
   computeDigest,
   newId,
@@ -7,11 +6,25 @@ import {
   type ChatMessage,
   type MessageAttachment,
   type ModelUsage,
+  type RunArtifactRecord,
+  type RunBudget,
+  type RunRecord,
+  type RunStatus,
+  type SteeringMessage,
+  type VerificationReport,
 } from '@harness/protocol';
 import { safeResolveReal, type Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
 import type { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot } from '@harness/dag';
+import {
+  formatTaskStateBlock,
+  hydrateTurnsToMessages,
+  runAgentRuntime,
+  type RuntimeHookRegistry,
+  type SteeringQueue,
+  type VerificationSpec,
+} from '@harness/runtime';
 import {
   evaluateToolApproval,
   type ApprovalBroker,
@@ -39,6 +52,8 @@ import type {
 export type StreamEvent =
   | { type: 'user_message'; message: StoredMessage }
   | { type: 'checkpoint'; checkpointId: string }
+  | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
+  | { type: 'steering_injected'; runId: string; messages: SteeringMessage[] }
   | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
@@ -49,11 +64,17 @@ export type StreamEvent =
   | { type: 'question_resolved'; questionId: string; answer: string }
   | { type: 'tool_start'; tool: ToolCallTrace }
   | { type: 'tool_result'; tool: ToolCallTrace }
+  | { type: 'artifact_created'; artifact: RunArtifactRecord }
+  | { type: 'verification_completed'; report: VerificationReport }
   | { type: 'capability_created'; capability: CapabilityContract }
-  | { type: 'done'; message: StoredMessage }
+  | { type: 'done'; message: StoredMessage; runStatus?: RunStatus; runId?: string }
   | { type: 'error'; error: string };
 
-const MAX_AGENT_STEPS = 30;
+export interface AgentTurnOutput extends StoredMessage {
+  run?: RunRecord;
+  verification?: VerificationReport;
+}
+
 const WORKSPACE_READ_ONLY_TOOLS = new Set([
   'list_files',
   'read_file',
@@ -66,14 +87,11 @@ const PARALLEL_SAFE_TOOLS = new Set([
   'web_search',
   'web_fetch',
 ]);
+const EXCLUDED_KERNEL_TOOLS = new Set(['fs_write', 'cap_search', 'cap_forge_l1']);
 
-/**
- * Cap a single newly appended tool output once upon insertion (append-only!),
- * preserving LLM Prompt/KV Cache prefix stability across all subsequent steps.
- */
-function capToolOutputForModel(raw: string, maxChars = 12_000): string {
+function capSubagentOutput(raw: string, maxChars = 8_000): string {
   if (raw.length <= maxChars) return raw;
-  return `${raw.slice(0, maxChars)}\n...[工具输出已截断，原长 ${raw.length} 字符，请缩小查询范围或分页读取]`;
+  return `${raw.slice(0, maxChars)}\n...[子代理工具输出已截断，原长 ${raw.length} 字符]`;
 }
 
 function buildSpawnSubagentContract(): CapabilityContract {
@@ -145,7 +163,6 @@ async function runIsolatedSubagentTurn(params: {
   let steps = 0;
   let finalReply = '';
 
-  // Enforce 90s wall-clock cap on subagents so they can never stall the parent turn
   const subCtrl = new AbortController();
   const subTimer = setTimeout(() => subCtrl.abort(new Error('子代理调研超时 (90s)')), 90_000);
   const onParentAbort = () => subCtrl.abort(params.signal.reason);
@@ -200,7 +217,7 @@ async function runIsolatedSubagentTurn(params: {
                   });
               return {
                 tc,
-                content: capToolOutputForModel(JSON.stringify(out.output), 8000),
+                content: capSubagentOutput(JSON.stringify(out.output), 8000),
               };
             } catch (err) {
               return {
@@ -240,6 +257,7 @@ function buildSystemPrompt(
   session: ChatSession,
   notes: ExperienceNote[],
   projectContextBlock = '',
+  priorTaskStateBlock = '',
 ): string {
   const activeNotes = notes.filter((n) => n.enabled).slice(0, 5);
   const notesBlock =
@@ -249,6 +267,7 @@ function buildSystemPrompt(
   const summaryBlock = session.compactedSummary
     ? `\n\n## 较早对话压缩摘要\n${session.compactedSummary}`
     : '';
+  const stateBlock = priorTaskStateBlock ? `\n\n${priorTaskStateBlock}` : '';
 
   return `你是一个高效、务实、可直接操作工作区和终端的智能助手（O-Agent）。
 当前工作区目录：${session.workspaceDir}
@@ -257,7 +276,7 @@ function buildSystemPrompt(
 1. 尽量直接用工具验证事实和完成任务，不要凭空猜测文件内容或命令结果。
 2. 简单问题直接回答；涉及 3 步以上的复杂任务，先调用 update_plan 列出清晰步骤（支持 dependsOn 依赖关系）并随进度更新状态。
 3. **能力自举优先**：遇到重复性数据处理、特定领域解析、外部 API 适配或项目自动化需求时，可先用 inspect_tool 查看已有自定义工具；没有则用 create_tool 现场编写（纯计算用 L1；需要工作区文件/HTTPS 时申请 L3 受控插件并由用户批准）；若已有工具遇边界错误，用 update_tool 自主修复并热更新；总结出的稳定方法论可用 save_skill 沉淀为可复用技能。
-4. 回答使用简洁清晰的中文和 Markdown 格式。${projectContextBlock}${summaryBlock}${notesBlock}`;
+4. 回答使用简洁清晰的中文和 Markdown 格式。${projectContextBlock}${summaryBlock}${stateBlock}${notesBlock}`;
 }
 
 function buildUpdatePlanContract(): CapabilityContract {
@@ -438,8 +457,36 @@ async function hydrateMessageForModel(
   };
 }
 
+function mapRunStatusToSessionStatus(status: RunStatus): ChatSession['status'] {
+  switch (status) {
+    case 'completed':
+    case 'cancelled':
+      return 'idle';
+    case 'budget_exhausted':
+      return 'budget_exhausted';
+    case 'interrupted':
+      return 'interrupted';
+    case 'waiting_approval':
+      return 'waiting_approval';
+    case 'waiting_user':
+      return 'waiting_user';
+    case 'verifying':
+      return 'verifying';
+    case 'running':
+    case 'created':
+    case 'queued':
+    case 'paused':
+      return 'running';
+    case 'failed':
+      return 'error';
+  }
+}
+
 /**
- * Real Streaming ReAct Agent Loop powered by Microkernel + BootstrapEngine + ApprovalBroker + Auto Compaction.
+ * Thin Control-Plane Adapter over `@harness/runtime`:
+ * Persists user/assistant chat messages, captures pre-turn checkpoints, restores lossless
+ * cross-turn tool history, routes server meta-tools (plan, ask_user, subagent, bootstrap, render_ui),
+ * and reflects honest durable run state into SQLite and SSE events.
  */
 export async function runRealAgentTurn(params: {
   session: ChatSession;
@@ -461,10 +508,16 @@ export async function runRealAgentTurn(params: {
   bootstrapEnabled?: boolean;
   uiArtifactsEnabled?: boolean;
   globalDataDir?: string;
+  steeringQueue?: SteeringQueue;
+  hooks?: RuntimeHookRegistry;
+  budget?: Partial<RunBudget>;
+  verifiers?: VerificationSpec[];
+  maxVerificationAttempts?: number;
+  parentRunId?: string | null;
   store: HarnessStore;
   signal: AbortSignal;
   emit: (event: StreamEvent) => void;
-}): Promise<StoredMessage> {
+}): Promise<AgentTurnOutput> {
   const {
     session,
     userContent,
@@ -482,6 +535,12 @@ export async function runRealAgentTurn(params: {
     bootstrapEnabled,
     uiArtifactsEnabled,
     globalDataDir,
+    steeringQueue,
+    hooks,
+    budget,
+    verifiers,
+    maxVerificationAttempts,
+    parentRunId,
     store,
     signal,
     emit,
@@ -528,8 +587,9 @@ export async function runRealAgentTurn(params: {
     emit({ type: 'checkpoint', checkpointId });
   }
 
-  // 3. Automatic context compaction when approaching model contextWindow (72% threshold)
+  // 3. Pre-turn session compaction when approaching model contextWindow (72% threshold)
   const allMessagesNow = [...priorMessages, userMsg];
+  const latestRun = store.runtime.getLatestRun(session.id);
   const ctxWindow = modelClient.config.contextWindow || 128000;
   const { estimatedTokens, activeMessages } = estimateSessionContextTokens(session, allMessagesNow);
   if (estimatedTokens >= ctxWindow * 0.72 && activeMessages.length > 6) {
@@ -539,6 +599,7 @@ export async function runRealAgentTurn(params: {
         messages: priorMessages,
         modelClient,
         keepRecentCount: 6,
+        taskState: latestRun?.taskState,
         signal,
       });
       if (compactRes.compacted) {
@@ -553,587 +614,446 @@ export async function runRealAgentTurn(params: {
         });
       }
     } catch {
-      // Non-fatal: continue turn even if compaction failed
+      // Non-fatal: in-turn Context Manager also guards against context overflow
     }
   }
 
-  // 4. Build hydrated LLM conversation messages (+ project AGENTS.md & Skills index)
-  const { activeMessages: messagesToSend } = estimateSessionContextTokens(session, allMessagesNow);
+  // 4. Build lossless prior conversation history (preserving cross-turn toolCalls + tool results!)
+  const { activeMessages: messagesToSend } = estimateSessionContextTokens(session, priorMessages);
+  const supportsVision = Boolean(modelClient.config.supportsVision);
+  const persistedTurns = store.runtime.listTurnsBySession(session.id, 240);
+  const cutoffCreatedAt = session.compactedUpToMessageId
+    ? priorMessages.find((m) => m.id === session.compactedUpToMessageId)?.createdAt
+    : undefined;
+  const activePersistedTurns = cutoffCreatedAt
+    ? persistedTurns.filter((t) => t.createdAt > cutoffCreatedAt)
+    : persistedTurns;
+
+  let priorChatMessages: ChatMessage[];
+  const hasAttachmentsInHistory = messagesToSend.some((m) => (m.attachments?.length ?? 0) > 0);
+  if (activePersistedTurns.length > 0 && !hasAttachmentsInHistory) {
+    priorChatMessages = hydrateTurnsToMessages(activePersistedTurns);
+  } else {
+    priorChatMessages = [];
+    for (const m of messagesToSend) {
+      priorChatMessages.push(await hydrateMessageForModel(m, session.workspaceDir, supportsVision));
+    }
+  }
+
+  // Hydrate current user message attachments if present
+  const hydratedCurrentUser = await hydrateMessageForModel(userMsg, session.workspaceDir, supportsVision);
+
   const notes = store.listNotes();
   const projectCtxBlock = !remoteToolExecutor
     ? formatProjectContextForPrompt(
         await loadWorkspaceProjectContext(session.workspaceDir, globalDataDir).catch(() => ({ skills: [] })),
       )
     : '';
-  const supportsVision = Boolean(modelClient.config.supportsVision);
-  const llmMessages: ChatMessage[] = [
-    { role: 'system', content: buildSystemPrompt(session, notes, projectCtxBlock) },
-  ];
-  for (const m of messagesToSend) {
-    llmMessages.push(await hydrateMessageForModel(m, session.workspaceDir, supportsVision));
-  }
+  const priorStateBlock = latestRun?.taskState ? formatTaskStateBlock(latestRun.taskState) : '';
+  const systemPrompt = buildSystemPrompt(session, notes, projectCtxBlock, priorStateBlock);
 
+  const extraTools: CapabilityContract[] = [
+    buildUpdatePlanContract(),
+    ...(bootstrapEnabled !== false ? buildBootstrapMetaContracts() : []),
+    ...(interactionBroker && interactionEnabled !== false ? [buildAskUserContract()] : []),
+    ...(subagentEnabled !== false ? [buildSpawnSubagentContract()] : []),
+    ...(uiArtifactsEnabled !== false ? [buildRenderUiContract()] : []),
+  ];
+
+  const traceByCallId = new Map<string, ToolCallTrace>();
   const allToolTraces: ToolCallTrace[] = [];
-  const textSegments: string[] = [];
-  let combinedReasoning = '';
-  let hitMaxSteps = false;
-  const totalUsage: ModelUsage = {
+  const subagentExtraUsage: ModelUsage = {
     promptTokens: 0,
     completionTokens: 0,
     cachedPromptTokens: 0,
     totalTokens: 0,
   };
 
-  const updatePlanContract = buildUpdatePlanContract();
-  const bootstrapContracts = buildBootstrapMetaContracts();
-  const askUserContract = buildAskUserContract();
-  const spawnSubagentContract = buildSpawnSubagentContract();
-  const renderUiContract = buildRenderUiContract();
-
-  kernel.events.append({
-    taskId: session.id,
-    nodeId: session.executionNodeId,
-    kind: 'task.created',
-    payload: {
-      model: modelClient.config.model,
-      permissionProfile: session.permissionProfile,
-      promptChars: userContent.length,
-    },
-  });
-
   try {
-    for (let step = 0; step < MAX_AGENT_STEPS; step++) {
-      if (signal.aborted) {
-        throw new Error('已停止生成');
-      }
-
-      const lease = kernel.acquireLease();
-      try {
-        const kernelTools = lease
-          .listContracts()
-          .filter((c) => !['fs_write', 'cap_search', 'cap_forge_l1'].includes(c.name));
-        const exposedTools: CapabilityContract[] = [
-          ...kernelTools,
-          updatePlanContract,
-          ...(bootstrapEnabled !== false ? bootstrapContracts : []),
-          ...(interactionBroker && interactionEnabled !== false ? [askUserContract] : []),
-          ...(subagentEnabled !== false ? [spawnSubagentContract] : []),
-          ...(uiArtifactsEnabled !== false ? [renderUiContract] : []),
-        ];
-
-        // NOTE: Strictly append-only llmMessages inside the turn — never mutate earlier messages
-        // in-place so LLM Prompt/KV Cache stays warm across all tool-call steps!
-        let stepText = '';
-        let stepReasoning = '';
-        const response = modelClient.streamComplete
-          ? await modelClient.streamComplete(
-              { messages: llmMessages, tools: exposedTools, signal },
-              {
-                onTextDelta: (delta) => {
-                  stepText += delta;
-                  emit({ type: 'text_delta', delta });
-                },
-                onReasoningDelta: (delta) => {
-                  stepReasoning += delta;
-                  emit({ type: 'reasoning_delta', delta });
-                },
-              },
-            )
-          : await modelClient.complete({ messages: llmMessages, tools: exposedTools, signal });
-
-        if (!modelClient.streamComplete) {
-          if (response.reasoning) {
-            stepReasoning = response.reasoning;
-            emit({ type: 'reasoning_delta', delta: response.reasoning });
-          }
-          if (response.content) {
-            stepText = response.content;
-            emit({ type: 'text_delta', delta: response.content });
-          }
+    const result = await runAgentRuntime({
+      parentRunId: parentRunId ?? latestRun?.id ?? null,
+      sessionId: session.id,
+      workspaceDir: session.workspaceDir,
+      userPrompt: hydratedCurrentUser.content,
+      systemPrompt,
+      priorMessages: priorChatMessages,
+      initialTaskState: latestRun?.taskState,
+      modelClient,
+      kernel,
+      budget,
+      persistence: store.runtime,
+      steeringQueue,
+      hooks,
+      verifiers,
+      maxVerificationAttempts,
+      extraTools,
+      excludeKernelTools: EXCLUDED_KERNEL_TOOLS,
+      parallelReadOnlyTools: PARALLEL_SAFE_TOOLS,
+      isWorkspaceLocal: !remoteToolExecutor,
+      canRunToolWithoutApproval: (tc) =>
+        !evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments).requiresApproval,
+      approvalGate: async (tc) => {
+        const existingTargetTool =
+          (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
+            ? store.getCustomTool(String(tc.arguments.nameOrId))
+            : undefined;
+        const check = evaluateToolApproval(
+          session.permissionProfile,
+          tc.name,
+          tc.arguments,
+          existingTargetTool?.tier,
+        );
+        if (!check.requiresApproval) {
+          return { allowed: true };
         }
-
-        totalUsage.promptTokens += response.usage.promptTokens;
-        totalUsage.completionTokens += response.usage.completionTokens;
-        totalUsage.cachedPromptTokens += response.usage.cachedPromptTokens;
-        totalUsage.totalTokens += response.usage.totalTokens;
-
-        if (stepReasoning) {
-          combinedReasoning = combinedReasoning ? `${combinedReasoning}\n\n${stepReasoning}` : stepReasoning;
+        const { approval, promise } = approvalBroker.request(
+          {
+            sessionId: session.id,
+            toolCallId: tc.id,
+            toolName: tc.name,
+            args: tc.arguments,
+            reason: check.reason ?? '该操作需要你的确认',
+          },
+          signal,
+        );
+        emit({ type: 'approval_required', approval });
+        const decision = await promise;
+        emit({ type: 'approval_resolved', approvalId: approval.id, decision });
+        if (decision === 'allow_auto') {
+          session.permissionProfile = 'workspace_auto';
+          store.saveSession(session);
+          return { allowed: true };
         }
-        if (stepText.trim()) {
-          textSegments.push(stepText.trim());
+        if (decision === 'allow') {
+          return { allowed: true };
         }
+        return { allowed: false, reason: '用户拒绝了此操作，请尊重决定并调整方案。' };
+      },
+      toolExecutor: async (tc, ctx) => {
+        if (tc.name === 'update_plan') {
+          const rawSteps = Array.isArray(tc.arguments.steps) ? tc.arguments.steps : [];
+          const prevById = new Map(session.planSteps.map((s) => [s.id, s]));
+          const stepNow = new Date().toISOString();
 
-        if (response.toolCalls.length === 0) {
-          break;
-        }
-        if (step === MAX_AGENT_STEPS - 1) {
-          hitMaxSteps = true;
-        }
-
-        llmMessages.push({
-          role: 'assistant',
-          content: response.content,
-          reasoning: response.reasoning,
-          toolCalls: response.toolCalls,
-        });
-
-        // Fast path: execute multiple safe read-only tool calls in parallel!
-        const canRunInParallel =
-          response.toolCalls.length > 1 &&
-          response.toolCalls.every(
-            (tc) =>
-              PARALLEL_SAFE_TOOLS.has(tc.name) &&
-              !evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments).requiresApproval,
-          );
-
-        if (canRunInParallel) {
-          const parallelResults = await Promise.all(
-            response.toolCalls.map(async (tc) => {
-              const started = performance.now();
-              const trace: ToolCallTrace = {
-                id: tc.id,
-                name: tc.name,
-                args: tc.arguments,
-                status: 'running',
-              };
-              allToolTraces.push(trace);
-              emit({ type: 'tool_start', tool: trace });
-              try {
-                const execRes = remoteToolExecutor
-                  ? await remoteToolExecutor(tc.name, tc.arguments)
-                  : await lease.invoke(tc.name, tc.arguments, {
-                      taskId: session.id,
-                      nodeId: session.executionNodeId,
-                      toolCallId: tc.id,
-                      workspaceDir: session.workspaceDir,
-                      runtimeId: kernel.runtimeId,
-                      signal,
-                    });
-                trace.status = 'done';
-                trace.summary = execRes.summary ?? `完成 ${tc.name}`;
-                trace.output = execRes.output;
-                trace.durationMs = Math.round(performance.now() - started);
-                emit({ type: 'tool_result', tool: trace });
-                kernel.events.append({
-                  taskId: session.id,
-                  nodeId: session.executionNodeId,
-                  kind: 'turn.tool.result',
-                  payload: {
-                    toolName: tc.name,
-                    status: 'done',
-                    durationMs: trace.durationMs,
-                    summary: trace.summary,
-                  },
-                });
-                return {
-                  tc,
-                  content: capToolOutputForModel(JSON.stringify(execRes.output)),
-                };
-              } catch (toolErr) {
-                const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
-                trace.status = 'error';
-                trace.error = errMsg;
-                trace.summary = `失败：${errMsg.slice(0, 80)}`;
-                trace.durationMs = Math.round(performance.now() - started);
-                emit({ type: 'tool_result', tool: trace });
-                return { tc, content: JSON.stringify({ error: errMsg }) };
-              }
-            }),
-          );
-          for (const item of parallelResults) {
-            llmMessages.push({
-              role: 'tool',
-              toolCallId: item.tc.id,
-              toolName: item.tc.name,
-              content: item.content,
+          let newlyDoneCheckpointId: string | undefined;
+          const hasNewlyDone = rawSteps.some((item, idx) => {
+            const s = item as Record<string, unknown>;
+            const sid = String(s.id ?? `step_${idx + 1}`);
+            const prev = prevById.get(sid);
+            return String(s.status) === 'done' && prev?.status !== 'done';
+          });
+          if (hasNewlyDone && !remoteToolExecutor) {
+            const stepSnap = await captureWorkspaceSnapshot(session.workspaceDir);
+            newlyDoneCheckpointId = newId('ckpt');
+            store.saveCheckpoint({
+              id: newlyDoneCheckpointId,
+              sessionId: session.id,
+              workspaceTreeHash: stepSnap.workspaceTreeHash,
+              snapshot: stepSnap.workspaceSnapshot,
+              createdAt: stepNow,
             });
           }
-          continue;
+
+          const nextSteps: PlanStep[] = rawSteps.map((item, idx) => {
+            const s = item as Record<string, unknown>;
+            const sid = String(s.id ?? `step_${idx + 1}`);
+            const prev = prevById.get(sid);
+            const status = (['pending', 'in_progress', 'done', 'failed', 'invalidated'].includes(
+              String(s.status),
+            )
+              ? String(s.status)
+              : 'pending') as PlanStep['status'];
+            const dependsOn = Array.isArray(s.dependsOn)
+              ? s.dependsOn.map(String).filter((d) => d && d !== sid)
+              : prev?.dependsOn;
+            const ckptId =
+              status === 'done'
+                ? prev?.status === 'done' && prev.checkpointId
+                  ? prev.checkpointId
+                  : newlyDoneCheckpointId ?? prev?.checkpointId
+                : prev?.checkpointId;
+            return {
+              id: sid,
+              title: String(s.title ?? prev?.title ?? `步骤 ${idx + 1}`),
+              goal: s.goal ? String(s.goal) : prev?.goal,
+              status,
+              dependsOn: dependsOn && dependsOn.length > 0 ? dependsOn : undefined,
+              revision: prev?.revision ?? 1,
+              summary: s.summary ? String(s.summary) : status === 'done' ? prev?.summary : undefined,
+              checkpointId: ckptId,
+              failureReason: s.failureReason ? String(s.failureReason) : undefined,
+              updatedAt: stepNow,
+            };
+          });
+
+          session.planSteps = nextSteps;
+          session.updatedAt = stepNow;
+          store.saveSession(session);
+          emit({ type: 'plan_update', steps: nextSteps });
+          return {
+            output: {
+              ok: true,
+              stepCount: nextSteps.length,
+              checkpointId: newlyDoneCheckpointId,
+            },
+            summary: newlyDoneCheckpointId
+              ? `更新任务步骤（${nextSteps.length} 步，已自动保存工作区检查点）`
+              : `更新任务计划（${nextSteps.length} 步）`,
+            effectClass: 'read_only',
+          };
         }
 
-        for (const tc of response.toolCalls) {
-          const started = performance.now();
+        if (tc.name === 'render_ui') {
+          const title = String(tc.arguments.title ?? '交互式视图').trim() || '交互式视图';
+          const html = String(tc.arguments.html ?? '').trim();
+          if (!html) throw new Error('render_ui 需要提供 html 内容');
+          if (html.length > 200_000) throw new Error('render_ui HTML 大小不能超过 200 KB');
+          const height = Math.min(Math.max(Number(tc.arguments.height ?? 340), 160), 720);
+          return {
+            output: { ok: true, uiArtifact: { title, html, height } },
+            llmOverrideOutput: {
+              ok: true,
+              rendered: true,
+              title,
+              htmlBytes: Buffer.byteLength(html, 'utf8'),
+            },
+            summary: `渲染交互式视图：${title}`,
+            effectClass: 'read_only',
+          };
+        }
+
+        if (tc.name === 'spawn_subagent') {
+          const role = String(tc.arguments.role ?? '代码调研子代理').trim() || '调研子代理';
+          const task = String(tc.arguments.task ?? '').trim();
+          if (!task) throw new Error('spawn_subagent 需要提供 task 参数');
+          const subRes = await runIsolatedSubagentTurn({
+            role,
+            task,
+            session,
+            modelClient,
+            kernel,
+            remoteToolExecutor,
+            signal,
+          });
+          subagentExtraUsage.promptTokens += subRes.usage.promptTokens;
+          subagentExtraUsage.completionTokens += subRes.usage.completionTokens;
+          subagentExtraUsage.cachedPromptTokens += subRes.usage.cachedPromptTokens;
+          subagentExtraUsage.totalTokens += subRes.usage.totalTokens;
+          return {
+            output: {
+              role: subRes.role,
+              summary: subRes.summary,
+              steps: subRes.steps,
+              toolCalls: subRes.toolCalls,
+            },
+            summary: `子代理「${role}」完成调研（${subRes.steps} 轮 / ${subRes.toolCalls} 次工具调用）`,
+            effectClass: 'read_only',
+          };
+        }
+
+        if (tc.name === 'ask_user' && interactionBroker) {
+          const qText = String(tc.arguments.question ?? '').trim() || '请确认你的偏好';
+          const rawOpts = Array.isArray(tc.arguments.options)
+            ? tc.arguments.options.map((x) => String(x).trim()).filter(Boolean).slice(0, 6)
+            : [];
+          const { question, promise } = interactionBroker.ask(
+            {
+              sessionId: session.id,
+              toolCallId: tc.id,
+              question: qText,
+              options: rawOpts,
+              allowCustom: tc.arguments.allowCustom !== false,
+            },
+            signal,
+          );
+          session.status = 'waiting_user';
+          store.saveSession(session);
+          emit({ type: 'question_required', question });
+          try {
+            const answer = await promise;
+            emit({ type: 'question_resolved', questionId: question.id, answer });
+            return {
+              output: { question: qText, answer },
+              summary: `用户已回复：${answer.slice(0, 48)}`,
+              effectClass: 'read_only',
+            };
+          } finally {
+            session.status = 'running';
+            store.saveSession(session);
+          }
+        }
+
+        if (BOOTSTRAP_META_TOOL_NAMES.has(tc.name)) {
+          if (toolManager) {
+            const res = await executeBootstrapMetaTool({
+              toolName: tc.name,
+              args: tc.arguments,
+              session,
+              toolManager,
+              scheduler,
+              globalDataDir,
+              onCapabilityChanged: (contract) => {
+                emit({ type: 'capability_created', capability: contract });
+              },
+            });
+            return { output: res.output, summary: res.summary };
+          }
+          if (tc.name === 'create_tool') {
+            const sampleInput =
+              (tc.arguments.sampleInput as Record<string, unknown>) &&
+              typeof tc.arguments.sampleInput === 'object'
+                ? (tc.arguments.sampleInput as Record<string, unknown>)
+                : {};
+            const forged = await bootstrap.forgeL1Fragment({
+              name: String(tc.arguments.name ?? ''),
+              description: String(tc.arguments.description ?? ''),
+              sourceCode: String(tc.arguments.sourceCode ?? ''),
+              inputSchema: { type: 'object' },
+              outputSchema: { type: 'object' },
+              sampleInputs: [{ input: sampleInput }],
+              taskId: session.id,
+            });
+            emit({ type: 'capability_created', capability: forged.contract });
+            return {
+              output: {
+                ok: true,
+                name: forged.contract.name,
+                sampleOutput: forged.evidence[0]?.expectedOutputPreview,
+                message: `工具 "${forged.contract.name}" 已通过安全审计与沙箱测试并热挂载，下一轮可直接调用。`,
+              },
+              summary: `自举并挂载新工具：${forged.contract.name}`,
+            };
+          }
+          throw new Error(`工具工坊管理器未启用，无法执行 ${tc.name}`);
+        }
+
+        if (remoteToolExecutor) {
+          const execRes = await remoteToolExecutor(tc.name, tc.arguments);
+          return { output: execRes.output, summary: execRes.summary ?? `远程执行 ${tc.name}` };
+        }
+
+        return ctx.invokeKernel(tc.name, tc.arguments);
+      },
+      signal,
+      emit: (ev) => {
+        if (ev.type === 'run_status') {
+          session.status = mapRunStatusToSessionStatus(ev.status);
+          session.updatedAt = new Date().toISOString();
+          store.saveSession(session);
+          emit(ev);
+        } else if (ev.type === 'steering_injected') {
+          emit(ev);
+        } else if (ev.type === 'context_compacted') {
+          emit({
+            type: 'context_compacted',
+            beforeTokens: ev.beforeTokens,
+            afterTokens: ev.afterTokens,
+            summary: ev.summary,
+          });
+        } else if (ev.type === 'reasoning_delta' || ev.type === 'text_delta') {
+          emit(ev);
+        } else if (ev.type === 'artifact_created') {
+          emit(ev);
+        } else if (ev.type === 'verification_completed') {
+          emit(ev);
+        } else if (ev.type === 'tool_start') {
+          let parsedArgs: Record<string, unknown> = {};
+          try {
+            parsedArgs = JSON.parse(ev.invocation.argsJson) as Record<string, unknown>;
+          } catch {
+            parsedArgs = {};
+          }
           const trace: ToolCallTrace = {
-            id: tc.id,
-            name: tc.name,
-            args: tc.arguments,
+            id: ev.invocation.toolCallId,
+            name: ev.invocation.toolName,
+            args: parsedArgs,
             status: 'running',
           };
+          traceByCallId.set(ev.invocation.toolCallId, trace);
           allToolTraces.push(trace);
           emit({ type: 'tool_start', tool: trace });
-
-          // Detect malformed streamed JSON tool arguments early and guide the model to retry
-          if (typeof tc.arguments._parseError === 'string') {
-            const errMsg = `工具参数 JSON 解析失败：${tc.arguments._parseError}，请重新输出合法的 JSON 参数`;
-            trace.status = 'error';
-            trace.error = errMsg;
-            trace.summary = `参数解析失败：${tc.name}`;
-            trace.durationMs = Math.round(performance.now() - started);
-            emit({ type: 'tool_result', tool: trace });
-            llmMessages.push({
-              role: 'tool',
-              toolCallId: tc.id,
-              toolName: tc.name,
-              content: JSON.stringify({ error: errMsg }),
-            });
-            continue;
-          }
-
-          // Interactive Permission Gate (including L3 source-code modification & L2->L3 promotion)
-          const existingTargetTool =
-            (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
-              ? store.getCustomTool(String(tc.arguments.nameOrId))
-              : undefined;
-          const check = evaluateToolApproval(
-            session.permissionProfile,
-            tc.name,
-            tc.arguments,
-            existingTargetTool?.tier,
-          );
-          if (check.requiresApproval) {
-            const { approval, promise } = approvalBroker.request(
-              {
-                sessionId: session.id,
-                toolCallId: tc.id,
-                toolName: tc.name,
-                args: tc.arguments,
-                reason: check.reason ?? '该操作需要你的确认',
-              },
-              signal,
-            );
-            emit({ type: 'approval_required', approval });
-            const decision = await promise;
-            emit({ type: 'approval_resolved', approvalId: approval.id, decision });
-
-            if (decision === 'allow_auto') {
-              session.permissionProfile = 'workspace_auto';
-              store.saveSession(session);
-            } else if (decision === 'deny') {
-              trace.status = 'error';
-              trace.error = '用户拒绝了该操作';
-              trace.summary = `已拒绝执行 ${tc.name}`;
-              trace.durationMs = Math.round(performance.now() - started);
-              emit({ type: 'tool_result', tool: trace });
-              llmMessages.push({
-                role: 'tool',
-                toolCallId: tc.id,
-                toolName: tc.name,
-                content: JSON.stringify({ error: '用户拒绝了此操作，请尊重决定并调整方案。' }),
-              });
-              continue;
+        } else if (ev.type === 'tool_result') {
+          let trace = traceByCallId.get(ev.invocation.toolCallId);
+          if (!trace) {
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              parsedArgs = JSON.parse(ev.invocation.argsJson) as Record<string, unknown>;
+            } catch {
+              parsedArgs = {};
             }
+            trace = {
+              id: ev.invocation.toolCallId,
+              name: ev.invocation.toolName,
+              args: parsedArgs,
+              status: 'running',
+            };
+            traceByCallId.set(ev.invocation.toolCallId, trace);
+            allToolTraces.push(trace);
+            emit({ type: 'tool_start', tool: trace });
           }
-
-          try {
-            let resultObj: unknown;
-            let summary = `完成 ${tc.name}`;
-
-            if (tc.name === 'update_plan') {
-              const rawSteps = Array.isArray(tc.arguments.steps) ? tc.arguments.steps : [];
-              const prevById = new Map(session.planSteps.map((s) => [s.id, s]));
-              const stepNow = new Date().toISOString();
-
-              // Capture a real workspace checkpoint if any step newly became 'done'
-              let newlyDoneCheckpointId: string | undefined;
-              const hasNewlyDone = rawSteps.some((item, idx) => {
-                const s = item as Record<string, unknown>;
-                const sid = String(s.id ?? `step_${idx + 1}`);
-                const prev = prevById.get(sid);
-                return String(s.status) === 'done' && prev?.status !== 'done';
-              });
-              if (hasNewlyDone && !remoteToolExecutor) {
-                const stepSnap = await captureWorkspaceSnapshot(session.workspaceDir);
-                newlyDoneCheckpointId = newId('ckpt');
-                store.saveCheckpoint({
-                  id: newlyDoneCheckpointId,
-                  sessionId: session.id,
-                  workspaceTreeHash: stepSnap.workspaceTreeHash,
-                  snapshot: stepSnap.workspaceSnapshot,
-                  createdAt: stepNow,
-                });
-              }
-
-              const nextSteps: PlanStep[] = rawSteps.map((item, idx) => {
-                const s = item as Record<string, unknown>;
-                const sid = String(s.id ?? `step_${idx + 1}`);
-                const prev = prevById.get(sid);
-                const status = (['pending', 'in_progress', 'done', 'failed', 'invalidated'].includes(
-                  String(s.status),
-                )
-                  ? String(s.status)
-                  : 'pending') as PlanStep['status'];
-                const dependsOn = Array.isArray(s.dependsOn)
-                  ? s.dependsOn.map(String).filter((d) => d && d !== sid)
-                  : prev?.dependsOn;
-                const ckptId =
-                  status === 'done'
-                    ? prev?.status === 'done' && prev.checkpointId
-                      ? prev.checkpointId
-                      : newlyDoneCheckpointId ?? prev?.checkpointId
-                    : prev?.checkpointId;
-                return {
-                  id: sid,
-                  title: String(s.title ?? prev?.title ?? `步骤 ${idx + 1}`),
-                  goal: s.goal ? String(s.goal) : prev?.goal,
-                  status,
-                  dependsOn: dependsOn && dependsOn.length > 0 ? dependsOn : undefined,
-                  revision: prev?.revision ?? 1,
-                  summary: s.summary ? String(s.summary) : status === 'done' ? prev?.summary : undefined,
-                  checkpointId: ckptId,
-                  failureReason: s.failureReason ? String(s.failureReason) : undefined,
-                  updatedAt: stepNow,
-                };
-              });
-
-              session.planSteps = nextSteps;
-              session.updatedAt = stepNow;
-              store.saveSession(session);
-              emit({ type: 'plan_update', steps: nextSteps });
-              resultObj = {
-                ok: true,
-                stepCount: nextSteps.length,
-                checkpointId: newlyDoneCheckpointId,
-              };
-              summary = newlyDoneCheckpointId
-                ? `更新任务步骤（${nextSteps.length} 步，已自动保存工作区检查点）`
-                : `更新任务计划（${nextSteps.length} 步）`;
-            } else if (tc.name === 'render_ui') {
-              const title = String(tc.arguments.title ?? '交互式视图').trim() || '交互式视图';
-              const html = String(tc.arguments.html ?? '').trim();
-              if (!html) throw new Error('render_ui 需要提供 html 内容');
-              if (html.length > 200_000) throw new Error('render_ui HTML 大小不能超过 200 KB');
-              const height = Math.min(Math.max(Number(tc.arguments.height ?? 340), 160), 720);
-              resultObj = {
-                ok: true,
-                uiArtifact: { title, html, height },
-              };
-              summary = `渲染交互式视图：${title}`;
-            } else if (tc.name === 'spawn_subagent') {
-              const role = String(tc.arguments.role ?? '代码调研子代理').trim() || '调研子代理';
-              const task = String(tc.arguments.task ?? '').trim();
-              if (!task) throw new Error('spawn_subagent 需要提供 task 参数');
-              const subRes = await runIsolatedSubagentTurn({
-                role,
-                task,
-                session,
-                modelClient,
-                kernel,
-                remoteToolExecutor,
-                signal,
-              });
-              totalUsage.promptTokens += subRes.usage.promptTokens;
-              totalUsage.completionTokens += subRes.usage.completionTokens;
-              totalUsage.cachedPromptTokens += subRes.usage.cachedPromptTokens;
-              totalUsage.totalTokens += subRes.usage.totalTokens;
-              resultObj = {
-                role: subRes.role,
-                summary: subRes.summary,
-                steps: subRes.steps,
-                toolCalls: subRes.toolCalls,
-              };
-              summary = `子代理「${role}」完成调研（${subRes.steps} 轮 / ${subRes.toolCalls} 次工具调用）`;
-            } else if (tc.name === 'ask_user' && interactionBroker) {
-              const qText = String(tc.arguments.question ?? '').trim() || '请确认你的偏好';
-              const rawOpts = Array.isArray(tc.arguments.options)
-                ? tc.arguments.options.map((x) => String(x).trim()).filter(Boolean).slice(0, 6)
-                : [];
-              const { question, promise } = interactionBroker.ask(
-                {
-                  sessionId: session.id,
-                  toolCallId: tc.id,
-                  question: qText,
-                  options: rawOpts,
-                  allowCustom: tc.arguments.allowCustom !== false,
-                },
-                signal,
-              );
-              emit({ type: 'question_required', question });
-              const answer = await promise;
-              emit({ type: 'question_resolved', questionId: question.id, answer });
-              resultObj = { question: qText, answer };
-              summary = `用户已回复：${answer.slice(0, 48)}`;
-            } else if (BOOTSTRAP_META_TOOL_NAMES.has(tc.name)) {
-              if (toolManager) {
-                const res = await executeBootstrapMetaTool({
-                  toolName: tc.name,
-                  args: tc.arguments,
-                  session,
-                  toolManager,
-                  scheduler,
-                  globalDataDir,
-                  onCapabilityChanged: (contract) => {
-                    emit({ type: 'capability_created', capability: contract });
-                  },
-                });
-                resultObj = res.output;
-                summary = res.summary;
-              } else if (tc.name === 'create_tool') {
-                const sampleInput =
-                  (tc.arguments.sampleInput as Record<string, unknown>) &&
-                  typeof tc.arguments.sampleInput === 'object'
-                    ? (tc.arguments.sampleInput as Record<string, unknown>)
-                    : {};
-                const forged = await bootstrap.forgeL1Fragment({
-                  name: String(tc.arguments.name ?? ''),
-                  description: String(tc.arguments.description ?? ''),
-                  sourceCode: String(tc.arguments.sourceCode ?? ''),
-                  inputSchema: { type: 'object' },
-                  outputSchema: { type: 'object' },
-                  sampleInputs: [{ input: sampleInput }],
-                  taskId: session.id,
-                });
-                emit({ type: 'capability_created', capability: forged.contract });
-                resultObj = {
-                  ok: true,
-                  name: forged.contract.name,
-                  sampleOutput: forged.evidence[0]?.expectedOutputPreview,
-                  message: `工具 "${forged.contract.name}" 已通过安全审计与沙箱测试并热挂载，下一轮可直接调用。`,
-                };
-                summary = `自举并挂载新工具：${forged.contract.name}`;
-              } else {
-                throw new Error(`工具工坊管理器未启用，无法执行 ${tc.name}`);
-              }
-            } else if (remoteToolExecutor) {
-              const execRes = await remoteToolExecutor(tc.name, tc.arguments);
-              resultObj = execRes.output;
-              summary = execRes.summary ?? `远程执行 ${tc.name}`;
-            } else {
-              const execRes = await lease.invoke(tc.name, tc.arguments, {
-                taskId: session.id,
-                nodeId: session.executionNodeId,
-                toolCallId: tc.id,
-                workspaceDir: session.workspaceDir,
-                runtimeId: kernel.runtimeId,
-                signal,
-              });
-              resultObj = execRes.output;
-              summary = execRes.summary ?? summary;
-            }
-
-            trace.status = 'done';
-            trace.summary = summary;
-            trace.output = resultObj;
-            trace.durationMs = Math.round(performance.now() - started);
-            emit({ type: 'tool_result', tool: trace });
-
-            kernel.events.append({
-              taskId: session.id,
-              nodeId: session.executionNodeId,
-              kind: 'turn.tool.result',
-              payload: {
-                toolName: tc.name,
-                status: 'done',
-                durationMs: trace.durationMs,
-                summary,
-              },
-            });
-
-            // For render_ui, keep full HTML in trace.output for the UI card, but send only a compact ack to the LLM
-            const llmResultObj =
-              tc.name === 'render_ui' &&
-              resultObj &&
-              typeof resultObj === 'object' &&
-              'uiArtifact' in resultObj
-                ? {
-                    ok: true,
-                    rendered: true,
-                    title: (resultObj as { uiArtifact: { title: string; html: string } }).uiArtifact.title,
-                    htmlBytes: Buffer.byteLength(
-                      (resultObj as { uiArtifact: { title: string; html: string } }).uiArtifact.html,
-                      'utf8',
-                    ),
-                  }
-                : resultObj;
-            llmMessages.push({
-              role: 'tool',
-              toolCallId: tc.id,
-              toolName: tc.name,
-              content: capToolOutputForModel(JSON.stringify(llmResultObj)),
-            });
-          } catch (toolErr) {
-            const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
-            trace.status = 'error';
-            trace.error = errMsg;
-            trace.summary = `失败：${errMsg.slice(0, 80)}`;
-            trace.durationMs = Math.round(performance.now() - started);
-            emit({ type: 'tool_result', tool: trace });
-
-            llmMessages.push({
-              role: 'tool',
-              toolCallId: tc.id,
-              toolName: tc.name,
-              content: JSON.stringify({ error: errMsg }),
-            });
-          }
+          trace.status = ev.invocation.status === 'done' ? 'done' : 'error';
+          trace.summary = ev.invocation.summary;
+          trace.output = ev.output;
+          trace.error = ev.invocation.error;
+          trace.durationMs = ev.invocation.durationMs;
+          emit({ type: 'tool_result', tool: trace });
         }
-      } finally {
-        await lease.release();
-      }
-    }
-
-    const combinedText = textSegments.join('\n\n').trim();
-    const finalContent = hitMaxSteps
-      ? `${combinedText ? `${combinedText}\n\n` : ''}> ⚠️ 已达到单轮最大工具调用步数上限（${MAX_AGENT_STEPS} 步），如需继续执行请回复「继续」。`
-      : combinedText || '已完成上述操作。';
-
-    const assistantMsg: StoredMessage = {
-      id: newId('msg'),
-      sessionId: session.id,
-      role: 'assistant',
-      content: finalContent,
-      reasoning: combinedReasoning || undefined,
-      toolCalls: allToolTraces,
-      checkpointId,
-      usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
-      createdAt: new Date().toISOString(),
-    };
-    store.saveMessage(assistantMsg);
-    session.status = 'idle';
-    session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
-
-    kernel.events.append({
-      taskId: session.id,
-      nodeId: session.executionNodeId,
-      kind: 'task.completed',
-      payload: {
-        messageId: assistantMsg.id,
-        toolCalls: allToolTraces.length,
-        usage: totalUsage,
-        hitMaxSteps,
       },
     });
 
-    emit({ type: 'done', message: assistantMsg });
+    const combinedUsage: ModelUsage = {
+      promptTokens: result.usage.promptTokens + subagentExtraUsage.promptTokens,
+      completionTokens: result.usage.completionTokens + subagentExtraUsage.completionTokens,
+      cachedPromptTokens: result.usage.cachedPromptTokens + subagentExtraUsage.cachedPromptTokens,
+      totalTokens: result.usage.totalTokens + subagentExtraUsage.totalTokens,
+    };
+
+    const assistantMsg: AgentTurnOutput = {
+      id: newId('msg'),
+      sessionId: session.id,
+      role: 'assistant',
+      content: result.finalText,
+      reasoning: result.reasoning,
+      toolCalls: allToolTraces,
+      checkpointId,
+      usage: combinedUsage.totalTokens > 0 ? combinedUsage : undefined,
+      createdAt: new Date().toISOString(),
+      run: result.run,
+      verification: result.verification,
+    };
+    store.saveMessage(assistantMsg);
+    result.run.finalMessageId = assistantMsg.id;
+    store.runtime.saveRun(result.run);
+
+    session.status = mapRunStatusToSessionStatus(result.run.status);
+    session.updatedAt = new Date().toISOString();
+    store.saveSession(session);
+
+    emit({
+      type: 'done',
+      message: assistantMsg,
+      runStatus: result.run.status,
+      runId: result.run.id,
+    });
     return assistantMsg;
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    // Preserve partial progress when the user clicks Stop so refreshing never wipes completed tool calls
-    if (signal.aborted && (textSegments.length > 0 || allToolTraces.length > 0)) {
+    if (signal.aborted && allToolTraces.length > 0) {
       const partialMsg: StoredMessage = {
         id: newId('msg'),
         sessionId: session.id,
         role: 'assistant',
-        content: `${textSegments.join('\n\n').trim()}${textSegments.length > 0 ? '\n\n' : ''}_（已由用户手动停止生成）_`,
-        reasoning: combinedReasoning || undefined,
+        content: '_（已由用户手动停止生成）_',
         toolCalls: allToolTraces,
         checkpointId,
-        usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
         createdAt: new Date().toISOString(),
       };
       store.saveMessage(partialMsg);
-      emit({ type: 'done', message: partialMsg });
+      emit({ type: 'done', message: partialMsg, runStatus: 'cancelled' });
     }
     session.status = signal.aborted ? 'idle' : 'error';
     session.updatedAt = new Date().toISOString();
     store.saveSession(session);
-    kernel.events.append({
-      taskId: session.id,
-      nodeId: session.executionNodeId,
-      kind: signal.aborted ? 'task.paused' : 'task.failed',
-      payload: { reason: errMsg, toolCalls: allToolTraces.length },
-    });
     emit({ type: 'error', error: errMsg });
     throw err;
   }

@@ -15,6 +15,7 @@ export default defineConfig({
       '@harness/wiki': r('packages/wiki/src/index.ts'),
       '@harness/eval': r('packages/eval/src/index.ts'),
       '@harness/sync': r('packages/sync/src/index.ts'),
+      '@harness/runtime': r('packages/runtime/src/index.ts'),
     },
   },
   test: {

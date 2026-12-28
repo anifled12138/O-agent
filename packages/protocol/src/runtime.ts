@@ -1,0 +1,206 @@
+import type { EffectClass } from './capability.js';
+import type { ModelUsage, ToolCallRequest } from './events.js';
+
+export type RunStatus =
+  | 'created'
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_user'
+  | 'paused'
+  | 'verifying'
+  | 'completed'
+  | 'budget_exhausted'
+  | 'interrupted'
+  | 'failed'
+  | 'cancelled';
+
+export type TerminalRunStatus =
+  | 'completed'
+  | 'budget_exhausted'
+  | 'interrupted'
+  | 'failed'
+  | 'cancelled';
+
+export const TERMINAL_RUN_STATUSES: ReadonlySet<RunStatus> = new Set<RunStatus>([
+  'completed',
+  'budget_exhausted',
+  'interrupted',
+  'failed',
+  'cancelled',
+]);
+
+export function isTerminalRunStatus(status: RunStatus): status is TerminalRunStatus {
+  return TERMINAL_RUN_STATUSES.has(status);
+}
+
+export type BudgetExhaustionReason =
+  | 'max_steps'
+  | 'max_model_requests'
+  | 'max_total_tokens'
+  | 'max_wall_clock'
+  | 'max_consecutive_failures'
+  | 'max_no_progress';
+
+export interface RunBudget {
+  maxSteps: number;
+  maxModelRequests: number;
+  maxTotalTokens?: number;
+  maxWallClockMs?: number;
+  maxConsecutiveFailures: number;
+  maxNoProgressSteps: number;
+}
+
+export interface RunBudgetUsage {
+  steps: number;
+  modelRequests: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedPromptTokens: number;
+  totalTokens: number;
+  elapsedMs: number;
+  consecutiveFailures: number;
+  noProgressSteps: number;
+}
+
+export const DEFAULT_RUN_BUDGET: RunBudget = {
+  maxSteps: 30,
+  maxModelRequests: 40,
+  maxWallClockMs: 10 * 60 * 1000,
+  maxConsecutiveFailures: 4,
+  maxNoProgressSteps: 5,
+};
+
+export type RuntimeFailureClass =
+  | 'invalid_args'
+  | 'permission_denied'
+  | 'transient_network'
+  | 'not_found'
+  | 'conflict'
+  | 'context_overflow'
+  | 'timeout'
+  | 'external_unavailable'
+  | 'verification_failed'
+  | 'execution_error';
+
+export interface TaskState {
+  goal: string;
+  acceptanceCriteria: string[];
+  constraints: string[];
+  completedSteps: string[];
+  artifacts: string[];
+  failedApproaches: string[];
+  openQuestions: string[];
+  nextAction?: string;
+  updatedAt: string;
+}
+
+export interface RunRecord {
+  id: string;
+  sessionId: string;
+  parentRunId?: string | null;
+  status: RunStatus;
+  stopReason?: string;
+  budgetExhaustionReason?: BudgetExhaustionReason;
+  budget: RunBudget;
+  usage: RunBudgetUsage;
+  ownerRuntimeId: string;
+  ownerPid: number;
+  workspaceDir: string;
+  userPrompt: string;
+  finalMessageId?: string;
+  taskState?: TaskState;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface TurnRecord {
+  id: string;
+  runId: string;
+  sessionId: string;
+  stepIndex: number;
+  role: 'user' | 'assistant' | 'tool' | 'steering' | 'verification';
+  content: string;
+  reasoning?: string;
+  toolCalls?: ToolCallRequest[];
+  toolCallId?: string;
+  toolName?: string;
+  usage?: ModelUsage;
+  finishReason?: 'stop' | 'tool_calls' | 'length';
+  createdAt: string;
+}
+
+export interface ToolInvocationRecord {
+  id: string;
+  runId: string;
+  sessionId: string;
+  turnId?: string;
+  toolCallId: string;
+  toolName: string;
+  argsDigest: string;
+  argsJson: string;
+  effectClass: EffectClass;
+  status: 'pending' | 'running' | 'done' | 'error' | 'denied' | 'interrupted';
+  failureClass?: RuntimeFailureClass;
+  summary?: string;
+  resultArtifactPath?: string;
+  error?: string;
+  durationMs?: number;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface RunArtifactRecord {
+  id: string;
+  runId: string;
+  sessionId: string;
+  toolCallId?: string;
+  kind: 'tool_output' | 'ui_artifact' | 'verification_log' | 'file';
+  name: string;
+  relPath: string;
+  bytes: number;
+  digest: string;
+  createdAt: string;
+}
+
+export interface VerificationCheckResult {
+  id: string;
+  name: string;
+  kind: 'file_exists' | 'command' | 'custom';
+  passed: boolean;
+  summary: string;
+  details?: string;
+  durationMs: number;
+}
+
+export interface VerificationReport {
+  id: string;
+  runId: string;
+  sessionId: string;
+  attempt: number;
+  status: 'passed' | 'failed' | 'skipped' | 'unverifiable';
+  checks: VerificationCheckResult[];
+  summary: string;
+  createdAt: string;
+}
+
+export interface SteeringMessage {
+  id: string;
+  sessionId: string;
+  runId?: string;
+  mode: 'steer' | 'follow_up';
+  content: string;
+  createdAt: string;
+  consumedAt?: string;
+}
+
+export interface RunLeaseRecord {
+  runId: string;
+  sessionId: string;
+  ownerRuntimeId: string;
+  ownerPid: number;
+  acquiredAt: string;
+  heartbeatAt: string;
+  expiresAt: string;
+}

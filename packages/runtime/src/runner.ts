@@ -1,0 +1,955 @@
+import {
+  computeDigest,
+  newId,
+  type CapabilityContract,
+  type ChatMessage,
+  type EffectClass,
+  type RuntimeFailureClass,
+  type ModelUsage,
+  type RunArtifactRecord,
+  type RunBudget,
+  type RunRecord,
+  type RunStatus,
+  type SteeringMessage,
+  type TaskState,
+  type ToolCallRequest,
+  type ToolInvocationRecord,
+  type TurnRecord,
+  type VerificationReport,
+} from '@harness/protocol';
+import type { Microkernel } from '@harness/kernel';
+import type { ModelClient } from '@harness/provider';
+import { BudgetTracker, RunStateMachine } from './state-machine.js';
+import {
+  compactInTurnMessages,
+  createInitialTaskState,
+  hydrateTurnsToMessages,
+  spillToolOutputIfNeeded,
+} from './context-manager.js';
+import {
+  classifyToolFailure,
+  getFailureGuidance,
+  RepeatedFailureDetector,
+  runVerificationGate,
+  type VerificationSpec,
+} from './failure-verifier.js';
+import type { RuntimeHookRegistry } from './hooks.js';
+import type { SteeringQueue } from './steering.js';
+import type { RuntimePersistencePort } from './ports.js';
+
+export type RuntimeEvent =
+  | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
+  | { type: 'steering_injected'; runId: string; messages: SteeringMessage[] }
+  | { type: 'context_compacted'; runId: string; beforeTokens: number; afterTokens: number; summary: string }
+  | { type: 'reasoning_delta'; delta: string }
+  | { type: 'text_delta'; delta: string }
+  | { type: 'tool_start'; invocation: ToolInvocationRecord }
+  | { type: 'tool_result'; invocation: ToolInvocationRecord; output?: unknown }
+  | { type: 'artifact_created'; artifact: RunArtifactRecord }
+  | { type: 'verification_completed'; report: VerificationReport }
+  | { type: 'run_finished'; run: RunRecord; finalText: string; verification?: VerificationReport };
+
+export interface RuntimeToolExecResult {
+  output: unknown;
+  summary?: string;
+  mutatedPath?: string;
+  effectClass?: EffectClass;
+  llmOverrideOutput?: unknown;
+}
+
+export interface RunAgentParams {
+  runId?: string;
+  parentRunId?: string | null;
+  sessionId: string;
+  workspaceDir: string;
+  userPrompt: string;
+  systemPrompt: string;
+  priorMessages?: ChatMessage[];
+  initialTaskState?: TaskState;
+  modelClient: ModelClient;
+  kernel: Microkernel;
+  budget?: Partial<RunBudget>;
+  persistence?: RuntimePersistencePort;
+  steeringQueue?: SteeringQueue;
+  hooks?: RuntimeHookRegistry;
+  verifiers?: VerificationSpec[];
+  maxVerificationAttempts?: number;
+  extraTools?: CapabilityContract[];
+  excludeKernelTools?: ReadonlySet<string>;
+  parallelReadOnlyTools?: ReadonlySet<string>;
+  canRunToolWithoutApproval?: (toolCall: ToolCallRequest) => boolean;
+  approvalGate?: (
+    toolCall: ToolCallRequest,
+    ctx: { runId: string; sessionId: string; stepIndex: number },
+  ) => Promise<{ allowed: boolean; reason?: string }>;
+  toolExecutor?: (
+    toolCall: ToolCallRequest,
+    ctx: {
+      runId: string;
+      sessionId: string;
+      workspaceDir: string;
+      stepIndex: number;
+      signal?: AbortSignal;
+      invokeKernel: (name: string, args: Record<string, unknown>) => Promise<RuntimeToolExecResult>;
+    },
+  ) => Promise<RuntimeToolExecResult>;
+  isWorkspaceLocal?: boolean;
+  signal?: AbortSignal;
+  emit?: (event: RuntimeEvent) => void;
+}
+
+export interface RunAgentResult {
+  run: RunRecord;
+  finalText: string;
+  reasoning?: string;
+  usage: ModelUsage;
+  invocations: ToolInvocationRecord[];
+  artifacts: RunArtifactRecord[];
+  verification?: VerificationReport;
+}
+
+const MUTATING_TOOL_NAMES = new Set(['write_file', 'edit_file', 'fs_write', 'run_command']);
+
+function inferMutatedPath(toolName: string, args: Record<string, unknown>): string | undefined {
+  if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'fs_write') {
+    const p = String(args.path ?? '').trim();
+    return p || undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Standalone, Durable Agent Runtime Loop.
+ * Decoupled from HTTP/UI: enforces state transitions, multi-dimensional budgets,
+ * lossless cross-turn tool history, in-turn compaction, artifact spilling,
+ * real-time steering, lifecycle hooks, failure loop detection, and post-execution verification.
+ */
+export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentResult> {
+  const runId = params.runId ?? newId('run');
+  const now = new Date().toISOString();
+  const sm = new RunStateMachine('created');
+  const budgetTracker = new BudgetTracker(params.budget);
+  const loopDetector = new RepeatedFailureDetector(3);
+  const taskState = createInitialTaskState(params.userPrompt, params.initialTaskState);
+  const invocations: ToolInvocationRecord[] = [];
+  const artifacts: RunArtifactRecord[] = [];
+  const mutatedPaths: string[] = [];
+  const executedCommands: string[] = [];
+  let hasMutations = false;
+  let lastVerification: VerificationReport | undefined;
+
+  const runRecord: RunRecord = {
+    id: runId,
+    sessionId: params.sessionId,
+    parentRunId: params.parentRunId ?? null,
+    status: sm.current,
+    budget: budgetTracker.budget,
+    usage: budgetTracker.usage,
+    ownerRuntimeId: params.kernel.runtimeId,
+    ownerPid: process.pid,
+    workspaceDir: params.workspaceDir,
+    userPrompt: params.userPrompt,
+    taskState,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const transitionTo = (next: RunStatus, reason?: string) => {
+    sm.transition(next, reason);
+    runRecord.status = sm.current;
+    if (reason) runRecord.stopReason = reason;
+    runRecord.updatedAt = new Date().toISOString();
+    params.persistence?.saveRun(runRecord);
+    params.emit?.({ type: 'run_status', runId, status: sm.current, reason });
+  };
+
+  // Acquire exclusive run lease when persistence is enabled
+  if (params.persistence) {
+    const leaseAcquired = params.persistence.acquireRunLease({
+      runId,
+      sessionId: params.sessionId,
+      ownerRuntimeId: params.kernel.runtimeId,
+      ownerPid: process.pid,
+      acquiredAt: now,
+      heartbeatAt: now,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    if (!leaseAcquired) {
+      throw new Error(`无法获取会话 ${params.sessionId} 的执行租约（已有活跃运行实例）`);
+    }
+  }
+
+  const leaseTimer = params.persistence
+    ? setInterval(() => {
+        try {
+          params.persistence?.heartbeatRunLease(
+            runId,
+            params.kernel.runtimeId,
+            new Date(Date.now() + 60_000).toISOString(),
+          );
+        } catch {
+          // Best-effort heartbeat
+        }
+      }, 15_000)
+    : null;
+  leaseTimer?.unref?.();
+
+  transitionTo('running');
+  await params.hooks?.emit('onRunStart', {
+    runId,
+    sessionId: params.sessionId,
+    workspaceDir: params.workspaceDir,
+    stepIndex: 0,
+    userPrompt: params.userPrompt,
+  });
+
+  // Build initial conversation history (preferring lossless TurnRecord history when available)
+  let baseHistory: ChatMessage[] = [];
+  if (params.priorMessages) {
+    baseHistory = [...params.priorMessages];
+  } else if (params.persistence) {
+    const priorTurns = params.persistence.listTurnsBySession(params.sessionId, 200);
+    baseHistory = hydrateTurnsToMessages(priorTurns);
+  }
+
+  const userTurn: TurnRecord = {
+    id: newId('turn'),
+    runId,
+    sessionId: params.sessionId,
+    stepIndex: 0,
+    role: 'user',
+    content: params.userPrompt,
+    createdAt: new Date().toISOString(),
+  };
+  params.persistence?.appendTurn(userTurn);
+
+  let llmMessages: ChatMessage[] = [
+    { role: 'system', content: params.systemPrompt },
+    ...baseHistory,
+    { role: 'user', content: params.userPrompt },
+  ];
+
+  const textSegments: string[] = [];
+  let combinedReasoning = '';
+  let stepIndex = 0;
+  let verificationAttempt = 0;
+  const maxVerificationAttempts = Math.max(1, params.maxVerificationAttempts ?? 2);
+  const contextWindow = params.modelClient.config.contextWindow || 128_000;
+
+  params.kernel.events.append({
+    taskId: params.sessionId,
+    kind: 'task.created',
+    payload: {
+      runId,
+      model: params.modelClient.config.model,
+      budget: budgetTracker.budget,
+    },
+  });
+
+  try {
+    while (!sm.isTerminal) {
+      if (params.signal?.aborted) {
+        transitionTo('cancelled', '用户主动取消运行');
+        break;
+      }
+
+      // 1. Drain any real-time Steering instructions injected mid-run
+      const steered = params.steeringQueue?.drainSteering(params.sessionId) ?? [];
+      if (steered.length > 0) {
+        for (const s of steered) {
+          taskState.constraints.push(s.content.slice(0, 240));
+          params.persistence?.appendTurn({
+            id: newId('turn'),
+            runId,
+            sessionId: params.sessionId,
+            stepIndex,
+            role: 'steering',
+            content: s.content,
+            createdAt: s.consumedAt ?? new Date().toISOString(),
+          });
+          llmMessages.push({
+            role: 'user',
+            content: `[用户在执行期间补充的新约束/引导]\n${s.content}`,
+          });
+        }
+        taskState.updatedAt = new Date().toISOString();
+        params.emit?.({ type: 'steering_injected', runId, messages: steered });
+        params.kernel.events.append({
+          taskId: params.sessionId,
+          kind: 'run.steered',
+          payload: { runId, count: steered.length },
+        });
+      }
+
+      // 2. Check multi-dimensional budgets BEFORE starting the next step
+      const budgetCheck = budgetTracker.checkBeforeStep();
+      if (budgetCheck.exhausted) {
+        runRecord.budgetExhaustionReason = budgetCheck.reason;
+        transitionTo('budget_exhausted', budgetCheck.message);
+        break;
+      }
+
+      stepIndex++;
+
+      // 3. Dynamic in-turn context compaction when approaching model context window
+      const compactRes = await compactInTurnMessages({
+        messages: llmMessages,
+        modelClient: params.modelClient,
+        contextWindow,
+        thresholdRatio: 0.78,
+        keepTailCount: 6,
+        taskState,
+        signal: params.signal,
+      });
+      if (compactRes.compacted) {
+        await params.hooks?.emit('beforeCompaction', {
+          runId,
+          sessionId: params.sessionId,
+          workspaceDir: params.workspaceDir,
+          stepIndex,
+          estimatedTokens: compactRes.beforeTokens,
+          contextWindow,
+        });
+        llmMessages = compactRes.messages;
+        params.emit?.({
+          type: 'context_compacted',
+          runId,
+          beforeTokens: compactRes.beforeTokens,
+          afterTokens: compactRes.afterTokens,
+          summary: compactRes.summary ?? '',
+        });
+        params.kernel.events.append({
+          taskId: params.sessionId,
+          kind: 'context.compacted',
+          payload: {
+            runId,
+            beforeTokens: compactRes.beforeTokens,
+            afterTokens: compactRes.afterTokens,
+          },
+        });
+      }
+
+      const lease = params.kernel.acquireLease();
+      try {
+        const kernelTools = lease
+          .listContracts()
+          .filter((c) => !params.excludeKernelTools?.has(c.name));
+        const exposedTools: CapabilityContract[] = [...kernelTools, ...(params.extraTools ?? [])];
+
+        await params.hooks?.emit('beforeContextBuild', {
+          runId,
+          sessionId: params.sessionId,
+          workspaceDir: params.workspaceDir,
+          stepIndex,
+          messages: llmMessages,
+          tools: exposedTools,
+        });
+        await params.hooks?.emit('beforeModelRequest', {
+          runId,
+          sessionId: params.sessionId,
+          workspaceDir: params.workspaceDir,
+          stepIndex,
+          messages: llmMessages,
+          tools: exposedTools,
+        });
+
+        let stepText = '';
+        let stepReasoning = '';
+        const response = params.modelClient.streamComplete
+          ? await params.modelClient.streamComplete(
+              { messages: llmMessages, tools: exposedTools, signal: params.signal },
+              {
+                onTextDelta: (delta) => {
+                  stepText += delta;
+                  params.emit?.({ type: 'text_delta', delta });
+                },
+                onReasoningDelta: (delta) => {
+                  stepReasoning += delta;
+                  params.emit?.({ type: 'reasoning_delta', delta });
+                },
+              },
+            )
+          : await params.modelClient.complete({
+              messages: llmMessages,
+              tools: exposedTools,
+              signal: params.signal,
+            });
+
+        if (!params.modelClient.streamComplete) {
+          if (response.reasoning) {
+            stepReasoning = response.reasoning;
+            params.emit?.({ type: 'reasoning_delta', delta: response.reasoning });
+          }
+          if (response.content) {
+            stepText = response.content;
+            params.emit?.({ type: 'text_delta', delta: response.content });
+          }
+        }
+
+        budgetTracker.recordModelRequest(response.usage);
+        await params.hooks?.emit('afterModelResponse', {
+          runId,
+          sessionId: params.sessionId,
+          workspaceDir: params.workspaceDir,
+          stepIndex,
+          content: response.content,
+          toolCalls: response.toolCalls,
+          finishReason: response.finishReason,
+        });
+
+        if (stepReasoning) {
+          combinedReasoning = combinedReasoning
+            ? `${combinedReasoning}\n\n${stepReasoning}`
+            : stepReasoning;
+        }
+        if (stepText.trim()) {
+          textSegments.push(stepText.trim());
+        }
+
+        const assistantTurn: TurnRecord = {
+          id: newId('turn'),
+          runId,
+          sessionId: params.sessionId,
+          stepIndex,
+          role: 'assistant',
+          content: response.content,
+          reasoning: response.reasoning,
+          toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
+          usage: response.usage,
+          finishReason: response.finishReason,
+          createdAt: new Date().toISOString(),
+        };
+        params.persistence?.appendTurn(assistantTurn);
+
+        // 4. Model proposed finishing -> enter Independent Verification Gate
+        if (response.toolCalls.length === 0) {
+          // If output was truncated by max_tokens, note it transparently
+          if (response.finishReason === 'length') {
+            textSegments.push('> ⚠️ 本次模型输出达到单次响应长度上限（finishReason=length），内容可能被截断。');
+          }
+
+          transitionTo('verifying', '执行独立验证检查');
+          params.kernel.events.append({
+            taskId: params.sessionId,
+            kind: 'task.verifying',
+            payload: { runId, attempt: verificationAttempt + 1, mutatedPaths },
+          });
+          await params.hooks?.emit('beforeVerification', {
+            runId,
+            sessionId: params.sessionId,
+            workspaceDir: params.workspaceDir,
+            stepIndex,
+            mutatedPaths,
+            executedCommands,
+          });
+
+          verificationAttempt += 1;
+          const report = await runVerificationGate({
+            runId,
+            sessionId: params.sessionId,
+            attempt: verificationAttempt,
+            workspaceDir: params.workspaceDir,
+            mutatedPaths,
+            hasMutations,
+            specs: params.verifiers,
+            signal: params.signal,
+          });
+          lastVerification = report;
+          params.persistence?.saveVerification(report);
+          params.emit?.({ type: 'verification_completed', report });
+          params.kernel.events.append({
+            taskId: params.sessionId,
+            kind: 'verification.completed',
+            payload: { runId, status: report.status, summary: report.summary },
+          });
+
+          if (report.status === 'passed' || report.status === 'skipped' || report.status === 'unverifiable') {
+            transitionTo('completed');
+            break;
+          }
+
+          // Verification FAILED! Feed concrete failure evidence back into the loop if attempts & budget remain
+          const failedDetails = report.checks
+            .filter((c) => !c.passed)
+            .map((c) => `- ${c.name}: ${c.summary}${c.details ? `\n  ${c.details.slice(0, 800)}` : ''}`)
+            .join('\n');
+          taskState.failedApproaches.push(`验证未通过(第${verificationAttempt}次): ${report.summary}`);
+          budgetTracker.recordStep({ allToolsFailed: true, madeProgress: false });
+
+          if (verificationAttempt < maxVerificationAttempts && !budgetTracker.checkBeforeStep().exhausted) {
+            transitionTo('running', '验证未通过，回灌失败证据继续修复');
+            const feedback = `独立验证未通过，不能结束交付：\n${failedDetails}\n\n请根据上述失败证据定位原因并修复，然后再次验证。`;
+            llmMessages.push({ role: 'assistant', content: response.content, reasoning: response.reasoning });
+            llmMessages.push({ role: 'user', content: `[独立验证反馈]\n${feedback}` });
+            params.persistence?.appendTurn({
+              id: newId('turn'),
+              runId,
+              sessionId: params.sessionId,
+              stepIndex,
+              role: 'verification',
+              content: feedback,
+              createdAt: new Date().toISOString(),
+            });
+            continue;
+          }
+
+          transitionTo('failed', report.summary);
+          break;
+        }
+
+        // 5. Execute tool calls
+        llmMessages.push({
+          role: 'assistant',
+          content: response.content,
+          reasoning: response.reasoning,
+          toolCalls: response.toolCalls,
+        });
+
+        let stepSuccessCount = 0;
+        let stepFailureCount = 0;
+        let stepLoopTriggered = false;
+
+        const executeSingleTool = async (tc: ToolCallRequest) => {
+          const startedMs = performance.now();
+          const startedIso = new Date().toISOString();
+          const cap = lease.getCapability(tc.name)?.contract;
+          const effectClass: EffectClass = cap?.effectClass ?? 'idempotent';
+
+          // Run beforeToolCall lifecycle hooks
+          let effectiveArgs = tc.arguments;
+          if (params.hooks) {
+            const hookDecision = await params.hooks.runBeforeToolCall({
+              runId,
+              sessionId: params.sessionId,
+              workspaceDir: params.workspaceDir,
+              stepIndex,
+              toolCall: tc,
+            });
+            if (!hookDecision.allowed) {
+              const inv: ToolInvocationRecord = {
+                id: newId('inv'),
+                runId,
+                sessionId: params.sessionId,
+                turnId: assistantTurn.id,
+                toolCallId: tc.id,
+                toolName: tc.name,
+                argsDigest: computeDigest(effectiveArgs),
+                argsJson: JSON.stringify(effectiveArgs).slice(0, 4000),
+                effectClass,
+                status: 'denied',
+                failureClass: 'permission_denied',
+                summary: `已被运行时钩子拦截：${tc.name}`,
+                error: hookDecision.reason,
+                durationMs: Math.round(performance.now() - startedMs),
+                startedAt: startedIso,
+                finishedAt: new Date().toISOString(),
+              };
+              invocations.push(inv);
+              params.persistence?.saveToolInvocation(inv);
+              params.emit?.({ type: 'tool_result', invocation: inv });
+              stepFailureCount++;
+              return {
+                tc,
+                content: JSON.stringify({
+                  error: hookDecision.reason ?? 'Blocked by runtime hook',
+                  failureClass: 'permission_denied',
+                  guidance: getFailureGuidance('permission_denied'),
+                }),
+              };
+            }
+            effectiveArgs = hookDecision.args;
+          }
+
+          // Check malformed streamed JSON args early
+          if (typeof effectiveArgs._parseError === 'string') {
+            const errMsg = `工具参数 JSON 解析失败：${effectiveArgs._parseError}`;
+            const inv: ToolInvocationRecord = {
+              id: newId('inv'),
+              runId,
+              sessionId: params.sessionId,
+              turnId: assistantTurn.id,
+              toolCallId: tc.id,
+              toolName: tc.name,
+              argsDigest: computeDigest(effectiveArgs),
+              argsJson: JSON.stringify(effectiveArgs).slice(0, 4000),
+              effectClass,
+              status: 'error',
+              failureClass: 'invalid_args',
+              summary: `参数解析失败：${tc.name}`,
+              error: errMsg,
+              durationMs: Math.round(performance.now() - startedMs),
+              startedAt: startedIso,
+              finishedAt: new Date().toISOString(),
+            };
+            invocations.push(inv);
+            params.persistence?.saveToolInvocation(inv);
+            params.emit?.({ type: 'tool_result', invocation: inv });
+            stepFailureCount++;
+            return {
+              tc,
+              content: JSON.stringify({
+                error: errMsg,
+                failureClass: 'invalid_args',
+                guidance: getFailureGuidance('invalid_args'),
+              }),
+            };
+          }
+
+          // Interactive / Policy Approval Gate
+          if (params.approvalGate) {
+            const approval = await (async () => {
+              transitionTo('waiting_approval', `等待确认执行 ${tc.name}`);
+              try {
+                return await params.approvalGate!(
+                  { ...tc, arguments: effectiveArgs },
+                  { runId, sessionId: params.sessionId, stepIndex },
+                );
+              } finally {
+                if (!sm.isTerminal && sm.current === 'waiting_approval') {
+                  transitionTo('running');
+                }
+              }
+            })();
+            if (!approval.allowed) {
+              const reason = approval.reason ?? '用户拒绝了该操作';
+              const inv: ToolInvocationRecord = {
+                id: newId('inv'),
+                runId,
+                sessionId: params.sessionId,
+                turnId: assistantTurn.id,
+                toolCallId: tc.id,
+                toolName: tc.name,
+                argsDigest: computeDigest(effectiveArgs),
+                argsJson: JSON.stringify(effectiveArgs).slice(0, 4000),
+                effectClass,
+                status: 'denied',
+                failureClass: 'permission_denied',
+                summary: `已拒绝执行 ${tc.name}`,
+                error: reason,
+                durationMs: Math.round(performance.now() - startedMs),
+                startedAt: startedIso,
+                finishedAt: new Date().toISOString(),
+              };
+              invocations.push(inv);
+              params.persistence?.saveToolInvocation(inv);
+              params.emit?.({ type: 'tool_result', invocation: inv });
+              stepFailureCount++;
+              return {
+                tc,
+                content: JSON.stringify({
+                  error: reason,
+                  failureClass: 'permission_denied',
+                  guidance: getFailureGuidance('permission_denied'),
+                }),
+              };
+            }
+          }
+
+          // Write-ahead persistence of invocation intent BEFORE execution
+          const invocation: ToolInvocationRecord = {
+            id: newId('inv'),
+            runId,
+            sessionId: params.sessionId,
+            turnId: assistantTurn.id,
+            toolCallId: tc.id,
+            toolName: tc.name,
+            argsDigest: computeDigest(effectiveArgs),
+            argsJson: JSON.stringify(effectiveArgs).slice(0, 4000),
+            effectClass,
+            status: 'running',
+            startedAt: startedIso,
+          };
+          invocations.push(invocation);
+          params.persistence?.saveToolInvocation(invocation);
+          params.emit?.({ type: 'tool_start', invocation });
+
+          const invokeKernel = async (
+            name: string,
+            args: Record<string, unknown>,
+          ): Promise<RuntimeToolExecResult> => {
+            const res = await lease.invoke(name, args, {
+              taskId: params.sessionId,
+              nodeId: params.kernel.runtimeId,
+              toolCallId: tc.id,
+              workspaceDir: params.workspaceDir,
+              runtimeId: params.kernel.runtimeId,
+              signal: params.signal,
+            });
+            return { output: res.output, summary: res.summary };
+          };
+
+          try {
+            const execRes = params.toolExecutor
+              ? await params.toolExecutor(
+                  { ...tc, arguments: effectiveArgs },
+                  {
+                    runId,
+                    sessionId: params.sessionId,
+                    workspaceDir: params.workspaceDir,
+                    stepIndex,
+                    signal: params.signal,
+                    invokeKernel,
+                  },
+                )
+              : await invokeKernel(tc.name, effectiveArgs);
+
+            const mutatedPath = execRes.mutatedPath ?? inferMutatedPath(tc.name, effectiveArgs);
+            if (mutatedPath) {
+              hasMutations = true;
+              if (!mutatedPaths.includes(mutatedPath)) mutatedPaths.push(mutatedPath);
+              if (!taskState.artifacts.includes(mutatedPath)) taskState.artifacts.push(mutatedPath);
+            } else if (MUTATING_TOOL_NAMES.has(tc.name) || effectClass !== 'read_only') {
+              hasMutations = true;
+            }
+            if (tc.name === 'run_command' && typeof effectiveArgs.command === 'string') {
+              executedCommands.push(effectiveArgs.command);
+            }
+
+            const rawForModel = JSON.stringify(
+              execRes.llmOverrideOutput !== undefined ? execRes.llmOverrideOutput : execRes.output,
+            );
+            const spilled = await spillToolOutputIfNeeded({
+              rawOutput: rawForModel,
+              runId,
+              sessionId: params.sessionId,
+              toolCallId: tc.id,
+              toolName: tc.name,
+              workspaceDir: params.isWorkspaceLocal !== false ? params.workspaceDir : undefined,
+            });
+
+            if (spilled.artifact) {
+              artifacts.push(spilled.artifact);
+              params.persistence?.saveArtifact(spilled.artifact);
+              params.emit?.({ type: 'artifact_created', artifact: spilled.artifact });
+              invocation.resultArtifactPath = spilled.artifact.relPath;
+            }
+
+            invocation.status = 'done';
+            invocation.summary = execRes.summary ?? `完成 ${tc.name}`;
+            invocation.durationMs = Math.round(performance.now() - startedMs);
+            invocation.finishedAt = new Date().toISOString();
+            params.persistence?.saveToolInvocation(invocation);
+            params.emit?.({ type: 'tool_result', invocation, output: execRes.output });
+
+            loopDetector.recordSuccess(tc.name, effectiveArgs);
+            stepSuccessCount++;
+
+            await params.hooks?.emit('afterToolCall', {
+              runId,
+              sessionId: params.sessionId,
+              workspaceDir: params.workspaceDir,
+              stepIndex,
+              toolCall: { ...tc, arguments: effectiveArgs },
+              ok: true,
+              output: execRes.output,
+              durationMs: invocation.durationMs,
+            });
+
+            params.kernel.events.append({
+              taskId: params.sessionId,
+              kind: 'turn.tool.result',
+              payload: {
+                runId,
+                toolName: tc.name,
+                status: 'done',
+                durationMs: invocation.durationMs,
+                summary: invocation.summary,
+              },
+            });
+
+            return { tc, content: spilled.inlineContent };
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const failureClass: RuntimeFailureClass = classifyToolFailure(errMsg, tc.name);
+            const loopInfo = loopDetector.recordFailure(tc.name, effectiveArgs, failureClass);
+            if (loopInfo.loopDetected) {
+              stepLoopTriggered = true;
+            }
+
+            invocation.status = 'error';
+            invocation.failureClass = failureClass;
+            invocation.error = errMsg;
+            invocation.summary = `失败 [${failureClass}]：${errMsg.slice(0, 80)}`;
+            invocation.durationMs = Math.round(performance.now() - startedMs);
+            invocation.finishedAt = new Date().toISOString();
+            params.persistence?.saveToolInvocation(invocation);
+            params.emit?.({ type: 'tool_result', invocation });
+
+            taskState.failedApproaches.push(`${tc.name}(${failureClass}): ${errMsg.slice(0, 120)}`);
+            stepFailureCount++;
+
+            await params.hooks?.emit('afterToolCall', {
+              runId,
+              sessionId: params.sessionId,
+              workspaceDir: params.workspaceDir,
+              stepIndex,
+              toolCall: { ...tc, arguments: effectiveArgs },
+              ok: false,
+              error: errMsg,
+              failureClass,
+              durationMs: invocation.durationMs,
+            });
+
+            return {
+              tc,
+              content: JSON.stringify({
+                error: errMsg,
+                failureClass,
+                repeatCount: loopInfo.repeatCount,
+                guidance: loopInfo.loopDetected
+                  ? `警告：同一失败调用已连续重复 ${loopInfo.repeatCount} 次，请立即停止重复尝试并改变策略或向用户报告阻塞。`
+                  : getFailureGuidance(failureClass),
+              }),
+            };
+          }
+        };
+
+        const canParallel =
+          response.toolCalls.length > 1 &&
+          params.parallelReadOnlyTools &&
+          response.toolCalls.every(
+            (tc) =>
+              params.parallelReadOnlyTools!.has(tc.name) &&
+              (params.canRunToolWithoutApproval ? params.canRunToolWithoutApproval(tc) : true),
+          );
+
+        const toolResults = canParallel
+          ? await Promise.all(response.toolCalls.map((tc) => executeSingleTool(tc)))
+          : await (async () => {
+              const out: Array<{ tc: ToolCallRequest; content: string }> = [];
+              for (const tc of response.toolCalls) {
+                out.push(await executeSingleTool(tc));
+              }
+              return out;
+            })();
+
+        for (const item of toolResults) {
+          llmMessages.push({
+            role: 'tool',
+            toolCallId: item.tc.id,
+            toolName: item.tc.name,
+            content: item.content,
+          });
+          params.persistence?.appendTurn({
+            id: newId('turn'),
+            runId,
+            sessionId: params.sessionId,
+            stepIndex,
+            role: 'tool',
+            toolCallId: item.tc.id,
+            toolName: item.tc.name,
+            content: item.content,
+            createdAt: new Date().toISOString(),
+          });
+        }
+
+        const allToolsFailed = stepFailureCount > 0 && stepSuccessCount === 0;
+        const madeProgress = stepSuccessCount > 0 && !stepLoopTriggered;
+        budgetTracker.recordStep({ allToolsFailed, madeProgress });
+        if (stepLoopTriggered && allToolsFailed) {
+          runRecord.budgetExhaustionReason = 'max_no_progress';
+          transitionTo(
+            'budget_exhausted',
+            `检测到连续重复相同失败调用，已自动中止无效循环`,
+          );
+          break;
+        }
+      } finally {
+        await lease.release();
+      }
+    }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (!sm.isTerminal) {
+      if (params.signal?.aborted) {
+        transitionTo('cancelled', '用户主动停止生成');
+      } else {
+        transitionTo('failed', errMsg);
+      }
+    }
+    throw err;
+  } finally {
+    if (leaseTimer) clearInterval(leaseTimer);
+    params.persistence?.releaseRunLease(runId, params.kernel.runtimeId);
+
+    runRecord.usage = { ...budgetTracker.usage };
+    runRecord.completedAt = new Date().toISOString();
+    runRecord.updatedAt = runRecord.completedAt;
+    params.persistence?.saveRun(runRecord);
+
+    // Emit honest semantic kernel event matching actual terminal status
+    const eventKind =
+      runRecord.status === 'completed'
+        ? 'task.completed'
+        : runRecord.status === 'budget_exhausted'
+          ? 'task.budget_exhausted'
+          : runRecord.status === 'cancelled'
+            ? 'task.cancelled'
+            : runRecord.status === 'interrupted'
+              ? 'task.interrupted'
+              : 'task.failed';
+
+    params.kernel.events.append({
+      taskId: params.sessionId,
+      kind: eventKind,
+      payload: {
+        runId,
+        status: runRecord.status,
+        stopReason: runRecord.stopReason,
+        budgetExhaustionReason: runRecord.budgetExhaustionReason,
+        toolCalls: invocations.length,
+        usage: runRecord.usage,
+      },
+    });
+
+    await params.hooks?.emit('onRunEnd', {
+      runId,
+      sessionId: params.sessionId,
+      workspaceDir: params.workspaceDir,
+      stepIndex,
+      status: runRecord.status,
+      stopReason: runRecord.stopReason,
+      verification: lastVerification,
+    });
+  }
+
+  const combinedText = textSegments.join('\n\n').trim();
+  let finalText = combinedText;
+  if (runRecord.status === 'budget_exhausted') {
+    finalText = `${combinedText ? `${combinedText}\n\n` : ''}> ⚠️ 任务尚未完成（状态：\`budget_exhausted\`）：${
+      runRecord.stopReason ?? '已达到运行预算上限'
+    }。如需继续，请回复「继续」或调整预算。`;
+  } else if (runRecord.status === 'cancelled') {
+    finalText = `${combinedText ? `${combinedText}\n\n` : ''}_（已由用户手动停止生成）_`;
+  } else if (runRecord.status === 'failed') {
+    finalText = `${combinedText ? `${combinedText}\n\n` : ''}> ❌ 任务未通过完成检查（状态：\`failed\`）：${
+      runRecord.stopReason ?? '执行或验证失败'
+    }`;
+  } else if (!finalText) {
+    finalText = '已完成上述操作。';
+  }
+
+  const usage: ModelUsage = {
+    promptTokens: runRecord.usage.promptTokens,
+    completionTokens: runRecord.usage.completionTokens,
+    cachedPromptTokens: runRecord.usage.cachedPromptTokens,
+    totalTokens: runRecord.usage.totalTokens,
+  };
+
+  params.emit?.({
+    type: 'run_finished',
+    run: runRecord,
+    finalText,
+    verification: lastVerification,
+  });
+
+  return {
+    run: runRecord,
+    finalText,
+    reasoning: combinedReasoning || undefined,
+    usage,
+    invocations,
+    artifacts,
+    verification: lastVerification,
+  };
+}

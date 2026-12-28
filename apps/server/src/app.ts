@@ -209,6 +209,7 @@ export class HarnessServerApp {
       }
       const modelClient = this.resolveModelClient(session.providerId, session.model);
       let finalReply = '';
+      let finalRunStatus: import('@harness/protocol').RunStatus | undefined;
       let runError: unknown = null;
       const activeRun = this.runManager.startRun(session.id, async ({ signal, emit }) => {
         try {
@@ -227,6 +228,7 @@ export class HarnessServerApp {
             bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
             uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
             globalDataDir: this.config.dataDir,
+            steeringQueue: this.runManager.steeringQueue,
             store: this.store,
             signal,
             emit: (ev) => {
@@ -238,6 +240,7 @@ export class HarnessServerApp {
             },
           });
           finalReply = msg.content;
+          finalRunStatus = msg.run?.status;
         } catch (err) {
           runError = err;
           throw err;
@@ -245,20 +248,56 @@ export class HarnessServerApp {
       });
       await activeRun.promise;
       if (runError) throw runError;
-      return { sessionId: session.id, summary: finalReply || '定时任务已执行完毕' };
+      return {
+        sessionId: session.id,
+        summary: finalReply || '定时任务已执行完毕',
+        runStatus: finalRunStatus,
+      };
+    });
+    this.runManager.setFollowUpDispatcher(async (sessionId, content) => {
+      const latestSession = this.store.getSession(sessionId);
+      if (!latestSession) return;
+      const modelClient = this.resolveModelClient(latestSession.providerId, latestSession.model);
+      this.runManager.startRun(sessionId, async ({ signal, emit }) => {
+        await runRealAgentTurn({
+          session: latestSession,
+          userContent: content,
+          modelClient,
+          kernel: this.kernel,
+          bootstrap: this.bootstrap,
+          toolManager: this.toolManager,
+          scheduler: this.scheduler,
+          remoteToolExecutor: this.buildRemoteToolExecutor(latestSession),
+          approvalBroker: this.approvalBroker,
+          interactionBroker: this.interactionBroker,
+          interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
+          subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
+          bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
+          uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
+          globalDataDir: this.config.dataDir,
+          steeringQueue: this.runManager.steeringQueue,
+          store: this.store,
+          signal,
+          emit,
+        });
+      });
     });
     this.app = new Hono();
     this.setupRoutes();
   }
 
-  async init(): Promise<void> {
-    this.store.resetRunningSessionsOnBoot();
+  async init(options?: { readOnly?: boolean }): Promise<void> {
+    if (!options?.readOnly) {
+      this.store.runtime.recoverOrphanedRunsOnBoot(this.config.runtimeId);
+    }
     await this.pluginCenter.init();
     await this.mcpManager.init();
     await this.toolManager.hydrateFromStore();
-    this.scheduler.start();
-    if (this.config.runtimeKind === 'local') {
-      this.cloudLink.start();
+    if (!options?.readOnly) {
+      this.scheduler.start();
+      if (this.config.runtimeKind === 'local') {
+        this.cloudLink.start();
+      }
     }
 
     // Auto-import API keys from environment variables if user has none configured yet
@@ -1217,6 +1256,7 @@ export class HarnessServerApp {
             bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
             uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
             globalDataDir: this.config.dataDir,
+            steeringQueue: this.runManager.steeringQueue,
             store: this.store,
             signal,
             emit,
@@ -1479,6 +1519,7 @@ export class HarnessServerApp {
             bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
             uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
             globalDataDir: this.config.dataDir,
+            steeringQueue: this.runManager.steeringQueue,
             store: this.store,
             signal,
             emit,
@@ -1520,6 +1561,35 @@ export class HarnessServerApp {
     this.app.post('/api/v2/sessions/:id/stop', (c) => {
       this.runManager.stopRun(c.req.param('id'));
       return c.json({ ok: true });
+    });
+
+    // Inject real-time steering guidance or queue a follow-up instruction
+    this.app.post('/api/v2/sessions/:id/steer', async (c) => {
+      const id = c.req.param('id');
+      const session = this.store.getSession(id);
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const body = (await c.req.json()) as { content?: string; mode?: 'steer' | 'follow_up' };
+      const content = String(body.content ?? '').trim();
+      if (!content) return c.json({ error: '引导指令内容不能为空' }, 400);
+      const mode = body.mode === 'follow_up' ? 'follow_up' : 'steer';
+      const item = this.runManager.steer(id, content, mode);
+      return c.json({ ok: true, item, pending: this.runManager.listPendingSteering(id) });
+    });
+
+    // Inspect durable runtime runs, tool invocations, artifacts, and verification reports
+    this.app.get('/api/v2/sessions/:id/runs', (c) => {
+      const id = c.req.param('id');
+      const session = this.store.getSession(id);
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const runs = this.store.runtime.listRunsBySession(id, 30);
+      const latestRun = runs[0];
+      return c.json({
+        runs,
+        activeLease: this.store.runtime.getActiveLease(id) ?? null,
+        latestInvocations: latestRun ? this.store.runtime.listToolInvocationsByRun(latestRun.id) : [],
+        latestVerifications: latestRun ? this.store.runtime.listVerificationsByRun(latestRun.id) : [],
+        artifacts: this.store.runtime.listArtifactsBySession(id),
+      });
     });
 
     // Non-destructive Session Fork (tree-structured conversation + workspace branching)

@@ -14,6 +14,7 @@ import {
 } from '@harness/protocol';
 import { inferModelDefaults, type ModelOption, type ProviderConfig } from '@harness/provider';
 import type { PermissionProfile } from './approval.js';
+import { RuntimeStore } from './store-runtime.js';
 
 export interface PlanStep {
   id: string;
@@ -49,7 +50,15 @@ export interface ChatSession {
   permissionProfile: PermissionProfile;
   compactedSummary?: string;
   compactedUpToMessageId?: string;
-  status: 'idle' | 'running' | 'error';
+  status:
+    | 'idle'
+    | 'running'
+    | 'waiting_approval'
+    | 'waiting_user'
+    | 'verifying'
+    | 'budget_exhausted'
+    | 'interrupted'
+    | 'error';
   planSteps: PlanStep[];
   messageCount?: number;
   createdAt: string;
@@ -129,7 +138,7 @@ export interface ScheduledJob {
   model?: string;
   enabled: boolean;
   lastRunAt?: string;
-  lastStatus: 'idle' | 'running' | 'ok' | 'error';
+  lastStatus: 'idle' | 'running' | 'ok' | 'budget_exhausted' | 'interrupted' | 'error';
   lastOutput?: string;
   runCount: number;
   createdAt: string;
@@ -151,6 +160,7 @@ export interface StoredProvider extends ProviderConfig {
  */
 export class HarnessStore {
   private readonly db: DatabaseSync;
+  public readonly runtime: RuntimeStore;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -285,6 +295,7 @@ export class HarnessStore {
     this.ensureColumn('providers', 'models_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'enabled_models_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'available_models_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.runtime = new RuntimeStore(this.db);
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -350,6 +361,7 @@ export class HarnessStore {
   }
 
   deleteSession(id: string): void {
+    this.runtime.deleteSessionData(id);
     this.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM checkpoints WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
@@ -432,9 +444,10 @@ export class HarnessStore {
 
   deleteMessagesFrom(sessionId: string, fromMessageId: string): void {
     const row = this.db
-      .prepare('SELECT rowid FROM messages WHERE session_id = ? AND id = ?')
-      .get(sessionId, fromMessageId) as { rowid: number } | undefined;
+      .prepare('SELECT rowid, created_at FROM messages WHERE session_id = ? AND id = ?')
+      .get(sessionId, fromMessageId) as { rowid: number; created_at: string } | undefined;
     if (!row) return;
+    this.runtime.truncateTurnsFromTimestamp(sessionId, String(row.created_at));
     this.db.prepare('DELETE FROM messages WHERE session_id = ? AND rowid >= ?').run(sessionId, row.rowid);
   }
 
@@ -1018,11 +1031,9 @@ export class HarnessStore {
       .run(key, JSON.stringify(value), new Date().toISOString());
   }
 
-  resetRunningSessionsOnBoot(): number {
-    const res = this.db
-      .prepare("UPDATE sessions SET status = 'idle' WHERE status = 'running'")
-      .run();
-    return Number(res.changes ?? 0);
+  resetRunningSessionsOnBoot(currentRuntimeId = 'default'): number {
+    const summary = this.runtime.recoverOrphanedRunsOnBoot(currentRuntimeId);
+    return summary.interruptedSessionIds.length;
   }
 
   close(): void {

@@ -1,424 +1,66 @@
-name: CI/CD Pipeline
+name: CI/CD Pipeline (V2 Harness)
 
 on:
   push:
-    branches: [ main, master, "codex/**" ]
+    branches: [ main, master, "v2/**", "feat/**", "codex/**" ]
   pull_request:
-    branches: [ main, master ]
-
-  workflow_call:
-    inputs:
-      source_ref:
-        description: Exact source commit to test and package
-        required: false
-        type: string
+    branches: [ main, master, "v2/**" ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  windows-sandbox-build:
-    name: Windows Sandbox Helpers & Tests
-    runs-on: windows-2022
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.27'
-          check-latest: true
-          cache-dependency-path: backend/go.sum
-
-      - name: Build Windows backend and sandbox helpers
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:CGO_ENABLED = '0'
-          go build ./...
-          go build -o $env:RUNNER_TEMP/axiom-command-runner.exe ./cmd/axiom-command-runner
-          go build -o $env:RUNNER_TEMP/axiom-sandbox-setup.exe ./cmd/axiom-sandbox-setup
-          if (-not (Test-Path $env:RUNNER_TEMP/axiom-command-runner.exe)) { throw 'command runner was not built' }
-          if (-not (Test-Path $env:RUNNER_TEMP/axiom-sandbox-setup.exe)) { throw 'sandbox setup helper was not built' }
-
-      - name: Vet Windows sandbox code
-        run: go vet ./internal/sandbox ./internal/coretools ./cmd/axiom-command-runner ./cmd/axiom-sandbox-setup
-
-      - name: Test Windows sandbox and Git credential broker
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          go test -v ./internal/sandbox ./internal/gitcredential 2>&1 | Tee-Object -FilePath windows-test.log
-          $testExit = $LASTEXITCODE
-          if ($testExit -ne 0) {
-            $lines = Get-Content windows-test.log
-            $reported = 0
-            for ($index = 0; $index -lt $lines.Count -and $reported -lt 60; $index++) {
-              if ($lines[$index] -match '--- FAIL:|panic:') {
-                $message = ($lines[[Math]::Max(0, $index - 5)..$index] -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-                Write-Output "::error::$message"
-                $reported++
-              }
-            }
-            exit $testExit
-          }
-
-  backend-test-and-build:
-    name: Backend Test & Build
+  verify-ubuntu:
+    name: Typecheck, Test & Build (Ubuntu)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.27'
-          check-latest: true
-          cache-dependency-path: backend/go.sum
-
-      - name: Verify dependencies
-        run: go mod verify
-
-      - name: Run Go Vet
-        run: go vet ./...
-
-      - name: Prepare O host-config path for Linux sandbox mask tests
-        run: sudo install -d -m 0750 /etc/o-agent
-
-      - name: Run Backend Unit & Integration Tests
-        shell: bash
-        run: |
-          set +e
-          go test -v ./... > test.log 2>&1
-          TEST_EXIT=$?
-          cat test.log
-          if [ $TEST_EXIT -ne 0 ]; then
-            awk '/--- FAIL:|panic:/ { for (i=NR-5; i<NR; i++) if (i>0) print context[i]; print } { context[NR]=$0 }' test.log | head -n 60 | while IFS= read -r line; do
-              line=${line//%/%25}
-              line=${line//$'\r'/%0D}
-              echo "::error::$line"
-            done
-            exit $TEST_EXIT
-          fi
-
-      - name: Install project quota filesystem tools
-        run: sudo apt-get update && sudo apt-get install -y e2fsprogs xfsprogs kmod util-linux
-
-      - name: Verify kernel project quota enforcement on ext4 and XFS
-        timeout-minutes: 8
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          report_quota_error() {
-            local status="$1" command="$2" diagnostic
-            trap - ERR
-            if diagnostic="$(sudo dmesg 2>&1 | tail -n 12)"; then
-              :
-            else
-              diagnostic="Kernel diagnostics unavailable: $diagnostic"
-            fi
-            if [[ -f projectquota-test.log ]]; then
-              diagnostic="$(tail -n 20 projectquota-test.log)"$'\n'"$diagnostic"
-            fi
-            diagnostic="Project quota check failed (exit $status): $command"$'\n'"$diagnostic"
-            diagnostic=${diagnostic//%/%25}
-            diagnostic=${diagnostic//$'\r'/%0D}
-            diagnostic=${diagnostic//$'\n'/%0A}
-            echo "::error::$diagnostic"
-            exit "$status"
-          }
-          trap 'report_quota_error "$?" "$BASH_COMMAND"' ERR
-          # Azure runner kernels may omit the loadable quota format driver
-          # from their base modules package; provision the exact running kernel.
-          if ! modinfo quota_v2 >/dev/null 2>&1; then
-            sudo env DEBIAN_FRONTEND=noninteractive timeout 240s apt-get install -y "linux-modules-extra-$(uname -r)"
-          fi
-          sudo modprobe quota_v2
-          sudo modprobe xfs
-          echo '::notice::Quota kernel modules are ready'
-          test_binary="$RUNNER_TEMP/projectquota-linux.test"
-          timeout 120s go test -c -o "$test_binary" ./internal/projectquota
-          chmod 0755 "$test_binary"
-          ext4_image="$RUNNER_TEMP/o-agent-quota-ext4.img"
-          xfs_image="$RUNNER_TEMP/o-agent-quota-xfs.img"
-          ext4_mount="$RUNNER_TEMP/o-agent-quota-ext4"
-          xfs_mount="$RUNNER_TEMP/o-agent-quota-xfs"
-          mkdir -p "$ext4_mount" "$xfs_mount"
-          mounted_ext4=0
-          mounted_xfs=0
-          cleanup() {
-            local status=$?
-            trap - EXIT
-            if (( mounted_xfs )); then sudo timeout 45s umount -- "$xfs_mount" || status=1; fi
-            if (( mounted_ext4 )); then sudo timeout 45s umount -- "$ext4_mount" || status=1; fi
-            exit "$status"
-          }
-          trap cleanup EXIT
-
-          truncate -s 512M "$ext4_image"
-          mkfs.ext4 -F -O project,quota "$ext4_image"
-          sudo timeout 30s mount -t ext4 -o loop,prjquota "$ext4_image" "$ext4_mount"
-          mounted_ext4=1
-          echo '::notice::Starting ext4 kernel quota acceptance'
-          sudo env O_PROJECT_QUOTA_TEST_ROOT="$ext4_mount" setpriv --bounding-set=-sys_resource "$test_binary" -test.run '^TestKernelProjectQuotaRejectsWritesBeyondLimit$' -test.timeout=45s -test.v 2>&1 | tee projectquota-test.log
-          echo '::notice::ext4 kernel quota acceptance passed'
-          sudo timeout 45s umount -- "$ext4_mount"
-          mounted_ext4=0
-
-          truncate -s 1G "$xfs_image"
-          mkfs.xfs -f "$xfs_image"
-          sudo timeout 30s mount -t xfs -o loop,pquota "$xfs_image" "$xfs_mount"
-          mounted_xfs=1
-          echo '::notice::Starting XFS kernel quota acceptance'
-          sudo env O_PROJECT_QUOTA_TEST_ROOT="$xfs_mount" setpriv --bounding-set=-sys_resource "$test_binary" -test.run '^TestKernelProjectQuotaRejectsWritesBeyondLimit$' -test.timeout=45s -test.v 2>&1 | tee projectquota-test.log
-          echo '::notice::XFS kernel quota acceptance passed'
-          sudo timeout 45s umount -- "$xfs_mount"
-          mounted_xfs=0
-
-      - name: Upload Test Logs on Failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: backend-test-log
-          path: |
-            backend/test.log
-            backend/projectquota-test.log
-
-      - name: Build O Binary
-        run: |
-          mkdir -p bin
-          CGO_ENABLED=0 go build -v -o bin/axiom ./cmd/axiom
-          CGO_ENABLED=0 go build -v -o bin/axiom-sandbox-check ./cmd/axiom-sandbox-check
-          CGO_ENABLED=0 go build -v -o bin/axiom-quota-helper ./cmd/axiom-quota-helper
-
-      - name: Upload Backend Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: axiom-linux-runtime
-          path: backend/bin
-
-  frontend-test-and-build:
-    name: Frontend Typecheck & Build
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
-
-      - name: Set up Node.js
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22'
           cache: 'npm'
-          cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
-        run: npm ci --legacy-peer-deps
+        run: npm ci
 
-      - name: Run frontend lint
-        run: npm run lint
-
-      - name: Run web runtime tests
-        run: npm run test:web
-
-      - name: Run TypeScript Typecheck
-        run: npm run typecheck
-
-      - name: Build Web Application
-        run: npm run build
-
-      - name: Build Desktop UI Application
-        run: npm run build:desktop-ui
-
-      - name: Upload Frontend Build Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: frontend-dist
-          path: frontend/dist
-          include-hidden-files: true
-
-  windows-desktop-package:
-    name: Package Windows Desktop
-    needs: [windows-sandbox-build, backend-test-and-build, frontend-test-and-build]
-    runs-on: windows-2022
-    timeout-minutes: 25
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.27'
-          cache-dependency-path: backend/go.sum
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: |
-            frontend/package-lock.json
-            desktop/package-lock.json
-      - name: Install desktop and renderer dependencies
-        shell: pwsh
+      - name: Check repository hygiene
         run: |
-          npm --prefix frontend ci --legacy-peer-deps
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm --prefix desktop ci
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build required Windows installer and portable package
-        id: package
-        shell: pwsh
-        run: node desktop/scripts/package.mjs
-      - name: Verify packaged runtime and remote node startup across restart
-        shell: pwsh
-        timeout-minutes: 3
-        run: node desktop/scripts/smoke-package.mjs '${{ steps.package.outputs.app_dir }}'
-      - name: Stage and read back Windows distribution files
-        shell: pwsh
-        env:
-          RELEASE_DIR: ${{ steps.package.outputs.release_dir }}
-          APP_DIR: ${{ steps.package.outputs.app_dir }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $expectedSource = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $buildInfo = [IO.File]::ReadAllText((Join-Path $env:RELEASE_DIR 'BUILD-INFO'))
-          if (-not ($buildInfo -split "`n" -contains "source_commit=$expectedSource")) { throw 'Windows source provenance mismatch' }
-          if ([IO.File]::ReadAllText((Join-Path $env:APP_DIR 'resources/app/runtime/BUILD-INFO')) -ne $buildInfo) { throw 'packaged runtime provenance mismatch' }
-          New-Item -ItemType Directory -Path windows-release | Out-Null
-          $files = @(
-            @{ Source = 'installer/O-Setup.exe'; Target = 'O-Windows-x64-Setup.exe' },
-            @{ Source = 'O-win32-x64-portable.zip'; Target = 'O-win32-x64-portable.zip' }
-          )
-          foreach ($entry in $files) {
-            $original = Join-Path $env:RELEASE_DIR $entry.Source
-            $expectedHash = ([IO.File]::ReadAllText("$original.sha256").Trim() -split '\s+')[0]
-            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $original).Hash.ToLowerInvariant() -ne $expectedHash) { throw 'original Windows checksum mismatch' }
-            $target = Join-Path windows-release $entry.Target
-            Copy-Item -LiteralPath $original -Destination $target
-            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash.ToLowerInvariant() -ne $expectedHash) { throw 'staged Windows checksum mismatch' }
-            [IO.File]::WriteAllText("$target.sha256", "$expectedHash  $($entry.Target)`n", [Text.UTF8Encoding]::new($false))
-          }
-          [IO.File]::WriteAllText('windows-release/WINDOWS-BUILD-INFO', $buildInfo, [Text.UTF8Encoding]::new($false))
-      - name: Upload Windows desktop distribution
-        uses: actions/upload-artifact@v4
-        with:
-          name: o-agent-windows-desktop
-          path: windows-release/*
-          if-no-files-found: error
-  assemble-cloud-runtime:
-    name: Assemble Ubuntu Cloud Runtime
-    needs: [backend-test-and-build, frontend-test-and-build]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Set up runtime Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref || github.sha }}
-
-      - name: Download backend runtime
-        uses: actions/download-artifact@v4
-        with:
-          name: axiom-linux-runtime
-          path: staging/backend
-
-      - name: Download standalone web runtime
-        uses: actions/download-artifact@v4
-        with:
-          name: frontend-dist
-          path: staging/frontend
-
-      - name: Assemble, validate, and checksum release
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          test -f staging/backend/axiom
-          test -f staging/backend/axiom-sandbox-check
-          test -f staging/backend/axiom-quota-helper
-          test -f staging/frontend/standalone/server.js
-          test -d staging/frontend/standalone/dist
-          test -d staging/frontend/standalone/public
-          mkdir -p release/backend release/frontend release/deploy/ubuntu
-          install -m 0755 staging/backend/axiom release/backend/axiom
-          install -m 0755 staging/backend/axiom-sandbox-check release/backend/axiom-sandbox-check
-          install -m 0755 staging/backend/axiom-quota-helper release/backend/axiom-quota-helper
-          cp -a staging/frontend/. release/frontend/
-          cp deploy/ubuntu/o-agent.service deploy/ubuntu/o-agent-quota-helper.service deploy/ubuntu/o-web.service deploy/ubuntu/o-agent-backup.service deploy/ubuntu/o-agent-backup.timer deploy/ubuntu/backup-and-upload.sh deploy/ubuntu/user-manager-delegation.conf deploy/ubuntu/install-runtime.sh deploy/ubuntu/config-paths.sh deploy/ubuntu/smoke-runtime.mjs deploy/ubuntu/README.md deploy/ubuntu/Caddyfile.example release/deploy/ubuntu/
-          printf 'source_commit=%s\n' "$(git rev-parse HEAD)" > release/BUILD-INFO
-          bash -n deploy/ubuntu/install-runtime.sh
-          bash -n deploy/ubuntu/config-paths.sh deploy/ubuntu/config-paths.test.sh
-          bash deploy/ubuntu/config-paths.test.sh
-          bash -n deploy/ubuntu/backup-and-upload.sh
-          bash -n deploy/ubuntu/backup-and-upload.test.sh
-          bash deploy/ubuntu/backup-and-upload.test.sh
-          grep -Fq '# Reserve Linux project IDs 0x80000000-0xffffffff for O task workspaces.' deploy/ubuntu/install-runtime.sh
-          grep -Fq 'Do not assign that range to other project-quota consumers' deploy/ubuntu/README.md
-          grep -Fq 'o_agent_require_real_config_file /etc/o-agent/quota-helper.env' deploy/ubuntu/install-runtime.sh
-          grep -Fq 'o_agent_require_real_directory /etc/o-agent' deploy/ubuntu/install-runtime.sh
-          test -x release/backend/axiom
-          test -x release/backend/axiom-quota-helper
-          test -f release/deploy/ubuntu/install-runtime.sh
-          test -f release/deploy/ubuntu/config-paths.sh
-          test -f release/deploy/ubuntu/backup-and-upload.sh
-          test -f release/deploy/ubuntu/o-agent-backup.service
-          test -f release/deploy/ubuntu/o-agent-backup.timer
-          test -f release/deploy/ubuntu/o-agent-quota-helper.service
-          bash -n release/deploy/ubuntu/install-runtime.sh release/deploy/ubuntu/config-paths.sh release/deploy/ubuntu/backup-and-upload.sh
-          sudo install -D -m 0755 deploy/ubuntu/backup-and-upload.sh /usr/local/lib/o-agent/backup-and-upload.sh
-          sudo install -D -m 0644 deploy/ubuntu/o-agent-backup.service /etc/systemd/system/o-agent-backup.service
-          sudo install -D -m 0644 deploy/ubuntu/o-agent-backup.timer /etc/systemd/system/o-agent-backup.timer
-          sudo install -D -m 0600 /dev/null /etc/o-agent/backup.key
-          sudo install -D -m 0640 /dev/null /etc/o-agent/rclone.conf
-          sudo install -D -m 0640 /dev/null /etc/o-agent/backup.env
-          grep -Fx 'EnvironmentFile=/etc/o-agent/cloud.env' deploy/ubuntu/o-agent.service
-          if grep -Eq '^Environment=O_FRONTEND_ORIGIN=' deploy/ubuntu/o-agent.service; then
-            echo 'o-agent.service must read O_FRONTEND_ORIGIN from the deployment cloud.env, not override it with an Environment entry' >&2
+          if git ls-files | grep -E '\.tsbuildinfo$'; then
+            echo "Build info files must not be tracked in git." >&2
             exit 1
           fi
-          getent passwd oagent >/dev/null || sudo useradd --system --create-home --home-dir /var/lib/o-agent --shell /usr/sbin/nologin oagent
-          getent passwd oagent-web >/dev/null || sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin oagent-web
-          sudo mkdir -p /opt/o-agent /etc/o-agent /var/lib/o-agent
-          sudo ln -s "$GITHUB_WORKSPACE/release" /opt/o-agent/current
-          sudo touch /etc/o-agent/cloud.env
-          sudo systemd-analyze verify deploy/ubuntu/o-agent.service deploy/ubuntu/o-agent-quota-helper.service deploy/ubuntu/o-web.service deploy/ubuntu/o-agent-backup.service deploy/ubuntu/o-agent-backup.timer
-          tar -czf o-agent-cloud-runtime.tar.gz -C release .
-          sha256sum o-agent-cloud-runtime.tar.gz > o-agent-cloud-runtime.tar.gz.sha256
-          sha256sum -c o-agent-cloud-runtime.tar.gz.sha256
-          tar -tzf o-agent-cloud-runtime.tar.gz >/dev/null
-          # Start the exact archive outside the checkout so missing runtime
-          # dependencies cannot be supplied by frontend/node_modules.
-          smoke_dir=$(mktemp -d "$RUNNER_TEMP/o-cloud-archive.XXXXXX")
-          tar -xzf o-agent-cloud-runtime.tar.gz -C "$smoke_dir"
-          node deploy/ubuntu/smoke-runtime.mjs "$smoke_dir"
-      - name: Upload deployable cloud runtime
-        uses: actions/upload-artifact@v4
+
+      - name: Typecheck (workspaces + web)
+        run: npm run typecheck
+
+      - name: Run unit & harness tests
+        run: npm test
+
+      - name: Build all packages and apps
+        run: npm run build
+
+  verify-windows:
+    name: Typecheck & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
         with:
-          name: o-agent-cloud-runtime
-          path: |
-            o-agent-cloud-runtime.tar.gz
-            o-agent-cloud-runtime.tar.gz.sha256
-          if-no-files-found: error
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck (workspaces + web)
+        run: npm run typecheck
+
+      - name: Run unit & harness tests
+        run: npm test

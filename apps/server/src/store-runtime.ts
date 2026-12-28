@@ -1,0 +1,630 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type {
+  BudgetExhaustionReason,
+  EffectClass,
+  RuntimeFailureClass,
+  ModelUsage,
+  RunArtifactRecord,
+  RunBudget,
+  RunBudgetUsage,
+  RunLeaseRecord,
+  RunRecord,
+  RunStatus,
+  TaskState,
+  ToolCallRequest,
+  ToolInvocationRecord,
+  TurnRecord,
+  VerificationCheckResult,
+  VerificationReport,
+} from '@harness/protocol';
+import type { RuntimePersistencePort } from '@harness/runtime';
+
+function isLocalPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
+  }
+}
+
+export interface OrphanRecoverySummary {
+  recoveredRunIds: string[];
+  interruptedSessionIds: string[];
+  interruptedInvocationCount: number;
+  skippedLiveLeases: number;
+}
+
+/**
+ * Durable SQLite Persistence Store for `@harness/runtime`.
+ * Owns `runs`, `turns`, `tool_invocations`, `run_artifacts`, `verification_results`, and `run_leases`.
+ * Separated from `store.ts` to preserve clean module boundaries during multi-agent development.
+ */
+export class RuntimeStore implements RuntimePersistencePort {
+  constructor(private readonly db: DatabaseSync) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        parent_run_id TEXT,
+        status TEXT NOT NULL,
+        stop_reason TEXT,
+        budget_exhaustion_reason TEXT,
+        budget_json TEXT NOT NULL,
+        usage_json TEXT NOT NULL,
+        owner_runtime_id TEXT NOT NULL,
+        owner_pid INTEGER NOT NULL,
+        workspace_dir TEXT NOT NULL,
+        user_prompt TEXT NOT NULL,
+        final_message_id TEXT,
+        task_state_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_runs_session_created ON runs(session_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
+
+      CREATE TABLE IF NOT EXISTS turns (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        step_index INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        reasoning TEXT,
+        tool_calls_json TEXT,
+        tool_call_id TEXT,
+        tool_name TEXT,
+        usage_json TEXT,
+        finish_reason TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_turns_session_rowid ON turns(session_id);
+      CREATE INDEX IF NOT EXISTS idx_turns_run_rowid ON turns(run_id);
+
+      CREATE TABLE IF NOT EXISTS tool_invocations (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_id TEXT,
+        tool_call_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        args_digest TEXT NOT NULL,
+        args_json TEXT NOT NULL,
+        effect_class TEXT NOT NULL,
+        status TEXT NOT NULL,
+        failure_class TEXT,
+        summary TEXT,
+        result_artifact_path TEXT,
+        error TEXT,
+        duration_ms INTEGER,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_tool_inv_run ON tool_invocations(run_id, started_at);
+      CREATE INDEX IF NOT EXISTS idx_tool_inv_session ON tool_invocations(session_id, started_at);
+
+      CREATE TABLE IF NOT EXISTS run_artifacts (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        tool_call_id TEXT,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        digest TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_run_artifacts_session ON run_artifacts(session_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS verification_results (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        checks_json TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_verifications_run ON verification_results(run_id, attempt);
+
+      CREATE TABLE IF NOT EXISTS run_leases (
+        session_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL UNIQUE,
+        owner_runtime_id TEXT NOT NULL,
+        owner_pid INTEGER NOT NULL,
+        acquired_at TEXT NOT NULL,
+        heartbeat_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  saveRun(run: RunRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO runs (
+           id, session_id, parent_run_id, status, stop_reason, budget_exhaustion_reason,
+           budget_json, usage_json, owner_runtime_id, owner_pid, workspace_dir,
+           user_prompt, final_message_id, task_state_json, created_at, updated_at, completed_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           stop_reason = excluded.stop_reason,
+           budget_exhaustion_reason = excluded.budget_exhaustion_reason,
+           usage_json = excluded.usage_json,
+           final_message_id = excluded.final_message_id,
+           task_state_json = excluded.task_state_json,
+           updated_at = excluded.updated_at,
+           completed_at = excluded.completed_at`,
+      )
+      .run(
+        run.id,
+        run.sessionId,
+        run.parentRunId ?? null,
+        run.status,
+        run.stopReason ?? null,
+        run.budgetExhaustionReason ?? null,
+        JSON.stringify(run.budget),
+        JSON.stringify(run.usage),
+        run.ownerRuntimeId,
+        run.ownerPid,
+        run.workspaceDir,
+        run.userPrompt,
+        run.finalMessageId ?? null,
+        run.taskState ? JSON.stringify(run.taskState) : null,
+        run.createdAt,
+        run.updatedAt,
+        run.completedAt ?? null,
+      );
+  }
+
+  getRun(runId: string): RunRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapRun(row) : undefined;
+  }
+
+  listRunsBySession(sessionId: string, limit = 50): RunRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM runs WHERE session_id = ? ORDER BY rowid DESC LIMIT ?')
+      .all(sessionId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRun(r));
+  }
+
+  getLatestRun(sessionId: string): RunRecord | undefined {
+    return this.listRunsBySession(sessionId, 1)[0];
+  }
+
+  appendTurn(turn: TurnRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO turns (
+           id, run_id, session_id, step_index, role, content, reasoning,
+           tool_calls_json, tool_call_id, tool_name, usage_json, finish_reason, created_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        turn.id,
+        turn.runId,
+        turn.sessionId,
+        turn.stepIndex,
+        turn.role,
+        turn.content,
+        turn.reasoning ?? null,
+        turn.toolCalls ? JSON.stringify(turn.toolCalls) : null,
+        turn.toolCallId ?? null,
+        turn.toolName ?? null,
+        turn.usage ? JSON.stringify(turn.usage) : null,
+        turn.finishReason ?? null,
+        turn.createdAt,
+      );
+  }
+
+  listTurnsBySession(sessionId: string, limit = 300): TurnRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT rowid AS _rid, * FROM turns WHERE session_id = ? ORDER BY rowid DESC LIMIT ?
+         ) ORDER BY _rid ASC`,
+      )
+      .all(sessionId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTurn(r));
+  }
+
+  listTurnsByRun(runId: string): TurnRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM turns WHERE run_id = ? ORDER BY rowid ASC')
+      .all(runId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTurn(r));
+  }
+
+  saveToolInvocation(inv: ToolInvocationRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO tool_invocations (
+           id, run_id, session_id, turn_id, tool_call_id, tool_name, args_digest,
+           args_json, effect_class, status, failure_class, summary,
+           result_artifact_path, error, duration_ms, started_at, finished_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           failure_class = excluded.failure_class,
+           summary = excluded.summary,
+           result_artifact_path = excluded.result_artifact_path,
+           error = excluded.error,
+           duration_ms = excluded.duration_ms,
+           finished_at = excluded.finished_at`,
+      )
+      .run(
+        inv.id,
+        inv.runId,
+        inv.sessionId,
+        inv.turnId ?? null,
+        inv.toolCallId,
+        inv.toolName,
+        inv.argsDigest,
+        inv.argsJson,
+        inv.effectClass,
+        inv.status,
+        inv.failureClass ?? null,
+        inv.summary ?? null,
+        inv.resultArtifactPath ?? null,
+        inv.error ?? null,
+        inv.durationMs ?? null,
+        inv.startedAt,
+        inv.finishedAt ?? null,
+      );
+  }
+
+  listToolInvocationsByRun(runId: string): ToolInvocationRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM tool_invocations WHERE run_id = ? ORDER BY rowid ASC')
+      .all(runId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapInvocation(r));
+  }
+
+  saveArtifact(artifact: RunArtifactRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO run_artifacts (
+           id, run_id, session_id, tool_call_id, kind, name, rel_path, bytes, digest, created_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        artifact.id,
+        artifact.runId,
+        artifact.sessionId,
+        artifact.toolCallId ?? null,
+        artifact.kind,
+        artifact.name,
+        artifact.relPath,
+        artifact.bytes,
+        artifact.digest,
+        artifact.createdAt,
+      );
+  }
+
+  listArtifactsBySession(sessionId: string): RunArtifactRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM run_artifacts WHERE session_id = ? ORDER BY rowid DESC LIMIT 200')
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      runId: String(r.run_id),
+      sessionId: String(r.session_id),
+      toolCallId: r.tool_call_id ? String(r.tool_call_id) : undefined,
+      kind: String(r.kind) as RunArtifactRecord['kind'],
+      name: String(r.name),
+      relPath: String(r.rel_path),
+      bytes: Number(r.bytes),
+      digest: String(r.digest),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  saveVerification(report: VerificationReport): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO verification_results (
+           id, run_id, session_id, attempt, status, checks_json, summary, created_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        report.id,
+        report.runId,
+        report.sessionId,
+        report.attempt,
+        report.status,
+        JSON.stringify(report.checks),
+        report.summary,
+        report.createdAt,
+      );
+  }
+
+  listVerificationsByRun(runId: string): VerificationReport[] {
+    const rows = this.db
+      .prepare('SELECT * FROM verification_results WHERE run_id = ? ORDER BY attempt ASC')
+      .all(runId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      runId: String(r.run_id),
+      sessionId: String(r.session_id),
+      attempt: Number(r.attempt),
+      status: String(r.status) as VerificationReport['status'],
+      checks: JSON.parse(String(r.checks_json || '[]')) as VerificationCheckResult[],
+      summary: String(r.summary),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  acquireRunLease(lease: RunLeaseRecord): boolean {
+    const existing = this.db
+      .prepare('SELECT * FROM run_leases WHERE session_id = ?')
+      .get(lease.sessionId) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const expiresAt = Date.parse(String(existing.expires_at));
+      const pid = Number(existing.owner_pid);
+      const expired = Number.isNaN(expiresAt) || expiresAt <= Date.now();
+      const deadOwner =
+        String(existing.owner_runtime_id) === lease.ownerRuntimeId && pid !== process.pid
+          ? true
+          : !isLocalPidAlive(pid);
+      if (!expired && !deadOwner) {
+        return false;
+      }
+      this.db.prepare('DELETE FROM run_leases WHERE session_id = ?').run(lease.sessionId);
+    }
+
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO run_leases (session_id, run_id, owner_runtime_id, owner_pid, acquired_at, heartbeat_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          lease.sessionId,
+          lease.runId,
+          lease.ownerRuntimeId,
+          lease.ownerPid,
+          lease.acquiredAt,
+          lease.heartbeatAt,
+          lease.expiresAt,
+        );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  heartbeatRunLease(runId: string, ownerRuntimeId: string, expiresAt: string): void {
+    this.db
+      .prepare(
+        `UPDATE run_leases SET heartbeat_at = ?, expires_at = ?
+         WHERE run_id = ? AND owner_runtime_id = ?`,
+      )
+      .run(new Date().toISOString(), expiresAt, runId, ownerRuntimeId);
+  }
+
+  releaseRunLease(runId: string, ownerRuntimeId: string): void {
+    this.db
+      .prepare('DELETE FROM run_leases WHERE run_id = ? AND owner_runtime_id = ?')
+      .run(runId, ownerRuntimeId);
+  }
+
+  getActiveLease(sessionId: string): RunLeaseRecord | undefined {
+    const r = this.db.prepare('SELECT * FROM run_leases WHERE session_id = ?').get(sessionId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return undefined;
+    return {
+      sessionId: String(r.session_id),
+      runId: String(r.run_id),
+      ownerRuntimeId: String(r.owner_runtime_id),
+      ownerPid: Number(r.owner_pid),
+      acquiredAt: String(r.acquired_at),
+      heartbeatAt: String(r.heartbeat_at),
+      expiresAt: String(r.expires_at),
+    };
+  }
+
+  /**
+   * Lease-aware Crash Recovery:
+   * Identifies runs whose owner process crashed or lease expired, marks them and their
+   * in-flight tool invocations as `interrupted` (NEVER silently resetting to `idle`),
+   * and NEVER clobbers runs actively owned by another live process sharing the same DB!
+   */
+  recoverOrphanedRunsOnBoot(currentRuntimeId: string): OrphanRecoverySummary {
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const activeRuns = this.db
+      .prepare(
+        `SELECT * FROM runs WHERE status IN ('created', 'queued', 'running', 'waiting_approval', 'waiting_user', 'verifying')`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const recoveredRunIds: string[] = [];
+    const interruptedSessionIds = new Set<string>();
+    let interruptedInvocationCount = 0;
+    let skippedLiveLeases = 0;
+
+    for (const row of activeRuns) {
+      const runId = String(row.id);
+      const sessionId = String(row.session_id);
+      const ownerRuntimeId = String(row.owner_runtime_id);
+      const ownerPid = Number(row.owner_pid);
+      const lease = this.getActiveLease(sessionId);
+
+      const leaseActive =
+        lease &&
+        lease.runId === runId &&
+        Date.parse(lease.expiresAt) > nowMs &&
+        isLocalPidAlive(lease.ownerPid);
+
+      // Same runtime ID restarting always supersedes its own previous process;
+      // different runtime ID with live PID & unexpired lease is left untouched!
+      const isLiveForeignOwner =
+        ownerRuntimeId !== currentRuntimeId &&
+        (leaseActive || (isLocalPidAlive(ownerPid) && ownerPid !== process.pid));
+
+      if (isLiveForeignOwner) {
+        skippedLiveLeases++;
+        continue;
+      }
+
+      this.db
+        .prepare(
+          `UPDATE runs
+           SET status = 'interrupted',
+               stop_reason = '运行实例意外退出或重启，任务已标记为中断（interrupted），可基于持久化轨迹恢复',
+               updated_at = ?,
+               completed_at = ?
+           WHERE id = ?`,
+        )
+        .run(nowIso, nowIso, runId);
+
+      const invRes = this.db
+        .prepare(
+          `UPDATE tool_invocations
+           SET status = 'interrupted',
+               error = COALESCE(error, '工具执行期间进程中断，恢复前需核实外部状态'),
+               finished_at = ?
+           WHERE run_id = ? AND status IN ('pending', 'running')`,
+        )
+        .run(nowIso, runId);
+      interruptedInvocationCount += Number(invRes.changes ?? 0);
+
+      this.db.prepare('DELETE FROM run_leases WHERE run_id = ?').run(runId);
+      this.db
+        .prepare("UPDATE sessions SET status = 'interrupted', updated_at = ? WHERE id = ?")
+        .run(nowIso, sessionId);
+
+      recoveredRunIds.push(runId);
+      interruptedSessionIds.add(sessionId);
+    }
+
+    // Also reconcile legacy sessions stuck in `running` without a corresponding live lease/run
+    const stuckSessions = this.db
+      .prepare("SELECT id FROM sessions WHERE status = 'running'")
+      .all() as Array<{ id: string }>;
+    for (const s of stuckSessions) {
+      const lease = this.getActiveLease(s.id);
+      const leaseLive =
+        lease &&
+        lease.ownerRuntimeId !== currentRuntimeId &&
+        Date.parse(lease.expiresAt) > nowMs &&
+        isLocalPidAlive(lease.ownerPid);
+      if (leaseLive) {
+        skippedLiveLeases++;
+        continue;
+      }
+      this.db
+        .prepare("UPDATE sessions SET status = 'interrupted', updated_at = ? WHERE id = ?")
+        .run(nowIso, s.id);
+      interruptedSessionIds.add(s.id);
+    }
+
+    return {
+      recoveredRunIds,
+      interruptedSessionIds: Array.from(interruptedSessionIds),
+      interruptedInvocationCount,
+      skippedLiveLeases,
+    };
+  }
+
+  deleteSessionData(sessionId: string): void {
+    this.db.prepare('DELETE FROM run_leases WHERE session_id = ?').run(sessionId);
+    this.db.prepare('DELETE FROM verification_results WHERE session_id = ?').run(sessionId);
+    this.db.prepare('DELETE FROM run_artifacts WHERE session_id = ?').run(sessionId);
+    this.db.prepare('DELETE FROM tool_invocations WHERE session_id = ?').run(sessionId);
+    this.db.prepare('DELETE FROM turns WHERE session_id = ?').run(sessionId);
+    this.db.prepare('DELETE FROM runs WHERE session_id = ?').run(sessionId);
+  }
+
+  truncateTurnsFromTimestamp(sessionId: string, createdAtIso: string): void {
+    this.db
+      .prepare('DELETE FROM turns WHERE session_id = ? AND created_at >= ?')
+      .run(sessionId, createdAtIso);
+  }
+
+  private mapRun(r: Record<string, unknown>): RunRecord {
+    return {
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      parentRunId: r.parent_run_id ? String(r.parent_run_id) : null,
+      status: String(r.status) as RunStatus,
+      stopReason: r.stop_reason ? String(r.stop_reason) : undefined,
+      budgetExhaustionReason: r.budget_exhaustion_reason
+        ? (String(r.budget_exhaustion_reason) as BudgetExhaustionReason)
+        : undefined,
+      budget: JSON.parse(String(r.budget_json)) as RunBudget,
+      usage: JSON.parse(String(r.usage_json)) as RunBudgetUsage,
+      ownerRuntimeId: String(r.owner_runtime_id),
+      ownerPid: Number(r.owner_pid),
+      workspaceDir: String(r.workspace_dir),
+      userPrompt: String(r.user_prompt),
+      finalMessageId: r.final_message_id ? String(r.final_message_id) : undefined,
+      taskState: r.task_state_json ? (JSON.parse(String(r.task_state_json)) as TaskState) : undefined,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      completedAt: r.completed_at ? String(r.completed_at) : undefined,
+    };
+  }
+
+  private mapTurn(r: Record<string, unknown>): TurnRecord {
+    return {
+      id: String(r.id),
+      runId: String(r.run_id),
+      sessionId: String(r.session_id),
+      stepIndex: Number(r.step_index),
+      role: String(r.role) as TurnRecord['role'],
+      content: String(r.content),
+      reasoning: r.reasoning ? String(r.reasoning) : undefined,
+      toolCalls: r.tool_calls_json
+        ? (JSON.parse(String(r.tool_calls_json)) as ToolCallRequest[])
+        : undefined,
+      toolCallId: r.tool_call_id ? String(r.tool_call_id) : undefined,
+      toolName: r.tool_name ? String(r.tool_name) : undefined,
+      usage: r.usage_json ? (JSON.parse(String(r.usage_json)) as ModelUsage) : undefined,
+      finishReason: r.finish_reason
+        ? (String(r.finish_reason) as TurnRecord['finishReason'])
+        : undefined,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  private mapInvocation(r: Record<string, unknown>): ToolInvocationRecord {
+    return {
+      id: String(r.id),
+      runId: String(r.run_id),
+      sessionId: String(r.session_id),
+      turnId: r.turn_id ? String(r.turn_id) : undefined,
+      toolCallId: String(r.tool_call_id),
+      toolName: String(r.tool_name),
+      argsDigest: String(r.args_digest),
+      argsJson: String(r.args_json),
+      effectClass: String(r.effect_class) as EffectClass,
+      status: String(r.status) as ToolInvocationRecord['status'],
+      failureClass: r.failure_class ? (String(r.failure_class) as RuntimeFailureClass) : undefined,
+      summary: r.summary ? String(r.summary) : undefined,
+      resultArtifactPath: r.result_artifact_path ? String(r.result_artifact_path) : undefined,
+      error: r.error ? String(r.error) : undefined,
+      durationMs: r.duration_ms !== null && r.duration_ms !== undefined ? Number(r.duration_ms) : undefined,
+      startedAt: String(r.started_at),
+      finishedAt: r.finished_at ? String(r.finished_at) : undefined,
+    };
+  }
+}

@@ -1,19 +1,9 @@
+import type { TaskState } from '@harness/protocol';
 import type { ModelClient } from '@harness/provider';
+import { estimateTextTokens, formatTaskStateBlock } from '@harness/runtime';
 import type { ChatSession, StoredMessage } from './store.js';
 
-/**
- * Lightweight, reliable token estimator (CJK ~1.3 chars/token, Latin ~3.8 chars/token).
- */
-export function estimateTextTokens(text: string): number {
-  if (!text) return 0;
-  let cjk = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code >= 0x4e00 && code <= 0x9fff) cjk++;
-  }
-  const other = text.length - cjk;
-  return Math.ceil(cjk * 0.8 + other / 3.8);
-}
+export { estimateTextTokens };
 
 export function estimateSessionContextTokens(
   session: ChatSession,
@@ -43,14 +33,15 @@ export function estimateSessionContextTokens(
 }
 
 /**
- * Compacts older conversation turns into a crisp structured summary while retaining
- * the most recent turns verbatim, preventing context_length_exceeded on long tasks.
+ * Compacts older conversation turns into a crisp structured summary (preserving TaskState)
+ * while retaining the most recent turns verbatim, preventing context_length_exceeded on long tasks.
  */
 export async function compactSessionContext(params: {
   session: ChatSession;
   messages: StoredMessage[];
   modelClient: ModelClient;
   keepRecentCount?: number;
+  taskState?: TaskState;
   signal?: AbortSignal;
 }): Promise<{
   compacted: boolean;
@@ -91,17 +82,18 @@ export async function compactSessionContext(params: {
   const priorBlock = params.session.compactedSummary
     ? `已有历史摘要：\n${params.session.compactedSummary}\n\n`
     : '';
+  const stateBlock = params.taskState ? `${formatTaskStateBlock(params.taskState)}\n\n` : '';
 
   const completion = await params.modelClient.complete({
     messages: [
       {
         role: 'system',
         content:
-          '你是上下文压缩助手。请将较早的对话记录压缩为简洁、高保真的结构化中文摘要（保留用户目标、已修改的关键文件路径、已达成的结论与未完成约束，控制在 400 字以内）。',
+          '你是上下文压缩助手。请将较早的对话记录压缩为简洁、高保真的结构化中文摘要（保留用户目标、验收条件、不可违反约束、已修改的关键文件路径、已失败方案与下一步，控制在 450 字以内）。',
       },
       {
         role: 'user',
-        content: `${priorBlock}需要合并压缩的新增早期对话：\n${transcript}`,
+        content: `${priorBlock}${stateBlock}需要合并压缩的新增早期对话：\n${transcript}`,
       },
     ],
     maxTokens: 700,
