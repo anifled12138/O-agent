@@ -20,7 +20,7 @@ import {
   type HotSwapRecord,
   type RegistryEpochSnapshot,
 } from '@harness/protocol';
-import { EventStore } from './event-store.js';
+import { EventStore, type EventJournal } from './event-store.js';
 import { Scope } from './scope.js';
 
 export interface CapabilityExecutionContext {
@@ -161,9 +161,9 @@ export class Microkernel {
   private readonly hotSwapHistory: HotSwapRecord[] = [];
   private swapLock: Promise<void> = Promise.resolve();
 
-  constructor(public readonly runtimeId: string) {
+  constructor(public readonly runtimeId: string, journal?: EventJournal) {
     this.rootScope = new Scope(`kernel:${runtimeId}`);
-    this.events = new EventStore(runtimeId);
+    this.events = new EventStore(runtimeId, journal);
   }
 
   get currentEpoch(): number {

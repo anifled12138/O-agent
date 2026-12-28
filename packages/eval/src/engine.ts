@@ -150,6 +150,8 @@ export class EvolutionEvalEngine {
     cases: EvalCase[];
     runner: TrialRunner;
     seed?: number;
+    /** Scripted trials are diagnostic only. */
+    replayOnly?: boolean;
   }): Promise<EvalExperimentReport> {
     const baseline = this.generations.get(params.baselineGenerationId);
     const candidate = this.generations.get(params.candidateGenerationId);
@@ -157,6 +159,9 @@ export class EvolutionEvalEngine {
       throw new Error('Both baseline and candidate generations must exist');
     }
 
+    if (!params.cases.length || new Set(params.cases.map(c => c.id)).size !== params.cases.length) {
+      throw new Error('Expected one pair per distinct task');
+    }
     const report: EvalExperimentReport = {
       id: newId('exp'),
       title: params.title,
@@ -174,6 +179,8 @@ export class EvolutionEvalEngine {
       payload: { experimentId: report.id, caseCount: params.cases.length },
     });
 
+    const passDiffs: number[] = [];
+    const savings: number[] = [];
     const pairedDiffs: number[] = [];
     let pairedRegressions = 0;
     let basePass = 0;
@@ -200,7 +207,10 @@ export class EvolutionEvalEngine {
       let candTrial!: EvalTrialResult;
 
       for (const item of order) {
-        const res = await params.runner(c, item.gen);
+        const res = await params.runner(structuredClone(c), structuredClone(item.gen)).catch(error => {
+          report.status = 'failed';
+          throw error;
+        });
         const trial: EvalTrialResult = {
           caseId: c.id,
           generationId: item.gen.id,
@@ -218,6 +228,8 @@ export class EvolutionEvalEngine {
       baseTokens += baseTrial.totalTokens;
       candTokens += candTrial.totalTokens;
       securityViolations += candTrial.securityViolations;
+      passDiffs.push(Number(candTrial.succeeded) - Number(baseTrial.succeeded));
+      savings.push(baseTrial.totalTokens - candTrial.totalTokens);
       pairedDiffs.push(candTrial.score - baseTrial.score);
     }
 
@@ -229,10 +241,13 @@ export class EvolutionEvalEngine {
     const tokenReductionRatio =
       baseTokens > 0 ? Number(((baseTokens - candTokens) / baseTokens).toFixed(4)) : 0;
 
-    let recommendation: 'promote' | 'reject' | 'inconclusive' = 'inconclusive';
+    const passDeltaCi95 = computePairedBootstrapCI(passDiffs, 1000, params.seed);
+    const tokenSavingsCi95 = computePairedBootstrapCI(savings, 1000, params.seed);
+    let recommendation: NonNullable<EvalExperimentReport['summary']>['recommendation'] = 'insufficient_evidence';
     if (securityViolations > 0 || pairedRegressions > 0 || passRateDelta < 0) {
       recommendation = 'reject';
-    } else if (passRateDelta > 0 || bootstrapCi95[0] > 0 || tokenReductionRatio >= 0.15) {
+    } else if (!params.replayOnly && n >= 3 && candPass > 0 && passDeltaCi95[0] >= 0 &&
+      (passDeltaCi95[0] > 0 || (tokenSavingsCi95[0] > 0 && tokenReductionRatio >= 0.15))) {
       recommendation = 'promote';
     }
 
@@ -241,6 +256,8 @@ export class EvolutionEvalEngine {
       candidatePassRate,
       passRateDelta,
       bootstrapCi95,
+      passDeltaCi95,
+      tokenSavingsCi95,
       tokenReductionRatio,
       pairedRegressions,
       recommendation,

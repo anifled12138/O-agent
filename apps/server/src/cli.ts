@@ -70,7 +70,7 @@ Usage:
     fallbackMasterSecrets: fallbackSecrets,
   });
   // Read-only commands NEVER trigger boot crash-recovery or start background schedulers!
-  await harness.init({ readOnly: isReadOnlyCommand });
+  await harness.init({ readOnly: isReadOnlyCommand, resumeInbox: false });
   harness.scheduler.stop();
   harness.cloudLink.stop();
 
@@ -210,6 +210,7 @@ Usage:
         uiArtifactsEnabled: harness.pluginCenter.isEnabled('core:ui-artifacts'),
         globalDataDir: dataDir,
         hooks: harness.runtimeHooks,
+        steeringQueue: harness.runManager.steeringQueue,
         budget,
         store: harness.store,
         signal: abort.signal,

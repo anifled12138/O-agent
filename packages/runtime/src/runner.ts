@@ -32,8 +32,8 @@ import {
   runVerificationGate,
   type VerificationSpec,
 } from './failure-verifier.js';
-import { StepMonitor, type StepGuidance } from './step-monitor.js';
-import type { RuntimeHookRegistry } from './hooks.js';
+import { createProgressAdvisor, StepMonitor, type StepGuidance } from './step-monitor.js';
+import { HookTimeoutError, RuntimeHookRegistry } from './hooks.js';
 import type { SteeringQueue } from './steering.js';
 import type { RuntimePersistencePort } from './ports.js';
 
@@ -77,6 +77,10 @@ export interface RunAgentParams {
   interactive?: boolean;
   budget?: Partial<RunBudget>;
   persistence?: RuntimePersistencePort;
+  inboxIds?: string[];
+  /** Synchronous host write inside the same transaction as admission. */
+  persistInboxMessage?: () => void;
+  onInboxAccepted?: () => void;
   steeringQueue?: SteeringQueue;
   hooks?: RuntimeHookRegistry;
   verifiers?: VerificationSpec[];
@@ -139,6 +143,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   const sm = new RunStateMachine('created');
   const budgetTracker = new BudgetTracker(params.budget, undefined, params.interactive);
   const monitor = new StepMonitor();
+  const batchHooks = params.hooks ?? new RuntimeHookRegistry();
+  if (!params.hooks) batchHooks.register(createProgressAdvisor());
   const taskState = createInitialTaskState(params.userPrompt, params.initialTaskState);
   const invocations: ToolInvocationRecord[] = [];
   const artifacts: RunArtifactRecord[] = [];
@@ -166,11 +172,16 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   };
 
   const transitionTo = (next: RunStatus, reason?: string) => {
+    const from = sm.current;
     sm.transition(next, reason);
     runRecord.status = sm.current;
-    if (reason) runRecord.stopReason = reason;
+    runRecord.stopReason = sm.isTerminal ? reason : undefined;
     runRecord.updatedAt = new Date().toISOString();
     params.persistence?.saveRun(runRecord);
+    params.kernel.events.append({
+      taskId: params.sessionId, kind: 'run.status_changed',
+      payload: { runId, branchId, stepIndex, from, to: next },
+    });
     params.emit?.({ type: 'run_status', runId, status: sm.current, reason });
   };
 
@@ -209,10 +220,28 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   let combinedReasoning = '';
   let stepIndex = 0;
   let verificationAttempt = 0;
+  let failedVerifications = 0;
+  let pluginContinuations = 0;
+  const decide = async (stage: 'beforeStep' | 'beforeRunComplete', report?: VerificationReport, answer?: string) => {
+    const decision = await params.hooks?.decide(stage, {
+      runId, branchId, sessionId: params.sessionId, workspaceDir: params.workspaceDir, stepIndex,
+      stepId: getActiveStepId(), usage: Object.freeze({ ...budgetTracker.usage }),
+      verification: report && structuredClone(report), answer,
+    });
+    if (decision) params.kernel.events.append({
+      taskId: params.sessionId, kind: 'run.hook_decision',
+      payload: { runId, branchId, stepIndex, stage, hookId: decision.hookId, action: decision.action },
+    });
+    return decision;
+  };
   const maxVerificationAttempts = Math.max(1, params.maxVerificationAttempts ?? 2);
   const contextWindow = params.modelClient.config.contextWindow || 128_000;
 
   try {
+    params.kernel.events.append({
+      taskId: params.sessionId, kind: 'task.created',
+      payload: { runId, branchId, model: params.modelClient.config.model, budget: budgetTracker.budget },
+    });
     transitionTo('running');
     await params.hooks?.emit('onRunStart', {
       runId,
@@ -244,7 +273,14 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
       content: params.userPrompt,
       createdAt: new Date().toISOString(),
     };
-    params.persistence?.appendTurn(userTurn);
+    if (params.inboxIds?.length) {
+      if (!params.steeringQueue || !params.persistence) throw new Error('Missing inbox persistence');
+      params.steeringQueue.accept(params.sessionId, params.inboxIds, () => {
+        params.persistInboxMessage?.();
+        params.persistence!.appendTurn(userTurn);
+      });
+      params.onInboxAccepted?.();
+    } else params.persistence?.appendTurn(userTurn);
 
     let llmMessages: ChatMessage[] = [
       { role: 'system', content: params.systemPrompt },
@@ -252,43 +288,33 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
       params.userMessage ?? { role: 'user', content: params.userPrompt },
     ];
 
-
-    params.kernel.events.append({
-      taskId: params.sessionId,
-      kind: 'task.created',
-      payload: {
-        runId,
-        model: params.modelClient.config.model,
-        budget: budgetTracker.budget,
-      },
-    });
-
     while (!sm.isTerminal) {
       if (params.signal?.aborted) {
         transitionTo('cancelled', '用户主动取消运行');
         break;
       }
 
+      const budgetCheck = budgetTracker.checkBeforeStep();
+      if (budgetCheck.exhausted) {
+        runRecord.budgetExhaustionReason = budgetCheck.reason;
+        transitionTo('budget_exhausted', budgetCheck.message);
+        break;
+      }
       // 1. Drain any real-time Steering instructions injected mid-run
-      const steered = params.steeringQueue?.drainSteering(params.sessionId) ?? [];
+      const steered = params.steeringQueue?.drainSteering(params.sessionId, s => {
+        params.persistence?.appendTurn({
+          id: newId('turn'), runId, sessionId: params.sessionId, stepIndex,
+          stepId: getActiveStepId(), branchId, role: s.source === 'async' ? 'guidance' : 'steering', content: s.content,
+          createdAt: s.consumedAt ?? new Date().toISOString(),
+        });
+      }) ?? [];
       if (steered.length > 0) {
         monitor.resetSequence();
         for (const s of steered) {
-          taskState.constraints.push(s.content.slice(0, 240));
-          params.persistence?.appendTurn({
-            id: newId('turn'),
-            runId,
-            sessionId: params.sessionId,
-            stepIndex,
-            stepId: getActiveStepId(),
-            branchId,
-            role: 'steering',
-            content: s.content,
-            createdAt: s.consumedAt ?? new Date().toISOString(),
-          });
+          if (s.source !== 'async') taskState.constraints.push(s.content.slice(0, 240));
           llmMessages.push({
             role: 'user',
-            content: `[用户在执行期间补充的新约束/引导]\n${s.content}`,
+            content: s.source === 'async' ? s.content : `[用户在执行期间补充的新约束/引导]\n${s.content}`,
           });
         }
         taskState.updatedAt = new Date().toISOString();
@@ -300,15 +326,16 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         });
       }
 
-      // 2. Check multi-dimensional budgets BEFORE starting the next step
-      const budgetCheck = budgetTracker.checkBeforeStep();
-      if (budgetCheck.exhausted) {
-        runRecord.budgetExhaustionReason = budgetCheck.reason;
-        transitionTo('budget_exhausted', budgetCheck.message);
+      stepIndex++;
+      const gate = await decide('beforeStep');
+      if (params.signal?.aborted) {
+        transitionTo('cancelled', '用户已停止运行');
         break;
       }
-
-      stepIndex++;
+      if (gate) {
+        transitionTo('failed', gate.reason);
+        break;
+      }
 
       // 3. Dynamic in-turn context compaction when approaching model context window
       const compactRes = await compactInTurnMessages({
@@ -344,11 +371,15 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         });
       }
 
+      const currentStepId = getActiveStepId();
       const lease = params.kernel.acquireLease({
         branchId: params.branchId,
       });
       try {
-        const currentStepId = getActiveStepId();
+        params.kernel.events.append({
+          taskId: params.sessionId, kind: 'run.step_started',
+          payload: { runId, branchId, stepIndex, stepId: currentStepId, epoch: lease.epoch },
+        });
         const kernelTools = lease
           .listContracts()
           .filter((c) => !params.excludeKernelTools?.has(c.name));
@@ -421,11 +452,16 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         }
 
         budgetTracker.recordModelRequest(response.usage);
+        params.kernel.events.append({
+          taskId: params.sessionId, kind: 'turn.model.response',
+          payload: { runId, branchId, stepIndex, stepId: currentStepId,
+            finishReason: response.finishReason, toolCount: response.toolCalls.length, usage: response.usage },
+        });
         await params.hooks?.emit('afterModelResponse', {
           runId,
           sessionId: params.sessionId,
           workspaceDir: params.workspaceDir,
-          stepIndex,
+          stepIndex, stepId: currentStepId, branchId,
           content: response.content,
           toolCalls: response.toolCalls,
           finishReason: response.finishReason,
@@ -473,13 +509,13 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           params.kernel.events.append({
             taskId: params.sessionId,
             kind: 'task.verifying',
-            payload: { runId, attempt: verificationAttempt + 1, mutatedPaths },
+            payload: { runId, branchId, stepIndex, attempt: verificationAttempt + 1, pathCount: mutatedPaths.length },
           });
           await params.hooks?.emit('beforeVerification', {
             runId,
             sessionId: params.sessionId,
             workspaceDir: params.workspaceDir,
-            stepIndex,
+            stepIndex, stepId: currentStepId, branchId,
             mutatedPaths,
             executedCommands,
           });
@@ -503,10 +539,44 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           params.kernel.events.append({
             taskId: params.sessionId,
             kind: 'verification.completed',
-            payload: { runId, status: report.status, summary: report.summary },
+            payload: { runId, branchId, stepIndex, status: report.status, attempt: report.attempt },
           });
 
+          await params.hooks?.emit('afterVerification', {
+            runId, sessionId: params.sessionId, workspaceDir: params.workspaceDir,
+            stepIndex, stepId: currentStepId, branchId, verification: structuredClone(report),
+          });
           if (report.status === 'passed' || report.status === 'skipped' || report.status === 'unverifiable') {
+            const decision = await decide('beforeRunComplete', report, response.content);
+            if (params.signal?.aborted) {
+              transitionTo('cancelled', '用户已停止运行');
+              break;
+            }
+            if (decision?.action === 'reject') {
+              transitionTo('failed', decision.reason);
+              break;
+            }
+            const steeringPending = params.steeringQueue?.listPending(params.sessionId).some(m => m.mode === 'steer');
+            if (steeringPending || decision?.action === 'continue') {
+              // Fresh user input takes precedence over plugin continuations.
+              if (!steeringPending && ++pluginContinuations > 2) {
+                transitionTo('failed', '插件连续要求补充执行，已达两次续跑上限');
+                break;
+              }
+              llmMessages.push({ role: 'assistant', content: response.content, reasoning: response.reasoning });
+              if (!steeringPending && decision) {
+                const content = '[运行时验收反馈] ' + decision.reason;
+                llmMessages.push({ role: 'user', content });
+                params.persistence?.appendTurn({
+                  id: newId('turn'), sessionId: params.sessionId, runId, stepIndex,
+                  stepId: currentStepId, branchId, role: 'guidance', content, createdAt: new Date().toISOString(),
+                });
+                params.emit?.({ type: 'run_guidance', runId, stepIndex, reason: 'plugin', message: decision.reason });
+              }
+              monitor.resetSequence();
+              transitionTo('running');
+              continue;
+            }
             transitionTo('completed');
             break;
           }
@@ -526,7 +596,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             transitionTo('budget_exhausted', limit.message);
             break;
           }
-          if (verificationAttempt < maxVerificationAttempts) {
+          if (++failedVerifications < maxVerificationAttempts) {
             transitionTo('running', '验证未通过，回灌失败证据继续修复');
             const feedback = `独立验证未通过，不能结束交付：\n${failedDetails}\n\n请根据上述失败证据定位原因并修复，然后再次验证。`;
             llmMessages.push({ role: 'assistant', content: response.content, reasoning: response.reasoning });
@@ -535,7 +605,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               id: newId('turn'),
               runId,
               sessionId: params.sessionId,
-              stepIndex,
+              stepIndex, stepId: currentStepId, branchId,
               role: 'verification',
               content: feedback,
               createdAt: new Date().toISOString(),
@@ -557,14 +627,26 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
 
         let stepSuccessCount = 0;
         let stepFailureCount = 0;
+        const recordToolEvent = (inv: ToolInvocationRecord) => {
+          params.kernel.events.append({
+            taskId: params.sessionId,
+            kind: inv.status === 'running' ? 'turn.tool.called' : 'turn.tool.result',
+            payload: {
+              runId, branchId, stepIndex, stepId: inv.stepId, invocationId: inv.id,
+              toolCallId: inv.toolCallId, toolName: inv.toolName, status: inv.status,
+              durationMs: inv.durationMs, failureClass: inv.failureClass,
+            },
+          });
+        };
         const fingerprints = new Map<ToolCallRequest, string>();
 
         const executeSingleTool = async (tc: ToolCallRequest) => {
           const startedMs = performance.now();
           const startedIso = new Date().toISOString();
           const toolStepId = getActiveStepId();
-          const cap = lease.getCapability(tc.name)?.contract;
-          const effectClass: EffectClass = cap?.effectClass ?? 'idempotent';
+          const cap = lease.getCapability(tc.name)?.contract ?? params.extraTools?.find(tool => tool.name === tc.name);
+          // An undeclared effect must never be treated as safe to repeat.
+          const effectClass: EffectClass = cap?.effectClass ?? 'irreversible';
 
           // Run beforeToolCall lifecycle hooks
           let effectiveArgs = tc.arguments;
@@ -598,7 +680,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                 finishedAt: new Date().toISOString(),
               };
               invocations.push(inv);
+              inv.stepId = toolStepId;
+              inv.branchId = branchId;
               params.persistence?.saveToolInvocation(inv);
+              recordToolEvent(inv);
               params.emit?.({ type: 'tool_result', invocation: inv });
               stepFailureCount++;
               return {
@@ -636,7 +721,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               finishedAt: new Date().toISOString(),
             };
             invocations.push(inv);
+            inv.stepId = toolStepId;
+            inv.branchId = branchId;
             params.persistence?.saveToolInvocation(inv);
+            recordToolEvent(inv);
             params.emit?.({ type: 'tool_result', invocation: inv });
             stepFailureCount++;
             return {
@@ -686,7 +774,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                 finishedAt: new Date().toISOString(),
               };
               invocations.push(inv);
+              inv.stepId = toolStepId;
+              inv.branchId = branchId;
               params.persistence?.saveToolInvocation(inv);
+              recordToolEvent(inv);
               params.emit?.({ type: 'tool_result', invocation: inv });
               stepFailureCount++;
               return {
@@ -719,6 +810,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           };
           invocations.push(invocation);
           params.persistence?.saveToolInvocation(invocation);
+          recordToolEvent(invocation);
           params.emit?.({ type: 'tool_start', invocation });
 
           const access: { onAccess?: (kind: 'read' | 'write', path: string) => void } = {};
@@ -761,6 +853,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                   {
                     invocationId: invocation.id,
                     access,
+                    recordChanges: changes => monitor.recordChanges(changes),
                     runId,
                     sessionId: params.sessionId,
                     workspaceDir: params.workspaceDir,
@@ -823,6 +916,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             invocation.durationMs = Math.round(performance.now() - startedMs);
             invocation.finishedAt = new Date().toISOString();
             params.persistence?.saveToolInvocation(invocation);
+            stepSuccessCount++;
+            recordToolEvent(invocation);
             params.emit?.({ type: 'tool_result', invocation, output: execRes.output });
 
             fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'done', execRes.output]));
@@ -831,27 +926,17 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               runId,
               sessionId: params.sessionId,
               workspaceDir: params.workspaceDir,
-              stepIndex,
+              stepIndex, stepId: toolStepId, branchId,
               toolCall: { ...tc, arguments: effectiveArgs },
               ok: true,
               output: execRes.output,
               durationMs: invocation.durationMs,
             });
 
-            params.kernel.events.append({
-              taskId: params.sessionId,
-              kind: 'turn.tool.result',
-              payload: {
-                runId,
-                toolName: tc.name,
-                status: 'done',
-                durationMs: invocation.durationMs,
-                summary: invocation.summary,
-              },
-            });
-
             return { tc, stepId: toolStepId, content: spilled.inlineContent };
           } catch (err) {
+            // Post-execution observer failures must not reclassify an already committed side effect.
+            if (invocation.status === 'done') throw err;
             const errMsg = err instanceof Error ? err.message : String(err);
             if (tc.name === 'run_command') commandFailures.set(commandKey, errMsg);
             const failureClass: RuntimeFailureClass = classifyToolFailure(errMsg, tc.name);
@@ -864,8 +949,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             invocation.durationMs = Math.round(performance.now() - startedMs);
             invocation.finishedAt = new Date().toISOString();
             params.persistence?.saveToolInvocation(invocation);
+            recordToolEvent(invocation);
             params.emit?.({ type: 'tool_result', invocation });
 
+            if (err instanceof HookTimeoutError) throw err;
             taskState.failedApproaches.push(`${tc.name}(${failureClass}): ${errMsg.slice(0, 120)}`);
             stepFailureCount++;
 
@@ -873,7 +960,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               runId,
               sessionId: params.sessionId,
               workspaceDir: params.workspaceDir,
-              stepIndex,
+              stepIndex, stepId: toolStepId, branchId,
               toolCall: { ...tc, arguments: effectiveArgs },
               ok: false,
               error: errMsg,
@@ -903,7 +990,11 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           );
 
         const toolResults = canParallel
-          ? await Promise.all(response.toolCalls.map((tc) => executeSingleTool(tc)))
+          ? await Promise.allSettled(response.toolCalls.map((tc) => executeSingleTool(tc))).then(results =>
+              results.map(result => {
+                if (result.status === 'rejected') throw result.reason;
+                return result.value;
+              }))
           : await (async () => {
               const out: Array<{ tc: ToolCallRequest; stepId?: string; content: string }> = [];
               for (const tc of response.toolCalls) {
@@ -943,20 +1034,19 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         const limit = budgetTracker.checkBeforeStep();
         const repeatedFailure = allToolsFailed && identicalBatches >= 3;
         const stopReason = limit.reason ?? (repeatedFailure ? 'max_no_progress' : undefined);
+        const cycle = monitor.cycle && Object.freeze({ ...monitor.cycle });
         const usage = Object.freeze({ ...budgetTracker.usage });
         params.kernel.events.append({
           taskId: params.sessionId,
           kind: 'run.step_reviewed',
-          payload: { runId, branchId, stepId: currentStepId, stepIndex, identicalBatches, allToolsFailed, stopReason },
+          payload: { runId, branchId, stepId: currentStepId, stepIndex, identicalBatches, cycle, allToolsFailed, stopReason },
         });
         const advice: StepGuidance[] = [];
-        const reminder = monitor.guidance(usage, allToolsFailed);
-        if (reminder) advice.push(reminder);
-        await params.hooks?.emit('afterToolBatch', {
+        await batchHooks.emit('afterToolBatch', {
           runId, sessionId: params.sessionId, workspaceDir: params.workspaceDir,
-          stepIndex, stepId: currentStepId, branchId, usage, identicalBatches, allToolsFailed, stopReason,
-          advise: (message) => {
-            if (message.trim() && advice.length < 4) advice.push({ reason: 'plugin', message: message.trim().slice(0, 500) });
+          stepIndex, stepId: currentStepId, branchId, usage, identicalBatches, cycle, allToolsFailed, stopReason,
+          advise: (message, reason = 'plugin') => {
+            if (message.trim() && advice.length < 4) advice.push({ reason, message: message.trim().slice(0, 500) });
           },
         });
         if (stopReason) {
@@ -965,7 +1055,12 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           break;
         }
         for (const { reason, message } of advice) {
-          llmMessages.push({ role: 'user', content: `[运行时提示]\n${message}` });
+          const content = `[运行时提示]\n${message}`;
+          llmMessages.push({ role: 'user', content });
+          params.persistence?.appendTurn({
+            id: newId('turn'), runId, sessionId: params.sessionId, stepIndex, stepId: currentStepId,
+            branchId, role: 'guidance', content, createdAt: new Date().toISOString(),
+          });
           params.kernel.events.append({
             taskId: params.sessionId, kind: 'run.guidance',
             payload: { runId, branchId, stepId: currentStepId, stepIndex, reason, identicalBatches },
@@ -973,7 +1068,14 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           params.emit?.({ type: 'run_guidance', runId, stepIndex, reason, message });
         }
       } finally {
-        await lease.release();
+        try {
+          await lease.release();
+        } finally {
+          params.kernel.events.append({
+            taskId: params.sessionId, kind: 'run.step_ended',
+            payload: { runId, stepIndex, branchId, stepId: currentStepId, status: sm.current },
+          });
+        }
       }
     }
   } catch (err) {
@@ -1009,7 +1111,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         taskId: params.sessionId,
         kind: eventKind,
         payload: {
-          runId,
+          runId, branchId, stepIndex,
           status: runRecord.status,
           stopReason: runRecord.stopReason,
           budgetExhaustionReason: runRecord.budgetExhaustionReason,

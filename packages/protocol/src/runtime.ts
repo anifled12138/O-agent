@@ -123,7 +123,7 @@ export interface TurnRecord {
   stepIndex: number;
   stepId?: string;
   branchId?: string;
-  role: 'user' | 'assistant' | 'tool' | 'steering' | 'verification';
+  role: 'user' | 'assistant' | 'tool' | 'steering' | 'guidance' | 'verification';
   content: string;
   reasoning?: string;
   toolCalls?: ToolCallRequest[];
@@ -191,6 +191,7 @@ export interface VerificationReport {
 }
 
 export interface SteeringMessage {
+  source?: 'async' | 'user';
   id: string;
   sessionId: string;
   runId?: string;

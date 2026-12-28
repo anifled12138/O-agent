@@ -14,6 +14,7 @@
     "build": "npm -w @harness/protocol run build && npm -w @harness/kernel -w @harness/provider run build && npm -w @harness/sandbox -w @harness/bootstrap -w @harness/dag -w @harness/eval run build && npm -w @harness/runtime -w @harness/wiki -w @harness/sync run build && npm -w @harness/server -w @harness/local-daemon -w @harness/web run build",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json && tsc --noEmit -p apps/web/tsconfig.json",
     "test": "vitest run",
+    "eval:headless": "tsx --tsconfig tsconfig.typecheck.json apps/server/src/eval/cli.ts",
     "test:watch": "vitest",
     "dev:server": "npm --workspace @harness/server run dev",
     "dev:daemon": "npm --workspace @harness/local-daemon run dev",

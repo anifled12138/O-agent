@@ -1,81 +1,57 @@
 import { newId, type SteeringMessage } from '@harness/protocol';
 
-/**
- * Pi-Agent / Claude-Code inspired Steering & Follow-Up Queue.
- * - `steer`: injected at the next safe tool/step boundary inside an active run.
- * - `follow_up`: queued to run automatically right after the current run reaches a terminal state.
- */
+export interface SteeringInbox {
+  push(item: SteeringMessage): void;
+  pending(sessionId: string): SteeringMessage[];
+  accept(sessionId: string, ids: string[], writeTurn: () => void): void;
+  clearUserMessages(sessionId: string): void;
+}
+
+/** Server uses the shared inbox. Standalone hosts can keep a process-local queue. */
 export class SteeringQueue {
   private readonly queues = new Map<string, SteeringMessage[]>();
+  constructor(private readonly inbox?: SteeringInbox) {}
 
-  enqueue(params: {
-    sessionId: string;
-    runId?: string;
-    mode: 'steer' | 'follow_up';
-    content: string;
-  }): SteeringMessage {
-    const clean = params.content.trim();
-    if (!clean) {
-      throw new Error('引导指令内容不能为空');
+  enqueue(params: Pick<SteeringMessage, 'sessionId' | 'mode' | 'content' | 'runId'>): SteeringMessage {
+    const content = params.content.trim();
+    if (!content) throw new Error('引导指令内容不能为空');
+    const item = { ...params, content, id: newId('steer'), createdAt: new Date().toISOString() };
+    if (this.inbox) this.inbox.push(item);
+    else {
+      const list = this.queues.get(item.sessionId) ?? [];
+      list.push(item);
+      this.queues.set(item.sessionId, list);
     }
-    const item: SteeringMessage = {
-      id: newId('steer'),
-      sessionId: params.sessionId,
-      runId: params.runId,
-      mode: params.mode,
-      content: clean,
-      createdAt: new Date().toISOString(),
-    };
-    const list = this.queues.get(params.sessionId) ?? [];
-    list.push(item);
-    this.queues.set(params.sessionId, list);
     return item;
   }
 
-  /**
-   * Drains all pending `steer` messages for the given session, marking them consumed.
-   * Leaves `follow_up` messages untouched until the current run finishes.
-   */
-  drainSteering(sessionId: string): SteeringMessage[] {
-    const list = this.queues.get(sessionId);
-    if (!list || list.length === 0) return [];
-    const now = new Date().toISOString();
-    const drained: SteeringMessage[] = [];
-    const remaining: SteeringMessage[] = [];
-    for (const item of list) {
-      if (item.mode === 'steer') {
-        drained.push({ ...item, consumedAt: now });
-      } else {
-        remaining.push(item);
-      }
-    }
-    if (remaining.length > 0) this.queues.set(sessionId, remaining);
+  listPending(sessionId: string): SteeringMessage[] {
+    return this.inbox?.pending(sessionId) ?? [...(this.queues.get(sessionId) ?? [])];
+  }
+
+  accept(sessionId: string, ids: string[], writeTurn: () => void): void {
+    if (!ids.length) return writeTurn();
+    if (this.inbox) return this.inbox.accept(sessionId, ids, writeTurn);
+    writeTurn();
+    const rest = this.listPending(sessionId).filter(item => !ids.includes(item.id));
+    if (rest.length) this.queues.set(sessionId, rest);
     else this.queues.delete(sessionId);
+  }
+
+  drainSteering(sessionId: string, write?: (item: SteeringMessage) => void): SteeringMessage[] {
+    const drained = this.listPending(sessionId).filter(item => item.mode === 'steer')
+      .map(item => ({ ...item, consumedAt: new Date().toISOString() }));
+    if (this.inbox && !write) throw new Error('Durable steering requires a turn writer');
+    this.accept(sessionId, drained.map(item => item.id), () => drained.forEach(item => write?.(item)));
     return drained;
   }
 
-  /** Shifts the next queued `follow_up` message for a session. */
-  shiftFollowUp(sessionId: string): SteeringMessage | undefined {
-    const list = this.queues.get(sessionId);
-    if (!list || list.length === 0) return undefined;
-    const idx = list.findIndex((m) => m.mode === 'follow_up');
-    if (idx < 0) return undefined;
-    const [picked] = list.splice(idx, 1);
-    if (list.length === 0) this.queues.delete(sessionId);
-    return { ...picked, consumedAt: new Date().toISOString() };
-  }
-
-  requeueFollowUp(item: SteeringMessage): void {
-    const queue = this.queues.get(item.sessionId) ?? [];
-    queue.unshift({ ...item, consumedAt: undefined });
-    this.queues.set(item.sessionId, queue);
-  }
-
-  listPending(sessionId: string): SteeringMessage[] {
-    return [...(this.queues.get(sessionId) ?? [])];
+  peekFollowUp(sessionId: string): SteeringMessage | undefined {
+    return this.listPending(sessionId).find(item => item.mode === 'follow_up');
   }
 
   clear(sessionId: string): void {
-    this.queues.delete(sessionId);
+    if (this.inbox) this.inbox.clearUserMessages(sessionId);
+    else this.queues.delete(sessionId);
   }
 }

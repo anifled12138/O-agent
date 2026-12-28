@@ -584,6 +584,7 @@ export async function runRealAgentTurn(params: {
   bootstrapEnabled?: boolean;
   uiArtifactsEnabled?: boolean;
   globalDataDir?: string;
+  inboxIds?: string[];
   steeringQueue?: SteeringQueue;
   hooks?: RuntimeHookRegistry;
   interactive?: boolean;
@@ -638,7 +639,7 @@ export async function runRealAgentTurn(params: {
     dataUrl: a.kind === 'image' && a.size <= 350_000 ? a.dataUrl : undefined,
   }));
   const userMsg: StoredMessage = {
-    id: newId('msg'),
+    id: params.inboxIds?.[0] ?? newId('msg'),
     sessionId: session.id,
     role: 'user',
     content: userContent,
@@ -646,8 +647,10 @@ export async function runRealAgentTurn(params: {
     toolCalls: [],
     createdAt: now,
   };
-  store.saveMessage(userMsg);
-  emit({ type: 'user_message', message: userMsg });
+  if (!params.inboxIds?.length) {
+    store.saveMessage(userMsg);
+    emit({ type: 'user_message', message: userMsg });
+  }
 
   if (priorMessages.length === 0 && (session.title === '新对话' || !session.title.trim())) {
     session.title = userContent.replace(/\s+/g, ' ').trim().slice(0, 32) || '新对话';
@@ -791,6 +794,9 @@ export async function runRealAgentTurn(params: {
       userPrompt: hydratedCurrentUser.content,
       userMessage: hydratedCurrentUser,
       userMessageId: userMsg.id,
+      inboxIds: params.inboxIds,
+      persistInboxMessage: () => store.saveMessage(userMsg),
+      onInboxAccepted: () => emit({ type: 'user_message', message: userMsg }),
       systemPrompt,
       priorMessages: priorChatMessages,
       initialTaskState: previousState,

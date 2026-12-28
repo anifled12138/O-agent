@@ -20,7 +20,7 @@ import {
   type WebSearchProviderKind,
 } from '@harness/kernel';
 import type { SecretVault } from '@harness/provider';
-import type { RuntimeHookRegistry } from '@harness/runtime';
+import { createProgressAdvisor, type RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from './store.js';
 import { createWorkspaceAttributionPlugin } from './plugins/workspace-attribution.js';
 import { createBranchStagingPlugin, type BranchStagingManager } from './plugins/branch-staging.js';
@@ -238,6 +238,19 @@ export class PluginCenter {
 
     if (this.runtimeHooks) {
       const hooks = this.runtimeHooks;
+      this.registerSpec({
+        id: 'core:progress-advisor',
+        name: '长任务与重复操作提醒',
+        description: '连续重复或长时间运行时提醒模型调整策略。关闭后仍保留强制熔断和显式预算。',
+        category: 'runtime',
+        defaultEnabled: true,
+        tools: [],
+        factory: () => ({
+          id: 'core:progress-advisor',
+          name: '长任务与重复操作提醒',
+          setup: (_kernel, scope) => { hooks.register(createProgressAdvisor(), scope); },
+        }),
+      });
       this.registerSpec({
         id: 'core:workspace-attribution',
         name: '工作区读写归因与选择性恢复',

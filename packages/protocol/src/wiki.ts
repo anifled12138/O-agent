@@ -141,7 +141,9 @@ export interface EvalExperimentReport {
     bootstrapCi95: [number, number];
     tokenReductionRatio: number;
     pairedRegressions: number;
-    recommendation: 'promote' | 'reject' | 'inconclusive';
+    passDeltaCi95: [number, number];
+    tokenSavingsCi95: [number, number];
+    recommendation: 'promote' | 'reject' | 'insufficient_evidence';
   };
   createdAt: string;
   completedAt?: string;

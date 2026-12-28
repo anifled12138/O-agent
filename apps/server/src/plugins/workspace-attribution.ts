@@ -78,7 +78,10 @@ export function createWorkspaceAttributionPlugin(params: {
     id: 'core:workspace-attribution',
     name: '工作区真实读写归因与联合恢复',
     setup(_kernel, scope) {
-      const unregister = hooks.register({
+      scope.effect('clear-workspace-attribution-hook', () => {
+        sessionLocks.clear();
+      });
+      hooks.register({
         id: 'plugin:workspace-attribution',
         priority: 30,
         failClosed: true,
@@ -100,6 +103,7 @@ export function createWorkspaceAttributionPlugin(params: {
                   ctx.access.onAccess = record;
                   return next();
                 },
+                ctx.recordChanges, ctx.hookSignal,
               ),
             );
           }
@@ -107,25 +111,22 @@ export function createWorkspaceAttributionPlugin(params: {
           if (COMMAND_EVIDENCE_TOOLS.has(toolName)) {
             return withSessionLock(ctx.sessionId, async () => {
               const before = await store.workspace.cas.capture(ctx.workspaceDir);
+              ctx.hookSignal?.throwIfAborted();
               store.workspace.begin(ctx.sessionId, invocation, stepId, before, ctx.workspaceDir);
               try {
                 return await next();
               } finally {
                 const after = await store.workspace.cas.capture(ctx.workspaceDir);
                 if (after.captureStatus !== 'complete') throw new Error('Incomplete command postimage');
-                store.workspace.finish(ctx.sessionId, invocation, after, []);
+                const evidence = store.workspace.finish(ctx.sessionId, invocation, after, [], 'unknown');
+                ctx.recordChanges?.(evidence.effects);
               }
             });
           }
 
           return next();
         },
-      });
-
-      scope.effect('unregister-workspace-attribution-hook', () => {
-        unregister();
-        sessionLocks.clear();
-      });
+      }, scope);
     },
   };
 }

@@ -151,6 +151,28 @@ describe('DeepSeek Harness Parity: bwrap Fail-Closed Sandbox, Persisted EventLog
     );
     expect(evtData.stats.totalTokens).toBe(280);
     expect(evtData.stats.cacheHitRate).toBeGreaterThan(0.5);
+    const url = `/api/v2/events?taskId=${session.id}&limit=2&afterId=`;
+    let cursor = 'start';
+    const replayed: string[] = [];
+    for (let i = 0; i <= evtData.events.length; i++) {
+      const page = await (await serverA.app.request(url + cursor)).json() as {
+        events: Array<{ digest: string }>; nextCursor: string; hasMore: boolean;
+      };
+      expect(page.events.length).toBeLessThanOrEqual(2);
+      replayed.push(...page.events.map(e => e.digest));
+      cursor = page.nextCursor;
+      if (!page.hasMore) break;
+    }
+    expect(replayed).toEqual(evtData.events.map(e => e.digest));
+    expect((await serverA.app.request(url + 'unknown')).status).toBe(400);
+    expect((await serverA.app.request('/api/v2/events?afterId=start&limit=-1')).status).toBe(400);
+
+    const plugin = 'core:progress-advisor';
+    expect(serverA.runtimeHooks.listIds()).toContain(plugin);
+    await serverA.pluginCenter.togglePlugin(plugin, false);
+    expect(serverA.runtimeHooks.listIds()).not.toContain(plugin);
+    await serverA.pluginCenter.togglePlugin(plugin, true);
+    expect(serverA.runtimeHooks.listIds().filter(id => id === plugin)).toHaveLength(1);
 
     // 3. Declarative Profile Export (zero secrets) -> Import into clean Server B!
     serverA.store.saveProvider(

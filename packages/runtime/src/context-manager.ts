@@ -112,6 +112,10 @@ export function hydrateTurnsToMessages(turns: TurnRecord[], users?: Map<string, 
       raw.push(hydrated);
       continue;
     }
+    if (t.role === 'guidance') {
+      raw.push({ role: 'user', content: t.content });
+      continue;
+    }
     if (t.role === 'steering') {
       raw.push({
         role: 'user',

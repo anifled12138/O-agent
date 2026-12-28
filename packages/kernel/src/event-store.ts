@@ -1,24 +1,45 @@
-import {
-  computeDigest,
-  computePrefixHash,
-  newId,
-  type EventEnvelope,
-  type EventKind,
-} from '@harness/protocol';
+import { computeDigest, computePrefixHash, newId, type EventEnvelope, type EventKind } from '@harness/protocol';
+import type { Scope } from './scope.js';
 
 export type EventListener = (event: EventEnvelope) => void | Promise<void>;
 
-/**
- * Append-only, tree-structured, content-addressed Event Store.
- * Supports tree-structured session branching and deterministic prefix-cache hashing.
- */
+/** A durable host supplies indexed reads and serializes parent selection with insertion. */
+export interface EventJournal {
+  transaction<T>(write: () => T): T;
+  lastSeq(): number;
+  lastId(taskId: string): string | null;
+  get(id: string): EventEnvelope | undefined;
+  read(taskId?: string, afterSeq?: number): EventEnvelope[];
+  put(event: EventEnvelope): void;
+}
+
+function freeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 export class EventStore {
-  private readonly events: EventEnvelope[] = [];
   private readonly byId = new Map<string, EventEnvelope>();
+  private readonly heads = new Map<string, string>();
   private readonly listeners = new Set<EventListener>();
   private seqCounter = 0;
+  private readonly pending: EventEnvelope[] = [];
+  private notifying = false;
+  private failures = 0;
 
-  constructor(private readonly runtimeId: string) {}
+  constructor(private readonly runtimeId: string, private readonly journal?: EventJournal) {}
+
+  get observerFailures() { return this.failures; }
+
+  private put(event: EventEnvelope) {
+    if (this.journal) return this.journal.put(event);
+    this.byId.set(event.id, event);
+    this.heads.set(event.taskId, event.id);
+    this.seqCounter = Math.max(this.seqCounter, event.seq);
+  }
 
   append<T extends Record<string, unknown>>(params: {
     taskId: string;
@@ -27,101 +48,98 @@ export class EventStore {
     kind: EventKind;
     payload: T;
   }): EventEnvelope<T> {
-    const parentId = params.parentEventId ?? this.getLastEventId(params.taskId);
-    const parent = parentId ? this.byId.get(parentId) : undefined;
-    const seq = ++this.seqCounter;
-    const timestamp = new Date().toISOString();
-    const prefixHash = computePrefixHash(parent?.prefixHash ?? null, {
-      kind: params.kind,
-      nodeId: params.nodeId,
-      payload: params.payload,
-    });
-    const baseRecord = {
-      id: newId('evt'),
-      taskId: params.taskId,
-      parentEventId: parentId ?? null,
-      nodeId: params.nodeId,
-      seq,
-      timestamp,
-      originRuntimeId: this.runtimeId,
-      kind: params.kind,
-      payload: params.payload,
-      prefixHash,
+    // Snapshot the JSON representation before hashing; callers retain their own mutable objects.
+    const payload: T = JSON.parse(JSON.stringify(params.payload));
+    const write = () => {
+      const parentId = params.parentEventId ?? this.getLastEventId(params.taskId);
+      const parent = parentId ? this.getById(parentId) : undefined;
+      if (parentId && !parent) throw new Error('Missing event parent: ' + parentId);
+      const { taskId, kind, nodeId } = params;
+      const base = {
+        id: newId('evt'), taskId, parentEventId: parentId, nodeId,
+        seq: (this.journal?.lastSeq() ?? this.seqCounter) + 1,
+        timestamp: new Date().toISOString(), originRuntimeId: this.runtimeId, kind, payload,
+        prefixHash: computePrefixHash(parent?.prefixHash ?? null, { kind, nodeId, payload }),
+      };
+      const event = freeze({ ...base, digest: computeDigest(base) });
+      this.put(event);
+      return event;
     };
-    const event: EventEnvelope<T> = {
-      ...baseRecord,
-      digest: computeDigest(baseRecord),
-    };
-    this.events.push(event);
-    this.byId.set(event.id, event);
-    for (const listener of this.listeners) {
-      try {
-        void listener(event);
-      } catch {
-        // Observer failures never break append-only durability.
-      }
-    }
+    const event = this.journal ? this.journal.transaction(write) : write();
+    this.notify(event);
     return event;
   }
 
-  /** Import externally synced events (idempotent by event ID & digest verification). */
-  importEvents(incoming: EventEnvelope[]): number {
-    let imported = 0;
-    for (const evt of incoming) {
-      if (this.byId.has(evt.id)) continue;
-      const { digest, ...rest } = evt;
-      const recomputed = computeDigest(rest);
-      if (recomputed !== digest) {
-        throw new Error(`Event integrity violation for ${evt.id}: digest mismatch`);
+  private notify(event: EventEnvelope) {
+    this.pending.push(event);
+    if (this.notifying) return;
+    this.notifying = true;
+    try {
+      for (const next of this.pending) {
+        for (const listener of [...this.listeners]) {
+          try {
+            const result = listener(next);
+            if (result) void Promise.resolve(result).catch(() => { this.failures++; });
+          } catch { this.failures++; }
+        }
       }
-      this.events.push(evt);
-      this.byId.set(evt.id, evt);
-      if (evt.seq > this.seqCounter) {
-        this.seqCounter = evt.seq;
-      }
-      imported++;
+    } finally {
+      this.pending.length = 0;
+      this.notifying = false;
     }
-    return imported;
   }
 
-  subscribe(listener: EventListener): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
+  importEvents(incoming: EventEnvelope[]): number {
+    const write = () => {
+      const batch = new Map<string, EventEnvelope>();
+      for (const evt of incoming) {
+        const { digest, ...rest } = evt;
+        const known = batch.get(evt.id) ?? this.getById(evt.id);
+        if (computeDigest(rest) !== digest || (known && known.digest !== digest)) {
+          throw new Error('Event integrity violation for ' + evt.id + ': digest mismatch');
+        }
+        if (!known) batch.set(evt.id, freeze(structuredClone(evt)));
+      }
+      for (const evt of batch.values()) this.put(evt);
+      return batch.size;
     };
+    return this.journal ? this.journal.transaction(write) : write();
+  }
+
+  subscribe(listener: EventListener, scope?: Scope): () => void {
+    const entry: EventListener = (event) => listener(event);
+    const unsubscribe = () => { this.listeners.delete(entry); };
+    scope?.effect('event-subscription', unsubscribe);
+    this.listeners.add(entry);
+    return unsubscribe;
   }
 
   getById(id: string): EventEnvelope | undefined {
-    return this.byId.get(id);
+    return this.journal ? freeze(this.journal.get(id)) : this.byId.get(id);
   }
 
   getTaskEvents(taskId: string, afterSeq = 0): EventEnvelope[] {
-    return this.events.filter((e) => e.taskId === taskId && e.seq > afterSeq);
+    if (this.journal) return this.journal.read(taskId, afterSeq).map(freeze);
+    return this.getAll().filter(e => e.taskId === taskId && e.seq > afterSeq);
   }
 
-  /** Reconstruct linear ancestry from a branch tip back to root. */
   getBranchAncestry(tipEventId: string): EventEnvelope[] {
     const chain: EventEnvelope[] = [];
-    let current = this.byId.get(tipEventId);
+    let current = this.getById(tipEventId);
     const seen = new Set<string>();
     while (current && !seen.has(current.id)) {
       seen.add(current.id);
       chain.push(current);
-      current = current.parentEventId ? this.byId.get(current.parentEventId) : undefined;
+      current = current.parentEventId ? this.getById(current.parentEventId) : undefined;
     }
     return chain.reverse();
   }
 
   getLastEventId(taskId: string): string | null {
-    for (let i = this.events.length - 1; i >= 0; i--) {
-      if (this.events[i].taskId === taskId) {
-        return this.events[i].id;
-      }
-    }
-    return null;
+    return this.journal ? this.journal.lastId(taskId) : this.heads.get(taskId) ?? null;
   }
 
   getAll(): EventEnvelope[] {
-    return [...this.events];
+    return this.journal ? this.journal.read().map(freeze) : [...this.byId.values()];
   }
 }

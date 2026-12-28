@@ -297,7 +297,7 @@ export class DomainWikiEngine {
     const scored: WikiRetrievalResult[] = [];
 
     for (const entry of this.entries.values()) {
-      if (entry.status === 'deprecated') continue;
+      if (entry.status !== 'stable') continue;
 
       // Stage 1: Metadata recall
       const haystack = `${entry.title} ${entry.domain} ${entry.intentTags.join(' ')}`.toLowerCase();
@@ -313,27 +313,24 @@ export class DomainWikiEngine {
         entry.envConstraints.os.length === 0 ||
         entry.envConstraints.os.includes(params.env.os);
       const capsOk =
-        availSet.size === 0 ||
         !(entry.envConstraints.requiredCapabilities ?? []).some((req) => !availSet.has(req));
-      const envCompatible = osOk && capsOk;
+      const kinds = entry.envConstraints.runtimeKind;
+      if (!osOk || !capsOk || (kinds?.length && !kinds.includes(params.env.runtimeKind))) continue;
 
       // Stage 3: Evidence + confidence re-ranking
       const textScore = Math.min(1, (tokenHits + matchedTags.length * 1.5) / Math.max(2, tokens.length));
       const evidenceBoost = Math.min(0.2, entry.evidenceRefs.length * 0.05);
-      const envMultiplier = envCompatible ? 1 : 0.35;
-      const score = Number(((textScore * 0.5 + entry.confidence * 0.5 + evidenceBoost) * envMultiplier).toFixed(4));
+      const score = Number((textScore * 0.5 + entry.confidence * 0.5 + evidenceBoost).toFixed(4));
 
       // Stage 4: Fast-path eligibility
       const useFastPath =
-        envCompatible &&
-        entry.status === 'stable' &&
         entry.confidence >= threshold &&
         entry.sopSteps.length > 0;
 
       scored.push({
         entry,
         score,
-        envCompatible,
+        envCompatible: true,
         useFastPath,
         matchedTags,
       });

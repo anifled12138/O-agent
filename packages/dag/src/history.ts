@@ -7,6 +7,7 @@ export function graphWorkspace(graph: DAGGraph) {
 import { type WorkspaceManifest, WorkspaceCAS, manifestHash } from './cas.js';
 export interface StepEvidence {
   stepId: string;
+  readCompleteness?: import('@harness/protocol').ReadCompleteness;
   reads: string[];
   writes: string[];
   effects: { path: string; before?: string; after?: string }[];
@@ -36,11 +37,15 @@ export function recordStep(
 }
 
 // History is ordered by commit, independently of UI plan order.
-export function fileDependencies(history: StepEvidence[]) {
+export function fileDependencies(history: Pick<StepEvidence, 'stepId' | 'reads' | 'writes' | 'readCompleteness'>[]) {
   const writers = new Map<string, string>();
   const deps = new Map<string, Set<string>>();
   for (const h of history) {
     const ids = deps.get(h.stepId) ?? new Set<string>();
+    // Unobserved command reads can depend on any last writer, including deletions.
+    if (h.readCompleteness && h.readCompleteness !== 'exact') {
+      for (const writer of writers.values()) if (writer !== h.stepId) ids.add(writer);
+    }
     for (const p of [...h.reads, ...h.writes]) {
       const writer = writers.get(p);
       if (writer && writer !== h.stepId) ids.add(writer);

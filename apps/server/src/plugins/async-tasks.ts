@@ -86,7 +86,7 @@ export class AsyncTaskCoordinator {
   private readonly coalesceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly wakeupCounts = new Map<string, number>();
   private disposed = false;
-  private wakeupDispatcher?: (sessionId: string, notificationPrompt: string) => void | Promise<void>;
+  private wakeupDispatcher?: (sessionId: string, notificationPrompt: string, ids: string[]) => void | Promise<void>;
   private subagentExecutor?: SubagentExecutor;
   private onTaskEvent?: (sessionId: string, event: { type: string; task: AsyncTaskRecord; message?: string }) => void;
 
@@ -96,7 +96,7 @@ export class AsyncTaskCoordinator {
     private readonly runManager: ActiveRunManager,
   ) {}
 
-  setWakeupDispatcher(fn: (sessionId: string, notificationPrompt: string) => void | Promise<void>): void {
+  setWakeupDispatcher(fn: (sessionId: string, notificationPrompt: string, ids: string[]) => void | Promise<void>): void {
     this.wakeupDispatcher = fn;
   }
 
@@ -220,6 +220,10 @@ export class AsyncTaskCoordinator {
     return killed;
   }
 
+  activate(): void {
+    this.disposed = false;
+  }
+
   disposeAll(): void {
     this.disposed = true;
     for (const timer of this.coalesceTimers.values()) clearTimeout(timer);
@@ -283,16 +287,13 @@ export class AsyncTaskCoordinator {
     message: string,
   ): void {
     this.cancelMatchingConditionalTimers(sessionId, sourceTaskId);
-    const ev = this.store.async.enqueueInbox({ sessionId, sourceTaskId, kind, message });
+    this.store.async.enqueueInbox({ sessionId, sourceTaskId, kind, message });
+    if (!this.runManager.isRunning(sessionId)) this.scheduleWakeup(sessionId);
+  }
 
-    // If session is actively running, inject immediately via SteeringQueue at next tool boundary
-    if (this.runManager.isRunning(sessionId)) {
-      this.runManager.steer(sessionId, `[后台异步通知]\n${message}`, 'steer');
-      this.store.async.markInboxDelivered([ev.id]);
-      return;
-    }
-
-    // Otherwise schedule a 250ms coalescing wakeup so concurrent completions batch into 1 turn
+  scheduleWakeup(sessionId: string): void {
+    if (this.disposed || !this.store.async.listPendingInbox(sessionId)
+      .some(e => e.kind !== 'steer' && e.kind !== 'follow_up')) return;
     if (this.coalesceTimers.has(sessionId)) return;
     const timer = setTimeout(() => {
       this.coalesceTimers.delete(sessionId);
@@ -303,19 +304,14 @@ export class AsyncTaskCoordinator {
   }
 
   private flushInboxWakeup(sessionId: string): void {
-    const pending = this.store.async.listPendingInbox(sessionId);
+    if (this.disposed) return;
+    const pending = this.store.async.listPendingInbox(sessionId).filter(e => e.kind !== 'steer' && e.kind !== 'follow_up');
     if (pending.length === 0) {
       this.syncSessionWaitingStatus(sessionId);
       return;
     }
 
-    // If a run started during the 250ms coalesce window, steer it instead of starting a duplicate run
-    if (this.runManager.isRunning(sessionId)) {
-      const merged = pending.map((p) => `- ${p.message}`).join('\n');
-      this.runManager.steer(sessionId, `[后台异步通知 (${pending.length} 条)]\n${merged}`, 'steer');
-      this.store.async.markInboxDelivered(pending.map((p) => p.id));
-      return;
-    }
+    if (this.runManager.isRunning(sessionId)) return;
 
     const used = this.wakeupCounts.get(sessionId) ?? 0;
     if (used >= MAX_CONSECUTIVE_AUTO_WAKEUPS) {
@@ -325,7 +321,6 @@ export class AsyncTaskCoordinator {
     this.wakeupCounts.set(sessionId, used + 1);
 
     const ids = pending.map((p) => p.id);
-    this.store.async.markInboxDelivered(ids);
     const mergedPrompt = [
       `[系统异步唤醒通知：收到 ${pending.length} 条后台任务事件]`,
       ...pending.map((p, idx) => `${idx + 1}. (${p.kind}) ${p.message}`),
@@ -333,7 +328,7 @@ export class AsyncTaskCoordinator {
     ].join('\n');
 
     if (this.wakeupDispatcher) {
-      void Promise.resolve(this.wakeupDispatcher(sessionId, mergedPrompt)).catch(() => {
+      void Promise.resolve().then(() => this.wakeupDispatcher!(sessionId, mergedPrompt, ids)).catch(() => {
         this.syncSessionWaitingStatus(sessionId);
       });
     }
@@ -736,6 +731,7 @@ export function createAsyncTasksPlugin(params: {
     id: 'core:async-tasks',
     name: '异步任务与响应式唤醒引擎',
     setup(kernel, scope) {
+      coordinator.activate();
       kernel.registerScopedCapability(
         scope,
         makeContract(

@@ -13,6 +13,13 @@ export class Scope {
   private readonly disposers: Array<{ label: string; fn: Disposer }> = [];
   private readonly children = new Set<Scope>();
   private disposed = false;
+  private readonly drains: Disposer[] = [];
+
+  /** Stop admitting new work before resources used by in-flight callbacks are reclaimed. */
+  beforeDispose(drain: Disposer): void {
+    if (this.disposed) throw new Error('Cannot register drain on a disposed scope');
+    this.drains.push(drain);
+  }
 
   constructor(
     public readonly name: string,
@@ -29,7 +36,7 @@ export class Scope {
   }
 
   get effectCount(): number {
-    return this.disposers.length;
+    return this.disposers.length + this.drains.length;
   }
 
   /** Register a side-effect disposer bound to this scope's lifetime. */
@@ -56,6 +63,14 @@ export class Scope {
     this.disposed = true;
     const errors: string[] = [];
     let disposedCount = 0;
+
+    if (this.drains.length) {
+      const results = await Promise.allSettled(this.drains.splice(0).map(async drain => drain()));
+      for (const result of results) {
+        if (result.status === 'fulfilled') disposedCount++;
+        else errors.push('drain: ' + String(result.reason));
+      }
+    }
 
     // 1. Dispose child scopes
     for (const child of Array.from(this.children).reverse()) {

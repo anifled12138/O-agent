@@ -59,7 +59,12 @@ export function createFailureImmunityPlugin(params: {
     id: 'core:failure-immunity',
     name: '零常驻 Token 踩坑免疫库',
     setup(_kernel, scope) {
-      const unregister = hooks.register({
+      scope.effect('clear-failure-immunity-hook', () => {
+        recentFailures.clear();
+        pendingHintsBySession.clear();
+        lastInjectedCardBySession.clear();
+      });
+      hooks.register({
         id: 'plugin:failure-immunity',
         priority: 45,
         failClosed: false,
@@ -217,26 +222,14 @@ export function createFailureImmunityPlugin(params: {
           if (!hints || hints.length === 0) return;
           pendingHintsBySession.delete(ctx.sessionId);
           const hintBlock = hints.map((h) => h.text).join('\n');
-          // Attach concise immunity hint only to the latest message without altering historical prefix!
-          const next = [...ctx.messages];
-          const last = next[next.length - 1];
-          if (last && (last.role === 'tool' || last.role === 'user')) {
-            next[next.length - 1] = {
-              ...last,
-              content: `${last.content}\n\n${hintBlock}`,
-            };
-            return next;
-          }
-          return next;
+          return [...ctx.messages, { role: 'user' as const, content: hintBlock }];
         },
-      });
-
-      scope.effect('unregister-failure-immunity-hook', () => {
-        unregister();
-        recentFailures.clear();
-        pendingHintsBySession.clear();
-        lastInjectedCardBySession.clear();
-      });
+        onRunEnd: ({ sessionId }) => {
+          recentFailures.delete(sessionId);
+          lastInjectedCardBySession.delete(sessionId);
+          pendingHintsBySession.delete(sessionId);
+        },
+      }, scope);
     },
   };
 }

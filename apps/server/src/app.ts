@@ -33,7 +33,7 @@ import {
 } from '@harness/provider';
 import { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
-import { RuntimeHookRegistry, normalizeRunBudget } from '@harness/runtime';
+import { SteeringQueue, RuntimeHookRegistry, normalizeRunBudget } from '@harness/runtime';
 import {
   ApprovalBroker,
   type ApprovalDecision,
@@ -146,25 +146,10 @@ export class HarnessServerApp {
     this.store = new HarnessStore(
       config.dataDir === ':memory:' ? ':memory:' : path.join(config.dataDir, 'harness.db'),
     );
-    this.kernel = new Microkernel(config.runtimeId);
-    // Re-hydrate persisted event chain from SQLite BEFORE subscribing so seq & prefixHash continue seamlessly across restarts
-    try {
-      const persistedEvents = this.store.listEvents({ limit: 2000 });
-      if (persistedEvents.length > 0) {
-        this.kernel.events.importEvents(persistedEvents);
-      }
-    } catch {
-      // Non-fatal if legacy DB contains unreadable rows
-    }
-    // Persist every append-only kernel/agent event into SQLite with SHA-256 digest & prefixHash
-    this.kernel.events.subscribe((evt) => {
-      try {
-        this.store.saveEvent(evt);
-      } catch {
-        // Non-fatal
-      }
+    this.kernel = new Microkernel(config.runtimeId, this.store.createEventJournal());
+    this.runtimeHooks = new RuntimeHookRegistry(({ sessionId, ...payload }) => {
+      this.kernel.events.append({ taskId: sessionId, kind: 'run.hook_failed', payload });
     });
-    this.runtimeHooks = new RuntimeHookRegistry();
     this.bootstrap = new BootstrapEngine(this.kernel);
     this.mcpManager = new McpManager(this.kernel, this.store, this.vault);
     this.toolManager = new ToolWorkshopManager(
@@ -193,7 +178,7 @@ export class HarnessServerApp {
     );
     this.approvalBroker = new ApprovalBroker();
     this.interactionBroker = new InteractionBroker();
-    this.runManager = new ActiveRunManager();
+    this.runManager = new ActiveRunManager(new SteeringQueue(this.store.async.steeringInbox()));
     this.scheduler = new CronScheduler(this.store, async (job) => {
       let session = job.sessionId ? this.store.getSession(job.sessionId) : undefined;
       if (!session) {
@@ -291,7 +276,7 @@ export class HarnessServerApp {
     );
 
     // Reactive Wakeup Dispatcher: automatically resumes idle/waiting_async sessions when background tasks finish
-    this.asyncCoordinator.setWakeupDispatcher(async (sessionId, notificationPrompt) => {
+    this.asyncCoordinator.setWakeupDispatcher(async (sessionId, notificationPrompt, ids) => {
       const latestSession = this.store.getSession(sessionId);
       if (!latestSession) return;
       let modelClient;
@@ -307,6 +292,7 @@ export class HarnessServerApp {
           taskMode: 'continue',
           session: latestSession,
           userContent: notificationPrompt,
+          inboxIds: ids,
           modelClient,
           kernel: this.kernel,
           bootstrap: this.bootstrap,
@@ -352,7 +338,10 @@ export class HarnessServerApp {
         toolCalls: res.toolCalls,
       };
     });
-    this.runManager.setFollowUpDispatcher(async (sessionId, content) => {
+    this.runManager.onIdle = id => {
+      if (this.pluginCenter.isEnabled('core:async-tasks')) this.asyncCoordinator.scheduleWakeup(id);
+    };
+    this.runManager.setFollowUpDispatcher(async (sessionId, content, inboxId) => {
       const latestSession = this.store.getSession(sessionId);
       if (!latestSession) return;
       const modelClient = this.resolveModelClient(latestSession.providerId, latestSession.model);
@@ -361,6 +350,7 @@ export class HarnessServerApp {
           interactive: true,
           session: latestSession,
           userContent: content,
+          inboxIds: [inboxId],
           modelClient,
           kernel: this.kernel,
           bootstrap: this.bootstrap,
@@ -388,7 +378,7 @@ export class HarnessServerApp {
     this.setupRoutes();
   }
 
-  async init(options?: { readOnly?: boolean }): Promise<void> {
+  async init(options?: { readOnly?: boolean; resumeInbox?: boolean }): Promise<void> {
     if (!options?.readOnly) {
       this.store.runtime.recoverOrphanedRunsOnBoot(this.config.runtimeId);
       this.store.async.recoverOrphanedTasksOnBoot(this.config.runtimeId);
@@ -445,6 +435,11 @@ export class HarnessServerApp {
           this.vault.encrypt(process.env.ANTHROPIC_API_KEY),
           true,
         );
+      }
+    }
+    if (!options?.readOnly && options?.resumeInbox !== false) {
+      for (const id of this.store.async.pendingSessions()) {
+        if (!this.store.runtime.getActiveLease(id) && this.store.getSession(id)) this.runManager.resumePending(id);
       }
     }
   }
@@ -2491,7 +2486,16 @@ export class HarnessServerApp {
     this.app.get('/api/v2/events', (c) => {
       const taskId = c.req.query('taskId') || undefined;
       const kind = c.req.query('kind') || undefined;
-      const limit = Number(c.req.query('limit') ?? 100) || 100;
+      const limit = Number(c.req.query('limit') ?? 100);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+        return c.json({ error: 'limit must be an integer between 1 and 1000' }, 400);
+      }
+      const afterId = c.req.query('afterId');
+      if (afterId !== undefined) {
+        const page = this.store.replayEvents(afterId, taskId, kind, limit);
+        if (!page) return c.json({ error: 'Unknown event cursor' }, 400);
+        return c.json(page);
+      }
       return c.json({
         events: this.store.listEvents({ taskId, kind, limit }),
         chain: this.store.verifyEventChain(),

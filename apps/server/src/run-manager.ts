@@ -24,10 +24,24 @@ interface ActiveRun {
  */
 export class ActiveRunManager {
   private readonly runs = new Map<string, ActiveRun>();
-  public readonly steeringQueue = new SteeringQueue();
-  private followUpDispatcher?: (sessionId: string, content: string) => void | Promise<void>;
+  constructor(public readonly steeringQueue = new SteeringQueue()) {}
 
-  setFollowUpDispatcher(handler: (sessionId: string, content: string) => void | Promise<void>): void {
+  onIdle?: (sessionId: string) => void;
+
+  resumePending(sessionId: string): void {
+    if (this.isRunning(sessionId) || this.reserved.has(sessionId)) return;
+    const item = this.steeringQueue.peekFollowUp(sessionId);
+    const dispatch = this.followUpDispatcher;
+    if (!item || !dispatch) {
+      this.onIdle?.(sessionId);
+      return;
+    }
+    // The row stays pending until the new user turn commits. Never spin on dispatcher failure.
+    void Promise.resolve().then(() => dispatch(sessionId, item.content, item.id)).catch(() => undefined);
+  }
+  private followUpDispatcher?: (sessionId: string, content: string, inboxId: string) => void | Promise<void>;
+
+  setFollowUpDispatcher(handler: (sessionId: string, content: string, inboxId: string) => void | Promise<void>): void {
     this.followUpDispatcher = handler;
   }
 
@@ -97,8 +111,10 @@ export class ActiveRunManager {
       }
     };
 
+    let runFailed = false;
     run.promise = executor({ signal: abortController.signal, emit })
       .catch(() => {
+        runFailed = true;
         // Error event already emitted by agent-runner
       })
       .finally(() => {
@@ -110,15 +126,7 @@ export class ActiveRunManager {
           }
         }, 30_000).unref?.();
 
-        if (!run.stoppedByUser && this.followUpDispatcher) {
-          const nextFollowUp = this.steeringQueue.shiftFollowUp(sessionId);
-          if (nextFollowUp) {
-            const dispatch = this.followUpDispatcher;
-            void Promise.resolve()
-              .then(() => dispatch(sessionId, nextFollowUp.content))
-              .catch(() => this.steeringQueue.requeueFollowUp(nextFollowUp));
-          }
-        }
+        if (!run.stoppedByUser && !runFailed) this.resumePending(sessionId);
       });
 
     this.runs.set(sessionId, run);

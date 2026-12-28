@@ -34,16 +34,21 @@ describe('Domain Wiki Post-Task Reviewer, SOP-to-DAG Compilation & Paired A/B Ev
     });
     expect(candidate.status).toBe('candidate');
 
+    expect(wiki.retrieve({ query: 'deploy', env: linuxEnv })).toEqual([]);
     const stable = await wiki.mergeCandidate(candidate.id);
     expect(stable.status).toBe('stable');
 
-    // Linux retrieval hits fast-path; Windows retrieval marks envCompatible=false & blocks fast-path!
+    // Incompatible entries must not consume the retrieval budget.
     const linuxHits = wiki.retrieve({ query: 'deploy ubuntu systemd', env: linuxEnv });
     expect(linuxHits[0]?.useFastPath).toBe(true);
 
     const winHits = wiki.retrieve({ query: 'deploy ubuntu systemd', env: winEnv });
-    expect(winHits[0]?.envCompatible).toBe(false);
-    expect(winHits[0]?.useFastPath).toBe(false);
+    expect(winHits).toEqual([]);
+
+    await wiki.upsertEntry({ ...stable, envConstraints: { requiredCapabilities: ['deploy'], runtimeKind: ['cloud'] } });
+    expect(wiki.retrieve({ query: 'deploy', env: linuxEnv, availableCapabilities: [] })).toEqual([]);
+    expect(wiki.retrieve({ query: 'deploy', env: winEnv, availableCapabilities: ['deploy'] })).toEqual([]);
+    expect(wiki.retrieve({ query: 'deploy', env: linuxEnv, availableCapabilities: ['deploy'] })).toHaveLength(1);
 
     // Compile stable SOP directly into Fast-Path DAG skeleton
     const fastDag = wiki.compileSopToDag({

@@ -29,6 +29,8 @@ export interface AsyncTaskRecord {
 }
 
 export type InboxEventKind =
+  | 'steer'
+  | 'follow_up'
   | 'task_completed'
   | 'task_failed'
   | 'task_timeout_notice'
@@ -215,7 +217,7 @@ export class AsyncTaskStore {
   listPendingInbox(sessionId: string): InboxEventRecord[] {
     const rows = this.db
       .prepare(
-        'SELECT * FROM session_inbox WHERE session_id = ? AND delivered_at IS NULL ORDER BY created_at ASC',
+        'SELECT * FROM session_inbox WHERE session_id = ? AND delivered_at IS NULL ORDER BY rowid ASC',
       )
       .all(sessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
@@ -229,14 +231,51 @@ export class AsyncTaskStore {
     }));
   }
 
-  markInboxDelivered(ids: string[]): void {
-    if (ids.length === 0) return;
-    const now = new Date().toISOString();
-    const stmt = this.db.prepare('UPDATE session_inbox SET delivered_at = ? WHERE id = ?');
-    for (const id of ids) {
-      stmt.run(now, id);
-    }
+  steeringInbox(): import('@harness/runtime').SteeringInbox {
+    return {
+      push: item => {
+        this.db.prepare(`INSERT INTO session_inbox
+          (id,session_id,source_task_id,kind,message,created_at) VALUES(?,?,?,?,?,?)`)
+          .run(item.id, item.sessionId, item.runId ?? '', item.mode, item.content, item.createdAt);
+      },
+      pending: sessionId => this.listPendingInbox(sessionId).map(row => {
+        const user = row.kind === 'steer' || row.kind === 'follow_up';
+        return {
+          id: row.id, sessionId, createdAt: row.createdAt, source: user ? 'user' : 'async',
+          runId: user && row.sourceTaskId ? row.sourceTaskId : undefined,
+          mode: row.kind === 'follow_up' ? 'follow_up' : 'steer',
+          content: user ? row.message : '[后台异步通知]\n' + row.message,
+        };
+      }),
+      accept: (sessionId, ids, writeTurn) => {
+        this.db.exec('SAVEPOINT inbox_accept');
+        try {
+          const ack = this.db.prepare(
+            'UPDATE session_inbox SET delivered_at=? WHERE id=? AND session_id=? AND delivered_at IS NULL',
+          );
+          const now = new Date().toISOString();
+          for (const id of ids) {
+            if (ack.run(now, id, sessionId).changes !== 1) throw new Error('Inbox entry already delivered');
+          }
+          writeTurn();
+          this.db.exec('RELEASE inbox_accept');
+        } catch (err) {
+          this.db.exec('ROLLBACK TO inbox_accept; RELEASE inbox_accept');
+          throw err;
+        }
+      },
+      clearUserMessages: sessionId => {
+        this.db.prepare(`DELETE FROM session_inbox WHERE session_id=? AND delivered_at IS NULL
+          AND kind IN ('steer','follow_up')`).run(sessionId);
+      },
+    };
   }
+
+  pendingSessions(): string[] {
+    return this.db.prepare("SELECT DISTINCT session_id FROM session_inbox WHERE delivered_at IS NULL AND kind <> 'steer'")
+      .all().map(row => String(row.session_id));
+  }
+
 
   deleteSessionData(sessionId: string): void {
     this.db.prepare('DELETE FROM session_inbox WHERE session_id = ?').run(sessionId);

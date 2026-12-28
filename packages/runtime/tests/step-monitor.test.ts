@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { Microkernel } from '@harness/kernel';
 import { MockModelClient } from '@harness/provider';
 import { normalizeRunBudget, runAgentRuntime, RuntimeHookRegistry } from '../src/index.js';
-import { StepMonitor } from '../src/step-monitor.js';
+import { createProgressAdvisor, StepMonitor } from '../src/step-monitor.js';
 
 async function exercise(outputs: number[], hooks?: RuntimeHookRegistry, maxSteps?: number) {
   const kernel = new Microkernel('steps');
@@ -68,8 +68,13 @@ it('ignores parallel ordering and uses elapsed time for slow steps', () => {
   expect(monitor.observe(['b', 'a'], false)).toBe(1);
   const usage = { steps: 1, elapsedMs: 600000, modelRequests: 1, promptTokens: 0, completionTokens: 0,
     cachedPromptTokens: 0, totalTokens: 0, consecutiveFailures: 0, noProgressSteps: 0 };
-  expect(monitor.guidance(usage, false)?.reason).toBe('long_run');
-  expect(monitor.guidance(usage, false)).toBeUndefined();
+  const plugin = createProgressAdvisor();
+  const notices: string[] = [];
+  const ctx = { usage, sessionId: 's', runId: 'r', workspaceDir: '.', stepIndex: 1,
+    identicalBatches: 1, allToolsFailed: false, advise: (message: string) => { notices.push(message); } };
+  plugin.afterToolBatch!(ctx);
+  plugin.afterToolBatch!(ctx);
+  expect(notices).toHaveLength(1);
 });
 
 it('ends a run even when its start hook rejects it', async () => {

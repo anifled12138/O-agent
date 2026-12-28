@@ -115,8 +115,11 @@ export class WorkspaceStore {
     { sessionId, toolCallId, workspaceDir }: { sessionId: string; toolCallId: string; workspaceDir: string },
     step: string,
     execute: (record: NonNullable<CapabilityExecutionContext['onAccess']>) => Promise<T>,
+    recordChanges?: (effects: StepEvidence['effects']) => void,
+    signal?: AbortSignal,
   ) {
     const before = await this.cas.capture(workspaceDir);
+    signal?.throwIfAborted();
     const reads = new Set<string>();
     const writes = new Set<string>();
     this.begin(sessionId, toolCallId, step, before, workspaceDir);
@@ -143,7 +146,8 @@ export class WorkspaceStore {
       changes.writes.some((p) => 'sha256:' + after.files[p] !== digest)
     )
       throw new Error('Written file changed before capture, reconciliation required');
-    this.finish(sessionId, toolCallId, after, reads);
+    const evidence = this.finish(sessionId, toolCallId, after, reads);
+    recordChanges?.(evidence.effects);
     return result;
   }
 
@@ -167,12 +171,14 @@ export class WorkspaceStore {
       .run(session, invocation, step, this.saveManifest(before), workspace);
   }
 
-  finish(session: string, invocation: string, after: WorkspaceManifest, reads: Iterable<string>) {
+  finish(session: string, invocation: string, after: WorkspaceManifest, reads: Iterable<string>,
+    completeness?: StepEvidence['readCompleteness']) {
     const row = this.db
       .prepare('SELECT * FROM workspace_effects WHERE session=? AND invocation=? AND after_json IS NULL')
       .get(session, invocation);
     if (!row) throw new Error('Missing pending invocation');
     const evidence = recordStep(String(row.step), this.loadManifest(row.before_json), after, reads);
+    if (completeness) evidence.readCompleteness = completeness;
     const result = this.db
       .prepare(
         'UPDATE workspace_effects SET after_json=?, evidence_json=? WHERE seq=? AND after_json IS NULL',

@@ -295,6 +295,7 @@ export class HarnessStore {
         digest TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_events_seq ON events(seq);
     `);
 
     this.ensureColumn('sessions', 'model', 'TEXT');
@@ -846,10 +847,43 @@ export class HarnessStore {
     this.db.prepare('DELETE FROM scheduled_jobs WHERE id = ?').run(id);
   }
 
+  createEventJournal(): import('@harness/kernel').EventJournal {
+    const db = this.db;
+    const last = db.prepare('SELECT id FROM events WHERE task_id=? ORDER BY seq DESC, rowid DESC LIMIT 1');
+    const seq = db.prepare('SELECT MAX(seq) AS n FROM events');
+    const byId = db.prepare('SELECT * FROM events WHERE id=?');
+    return {
+      transaction<T>(write: () => T): T {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const result = write();
+          db.exec('COMMIT');
+          return result;
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+      },
+      lastId: (taskId) => (last.get(taskId)?.id as string | undefined) ?? null,
+      lastSeq: () => Number(seq.get()?.n ?? 0),
+      get: (id) => {
+        const row = byId.get(id);
+        return row && this.eventFromRow(row);
+      },
+      read: (taskId, afterSeq = 0) => {
+        const rows = taskId === undefined
+          ? db.prepare('SELECT * FROM events ORDER BY rowid').all()
+          : db.prepare('SELECT * FROM events WHERE task_id=? AND seq>? ORDER BY seq,rowid').all(taskId, afterSeq);
+        return rows.map(row => this.eventFromRow(row));
+      },
+      put: (event) => this.saveEvent(event),
+    };
+  }
+
   saveEvent(evt: EventEnvelope): void {
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO events (
+        `INSERT INTO events (
            id, task_id, parent_event_id, node_id, seq, timestamp,
            origin_runtime_id, kind, payload_json, prefix_hash, digest
          )
@@ -870,6 +904,23 @@ export class HarnessStore {
       );
   }
 
+  /** Forward-only event pages. IDs are stable across restarts and imported sequence collisions. */
+  replayEvents(afterId: string, taskId?: string, kind?: string, limit = 100) {
+    const cursor = afterId === 'start' ? 0
+      : this.db.prepare('SELECT rowid AS pos FROM events WHERE id=?').get(afterId)?.pos;
+    if (cursor === undefined) return undefined;
+    const clauses = ['rowid > ?'];
+    const args: (number | string)[] = [Number(cursor)];
+    if (taskId) { clauses.push('task_id=?'); args.push(taskId); }
+    if (kind) { clauses.push('kind=?'); args.push(kind); }
+    args.push(limit + 1);
+    const rows = this.db.prepare(
+      'SELECT * FROM events WHERE ' + clauses.join(' AND ') + ' ORDER BY rowid LIMIT ?',
+    ).all(...args);
+    const events = rows.slice(0, limit).map(row => this.eventFromRow(row));
+    return { events, nextCursor: events.at(-1)?.id ?? afterId, hasMore: rows.length > limit };
+  }
+
   listEvents(filters?: { taskId?: string; kind?: string; limit?: number }): EventEnvelope[] {
     const limit = Math.min(Math.max(Number(filters?.limit ?? 200), 1), 1000);
     const clauses: string[] = [];
@@ -887,7 +938,11 @@ export class HarnessStore {
     const rows = this.db
       .prepare(`SELECT * FROM events ${where} ORDER BY rowid DESC LIMIT ?`)
       .all(...args) as Array<Record<string, unknown>>;
-    return rows.reverse().map((r) => ({
+    return rows.reverse().map(row => this.eventFromRow(row));
+  }
+
+  private eventFromRow(r: Record<string, unknown>): EventEnvelope {
+    return {
       id: String(r.id),
       taskId: String(r.task_id),
       parentEventId: r.parent_event_id ? String(r.parent_event_id) : null,
@@ -899,7 +954,7 @@ export class HarnessStore {
       payload: JSON.parse(String(r.payload_json || '{}')) as Record<string, unknown>,
       prefixHash: String(r.prefix_hash),
       digest: String(r.digest),
-    }));
+    };
   }
 
   verifyEventChain(): { totalEvents: number; valid: boolean; brokenEventId?: string } {
