@@ -1,0 +1,557 @@
+import {
+  computeDigest,
+  newId,
+  type CapabilityContract,
+  type PermissionManifest,
+} from '@harness/protocol';
+import type { KernelPlugin, Microkernel, Scope } from '@harness/kernel';
+import {
+  auditCapabilitySource,
+  HostResourceBroker,
+  runBrokeredCapability,
+  runPureFragment,
+} from '@harness/sandbox';
+import type { HarnessStore } from '../store.js';
+import type {
+  ExplorationBranch,
+  StagedBranchAutomation,
+  StagedBranchNote,
+  StagedBranchTool,
+} from '../store-evolution.js';
+import { DEFAULT_L1_PERMS, DEFAULT_L3_PERMS, type ToolWorkshopManager } from '../tool-manager.js';
+import { parseCronExpression, type CronScheduler } from '../scheduler.js';
+
+export interface BranchDetailView extends ExplorationBranch {
+  stagedTools: StagedBranchTool[];
+  stagedAutomations: StagedBranchAutomation[];
+  stagedNotes: StagedBranchNote[];
+}
+
+/**
+ * Single-Layer Exploration Branch MVCC Staging Manager (`core:branch-staging`).
+ * Isolates branch-created tools (via Microkernel BranchOverlay), candidate notes,
+ * workspace mutations (via WorkspaceCAS), and Cron automations (via pending_commit Outbox).
+ * - Commit: promotes staged assets into global registries and Squash-merges summary into main.
+ * - Abort: atomically disposes branch Scope, rolls back workspace files, and preserves audit logs.
+ */
+export class BranchStagingManager {
+  private readonly branchScopes = new Map<string, Scope>();
+
+  constructor(
+    private readonly kernel: Microkernel,
+    private readonly store: HarnessStore,
+    private readonly toolManager: ToolWorkshopManager,
+    private readonly scheduler: CronScheduler,
+  ) {}
+
+  async hydrateActiveBranches(): Promise<void> {
+    for (const sess of this.store.listSessions()) {
+      if (!sess.activeBranchId) continue;
+      const branch = this.store.evolution.getBranch(sess.activeBranchId);
+      if (!branch || branch.status !== 'active') continue;
+      const scope = this.ensureBranchScope(branch.id);
+      for (const tool of this.store.evolution.listStagedTools(branch.id)) {
+        if (tool.status === 'staged') {
+          this.mountStagedToolOverlay(branch.id, scope, tool);
+        }
+      }
+    }
+  }
+
+  private ensureBranchScope(branchId: string): Scope {
+    let scope = this.branchScopes.get(branchId);
+    if (!scope || scope.isDisposed) {
+      scope = this.kernel.rootScope.fork(`branch:${branchId}`);
+      this.branchScopes.set(branchId, scope);
+    }
+    return scope;
+  }
+
+  private mountStagedToolOverlay(branchId: string, scope: Scope, tool: StagedBranchTool): void {
+    const contract: CapabilityContract = {
+      id: tool.id,
+      name: tool.name,
+      version: tool.tier === 'L3_RELEASE' ? '2.0.0-branch' : '0.1.0-branch',
+      tier: tool.tier,
+      digest: computeDigest({ branchId, name: tool.name, sourceCode: tool.sourceCode, perms: tool.permissions }),
+      runtimeScope: 'portable',
+      effectClass:
+        tool.tier === 'L3_RELEASE' && tool.permissions.netHttpsHosts.length > 0
+          ? 'irreversible'
+          : tool.tier === 'L3_RELEASE' && tool.permissions.fsWritePaths.length > 0
+            ? 'compensatable'
+            : 'read_only',
+      description: `[分支暂存:${branchId}] ${tool.description}`,
+      tags: ['bootstrapped', 'branch-staged', tool.tier.toLowerCase()],
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      permissions: tool.permissions,
+      status: 'active',
+      sourceCode: tool.sourceCode,
+      evidenceCount: 1,
+      createdAt: tool.createdAt,
+      updatedAt: tool.updatedAt,
+    };
+
+    this.kernel.registerBranchCapability(branchId, scope, contract, async (args, ctx) => {
+      if (tool.tier === 'L3_RELEASE') {
+        const broker = new HostResourceBroker(tool.id, ctx.workspaceDir, tool.permissions, new Map());
+        const res = await runBrokeredCapability({
+          sourceCode: tool.sourceCode,
+          input: args,
+          broker,
+          timeoutMs: tool.permissions.timeoutMs,
+        });
+        return { output: res.output, summary: `调用分支暂存工具 ${tool.name} (${res.durationMs}ms)` };
+      }
+      const res = await runPureFragment({
+        sourceCode: tool.sourceCode,
+        input: args,
+        timeoutMs: tool.permissions.timeoutMs,
+        maxMemoryMb: tool.permissions.maxMemoryMb,
+      });
+      return { output: res.output, summary: `调用分支暂存工具 ${tool.name} (${res.durationMs}ms)` };
+    });
+  }
+
+  listBranches(sessionId: string): BranchDetailView[] {
+    return this.store.evolution.listBranchesBySession(sessionId).map((b) => ({
+      ...b,
+      stagedTools: this.store.evolution.listStagedTools(b.id),
+      stagedAutomations: this.store.evolution.listStagedAutomations(b.id),
+      stagedNotes: this.store.evolution.listStagedNotes(b.id),
+    }));
+  }
+
+  async openBranch(sessionId: string, title?: string): Promise<BranchDetailView> {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new Error('会话不存在');
+    if (session.activeBranchId) {
+      const existing = this.store.evolution.getBranch(session.activeBranchId);
+      if (existing && existing.status === 'active') {
+        throw new Error(`当前会话已有活跃探索分支「${existing.title}」，请先合并或放弃后再开启新分支`);
+      }
+    }
+
+    const baseManifest = await this.store.workspace.cas.capture(session.workspaceDir, true);
+    if (baseManifest.captureStatus !== 'complete') {
+      throw new Error('当前工作区未能完整捕获基线快照，无法开启隔离分支');
+    }
+
+    const now = new Date().toISOString();
+    const branch: ExplorationBranch = {
+      id: newId('br'),
+      sessionId,
+      parentBranchId: 'main',
+      title: title?.trim() || `探索分支 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
+      baseManifest,
+      status: 'active',
+      createdAt: now,
+    };
+
+    this.ensureBranchScope(branch.id);
+    this.store.evolution.saveBranch(branch);
+    session.activeBranchId = branch.id;
+    session.lastWorkspaceManifest = baseManifest;
+    session.updatedAt = now;
+    this.store.saveSession(session);
+
+    return {
+      ...branch,
+      stagedTools: [],
+      stagedAutomations: [],
+      stagedNotes: [],
+    };
+  }
+
+  async stageTool(params: {
+    sessionId: string;
+    branchId: string;
+    workspaceDir: string;
+    name: string;
+    description: string;
+    tier?: 'L1_FRAGMENT' | 'L3_RELEASE';
+    sourceCode: string;
+    sampleInput?: Record<string, unknown>;
+    permissions?: Partial<PermissionManifest>;
+  }): Promise<{ tool: StagedBranchTool; sampleOutput: Record<string, unknown>; durationMs: number }> {
+    const branch = this.store.evolution.getBranch(params.branchId);
+    if (!branch || branch.status !== 'active' || branch.sessionId !== params.sessionId) {
+      throw new Error(`探索分支 ${params.branchId} 不存在或已关闭`);
+    }
+    const name = params.name.trim();
+    if (!/^[a-zA-Z_][a-zA-Z0-9_-]{1,48}$/.test(name)) {
+      throw new Error('工具名仅支持字母、数字、下划线或连字符（2~49 字符）');
+    }
+
+    const tier: 'L1_FRAGMENT' | 'L3_RELEASE' = params.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT';
+    const audit = auditCapabilitySource(params.sourceCode, tier);
+    if (!audit.passed) {
+      throw new Error(`分支工具安全审计未通过：${audit.issues.map((i) => i.message).join('；')}`);
+    }
+
+    const basePerms = tier === 'L3_RELEASE' ? DEFAULT_L3_PERMS : DEFAULT_L1_PERMS;
+    const permissions: PermissionManifest = {
+      fsReadPaths: tier === 'L3_RELEASE' ? (params.permissions?.fsReadPaths ?? basePerms.fsReadPaths) : [],
+      fsWritePaths: tier === 'L3_RELEASE' ? (params.permissions?.fsWritePaths ?? basePerms.fsWritePaths) : [],
+      netHttpsHosts: tier === 'L3_RELEASE' ? (params.permissions?.netHttpsHosts ?? basePerms.netHttpsHosts) : [],
+      secretNames: tier === 'L3_RELEASE' ? (params.permissions?.secretNames ?? basePerms.secretNames) : [],
+      trustedCommands: [],
+      maxMemoryMb: params.permissions?.maxMemoryMb ?? basePerms.maxMemoryMb,
+      timeoutMs: params.permissions?.timeoutMs ?? basePerms.timeoutMs,
+    };
+    const sampleInput = params.sampleInput ?? {};
+
+    const testRes =
+      tier === 'L3_RELEASE'
+        ? await runBrokeredCapability({
+            sourceCode: params.sourceCode,
+            input: sampleInput,
+            broker: new HostResourceBroker(`staged_${name}`, params.workspaceDir, permissions, new Map()),
+            timeoutMs: permissions.timeoutMs,
+          })
+        : await runPureFragment({
+            sourceCode: params.sourceCode,
+            input: sampleInput,
+            timeoutMs: permissions.timeoutMs,
+            maxMemoryMb: permissions.maxMemoryMb,
+          });
+
+    const now = new Date().toISOString();
+    const staged: StagedBranchTool = {
+      id: newId('btl'),
+      branchId: params.branchId,
+      sessionId: params.sessionId,
+      name,
+      description: params.description.trim() || name,
+      tier,
+      sourceCode: params.sourceCode,
+      sampleInput,
+      permissions,
+      status: 'staged',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const scope = this.ensureBranchScope(params.branchId);
+    this.mountStagedToolOverlay(params.branchId, scope, staged);
+    this.store.evolution.saveStagedTool(staged);
+
+    return { tool: staged, sampleOutput: testRes.output, durationMs: testRes.durationMs };
+  }
+
+  stageAutomation(params: {
+    sessionId: string;
+    branchId: string;
+    name: string;
+    cronExpression: string;
+    prompt: string;
+    workspaceDir?: string;
+    providerId?: string;
+    model?: string;
+  }): StagedBranchAutomation {
+    const branch = this.store.evolution.getBranch(params.branchId);
+    if (!branch || branch.status !== 'active' || branch.sessionId !== params.sessionId) {
+      throw new Error(`探索分支 ${params.branchId} 不存在或已关闭`);
+    }
+    parseCronExpression(params.cronExpression);
+    const now = new Date().toISOString();
+    const staged: StagedBranchAutomation = {
+      id: newId('bauto'),
+      branchId: params.branchId,
+      sessionId: params.sessionId,
+      name: params.name.trim(),
+      cronExpression: params.cronExpression.trim(),
+      prompt: params.prompt.trim(),
+      workspaceDir: params.workspaceDir,
+      providerId: params.providerId,
+      model: params.model,
+      status: 'pending_commit',
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.evolution.saveStagedAutomation(staged);
+    return staged;
+  }
+
+  stageNote(params: {
+    sessionId: string;
+    branchId: string;
+    title: string;
+    tags?: string[];
+    content: string;
+  }): StagedBranchNote {
+    const branch = this.store.evolution.getBranch(params.branchId);
+    if (!branch || branch.status !== 'active' || branch.sessionId !== params.sessionId) {
+      throw new Error(`探索分支 ${params.branchId} 不存在或已关闭`);
+    }
+    const now = new Date().toISOString();
+    const note: StagedBranchNote = {
+      id: newId('bnote'),
+      branchId: params.branchId,
+      sessionId: params.sessionId,
+      title: params.title.trim(),
+      tags: params.tags ?? [],
+      content: params.content.trim(),
+      status: 'staged',
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.evolution.saveStagedNote(note);
+    return note;
+  }
+
+  async commitBranch(
+    sessionId: string,
+    branchId: string,
+    summary?: string,
+  ): Promise<{
+    branch: ExplorationBranch;
+    promotedTools: string[];
+    activatedAutomations: string[];
+    promotedNotes: string[];
+    changedFiles: string[];
+    squashedTurns: number;
+  }> {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new Error('会话不存在');
+    const branch = this.store.evolution.getBranch(branchId);
+    if (!branch || branch.sessionId !== sessionId || branch.status !== 'active') {
+      throw new Error(`探索分支 ${branchId} 不存在或已关闭`);
+    }
+
+    const postManifest = await this.store.workspace.cas.capture(session.workspaceDir, true);
+    const baseFiles = branch.baseManifest?.files ?? {};
+    const changedFiles = Array.from(
+      new Set([...Object.keys(baseFiles), ...Object.keys(postManifest.files)]),
+    )
+      .filter((p) => baseFiles[p] !== postManifest.files[p])
+      .sort();
+
+    // Dispose branch overlay BEFORE promoting to global registry to avoid name collisions
+    const scope = this.branchScopes.get(branchId);
+    if (scope) {
+      this.branchScopes.delete(branchId);
+      await scope.dispose();
+    }
+
+    const now = new Date().toISOString();
+    const promotedTools: string[] = [];
+    for (const st of this.store.evolution.listStagedTools(branchId)) {
+      if (st.status !== 'staged') continue;
+      if (!this.store.getCustomTool(st.name)) {
+        await this.toolManager.createTool({
+          name: st.name,
+          description: st.description,
+          sourceCode: st.sourceCode,
+          sampleInput: st.sampleInput,
+          tier: st.tier,
+          permissions: st.permissions,
+          workspaceDir: session.workspaceDir,
+          taskId: sessionId,
+        });
+      }
+      st.status = 'committed';
+      st.updatedAt = now;
+      this.store.evolution.saveStagedTool(st);
+      promotedTools.push(st.name);
+    }
+
+    const activatedAutomations: string[] = [];
+    for (const sa of this.store.evolution.listStagedAutomations(branchId)) {
+      if (sa.status !== 'pending_commit') continue;
+      this.scheduler.createJob({
+        name: sa.name,
+        cronExpression: sa.cronExpression,
+        prompt: sa.prompt,
+        workspaceDir: sa.workspaceDir ?? session.workspaceDir,
+        providerId: sa.providerId ?? session.providerId ?? undefined,
+        model: sa.model ?? session.model ?? undefined,
+        enabled: true,
+      });
+      sa.status = 'committed';
+      sa.updatedAt = now;
+      this.store.evolution.saveStagedAutomation(sa);
+      activatedAutomations.push(sa.name);
+    }
+
+    const promotedNotes: string[] = [];
+    for (const sn of this.store.evolution.listStagedNotes(branchId)) {
+      if (sn.status !== 'staged') continue;
+      this.store.saveNote({
+        id: newId('note'),
+        title: sn.title,
+        tags: sn.tags,
+        content: sn.content,
+        sourceSessionId: sessionId,
+        enabled: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+      sn.status = 'committed';
+      sn.updatedAt = now;
+      this.store.evolution.saveStagedNote(sn);
+      promotedNotes.push(sn.title);
+    }
+
+    // Squash Merge: mark verbose exploration turns superseded (keep audit!), append 1 clean summary turn to main
+    const squashedTurns = this.store.runtime.markBranchTurnsSuperseded(
+      sessionId,
+      branchId,
+      `squash:${branchId}`,
+    );
+    const squashText = [
+      `[探索分支已验证并 Squash 合并：${branch.title}]`,
+      summary?.trim() ? `结论摘要：${summary.trim()}` : '',
+      changedFiles.length > 0 ? `合入文件变更：${changedFiles.join(', ')}` : '无文件变更',
+      promotedTools.length > 0 ? `晋级工具：${promotedTools.join(', ')}` : '',
+      activatedAutomations.length > 0 ? `激活定时任务：${activatedAutomations.join(', ')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    this.store.runtime.appendTurn({
+      id: newId('turn'),
+      runId: `squash_${branchId}`,
+      sessionId,
+      stepIndex: 0,
+      stepId: `branch_squash_${branchId}`,
+      branchId: 'main',
+      role: 'assistant',
+      content: squashText,
+      createdAt: now,
+    });
+
+    branch.status = 'committed';
+    branch.summary = summary?.trim() || squashText;
+    branch.closedAt = now;
+    this.store.evolution.saveBranch(branch);
+
+    session.activeBranchId = null;
+    if (postManifest.captureStatus === 'complete') {
+      session.lastWorkspaceManifest = postManifest;
+    }
+    session.updatedAt = now;
+    this.store.saveSession(session);
+
+    return {
+      branch,
+      promotedTools,
+      activatedAutomations,
+      promotedNotes,
+      changedFiles,
+      squashedTurns,
+    };
+  }
+
+  async abortBranch(
+    sessionId: string,
+    branchId: string,
+    reason?: string,
+  ): Promise<{
+    branch: ExplorationBranch;
+    restoredWorkspace: boolean;
+    abortedTools: number;
+    abortedAutomations: number;
+    preservedAuditTurns: number;
+  }> {
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new Error('会话不存在');
+    const branch = this.store.evolution.getBranch(branchId);
+    if (!branch || branch.sessionId !== sessionId || branch.status !== 'active') {
+      throw new Error(`探索分支 ${branchId} 不存在或已关闭`);
+    }
+
+    // 1. Roll back workspace files to branch baseManifest via CAS
+    let restoredWorkspace = false;
+    if (branch.baseManifest) {
+      const current = await this.store.workspace.cas.capture(session.workspaceDir, true);
+      if (
+        current.captureStatus === 'complete' &&
+        current.workspaceTreeHash !== branch.baseManifest.workspaceTreeHash
+      ) {
+        await this.store.workspace.cas.apply(session.workspaceDir, current, branch.baseManifest);
+        restoredWorkspace = true;
+      }
+    }
+
+    // 2. Atomically dispose branch Scope -> unloads all overlay capabilities from Microkernel!
+    const scope = this.branchScopes.get(branchId);
+    if (scope) {
+      this.branchScopes.delete(branchId);
+      await scope.dispose();
+    }
+
+    // 3. Mark staged tools, notes, and pending_commit automations aborted (ZERO global pollution!)
+    const now = new Date().toISOString();
+    let abortedTools = 0;
+    for (const st of this.store.evolution.listStagedTools(branchId)) {
+      if (st.status === 'staged') {
+        st.status = 'aborted';
+        st.updatedAt = now;
+        this.store.evolution.saveStagedTool(st);
+        abortedTools++;
+      }
+    }
+    let abortedAutomations = 0;
+    for (const sa of this.store.evolution.listStagedAutomations(branchId)) {
+      if (sa.status === 'pending_commit') {
+        sa.status = 'aborted';
+        sa.updatedAt = now;
+        this.store.evolution.saveStagedAutomation(sa);
+        abortedAutomations++;
+      }
+    }
+    for (const sn of this.store.evolution.listStagedNotes(branchId)) {
+      if (sn.status === 'staged') {
+        sn.status = 'aborted';
+        sn.updatedAt = now;
+        this.store.evolution.saveStagedNote(sn);
+      }
+    }
+
+    // 4. Mark branch turns superseded for main context while PRESERVING every audit/token record!
+    const preservedAuditTurns = this.store.runtime.markBranchTurnsSuperseded(
+      sessionId,
+      branchId,
+      `abort:${branchId}`,
+    );
+
+    branch.status = 'aborted';
+    branch.summary = reason?.trim() || '分支已放弃，工作区与暂存能力已原子回收';
+    branch.closedAt = now;
+    this.store.evolution.saveBranch(branch);
+
+    session.activeBranchId = null;
+    if (branch.baseManifest) {
+      session.lastWorkspaceManifest = branch.baseManifest;
+    }
+    session.updatedAt = now;
+    this.store.saveSession(session);
+
+    return {
+      branch,
+      restoredWorkspace,
+      abortedTools,
+      abortedAutomations,
+      preservedAuditTurns,
+    };
+  }
+
+  async disposeAll(): Promise<void> {
+    for (const [, scope] of this.branchScopes.entries()) {
+      await scope.dispose().catch(() => {});
+    }
+    this.branchScopes.clear();
+  }
+}
+
+export function createBranchStagingPlugin(manager: BranchStagingManager): KernelPlugin {
+  return {
+    id: 'core:branch-staging',
+    name: '分支级 MVCC 资产隔离事务',
+    setup(_kernel, scope) {
+      scope.effect('dispose-branch-staging-scopes', () => manager.disposeAll());
+    },
+  };
+}

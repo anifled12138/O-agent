@@ -1,0 +1,578 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  CheckCircle2,
+  XCircle,
+  GitBranch,
+  GitMerge,
+  GitPullRequestClosed,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+  FileCode2,
+  Trash2,
+  Power,
+  Clock,
+  Wrench,
+  BookOpen,
+} from 'lucide-react';
+import {
+  apiFetch,
+  type BranchDetailView,
+  type ChatSession,
+  type ContextRecoveryReport,
+  type ImmunityCardView,
+  type RunArtifactView,
+  type RunRecordView,
+  type RunStatus,
+  type ToolInvocationView,
+  type VerificationReportView,
+} from '../api';
+
+const RUN_STATUS_META: Record<
+  RunStatus,
+  { label: string; badgeClass: string }
+> = {
+  created: { label: '已创建', badgeClass: 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300' },
+  queued: { label: '排队中', badgeClass: 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300' },
+  running: { label: '执行中', badgeClass: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300' },
+  waiting_approval: { label: '等待审批', badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
+  waiting_user: { label: '等待回复', badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
+  paused: { label: '已暂停', badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
+  verifying: { label: '验证中', badgeClass: 'bg-violet-500/15 text-violet-700 dark:text-violet-300' },
+  completed: { label: '已完成', badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' },
+  budget_exhausted: { label: '预算耗尽', badgeClass: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
+  interrupted: { label: '已中断', badgeClass: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
+  failed: { label: '执行失败', badgeClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300' },
+  cancelled: { label: '已取消', badgeClass: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-500' },
+};
+
+function formatTokens(n: number): string {
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return String(n);
+}
+
+export function RuntimeBranchPane({
+  session,
+  streaming,
+  lastRecoveryReport,
+  onOpenArtifactFile,
+  onSessionMutated,
+  onToast,
+}: {
+  session: ChatSession;
+  streaming: boolean;
+  lastRecoveryReport: ContextRecoveryReport | null;
+  onOpenArtifactFile: (relPath: string) => void;
+  onSessionMutated: () => Promise<void>;
+  onToast: (msg: string, err?: boolean) => void;
+}) {
+  const [loading, setLoading] = useState(false);
+  const [branches, setBranches] = useState<BranchDetailView[]>([]);
+  const [runs, setRuns] = useState<RunRecordView[]>([]);
+  const [latestInvocations, setLatestInvocations] = useState<ToolInvocationView[]>([]);
+  const [latestVerifications, setLatestVerifications] = useState<VerificationReportView[]>([]);
+  const [artifacts, setArtifacts] = useState<RunArtifactView[]>([]);
+  const [immunityCards, setImmunityCards] = useState<ImmunityCardView[]>([]);
+
+  const [newBranchTitle, setNewBranchTitle] = useState('');
+  const [branchBusy, setBranchBusy] = useState(false);
+  const [commitSummary, setCommitSummary] = useState('');
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [branchRes, runRes, immRes] = await Promise.all([
+        apiFetch<{ activeBranchId: string | null; branches: BranchDetailView[] }>(
+          `/api/v2/sessions/${session.id}/branches`,
+        ).catch(() => ({ activeBranchId: null, branches: [] })),
+        apiFetch<{
+          runs: RunRecordView[];
+          latestInvocations: ToolInvocationView[];
+          latestVerifications: VerificationReportView[];
+          artifacts: RunArtifactView[];
+        }>(`/api/v2/sessions/${session.id}/runs`).catch(() => ({
+          runs: [],
+          latestInvocations: [],
+          latestVerifications: [],
+          artifacts: [],
+        })),
+        apiFetch<{ cards: ImmunityCardView[] }>(
+          `/api/v2/immunity?workspaceDir=${encodeURIComponent(session.workspaceDir)}`,
+        ).catch(() => ({ cards: [] })),
+      ]);
+      setBranches(branchRes.branches);
+      setRuns(runRes.runs);
+      setLatestInvocations(runRes.latestInvocations);
+      setLatestVerifications(runRes.latestVerifications);
+      setArtifacts(runRes.artifacts);
+      setImmunityCards(immRes.cards);
+    } finally {
+      setLoading(false);
+    }
+  }, [session.id, session.workspaceDir]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll, session.updatedAt, session.activeBranchId, session.status]);
+
+  const activeBranch =
+    branches.find((b) => b.status === 'active' && b.id === session.activeBranchId) ??
+    branches.find((b) => b.status === 'active') ??
+    null;
+
+  async function handleOpenBranch() {
+    if (streaming || branchBusy) return;
+    setBranchBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; branch: BranchDetailView }>(
+        `/api/v2/sessions/${session.id}/branches`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ title: newBranchTitle.trim() || undefined }),
+        },
+      );
+      setNewBranchTitle('');
+      onToast(`已开启隔离探索分支「${res.branch.title}」`);
+      await onSessionMutated();
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBranchBusy(false);
+    }
+  }
+
+  async function handleCommitBranch(branchId: string) {
+    if (streaming || branchBusy) return;
+    setBranchBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        promotedTools: string[];
+        activatedAutomations: string[];
+        promotedNotes: string[];
+      }>(`/api/v2/sessions/${session.id}/branches/${branchId}/commit`, {
+        method: 'POST',
+        body: JSON.stringify({ summary: commitSummary.trim() || undefined }),
+      });
+      setCommitSummary('');
+      const extras: string[] = [];
+      if (res.promotedTools.length > 0) extras.push(`转正 ${res.promotedTools.length} 个工具`);
+      if (res.activatedAutomations.length > 0) extras.push(`激活 ${res.activatedAutomations.length} 个定时任务`);
+      if (res.promotedNotes.length > 0) extras.push(`入库 ${res.promotedNotes.length} 条经验`);
+      onToast(`已 Squash 合并到主分支${extras.length > 0 ? `（${extras.join('、')}）` : ''}`);
+      await onSessionMutated();
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBranchBusy(false);
+    }
+  }
+
+  async function handleAbortBranch(branchId: string) {
+    if (streaming || branchBusy) return;
+    setBranchBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        restoredWorkspace: boolean;
+        abortedTools: number;
+        abortedAutomations: number;
+        preservedAuditTurns: number;
+      }>(`/api/v2/sessions/${session.id}/branches/${branchId}/abort`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: '用户手动放弃探索分支并回滚' }),
+      });
+      onToast(
+        `已回滚分支（${res.restoredWorkspace ? '已还原工作区文件，' : ''}卸载 ${res.abortedTools} 个暂存工具，保留 ${res.preservedAuditTurns} 条审计轨迹）`,
+      );
+      await onSessionMutated();
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBranchBusy(false);
+    }
+  }
+
+  async function handleToggleImmunity(card: ImmunityCardView) {
+    const nextStatus = card.status === 'active' ? 'deprecated' : 'active';
+    try {
+      await apiFetch(`/api/v2/immunity/${card.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      onToast(nextStatus === 'active' ? '已激活该踩坑免疫卡片' : '已停用该踩坑免疫卡片');
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function handleDeleteImmunity(cardId: string) {
+    try {
+      await apiFetch(`/api/v2/immunity/${cardId}`, { method: 'DELETE' });
+      onToast('已删除免疫卡片');
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  const latestRun = runs[0] ?? null;
+  const latestVerification = latestVerifications[0] ?? null;
+
+  return (
+    <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
+          <Activity className="w-3.5 h-3.5" />
+          运行时观测与分支事务
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadAll()}
+          className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition"
+          title="刷新运行状态与分支数据"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+        </button>
+      </div>
+
+      {/* 1. Exploration Branch MVCC Staging Section */}
+      <section className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-100">
+            <GitBranch className="w-3.5 h-3.5 text-indigo-500" />
+            探索分支（MVCC 隔离）
+          </span>
+          {activeBranch ? (
+            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-medium">
+              分支隔离中
+            </span>
+          ) : (
+            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
+              main 主分支
+            </span>
+          )}
+        </div>
+
+        {activeBranch ? (
+          <div className="space-y-2.5">
+            <div className="rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-900/60 p-2.5 space-y-1.5">
+              <div className="font-medium text-indigo-900 dark:text-indigo-200 truncate">
+                {activeBranch.title}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
+                <span className="inline-flex items-center gap-1">
+                  <Wrench className="w-3 h-3" />
+                  暂存工具 {activeBranch.stagedTools.filter((t) => t.status === 'staged').length}
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3 h-3" />
+                  待激活定时 {activeBranch.stagedAutomations.filter((a) => a.status === 'pending_commit').length}
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <BookOpen className="w-3 h-3" />
+                  暂存笔记 {activeBranch.stagedNotes.filter((n) => n.status === 'staged').length}
+                </span>
+              </div>
+              <p className="text-[10px] text-indigo-700/70 dark:text-indigo-300/70 leading-relaxed">
+                分支内新建的工具与定时任务仅在当前隔离视图可见，合并后才全局生效；放弃将原子卸载并回滚文件，同时保留完整审计轨迹。
+              </p>
+            </div>
+
+            <input
+              value={commitSummary}
+              onChange={(e) => setCommitSummary(e.target.value)}
+              placeholder="可选：填写 Squash 合并结论摘要..."
+              className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+            />
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={streaming || branchBusy}
+                onClick={() => void handleCommitBranch(activeBranch.id)}
+                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium disabled:opacity-40 transition"
+              >
+                <GitMerge className="w-3.5 h-3.5" />
+                验证合并 (Squash)
+              </button>
+              <button
+                type="button"
+                disabled={streaming || branchBusy}
+                onClick={() => void handleAbortBranch(activeBranch.id)}
+                className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[11px] font-medium disabled:opacity-40 transition"
+              >
+                <GitPullRequestClosed className="w-3.5 h-3.5" />
+                放弃回滚
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+              高风险重构或试错前可开启探索分支，文件改动、新工具与定时任务均受 MVCC 暂存隔离保护。
+            </p>
+            <div className="flex items-center gap-1.5">
+              <input
+                value={newBranchTitle}
+                onChange={(e) => setNewBranchTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') void handleOpenBranch();
+                }}
+                placeholder="分支名称（如：尝试重构认证模块）"
+                className="flex-1 min-w-0 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+              />
+              <button
+                type="button"
+                disabled={streaming || branchBusy}
+                onClick={() => void handleOpenBranch()}
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-[11px] font-medium disabled:opacity-40 transition"
+              >
+                <GitBranch className="w-3 h-3" />
+                开启分支
+              </button>
+            </div>
+          </div>
+        )}
+
+        {branches.filter((b) => b.status !== 'active').length > 0 && (
+          <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 space-y-1">
+            <div className="text-[10px] font-medium text-zinc-400">历史分支记录</div>
+            {branches
+              .filter((b) => b.status !== 'active')
+              .slice(0, 4)
+              .map((b) => (
+                <div
+                  key={b.id}
+                  className="flex items-center justify-between gap-2 text-[11px] py-1 px-2 rounded-lg bg-zinc-50 dark:bg-zinc-950/60"
+                >
+                  <span className="truncate text-zinc-700 dark:text-zinc-300">{b.title}</span>
+                  <span
+                    className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded-full ${
+                      b.status === 'committed'
+                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-zinc-200/70 dark:bg-zinc-800 text-zinc-500'
+                    }`}
+                  >
+                    {b.status === 'committed' ? '已合并' : '已回滚'}
+                  </span>
+                </div>
+              ))}
+          </div>
+        )}
+      </section>
+
+      {/* 2. Latest Selective Recovery Report */}
+      {lastRecoveryReport && (
+        <section className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/60 p-3 space-y-1.5 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-800 dark:text-emerald-200">
+              <Sparkles className="w-3.5 h-3.5" />
+              局部联合恢复已生效
+            </span>
+            <span className="font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+              节省 {formatTokens(lastRecoveryReport.savedTokens)} tokens
+            </span>
+          </div>
+          <div className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 leading-relaxed">
+            已裁剪 {lastRecoveryReport.prunedTurnCount} 轮失效轨迹，保留 {lastRecoveryReport.preservedStepIds.length} 个独立步骤与{' '}
+            {lastRecoveryReport.preservedFiles.length} 个有效文件产物（{formatTokens(lastRecoveryReport.beforeTokens)} →{' '}
+            {formatTokens(lastRecoveryReport.afterTokens)} tokens）。
+          </div>
+        </section>
+      )}
+
+      {/* 3. Durable Run Trajectory & Verification */}
+      <section className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
+        <div className="flex items-center justify-between">
+          <span className="font-medium text-zinc-800 dark:text-zinc-100">持久化运行与验证</span>
+          {latestRun && (
+            <span
+              className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                RUN_STATUS_META[latestRun.status]?.badgeClass ?? 'bg-zinc-100 text-zinc-600'
+              }`}
+            >
+              {RUN_STATUS_META[latestRun.status]?.label ?? latestRun.status}
+            </span>
+          )}
+        </div>
+
+        {!latestRun ? (
+          <div className="text-[11px] text-zinc-400 py-2">暂无持久化运行记录</div>
+        ) : (
+          <div className="space-y-2">
+            <div className="grid grid-cols-3 gap-1.5 text-center">
+              <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-1.5 border border-zinc-100 dark:border-zinc-800/80">
+                <div className="text-[10px] text-zinc-400">步数 / 调用</div>
+                <div className="font-mono text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                  {latestRun.stepsUsed} / {latestInvocations.length}
+                </div>
+              </div>
+              <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-1.5 border border-zinc-100 dark:border-zinc-800/80">
+                <div className="text-[10px] text-zinc-400">总 Token</div>
+                <div className="font-mono text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                  {formatTokens(latestRun.promptTokensUsed + latestRun.completionTokensUsed)}
+                </div>
+              </div>
+              <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-1.5 border border-zinc-100 dark:border-zinc-800/80">
+                <div className="text-[10px] text-zinc-400">缓存命中</div>
+                <div className="font-mono text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                  {formatTokens(latestRun.cachedPromptTokensUsed)}
+                </div>
+              </div>
+            </div>
+
+            {latestRun.terminationReason && (
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400 bg-zinc-50 dark:bg-zinc-950 rounded-lg px-2 py-1.5">
+                终止说明：{latestRun.terminationReason}
+              </div>
+            )}
+
+            {latestVerification && (
+              <div
+                className={`rounded-lg p-2 border space-y-1 ${
+                  latestVerification.passed
+                    ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200/70 dark:border-emerald-900/50'
+                    : 'bg-rose-50/70 dark:bg-rose-950/25 border-rose-200/70 dark:border-rose-900/50'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-medium text-[11px]">
+                  {latestVerification.passed ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                  )}
+                  <span
+                    className={
+                      latestVerification.passed
+                        ? 'text-emerald-800 dark:text-emerald-200'
+                        : 'text-rose-800 dark:text-rose-200'
+                    }
+                  >
+                    交付验证：{latestVerification.summary}
+                  </span>
+                </div>
+                {latestVerification.checks.slice(0, 4).map((chk, idx) => (
+                  <div
+                    key={`${chk.name}-${idx}`}
+                    className="flex items-center justify-between gap-2 text-[10px] text-zinc-600 dark:text-zinc-400 pl-5"
+                  >
+                    <span className="truncate">{chk.name}</span>
+                    <span className={chk.passed ? 'text-emerald-600' : 'text-rose-600'}>
+                      {chk.passed ? '通过' : '失败'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {artifacts.length > 0 && (
+              <div className="pt-1.5 border-t border-zinc-100 dark:border-zinc-800 space-y-1">
+                <div className="text-[10px] font-medium text-zinc-400">
+                  溢写产物（.o-artifacts，点击预览）
+                </div>
+                {artifacts.slice(0, 5).map((art) => (
+                  <button
+                    key={art.id}
+                    type="button"
+                    onClick={() => onOpenArtifactFile(art.relPath)}
+                    className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-zinc-50 dark:bg-zinc-950 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition text-[11px]"
+                  >
+                    <span className="inline-flex items-center gap-1.5 truncate text-zinc-700 dark:text-zinc-300">
+                      <FileCode2 className="w-3 h-3 text-indigo-500 shrink-0" />
+                      <span className="truncate">{art.title}</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-zinc-400 shrink-0">
+                      {art.bytes < 1024 ? `${art.bytes}B` : `${(art.bytes / 1024).toFixed(1)}K`}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 4. Zero-Resident-Token Failure Immunity Cards */}
+      <section className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-100">
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-500" />
+            踩坑免疫库
+          </span>
+          <span className="text-[10px] text-zinc-400">0 常驻 Token · 命中触发</span>
+        </div>
+
+        {immunityCards.length === 0 ? (
+          <div className="text-[11px] text-zinc-400 leading-relaxed py-1">
+            当工具执行失败并成功自愈后，系统会自动蒸馏执行指纹卡片（重复确认 ≥ 2 次激活，误报自动衰减）。平时零 Token 占用。
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {immunityCards.map((card) => (
+              <div
+                key={card.id}
+                className="rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-2.5 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] font-medium text-zinc-800 dark:text-zinc-200 truncate">
+                    {card.toolName}
+                    {card.commandPrefix ? ` · ${card.commandPrefix}` : ''}
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                        card.status === 'active'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : card.status === 'candidate'
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-500'
+                      }`}
+                    >
+                      {card.status === 'active' ? '已激活' : card.status === 'candidate' ? '候选中' : '已淘汰'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleImmunity(card)}
+                      className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                      title={card.status === 'active' ? '停用卡片' : '立即激活卡片'}
+                    >
+                      <Power className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteImmunity(card.id)}
+                      className="p-1 rounded hover:bg-rose-100 dark:hover:bg-rose-950/40 text-zinc-400 hover:text-rose-600"
+                      title="删除卡片"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+                <div className="text-[10px] text-rose-600/90 dark:text-rose-400/90 truncate" title={card.errorPattern}>
+                  特征：{card.errorPattern}
+                </div>
+                <div className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-snug">
+                  建议：{card.recommendedFix}
+                </div>
+                <div className="flex items-center gap-2.5 text-[10px] text-zinc-400 font-mono">
+                  <span>确认 {card.confirmations}</span>
+                  <span>命中 {card.hits}</span>
+                  <span>反例 {card.falsePositives}</span>
+                  <span>置信 {Math.round(card.confidence * 100)}%</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

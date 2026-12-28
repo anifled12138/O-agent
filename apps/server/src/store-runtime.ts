@@ -277,6 +277,17 @@ export class RuntimeStore implements RuntimePersistencePort {
     return Number(res.changes ?? 0);
   }
 
+  markBranchTurnsSuperseded(sessionId: string, branchId: string, markerId: string): number {
+    const res = this.db
+      .prepare(
+        `UPDATE turns
+         SET superseded_by = ?
+         WHERE session_id = ? AND branch_id = ? AND superseded_by IS NULL`,
+      )
+      .run(markerId, sessionId, branchId);
+    return Number(res.changes ?? 0);
+  }
+
   listTurnsByRun(runId: string): TurnRecord[] {
     const rows = this.db
       .prepare('SELECT * FROM turns WHERE run_id = ? ORDER BY rowid ASC')

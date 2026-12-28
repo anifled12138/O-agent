@@ -45,6 +45,7 @@ import {
 } from './plugins/workspace-attribution.js';
 import type { CronScheduler } from './scheduler.js';
 import type { ToolWorkshopManager } from './tool-manager.js';
+import type { BranchStagingManager } from './plugins/branch-staging.js';
 import type {
   ChatSession,
   ExperienceNote,
@@ -508,6 +509,7 @@ export async function runRealAgentTurn(params: {
   kernel: Microkernel;
   bootstrap: BootstrapEngine;
   toolManager?: ToolWorkshopManager;
+  branchManager?: BranchStagingManager;
   scheduler?: CronScheduler;
   remoteToolExecutor?: (
     toolName: string,
@@ -540,6 +542,7 @@ export async function runRealAgentTurn(params: {
     kernel,
     bootstrap,
     toolManager,
+    branchManager,
     scheduler,
     remoteToolExecutor,
     approvalBroker,
@@ -691,11 +694,12 @@ export async function runRealAgentTurn(params: {
   };
 
   const turnFallbackStepId = `turn_${userMsg.id}`;
+  const effectiveBranchId = branchId ?? session.activeBranchId ?? undefined;
 
   try {
     const result = await runAgentRuntime({
       parentRunId: parentRunId ?? latestRun?.id ?? null,
-      branchId,
+      branchId: effectiveBranchId,
       resolveStepId: () => resolveActivePlanStepId(session.planSteps, turnFallbackStepId),
       sessionId: session.id,
       workspaceDir: session.workspaceDir,
@@ -716,7 +720,7 @@ export async function runRealAgentTurn(params: {
       parallelReadOnlyTools: PARALLEL_SAFE_TOOLS,
       isWorkspaceLocal: !remoteToolExecutor,
       canRunToolWithoutApproval: (tc) => {
-        const cap = kernel.listActiveCapabilities().find((c) => c.name === tc.name);
+        const cap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
         return !evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments, cap?.tier, {
           effect: cap?.effectClass,
           external: Boolean(cap && (cap.tags.includes('mcp') || cap.tier === 'L3_RELEASE')),
@@ -727,7 +731,7 @@ export async function runRealAgentTurn(params: {
           (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
             ? store.getCustomTool(String(tc.arguments.nameOrId))
             : undefined;
-        const mountedCap = kernel.listActiveCapabilities().find((c) => c.name === tc.name);
+        const mountedCap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
         const check = evaluateToolApproval(
           session.permissionProfile,
           tc.name,
@@ -930,6 +934,7 @@ export async function runRealAgentTurn(params: {
               args: tc.arguments,
               session,
               toolManager,
+              branchManager,
               scheduler,
               globalDataDir,
               onCapabilityChanged: (contract) => {

@@ -9,6 +9,8 @@ import {
   Image as ImageIcon,
   Minimize2,
   Loader2,
+  CornerDownRight,
+  ListPlus,
 } from 'lucide-react';
 import {
   buildOrderedEnabledModels,
@@ -45,6 +47,8 @@ export function ChatComposer({
   streaming,
   onSend,
   onStop,
+  onSteer,
+  pendingSteerCount = 0,
 }: {
   input: string;
   onInputChange: (val: string) => void;
@@ -66,6 +70,8 @@ export function ChatComposer({
   streaming: boolean;
   onSend: () => void;
   onStop: () => void;
+  onSteer?: (content: string, mode: 'steer' | 'follow_up') => Promise<void>;
+  pendingSteerCount?: number;
 }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -151,11 +157,23 @@ export function ChatComposer({
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
-              onSend();
+              if (streaming) {
+                const text = input.trim();
+                if (text && onSteer) {
+                  onInputChange('');
+                  void onSteer(text, 'steer');
+                }
+              } else {
+                onSend();
+              }
             }
           }}
           rows={2}
-          placeholder="输入任务或问题（支持粘贴截图 / 拖拽文件，Enter 发送，Shift + Enter 换行）..."
+          placeholder={
+            streaming
+              ? '任务执行中：输入补充约束并按 Enter「插话引导」实时纠偏，或点击「排队」稍后续跑...'
+              : '输入任务或问题（支持粘贴截图 / 拖拽文件，Enter 发送，Shift + Enter 换行）...'
+          }
           className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none px-1 overflow-y-auto"
         />
 
@@ -245,14 +263,58 @@ export function ChatComposer({
             )}
 
             {streaming ? (
-              <button
-                type="button"
-                onClick={onStop}
-                className="w-8 h-8 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center hover:opacity-90 transition"
-                title="停止生成"
-              >
-                <Square className="w-3.5 h-3.5 fill-current" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                {pendingSteerCount > 0 && (
+                  <span
+                    className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+                    title="等待注入或排队执行的指令条数"
+                  >
+                    待注入 {pendingSteerCount}
+                  </span>
+                )}
+                {onSteer && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={!input.trim()}
+                      onClick={() => {
+                        const text = input.trim();
+                        if (!text) return;
+                        onInputChange('');
+                        void onSteer(text, 'steer');
+                      }}
+                      className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-35 transition"
+                      title="在下一步工具/模型边界立即注入引导约束，无需中断当前任务"
+                    >
+                      <CornerDownRight className="w-3.5 h-3.5" />
+                      插话
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!input.trim()}
+                      onClick={() => {
+                        const text = input.trim();
+                        if (!text) return;
+                        onInputChange('');
+                        void onSteer(text, 'follow_up');
+                      }}
+                      className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 text-xs font-medium disabled:opacity-35 transition"
+                      title="将新任务排入队列，待本轮任务结束后自动继续执行"
+                    >
+                      <ListPlus className="w-3.5 h-3.5" />
+                      排队
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="w-8 h-8 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center hover:opacity-90 transition"
+                  title="停止生成"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </button>
+              </div>
             ) : (
               <button
                 type="button"

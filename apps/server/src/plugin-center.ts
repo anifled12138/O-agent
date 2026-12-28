@@ -23,6 +23,8 @@ import type { SecretVault } from '@harness/provider';
 import type { RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from './store.js';
 import { createWorkspaceAttributionPlugin } from './plugins/workspace-attribution.js';
+import { createBranchStagingPlugin, type BranchStagingManager } from './plugins/branch-staging.js';
+import { createFailureImmunityPlugin } from './plugins/failure-immunity.js';
 
 export interface WebSearchPublicSettings {
   provider: WebSearchProviderKind;
@@ -107,6 +109,7 @@ export class PluginCenter {
     private readonly store: HarnessStore,
     private readonly vault: SecretVault,
     private readonly runtimeHooks?: RuntimeHookRegistry,
+    private readonly branchManager?: BranchStagingManager,
   ) {
     this.registerSpec({
       id: 'core:workspace-fs',
@@ -245,6 +248,35 @@ export class PluginCenter {
             hooks,
             runtimeId: this.kernel.runtimeId,
           }),
+      });
+
+      this.registerSpec({
+        id: 'core:failure-immunity',
+        name: '零常驻 Token 踩坑免疫库',
+        description:
+          '平时不占用 System Prompt，从真实失败→修复微闭环提炼条件化防坑卡片，按工具/错误指纹精准注入并支持反例自动降级。',
+        category: 'runtime',
+        defaultEnabled: true,
+        tools: [],
+        factory: () =>
+          createFailureImmunityPlugin({
+            store: this.store,
+            hooks,
+          }),
+      });
+    }
+
+    if (this.branchManager) {
+      const mgr = this.branchManager;
+      this.registerSpec({
+        id: 'core:branch-staging',
+        name: '分支级 MVCC 资产隔离事务',
+        description:
+          '探索分支内暂存工具（BranchOverlay）、候选笔记与待提交定时任务（Outbox），验证合并时 Squash 入主干，放弃时原子回收且保留审计。',
+        category: 'runtime',
+        defaultEnabled: true,
+        tools: [],
+        factory: () => createBranchStagingPlugin(mgr),
       });
     }
   }

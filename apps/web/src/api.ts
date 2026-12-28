@@ -237,6 +237,181 @@ export interface McpServerStatusView {
   updatedAt: string;
 }
 
+export type RunStatus =
+  | 'created'
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_user'
+  | 'paused'
+  | 'verifying'
+  | 'completed'
+  | 'budget_exhausted'
+  | 'interrupted'
+  | 'failed'
+  | 'cancelled';
+
+export interface SteeringMessageView {
+  id: string;
+  sessionId: string;
+  mode: 'steer' | 'follow_up';
+  content: string;
+  createdAt: string;
+  consumedAt?: string;
+}
+
+export interface RunRecordView {
+  id: string;
+  sessionId: string;
+  status: RunStatus;
+  goal: string;
+  providerId?: string;
+  model?: string;
+  stepsUsed: number;
+  modelCallsUsed: number;
+  promptTokensUsed: number;
+  completionTokensUsed: number;
+  cachedPromptTokensUsed: number;
+  consecutiveFailures: number;
+  noProgressTurns: number;
+  startedAt: string;
+  updatedAt: string;
+  endedAt?: string;
+  terminationReason?: string;
+  lastError?: string;
+}
+
+export interface ToolInvocationView {
+  id: string;
+  runId: string;
+  sessionId: string;
+  turnId: string;
+  toolCallId: string;
+  toolName: string;
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'denied';
+  effectClass: string;
+  argsSummary: string;
+  resultSummary?: string;
+  error?: string;
+  failureClass?: string;
+  durationMs?: number;
+  startedAt: string;
+  endedAt?: string;
+}
+
+export interface RunArtifactView {
+  id: string;
+  runId: string;
+  sessionId: string;
+  toolCallId?: string;
+  kind: 'tool_output' | 'file' | 'diff' | 'report';
+  title: string;
+  relPath: string;
+  bytes: number;
+  sha256: string;
+  preview: string;
+  createdAt: string;
+}
+
+export interface VerificationReportView {
+  id: string;
+  runId: string;
+  sessionId: string;
+  passed: boolean;
+  summary: string;
+  checks: Array<{
+    name: string;
+    kind: string;
+    passed: boolean;
+    detail: string;
+    command?: string;
+    exitCode?: number;
+    durationMs?: number;
+  }>;
+  createdAt: string;
+}
+
+export interface ContextRecoveryReport {
+  policy: string;
+  targetStepId: string;
+  invalidatedStepIds: string[];
+  preservedStepIds: string[];
+  prunedTurnCount: number;
+  retainedTurnCount: number;
+  beforeTokens: number;
+  afterTokens: number;
+  savedTokens: number;
+  preservedFiles: string[];
+  rolledBackFiles: string[];
+  failureLessonSummary?: string;
+  createdAt: string;
+}
+
+export interface StagedBranchToolView {
+  id: string;
+  branchId: string;
+  sessionId: string;
+  name: string;
+  description: string;
+  tier: 'L1_FRAGMENT' | 'L3_RELEASE';
+  status: 'staged' | 'committed' | 'aborted';
+  createdAt: string;
+}
+
+export interface StagedBranchAutomationView {
+  id: string;
+  branchId: string;
+  sessionId: string;
+  name: string;
+  cronExpression: string;
+  prompt: string;
+  status: 'pending_commit' | 'committed' | 'aborted';
+  createdAt: string;
+}
+
+export interface StagedBranchNoteView {
+  id: string;
+  branchId: string;
+  sessionId: string;
+  title: string;
+  tags: string[];
+  content: string;
+  status: 'staged' | 'committed' | 'aborted';
+  createdAt: string;
+}
+
+export interface BranchDetailView {
+  id: string;
+  sessionId: string;
+  parentBranchId: string;
+  title: string;
+  status: 'active' | 'committed' | 'aborted';
+  summary?: string;
+  createdAt: string;
+  closedAt?: string;
+  stagedTools: StagedBranchToolView[];
+  stagedAutomations: StagedBranchAutomationView[];
+  stagedNotes: StagedBranchNoteView[];
+}
+
+export interface ImmunityCardView {
+  id: string;
+  workspaceHash: string;
+  toolName: string;
+  commandPrefix?: string;
+  errorPattern: string;
+  failureClass: string;
+  avoidAction: string;
+  recommendedFix: string;
+  confidence: number;
+  hits: number;
+  falsePositives: number;
+  confirmations: number;
+  status: 'candidate' | 'active' | 'deprecated';
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ScheduledJob {
   id: string;
   name: string;
@@ -248,7 +423,7 @@ export interface ScheduledJob {
   model?: string;
   enabled: boolean;
   lastRunAt?: string;
-  lastStatus: 'idle' | 'running' | 'ok' | 'error';
+  lastStatus: 'idle' | 'running' | 'ok' | 'budget_exhausted' | 'interrupted' | 'error';
   lastOutput?: string;
   runCount: number;
   createdAt: string;
@@ -270,7 +445,16 @@ export interface ChatSession {
   workspaceDir: string;
   permissionProfile: PermissionProfile;
   compactedSummary?: string;
-  status: 'idle' | 'running' | 'error';
+  activeBranchId?: string | null;
+  status:
+    | 'idle'
+    | 'running'
+    | 'waiting_approval'
+    | 'waiting_user'
+    | 'verifying'
+    | 'budget_exhausted'
+    | 'interrupted'
+    | 'error';
   planSteps: PlanStep[];
   messageCount?: number;
   createdAt: string;
@@ -372,6 +556,8 @@ export interface HealthInfo {
 export type ChatStreamEvent =
   | { type: 'user_message'; message: ChatMessageItem }
   | { type: 'checkpoint'; checkpointId: string }
+  | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
+  | { type: 'steering_injected'; runId: string; messages: SteeringMessageView[] }
   | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
@@ -382,8 +568,11 @@ export type ChatStreamEvent =
   | { type: 'question_resolved'; questionId: string; answer: string }
   | { type: 'tool_start'; tool: ToolCallTrace }
   | { type: 'tool_result'; tool: ToolCallTrace }
+  | { type: 'artifact_created'; artifact: RunArtifactView }
+  | { type: 'verification_completed'; report: VerificationReportView }
+  | { type: 'recovery_applied'; report: ContextRecoveryReport }
   | { type: 'capability_created'; capability: ToolItem }
-  | { type: 'done'; message: ChatMessageItem }
+  | { type: 'done'; message: ChatMessageItem; runStatus?: RunStatus; runId?: string }
   | { type: 'error'; error: string };
 
 let authToken = localStorage.getItem('o_agent_token') ?? '';

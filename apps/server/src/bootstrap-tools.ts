@@ -6,6 +6,7 @@ import {
   type PermissionManifest,
 } from '@harness/protocol';
 import type { ToolAssertion, ToolWorkshopManager } from './tool-manager.js';
+import type { BranchStagingManager } from './plugins/branch-staging.js';
 import type { CronScheduler } from './scheduler.js';
 import type { ChatSession } from './store.js';
 
@@ -225,11 +226,12 @@ export async function executeBootstrapMetaTool(params: {
   args: Record<string, unknown>;
   session: ChatSession;
   toolManager: ToolWorkshopManager;
+  branchManager?: BranchStagingManager;
   scheduler?: CronScheduler;
   globalDataDir?: string;
   onCapabilityChanged?: (contract: CapabilityContract) => void;
 }): Promise<{ output: Record<string, unknown>; summary: string }> {
-  const { toolName, args, session, toolManager, scheduler, globalDataDir, onCapabilityChanged } = params;
+  const { toolName, args, session, toolManager, branchManager, scheduler, globalDataDir, onCapabilityChanged } = params;
 
   if (toolName === 'create_tool') {
     const sampleInput =
@@ -241,6 +243,33 @@ export async function executeBootstrapMetaTool(params: {
       args.permissions && typeof args.permissions === 'object'
         ? (args.permissions as Partial<PermissionManifest>)
         : undefined;
+
+    if (session.activeBranchId && branchManager) {
+      const staged = await branchManager.stageTool({
+        sessionId: session.id,
+        branchId: session.activeBranchId,
+        workspaceDir: session.workspaceDir,
+        name: String(args.name ?? ''),
+        description: String(args.description ?? ''),
+        tier,
+        sourceCode: String(args.sourceCode ?? ''),
+        sampleInput,
+        permissions,
+      });
+      return {
+        output: {
+          ok: true,
+          stagedInBranch: session.activeBranchId,
+          id: staged.tool.id,
+          name: staged.tool.name,
+          tier: staged.tool.tier,
+          sampleOutput: staged.sampleOutput,
+          durationMs: staged.durationMs,
+          message: `工具 "${staged.tool.name}" 已暂存在探索分支 ${session.activeBranchId}（仅本分支可见，合并后才进入全局工具库）。`,
+        },
+        summary: `分支暂存新工具：${staged.tool.name} (${staged.tool.tier})`,
+      };
+    }
 
     const created = await toolManager.createTool({
       name: String(args.name ?? ''),
@@ -419,6 +448,30 @@ export async function executeBootstrapMetaTool(params: {
   }
 
   if (toolName === 'register_automation') {
+    if (session.activeBranchId && branchManager) {
+      const staged = branchManager.stageAutomation({
+        sessionId: session.id,
+        branchId: session.activeBranchId,
+        name: String(args.name ?? ''),
+        cronExpression: String(args.cronExpression ?? ''),
+        prompt: String(args.prompt ?? ''),
+        workspaceDir: session.workspaceDir,
+        providerId: session.providerId ?? undefined,
+        model: session.model ?? undefined,
+      });
+      return {
+        output: {
+          ok: true,
+          stagedInBranch: session.activeBranchId,
+          status: staged.status,
+          id: staged.id,
+          name: staged.name,
+          cronExpression: staged.cronExpression,
+          message: `定时任务 "${staged.name}" 已暂存为 pending_commit（探索分支合并前不会触发执行）。`,
+        },
+        summary: `分支暂存定时任务：${staged.name} (pending_commit)`,
+      };
+    }
     if (!scheduler) throw new Error('定时调度器未就绪');
     const job = scheduler.createJob({
       name: String(args.name ?? ''),

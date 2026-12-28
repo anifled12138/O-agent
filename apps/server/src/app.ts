@@ -66,6 +66,8 @@ import { InteractionBroker } from './interaction.js';
 import { ActiveRunManager } from './run-manager.js';
 import { CloudLinkClient, normalizeCloudHttpUrl, type CloudLinkConfig } from './cloud-link.js';
 import { reconstructContextForRecovery } from './plugins/workspace-attribution.js';
+import { BranchStagingManager } from './plugins/branch-staging.js';
+import { computeWorkspaceHash } from './plugins/failure-immunity.js';
 
 export interface SessionTransferBundle {
   bundleVersion: 2;
@@ -125,6 +127,7 @@ export class HarnessServerApp {
   public readonly mcpManager: McpManager;
   public readonly scheduler: CronScheduler;
   public readonly toolManager: ToolWorkshopManager;
+  public readonly branchManager: BranchStagingManager;
   public readonly cloudLink: CloudLinkClient;
   public readonly approvalBroker: ApprovalBroker;
   public readonly interactionBroker: InteractionBroker;
@@ -159,7 +162,6 @@ export class HarnessServerApp {
     });
     this.runtimeHooks = new RuntimeHookRegistry();
     this.bootstrap = new BootstrapEngine(this.kernel);
-    this.pluginCenter = new PluginCenter(this.kernel, this.store, this.vault, this.runtimeHooks);
     this.mcpManager = new McpManager(this.kernel, this.store, this.vault);
     this.toolManager = new ToolWorkshopManager(
       this.kernel,
@@ -261,6 +263,19 @@ export class HarnessServerApp {
         runStatus: finalRunStatus,
       };
     });
+    this.branchManager = new BranchStagingManager(
+      this.kernel,
+      this.store,
+      this.toolManager,
+      this.scheduler,
+    );
+    this.pluginCenter = new PluginCenter(
+      this.kernel,
+      this.store,
+      this.vault,
+      this.runtimeHooks,
+      this.branchManager,
+    );
     this.runManager.setFollowUpDispatcher(async (sessionId, content) => {
       const latestSession = this.store.getSession(sessionId);
       if (!latestSession) return;
@@ -301,6 +316,7 @@ export class HarnessServerApp {
     await this.pluginCenter.init();
     await this.mcpManager.init();
     await this.toolManager.hydrateFromStore();
+    await this.branchManager.hydrateActiveBranches();
     if (!options?.readOnly) {
       this.scheduler.start();
       if (this.config.runtimeKind === 'local') {
@@ -1263,6 +1279,7 @@ export class HarnessServerApp {
             kernel: this.kernel,
             bootstrap: this.bootstrap,
             toolManager: this.toolManager,
+            branchManager: this.branchManager,
             scheduler: this.scheduler,
             remoteToolExecutor: this.buildRemoteToolExecutor(session),
             approvalBroker: this.approvalBroker,
@@ -1612,6 +1629,7 @@ export class HarnessServerApp {
             kernel: this.kernel,
             bootstrap: this.bootstrap,
             toolManager: this.toolManager,
+            branchManager: this.branchManager,
             scheduler: this.scheduler,
             remoteToolExecutor: this.buildRemoteToolExecutor(session),
             approvalBroker: this.approvalBroker,
@@ -1693,6 +1711,86 @@ export class HarnessServerApp {
         latestVerifications: latestRun ? this.store.runtime.listVerificationsByRun(latestRun.id) : [],
         artifacts: this.store.runtime.listArtifactsBySession(id),
       });
+    });
+
+    // Exploration Branches (MVCC Branch Staging + Squash Merge / Atomic Abort)
+    this.app.get('/api/v2/sessions/:id/branches', (c) => {
+      const id = c.req.param('id');
+      const session = this.store.getSession(id);
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      return c.json({
+        activeBranchId: session.activeBranchId ?? null,
+        branches: this.branchManager.listBranches(id),
+      });
+    });
+
+    this.app.post('/api/v2/sessions/:id/branches', async (c) => {
+      const id = c.req.param('id');
+      const body = (await c.req.json().catch(() => ({}))) as { title?: string };
+      try {
+        const branch = await this.branchManager.openBranch(id, body.title);
+        return c.json({ ok: true, branch, session: this.store.getSession(id) });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/sessions/:id/branches/:branchId/commit', async (c) => {
+      const id = c.req.param('id');
+      const branchId = c.req.param('branchId');
+      const body = (await c.req.json().catch(() => ({}))) as { summary?: string };
+      try {
+        const res = await this.branchManager.commitBranch(id, branchId, body.summary);
+        return c.json({ ok: true, ...res, session: this.store.getSession(id) });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.post('/api/v2/sessions/:id/branches/:branchId/abort', async (c) => {
+      const id = c.req.param('id');
+      const branchId = c.req.param('branchId');
+      const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+      try {
+        const res = await this.branchManager.abortBranch(id, branchId, body.reason);
+        return c.json({ ok: true, ...res, session: this.store.getSession(id) });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    // Zero-Resident-Token Failure Immunity Cards Management
+    this.app.get('/api/v2/immunity', (c) => {
+      const wsDir = c.req.query('workspaceDir');
+      const status = c.req.query('status') as 'candidate' | 'active' | 'deprecated' | undefined;
+      const workspaceHash = wsDir ? computeWorkspaceHash(wsDir) : undefined;
+      return c.json({
+        cards: this.store.evolution.listImmunityCards({ workspaceHash, status }),
+      });
+    });
+
+    this.app.patch('/api/v2/immunity/:id', async (c) => {
+      const card = this.store.evolution.getImmunityCard(c.req.param('id'));
+      if (!card) return c.json({ error: '免疫卡片不存在' }, 404);
+      const body = (await c.req.json()) as {
+        status?: 'candidate' | 'active' | 'deprecated';
+        recommendedFix?: string;
+        avoidAction?: string;
+      };
+      if (body.status && ['candidate', 'active', 'deprecated'].includes(body.status)) {
+        card.status = body.status;
+        if (body.status === 'active' && card.confidence < 0.75) card.confidence = 0.8;
+      }
+      if (body.recommendedFix !== undefined) card.recommendedFix = body.recommendedFix.trim();
+      if (body.avoidAction !== undefined) card.avoidAction = body.avoidAction.trim();
+      card.updatedAt = new Date().toISOString();
+      this.store.evolution.saveImmunityCard(card);
+      return c.json({ ok: true, card });
+    });
+
+    this.app.delete('/api/v2/immunity/:id', (c) => {
+      this.store.evolution.deleteImmunityCard(c.req.param('id'));
+      return c.json({ ok: true });
     });
 
     // Non-destructive Session Fork (tree-structured conversation + workspace branching)

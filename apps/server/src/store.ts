@@ -17,6 +17,7 @@ import { inferModelDefaults, type ModelOption, type ProviderConfig } from '@harn
 import type { PermissionProfile } from './approval.js';
 import { RuntimeStore } from './store-runtime.js';
 import { WorkspaceStore } from './store-workspace.js';
+import { EvolutionStore } from './store-evolution.js';
 
 export interface PlanStep {
   id: string;
@@ -62,6 +63,7 @@ export interface ChatSession {
     | 'interrupted'
     | 'error';
   planSteps: PlanStep[];
+  activeBranchId?: string | null;
   lastWorkspaceManifest?: WorkspaceManifest;
   messageCount?: number;
   createdAt: string;
@@ -165,6 +167,7 @@ export class HarnessStore {
   private readonly db: DatabaseSync;
   public readonly runtime: RuntimeStore;
   public readonly workspace: WorkspaceStore;
+  public readonly evolution: EvolutionStore;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -295,6 +298,7 @@ export class HarnessStore {
     this.ensureColumn('sessions', 'permission_profile', "TEXT NOT NULL DEFAULT 'workspace_auto'");
     this.ensureColumn('sessions', 'compacted_summary', 'TEXT');
     this.ensureColumn('sessions', 'compacted_up_to_msg_id', 'TEXT');
+    this.ensureColumn('sessions', 'active_branch_id', 'TEXT');
     this.ensureColumn('sessions', 'last_manifest_json', 'TEXT');
     this.ensureColumn('messages', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('providers', 'models_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -302,6 +306,7 @@ export class HarnessStore {
     this.ensureColumn('providers', 'available_models_json', "TEXT NOT NULL DEFAULT '[]'");
     this.runtime = new RuntimeStore(this.db);
     this.workspace = new WorkspaceStore(this.db, workspaceCAS());
+    this.evolution = new EvolutionStore(this.db);
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -314,8 +319,8 @@ export class HarnessStore {
   saveSession(s: ChatSession): void {
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, provider_id, model, execution_node_id, workspace_dir, permission_profile, compacted_summary, compacted_up_to_msg_id, status, plan_steps_json, last_manifest_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO sessions (id, title, provider_id, model, execution_node_id, workspace_dir, permission_profile, compacted_summary, compacted_up_to_msg_id, status, plan_steps_json, active_branch_id, last_manifest_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            title = excluded.title,
            provider_id = excluded.provider_id,
@@ -327,6 +332,7 @@ export class HarnessStore {
            compacted_up_to_msg_id = excluded.compacted_up_to_msg_id,
            status = excluded.status,
            plan_steps_json = excluded.plan_steps_json,
+           active_branch_id = excluded.active_branch_id,
            last_manifest_json = excluded.last_manifest_json,
            updated_at = excluded.updated_at`,
       )
@@ -342,6 +348,7 @@ export class HarnessStore {
         s.compactedUpToMessageId ?? null,
         s.status,
         JSON.stringify(s.planSteps),
+        s.activeBranchId ?? null,
         s.lastWorkspaceManifest ? JSON.stringify(s.lastWorkspaceManifest) : null,
         s.createdAt,
         s.updatedAt,
@@ -369,6 +376,7 @@ export class HarnessStore {
   }
 
   deleteSession(id: string): void {
+    this.evolution.deleteSessionData(id);
     this.runtime.deleteSessionData(id);
     this.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM checkpoints WHERE session_id = ?').run(id);
@@ -391,6 +399,7 @@ export class HarnessStore {
       compactedUpToMessageId: r.compacted_up_to_msg_id ? String(r.compacted_up_to_msg_id) : undefined,
       status: String(r.status) as ChatSession['status'],
       planSteps: JSON.parse(String(r.plan_steps_json || '[]')) as PlanStep[],
+      activeBranchId: r.active_branch_id ? String(r.active_branch_id) : null,
       lastWorkspaceManifest: r.last_manifest_json
         ? (JSON.parse(String(r.last_manifest_json)) as WorkspaceManifest)
         : undefined,

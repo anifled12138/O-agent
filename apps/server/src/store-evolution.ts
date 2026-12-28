@@ -1,0 +1,467 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { PermissionManifest, RuntimeFailureClass } from '@harness/protocol';
+import type { WorkspaceManifest } from '@harness/dag';
+
+export interface ExplorationBranch {
+  id: string;
+  sessionId: string;
+  parentBranchId: string;
+  title: string;
+  baseManifest?: WorkspaceManifest;
+  status: 'active' | 'committed' | 'aborted';
+  summary?: string;
+  createdAt: string;
+  closedAt?: string;
+}
+
+export interface StagedBranchTool {
+  id: string;
+  branchId: string;
+  sessionId: string;
+  name: string;
+  description: string;
+  tier: 'L1_FRAGMENT' | 'L3_RELEASE';
+  sourceCode: string;
+  sampleInput: Record<string, unknown>;
+  permissions: PermissionManifest;
+  status: 'staged' | 'committed' | 'aborted';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StagedBranchAutomation {
+  id: string;
+  branchId: string;
+  sessionId: string;
+  name: string;
+  cronExpression: string;
+  prompt: string;
+  workspaceDir?: string;
+  providerId?: string;
+  model?: string;
+  status: 'pending_commit' | 'committed' | 'aborted';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StagedBranchNote {
+  id: string;
+  branchId: string;
+  sessionId: string;
+  title: string;
+  tags: string[];
+  content: string;
+  status: 'staged' | 'committed' | 'aborted';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ImmunityCard {
+  id: string;
+  workspaceHash: string;
+  toolName: string;
+  commandPrefix?: string;
+  errorPattern: string;
+  failureClass: RuntimeFailureClass;
+  avoidAction: string;
+  recommendedFix: string;
+  confidence: number;
+  hits: number;
+  falsePositives: number;
+  confirmations: number;
+  status: 'candidate' | 'active' | 'deprecated';
+  createdAt: string;
+  updatedAt: string;
+  expiresAt?: string;
+}
+
+/**
+ * Durable SQLite store for Iteration 2 plugins:
+ * - Single-layer exploration branches & staged assets (tools, notes, pending_commit cron Outbox)
+ * - Conditional execution-fingerprint Failure Immunity Cards (0 resident tokens)
+ */
+export class EvolutionStore {
+  constructor(private readonly db: DatabaseSync) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS branches (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        parent_branch_id TEXT NOT NULL DEFAULT 'main',
+        title TEXT NOT NULL,
+        base_manifest_json TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        summary TEXT,
+        created_at TEXT NOT NULL,
+        closed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_branches_session ON branches(session_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS branch_staged_tools (
+        id TEXT PRIMARY KEY,
+        branch_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        tier TEXT NOT NULL,
+        source_code TEXT NOT NULL,
+        sample_input_json TEXT NOT NULL DEFAULT '{}',
+        permissions_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'staged',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_staged_tools_branch ON branch_staged_tools(branch_id);
+
+      CREATE TABLE IF NOT EXISTS branch_staged_automations (
+        id TEXT PRIMARY KEY,
+        branch_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        cron_expression TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        workspace_dir TEXT,
+        provider_id TEXT,
+        model TEXT,
+        status TEXT NOT NULL DEFAULT 'pending_commit',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_staged_auto_branch ON branch_staged_automations(branch_id);
+
+      CREATE TABLE IF NOT EXISTS branch_staged_notes (
+        id TEXT PRIMARY KEY,
+        branch_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        content TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'staged',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_staged_notes_branch ON branch_staged_notes(branch_id);
+
+      CREATE TABLE IF NOT EXISTS immunity_cards (
+        id TEXT PRIMARY KEY,
+        workspace_hash TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        command_prefix TEXT,
+        error_pattern TEXT NOT NULL,
+        failure_class TEXT NOT NULL,
+        avoid_action TEXT NOT NULL,
+        recommended_fix TEXT NOT NULL,
+        confidence REAL NOT NULL DEFAULT 0.5,
+        hits INTEGER NOT NULL DEFAULT 0,
+        false_positives INTEGER NOT NULL DEFAULT 0,
+        confirmations INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'candidate',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        expires_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_immunity_lookup ON immunity_cards(workspace_hash, tool_name, status);
+    `);
+  }
+
+  saveBranch(branch: ExplorationBranch): void {
+    this.db
+      .prepare(
+        `INSERT INTO branches (
+           id, session_id, parent_branch_id, title, base_manifest_json, status, summary, created_at, closed_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           status = excluded.status,
+           summary = excluded.summary,
+           closed_at = excluded.closed_at`,
+      )
+      .run(
+        branch.id,
+        branch.sessionId,
+        branch.parentBranchId,
+        branch.title,
+        branch.baseManifest ? JSON.stringify(branch.baseManifest) : null,
+        branch.status,
+        branch.summary ?? null,
+        branch.createdAt,
+        branch.closedAt ?? null,
+      );
+  }
+
+  getBranch(branchId: string): ExplorationBranch | undefined {
+    const r = this.db.prepare('SELECT * FROM branches WHERE id = ?').get(branchId) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.mapBranch(r) : undefined;
+  }
+
+  listBranchesBySession(sessionId: string): ExplorationBranch[] {
+    const rows = this.db
+      .prepare('SELECT * FROM branches WHERE session_id = ? ORDER BY rowid DESC')
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapBranch(r));
+  }
+
+  saveStagedTool(tool: StagedBranchTool): void {
+    this.db
+      .prepare(
+        `INSERT INTO branch_staged_tools (
+           id, branch_id, session_id, name, description, tier, source_code,
+           sample_input_json, permissions_json, status, created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           description = excluded.description,
+           source_code = excluded.source_code,
+           sample_input_json = excluded.sample_input_json,
+           permissions_json = excluded.permissions_json,
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        tool.id,
+        tool.branchId,
+        tool.sessionId,
+        tool.name,
+        tool.description,
+        tool.tier,
+        tool.sourceCode,
+        JSON.stringify(tool.sampleInput),
+        JSON.stringify(tool.permissions),
+        tool.status,
+        tool.createdAt,
+        tool.updatedAt,
+      );
+  }
+
+  listStagedTools(branchId: string): StagedBranchTool[] {
+    const rows = this.db
+      .prepare('SELECT * FROM branch_staged_tools WHERE branch_id = ? ORDER BY rowid ASC')
+      .all(branchId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      sessionId: String(r.session_id),
+      name: String(r.name),
+      description: String(r.description),
+      tier: String(r.tier) as StagedBranchTool['tier'],
+      sourceCode: String(r.source_code),
+      sampleInput: JSON.parse(String(r.sample_input_json || '{}')) as Record<string, unknown>,
+      permissions: JSON.parse(String(r.permissions_json)) as PermissionManifest,
+      status: String(r.status) as StagedBranchTool['status'],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  saveStagedAutomation(auto: StagedBranchAutomation): void {
+    this.db
+      .prepare(
+        `INSERT INTO branch_staged_automations (
+           id, branch_id, session_id, name, cron_expression, prompt,
+           workspace_dir, provider_id, model, status, created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        auto.id,
+        auto.branchId,
+        auto.sessionId,
+        auto.name,
+        auto.cronExpression,
+        auto.prompt,
+        auto.workspaceDir ?? null,
+        auto.providerId ?? null,
+        auto.model ?? null,
+        auto.status,
+        auto.createdAt,
+        auto.updatedAt,
+      );
+  }
+
+  listStagedAutomations(branchId: string): StagedBranchAutomation[] {
+    const rows = this.db
+      .prepare('SELECT * FROM branch_staged_automations WHERE branch_id = ? ORDER BY rowid ASC')
+      .all(branchId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      sessionId: String(r.session_id),
+      name: String(r.name),
+      cronExpression: String(r.cron_expression),
+      prompt: String(r.prompt),
+      workspaceDir: r.workspace_dir ? String(r.workspace_dir) : undefined,
+      providerId: r.provider_id ? String(r.provider_id) : undefined,
+      model: r.model ? String(r.model) : undefined,
+      status: String(r.status) as StagedBranchAutomation['status'],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  saveStagedNote(note: StagedBranchNote): void {
+    this.db
+      .prepare(
+        `INSERT INTO branch_staged_notes (
+           id, branch_id, session_id, title, tags_json, content, status, created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        note.id,
+        note.branchId,
+        note.sessionId,
+        note.title,
+        JSON.stringify(note.tags),
+        note.content,
+        note.status,
+        note.createdAt,
+        note.updatedAt,
+      );
+  }
+
+  listStagedNotes(branchId: string): StagedBranchNote[] {
+    const rows = this.db
+      .prepare('SELECT * FROM branch_staged_notes WHERE branch_id = ? ORDER BY rowid ASC')
+      .all(branchId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      sessionId: String(r.session_id),
+      title: String(r.title),
+      tags: JSON.parse(String(r.tags_json || '[]')) as string[],
+      content: String(r.content),
+      status: String(r.status) as StagedBranchNote['status'],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  saveImmunityCard(card: ImmunityCard): void {
+    this.db
+      .prepare(
+        `INSERT INTO immunity_cards (
+           id, workspace_hash, tool_name, command_prefix, error_pattern, failure_class,
+           avoid_action, recommended_fix, confidence, hits, false_positives, confirmations,
+           status, created_at, updated_at, expires_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           avoid_action = excluded.avoid_action,
+           recommended_fix = excluded.recommended_fix,
+           confidence = excluded.confidence,
+           hits = excluded.hits,
+           false_positives = excluded.false_positives,
+           confirmations = excluded.confirmations,
+           status = excluded.status,
+           updated_at = excluded.updated_at,
+           expires_at = excluded.expires_at`,
+      )
+      .run(
+        card.id,
+        card.workspaceHash,
+        card.toolName,
+        card.commandPrefix ?? null,
+        card.errorPattern,
+        card.failureClass,
+        card.avoidAction,
+        card.recommendedFix,
+        card.confidence,
+        card.hits,
+        card.falsePositives,
+        card.confirmations,
+        card.status,
+        card.createdAt,
+        card.updatedAt,
+        card.expiresAt ?? null,
+      );
+  }
+
+  getImmunityCard(id: string): ImmunityCard | undefined {
+    const r = this.db.prepare('SELECT * FROM immunity_cards WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.mapImmunity(r) : undefined;
+  }
+
+  listImmunityCards(filters?: {
+    workspaceHash?: string;
+    toolName?: string;
+    status?: ImmunityCard['status'];
+  }): ImmunityCard[] {
+    const clauses: string[] = [];
+    const args: string[] = [];
+    if (filters?.workspaceHash) {
+      clauses.push('workspace_hash = ?');
+      args.push(filters.workspaceHash);
+    }
+    if (filters?.toolName) {
+      clauses.push('tool_name = ?');
+      args.push(filters.toolName);
+    }
+    if (filters?.status) {
+      clauses.push('status = ?');
+      args.push(filters.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM immunity_cards ${where} ORDER BY confidence DESC, updated_at DESC LIMIT 200`)
+      .all(...args) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapImmunity(r));
+  }
+
+  deleteImmunityCard(id: string): void {
+    this.db.prepare('DELETE FROM immunity_cards WHERE id = ?').run(id);
+  }
+
+  deleteSessionData(sessionId: string): void {
+    this.db.prepare('DELETE FROM branch_staged_tools WHERE session_id = ?').run(sessionId);
+    this.db.prepare('DELETE FROM branch_staged_automations WHERE session_id = ?').run(sessionId);
+    this.db.prepare('DELETE FROM branch_staged_notes WHERE session_id = ?').run(sessionId);
+    this.db.prepare('DELETE FROM branches WHERE session_id = ?').run(sessionId);
+  }
+
+  private mapBranch(r: Record<string, unknown>): ExplorationBranch {
+    return {
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      parentBranchId: String(r.parent_branch_id || 'main'),
+      title: String(r.title),
+      baseManifest: r.base_manifest_json
+        ? (JSON.parse(String(r.base_manifest_json)) as WorkspaceManifest)
+        : undefined,
+      status: String(r.status) as ExplorationBranch['status'],
+      summary: r.summary ? String(r.summary) : undefined,
+      createdAt: String(r.created_at),
+      closedAt: r.closed_at ? String(r.closed_at) : undefined,
+    };
+  }
+
+  private mapImmunity(r: Record<string, unknown>): ImmunityCard {
+    return {
+      id: String(r.id),
+      workspaceHash: String(r.workspace_hash),
+      toolName: String(r.tool_name),
+      commandPrefix: r.command_prefix ? String(r.command_prefix) : undefined,
+      errorPattern: String(r.error_pattern),
+      failureClass: String(r.failure_class) as RuntimeFailureClass,
+      avoidAction: String(r.avoid_action),
+      recommendedFix: String(r.recommended_fix),
+      confidence: Number(r.confidence),
+      hits: Number(r.hits),
+      falsePositives: Number(r.false_positives),
+      confirmations: Number(r.confirmations),
+      status: String(r.status) as ImmunityCard['status'],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      expiresAt: r.expires_at ? String(r.expires_at) : undefined,
+    };
+  }
+}

@@ -18,6 +18,9 @@ import {
   Sparkles,
   Upload,
   LogOut,
+  GitBranch,
+  AlertTriangle,
+  Play,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -31,6 +34,7 @@ import {
   type ChatSession,
   type ChatStreamEvent,
   type CloudLinkStatus,
+  type ContextRecoveryReport,
   type ContextStats,
   type ExperienceNote,
   type HealthInfo,
@@ -48,7 +52,7 @@ import { ChatMessageCard } from './components/ChatMessageCard';
 import { ChatComposer } from './components/ChatComposer';
 import { ApprovalCard } from './components/ApprovalCard';
 import { AskUserCard } from './components/AskUserCard';
-import { RightPanel } from './components/RightPanel';
+import { RightPanel, type RightPanelTab } from './components/RightPanel';
 import { AuthGate } from './components/AuthGate';
 import { RemoteNodeSessionsSection } from './components/RemoteNodeSessionsSection';
 import { ToolsPage } from './views/ToolsPage';
@@ -62,6 +66,33 @@ const STARTER_PROMPTS = [
   '写一个统计 CSV 数据均值和异常值的工具并挂载，然后帮我测试它',
   '制定一个 4 步任务计划，在工作区里创建一个小型的 Node.js 工具脚本并跑通测试',
 ];
+
+const SESSION_STATUS_BADGE: Partial<
+  Record<ChatSession['status'], { label: string; className: string }>
+> = {
+  running: { label: '执行中', className: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300' },
+  verifying: { label: '验证中', className: 'bg-violet-500/15 text-violet-600 dark:text-violet-300' },
+  waiting_approval: { label: '待审批', className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
+  waiting_user: { label: '待回复', className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
+  budget_exhausted: { label: '预算已耗尽', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
+  interrupted: { label: '中断待恢复', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
+  error: { label: '异常', className: 'bg-rose-500/15 text-rose-700 dark:text-rose-300' },
+};
+
+function mapRunStatusToSessionStatus(status: string): ChatSession['status'] {
+  if (
+    status === 'running' ||
+    status === 'waiting_approval' ||
+    status === 'waiting_user' ||
+    status === 'verifying' ||
+    status === 'budget_exhausted' ||
+    status === 'interrupted'
+  ) {
+    return status;
+  }
+  if (status === 'failed') return 'error';
+  return 'idle';
+}
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -108,6 +139,9 @@ export default function App() {
   const [defaultPermission, setDefaultPermission] = useState<PermissionProfile>('workspace_auto');
   const [streaming, setStreaming] = useState(false);
   const [streamingMsg, setStreamingMsg] = useState<ChatMessageItem | null>(null);
+  const [pendingSteerCount, setPendingSteerCount] = useState(0);
+  const [lastRecoveryReport, setLastRecoveryReport] = useState<ContextRecoveryReport | null>(null);
+  const [rightPreferredTab, setRightPreferredTab] = useState<RightPanelTab | null>(null);
   const [editingWs, setEditingWs] = useState(false);
   const [wsInput, setWsInput] = useState('');
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
@@ -220,6 +254,30 @@ export default function App() {
           }
         } else if (ev.type === 'context_compacted') {
           showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} → ${ev.afterTokens} tokens）`);
+        } else if (ev.type === 'run_status') {
+          const nextStatus = mapRunStatusToSessionStatus(ev.status);
+          setSessions((prev) =>
+            prev.map((s) => (s.id === sessionId ? { ...s, status: nextStatus } : s)),
+          );
+          if (ev.status === 'budget_exhausted' || ev.status === 'interrupted') {
+            showToast(ev.reason || '任务已按预算或中断边界暂停，可随时一键恢复');
+          }
+        } else if (ev.type === 'steering_injected') {
+          setPendingSteerCount((c) => Math.max(0, c - ev.messages.length));
+          showToast(`已实时注入 ${ev.messages.length} 条插话引导约束`);
+        } else if (ev.type === 'verification_completed') {
+          if (ev.report.passed) {
+            showToast(`交付验证通过：${ev.report.summary}`);
+          } else {
+            showToast(`交付验证未通过：${ev.report.summary}`, true);
+          }
+        } else if (ev.type === 'recovery_applied') {
+          setLastRecoveryReport(ev.report);
+          showToast(
+            `局部联合恢复完成：保留 ${ev.report.preservedFiles.length} 个独立文件，节省 ${ev.report.savedTokens} tokens`,
+          );
+        } else if (ev.type === 'artifact_created') {
+          showToast(`长输出已溢写至产物：${ev.artifact.relPath}`);
         } else if (ev.type === 'reasoning_delta') {
           draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
           setStreamingMsg(draft);
@@ -267,6 +325,13 @@ export default function App() {
           void refreshGlobal();
         } else if (ev.type === 'done') {
           setStreamingMsg(null);
+          setPendingSteerCount(0);
+          if (ev.runStatus) {
+            const nextStatus = mapRunStatusToSessionStatus(ev.runStatus);
+            setSessions((prev) =>
+              prev.map((s) => (s.id === sessionId ? { ...s, status: nextStatus } : s)),
+            );
+          }
           setMessages((prev) =>
             prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message],
           );
@@ -339,6 +404,8 @@ export default function App() {
     reconnectAbortRef.current = null;
     setStreaming(false);
     setStreamingMsg(null);
+    setPendingSteerCount(0);
+    setLastRecoveryReport(null);
     setAttachments([]);
     stickToBottomRef.current = true;
     if (activeSessionId) {
@@ -617,6 +684,27 @@ export default function App() {
     reconnectAbortRef.current?.abort();
     if (activeSessionId) {
       await apiFetch(`/api/v2/sessions/${activeSessionId}/stop`, { method: 'POST' }).catch(() => {});
+    }
+  }
+
+  async function handleSteer(content: string, mode: 'steer' | 'follow_up') {
+    if (!activeSessionId || !content.trim()) return;
+    try {
+      const res = await apiFetch<{ ok: boolean; pending: unknown[] }>(
+        `/api/v2/sessions/${activeSessionId}/steer`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ content: content.trim(), mode }),
+        },
+      );
+      setPendingSteerCount(res.pending?.length ?? 0);
+      showToast(
+        mode === 'steer'
+          ? '已发送插话引导，将在下一步安全边界立即生效'
+          : '已加入续跑队列，当前任务完成后自动接续执行',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
     }
   }
 
@@ -1024,6 +1112,29 @@ export default function App() {
                 <span className="text-sm font-medium truncate">
                   {activeSession?.title ?? '新对话'}
                 </span>
+                {activeSession && SESSION_STATUS_BADGE[activeSession.status] && (
+                  <span
+                    className={`shrink-0 text-[10px] px-2 py-0.5 rounded-full font-medium ${
+                      SESSION_STATUS_BADGE[activeSession.status]!.className
+                    }`}
+                  >
+                    {SESSION_STATUS_BADGE[activeSession.status]!.label}
+                  </span>
+                )}
+                {activeSession?.activeBranchId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightPreferredTab('runtime');
+                      setRightOpen(true);
+                    }}
+                    className="shrink-0 inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full font-medium bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/25 transition"
+                    title="当前处于 MVCC 探索分支隔离状态，点击管理合并或回滚"
+                  >
+                    <GitBranch className="w-3 h-3" />
+                    分支隔离中
+                  </button>
+                )}
                 {activeSession && (
                   editingWs ? (
                     <div className="flex items-center gap-1">
@@ -1119,7 +1230,7 @@ export default function App() {
                   }`}
                 >
                   <PanelRight className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">文件与步骤</span>
+                  <span className="hidden sm:inline">工作台</span>
                 </button>
               </>
             )}
@@ -1265,6 +1376,33 @@ export default function App() {
                   </div>
                 </div>
 
+                {activeSession &&
+                  !streaming &&
+                  (activeSession.status === 'budget_exhausted' || activeSession.status === 'interrupted') && (
+                    <div className="px-4 pt-2 shrink-0">
+                      <div className="max-w-3xl mx-auto rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/30 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                        <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 min-w-0">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                          <span className="truncate">
+                            {activeSession.status === 'budget_exhausted'
+                              ? '本轮执行已触达步数或预算上限并安全挂起（未标记完成），进度与检查点均已持久保存。'
+                              : '检测到上次执行在进程退出时中断，已自动识别未完成状态并保留工作区检查点。'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleSend('请基于已有执行轨迹、工作区现状和检查点，从中断处继续完成剩余任务。')
+                          }
+                          className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium transition"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                          继续恢复
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                 <ChatComposer
                   input={input}
                   onInputChange={setInput}
@@ -1295,6 +1433,8 @@ export default function App() {
                   streaming={streaming}
                   onSend={() => void handleSend()}
                   onStop={() => void handleStop()}
+                  onSteer={handleSteer}
+                  pendingSteerCount={pendingSteerCount}
                 />
               </div>
             )}
@@ -1304,9 +1444,19 @@ export default function App() {
             <RightPanel
               session={activeSession}
               streaming={streaming}
+              preferredTab={rightPreferredTab}
+              lastRecoveryReport={lastRecoveryReport}
               onRewriteStep={handleRewriteStep}
               onRollbackStep={handleRollbackStep}
-              onClose={() => setRightOpen(false)}
+              onSessionMutated={async () => {
+                await refreshGlobal();
+                await loadSessionDetail(activeSession.id);
+              }}
+              onToast={showToast}
+              onClose={() => {
+                setRightOpen(false);
+                setRightPreferredTab(null);
+              }}
             />
           )}
         </div>

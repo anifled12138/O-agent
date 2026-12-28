@@ -12,9 +12,18 @@ import {
   PencilLine,
   BookmarkCheck,
   Play,
+  Activity,
+  Sparkles,
 } from 'lucide-react';
-import { apiFetch, type ChatSession, type PlanStep, type WorkspaceFile } from '../api';
+import {
+  apiFetch,
+  type ChatSession,
+  type ContextRecoveryReport,
+  type PlanStep,
+  type WorkspaceFile,
+} from '../api';
 import { StepDependencyGraph, StepStatusIcon } from './StepDependencyGraph';
+import { RuntimeBranchPane } from './RuntimeBranchPane';
 
 const STATUS_LABEL: Record<PlanStep['status'], string> = {
   pending: '待执行',
@@ -24,20 +33,32 @@ const STATUS_LABEL: Record<PlanStep['status'], string> = {
   invalidated: '待重跑',
 };
 
+export type RightPanelTab = 'files' | 'steps' | 'runtime';
+
 export function RightPanel({
   session,
   streaming,
+  preferredTab,
+  lastRecoveryReport,
   onRewriteStep,
   onRollbackStep,
+  onSessionMutated,
+  onToast,
   onClose,
 }: {
   session: ChatSession;
   streaming: boolean;
+  preferredTab?: RightPanelTab | null;
+  lastRecoveryReport: ContextRecoveryReport | null;
   onRewriteStep: (stepId: string, instruction: string, restoreCheckpoint: boolean) => Promise<void>;
   onRollbackStep: (stepId: string) => Promise<void>;
+  onSessionMutated: () => Promise<void>;
+  onToast: (msg: string, err?: boolean) => void;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<'steps' | 'files'>(session.planSteps.length > 0 ? 'steps' : 'files');
+  const [tab, setTab] = useState<RightPanelTab>(
+    preferredTab ?? (session.activeBranchId ? 'runtime' : session.planSteps.length > 0 ? 'steps' : 'files'),
+  );
   const [stepView, setStepView] = useState<'list' | 'graph'>('list');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [rewritingStepId, setRewritingStepId] = useState<string | null>(null);
@@ -81,8 +102,12 @@ export function RightPanel({
   useEffect(() => {
     setSelectedFile(null);
     setFileContent('');
-    setTab(session.planSteps.length > 0 ? 'steps' : 'files');
+    setTab(session.activeBranchId ? 'runtime' : session.planSteps.length > 0 ? 'steps' : 'files');
   }, [session.id]);
+
+  useEffect(() => {
+    if (preferredTab) setTab(preferredTab);
+  }, [preferredTab]);
 
   useEffect(() => {
     void loadFiles();
@@ -293,49 +318,90 @@ export function RightPanel({
 
   return (
     <aside className="w-80 sm:w-96 shrink-0 border-l border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 flex flex-col h-full">
-      <div className="h-13 px-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
-        <div className="flex items-center gap-1 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-lg">
+      <div className="h-13 px-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-1">
+        <div className="flex items-center gap-0.5 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-lg">
           <button
             type="button"
             onClick={() => setTab('files')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition ${
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium transition ${
               tab === 'files'
                 ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
                 : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
             }`}
           >
             <FolderOpen className="w-3.5 h-3.5" />
-            工作区文件
+            文件
           </button>
           <button
             type="button"
             onClick={() => setTab('steps')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition ${
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium transition ${
               tab === 'steps'
                 ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
                 : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
             }`}
           >
             <ListChecks className="w-3.5 h-3.5" />
-            任务步骤
+            步骤
             {totalCount > 0 && (
-              <span className="text-[10px] px-1.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+              <span className="text-[10px] px-1 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
                 {doneCount}/{totalCount}
               </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('runtime')}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium transition ${
+              tab === 'runtime'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            运行与分支
+            {session.activeBranchId && (
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" title="存在活跃隔离分支" />
             )}
           </button>
         </div>
         <button
           type="button"
           onClick={onClose}
-          className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
+          className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 shrink-0"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      {tab === 'steps' ? (
+      {tab === 'runtime' ? (
+        <RuntimeBranchPane
+          session={session}
+          streaming={streaming}
+          lastRecoveryReport={lastRecoveryReport}
+          onOpenArtifactFile={(relPath) => {
+            setTab('files');
+            void openFile(relPath);
+          }}
+          onSessionMutated={async () => {
+            await onSessionMutated();
+            await loadFiles();
+          }}
+          onToast={onToast}
+        />
+      ) : tab === 'steps' ? (
         <div className="flex-1 flex flex-col min-h-0">
+          {lastRecoveryReport && (
+            <div className="mx-3.5 mt-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/60 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                局部恢复已裁剪 {lastRecoveryReport.prunedTurnCount} 轮失效历史
+              </span>
+              <span className="font-mono text-[10px] shrink-0">
+                -{lastRecoveryReport.savedTokens} tok
+              </span>
+            </div>
+          )}
           {totalCount > 0 && (
             <div className="px-4 py-2.5 border-b border-zinc-200/70 dark:border-zinc-800/70 space-y-2">
               <div className="flex items-center justify-between gap-2">
