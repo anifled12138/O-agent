@@ -431,6 +431,40 @@ export interface BranchDetailView {
   stagedNotes: StagedBranchNoteView[];
 }
 
+export interface BranchFileDiff {
+  available: boolean;
+  reason?: string;
+  added: string[];
+  modified: string[];
+  deleted: string[];
+  /** -1 when unavailable. Never display as a count unless available. */
+  totalChanged: number;
+}
+
+export interface BranchPreviewView {
+  branchId: string;
+  status: BranchDetailView['status'];
+  revision?: string;
+  workspaceDiff: BranchFileDiff;
+  /** Live files → actual abort target, excluding protected external edits. */
+  abortDiff: BranchFileDiff;
+  stagedTools: Pick<StagedBranchToolView, 'name' | 'tier' | 'status'>[];
+  stagedNotes: Pick<StagedBranchNoteView, 'title' | 'status'>[];
+  stagedAutomations: (Pick<StagedBranchAutomationView, 'name' | 'status'> & { cronExpr: string })[];
+  branchCheckpoints: { id: string; createdAt: string; fileCount: number }[];
+  previousCheckpointId?: string;
+  checkpointDiff?: BranchFileDiff;
+}
+
+export async function previewSessionBranch(sessionId: string, branchId: string): Promise<BranchPreviewView> {
+  const view = await apiFetch<BranchPreviewView>(
+    `/api/v2/sessions/${encodeURIComponent(sessionId)}/branches/${encodeURIComponent(branchId)}/preview`,
+    { cache: 'no-store' },
+  );
+  if (view.branchId !== branchId || !view.workspaceDiff || !view.abortDiff) throw new Error('分支预览无效，请重试');
+  return view;
+}
+
 export interface AsyncTaskView {
   id: string;
   sessionId: string;

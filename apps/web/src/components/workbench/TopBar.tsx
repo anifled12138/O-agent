@@ -52,6 +52,7 @@ export function TopBar({
   activePluginTitle = null,
   onToggleSidebar,
   onOpenDrawerTab,
+  onManageBranch,
   onOpenTimeline,
   onSaveWorkspace,
   onSwitchNode,
@@ -73,6 +74,7 @@ export function TopBar({
   activePluginTitle?: string | null;
   onToggleSidebar: () => void;
   onOpenDrawerTab: (tab: RightDrawerTab) => void;
+  onManageBranch: () => void;
   onOpenTimeline: () => void;
   onSaveWorkspace: (dir: string) => Promise<void>;
   onSwitchNode: (nodeId: string) => Promise<void>;
@@ -99,7 +101,7 @@ export function TopBar({
   }
 
   return (
-    <header className="h-12 px-3.5 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-white/90 dark:bg-[#111114]/90 backdrop-blur-xs">
+    <header className="min-h-12 py-1 flex-wrap px-3.5 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-white/90 dark:bg-[#111114]/90 backdrop-blur-xs">
       {/* Left: Sidebar toggle + Session context */}
       <div className="flex items-center gap-2 min-w-0">
         <button
@@ -122,6 +124,18 @@ export function TopBar({
 
         {page === 'chat' && (
           <div className="flex items-center gap-2 min-w-0">
+            {activeSession?.activeBranchId && (
+              <button
+                type="button"
+                onClick={onManageBranch}
+                className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-indigo-100 text-indigo-800 hover:bg-indigo-200 dark:bg-indigo-500/25 dark:text-indigo-200 dark:hover:bg-indigo-500/35 px-2.5 py-1 text-[11px] font-semibold focus-visible:outline-2 focus-visible:outline-indigo-500"
+                title={`管理探索分支 ${activeSession.activeBranchId}`}
+              >
+                <GitBranch className="size-3.5" />
+                探索分支中
+                <span className="font-mono font-medium">{activeSession.activeBranchId.slice(-6)}</span>
+              </button>
+            )}
             <span className="text-[13px] font-semibold tracking-tight truncate max-w-[200px] sm:max-w-[260px]">
               {activeSession?.title ?? '新任务'}
             </span>
@@ -147,18 +161,6 @@ export function TopBar({
                 <span>
                   {doneSteps}/{totalSteps} 步骤
                 </span>
-              </button>
-            )}
-
-            {activeSession?.activeBranchId && (
-              <button
-                type="button"
-                onClick={() => onOpenDrawerTab('insights')}
-                className="shrink-0 inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full font-medium bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 transition"
-                title="当前处于 MVCC 探索分支隔离状态"
-              >
-                <GitBranch className="w-3 h-3" />
-                分支隔离
               </button>
             )}
 
@@ -209,7 +211,7 @@ export function TopBar({
       </div>
 
       {/* Right: Workbench Drawer Quick Tabs + Runtime Node */}
-      <div className="flex items-center gap-1.5 shrink-0">
+      <div className="flex items-center gap-1.5 min-w-0 max-w-full overflow-x-auto">
         {onClickTopbarWidget && (
           <TopbarPluginWidgets
             widgets={topbarWidgets}

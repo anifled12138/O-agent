@@ -37,6 +37,7 @@ const STATUS_LABEL: Record<PlanStep['status'], string> = {
 
 export function InsightsPane({
   session,
+  branchRef,
   streaming,
   lastRecoveryReport,
   contractMock,
@@ -48,6 +49,7 @@ export function InsightsPane({
   onToast,
 }: {
   session: ChatSession;
+  branchRef?: (section: HTMLElement | null) => void;
   streaming: boolean;
   lastRecoveryReport: ContextRecoveryReport | null;
   contractMock: boolean;
@@ -96,8 +98,8 @@ export function InsightsPane({
   }, [session.planSteps.length]);
 
   useEffect(() => {
-    if (session.activeBranchId) setAdvancedOpen(true);
-  }, [session.activeBranchId]);
+    if (session.activeBranchId || branchRef) setAdvancedOpen(true);
+  }, [session.activeBranchId, branchRef]);
 
   async function handleInboxDecision(id: string, action: 'accept' | 'dismiss') {
     try {
@@ -436,6 +438,8 @@ export function InsightsPane({
         {advancedOpen && (
           <div className="border-t border-zinc-100 dark:border-zinc-800/80">
             <RuntimeBranchPane
+              key={session.id}
+              branchRef={branchRef}
               session={session}
               streaming={streaming}
               lastRecoveryReport={lastRecoveryReport}

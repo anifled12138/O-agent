@@ -1,20 +1,16 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ActiveBranchCard } from './ActiveBranchCard';
 import {
   Activity,
   CheckCircle2,
   XCircle,
   GitBranch,
-  GitMerge,
-  GitPullRequestClosed,
   RefreshCw,
   ShieldAlert,
   Sparkles,
   FileCode2,
   Trash2,
   Power,
-  Clock,
-  Wrench,
-  BookOpen,
   Cpu,
   Square,
   Play,
@@ -67,6 +63,7 @@ function formatTokens(n: number): string {
 
 export function RuntimeBranchPane({
   session,
+  branchRef,
   streaming,
   lastRecoveryReport,
   onOpenArtifactFile,
@@ -74,6 +71,7 @@ export function RuntimeBranchPane({
   onToast,
 }: {
   session: ChatSession;
+  branchRef?: (section: HTMLElement | null) => void;
   streaming: boolean;
   lastRecoveryReport: ContextRecoveryReport | null;
   onOpenArtifactFile: (relPath: string) => void;
@@ -105,15 +103,17 @@ export function RuntimeBranchPane({
 
   const [newBranchTitle, setNewBranchTitle] = useState('');
   const [branchBusy, setBranchBusy] = useState(false);
-  const [commitSummary, setCommitSummary] = useState('');
+  const [branchError, setBranchError] = useState('');
+  const loadId = useRef(0);
 
   const loadAll = useCallback(async () => {
+    const id = ++loadId.current;
     setLoading(true);
     try {
       const [branchRes, runRes, immRes, asyncRes, presetRes, candRes, contractRes] = await Promise.all([
         apiFetch<{ activeBranchId: string | null; branches: BranchDetailView[] }>(
           `/api/v2/sessions/${session.id}/branches`,
-        ).catch(() => ({ activeBranchId: null, branches: [] })),
+        ).catch((err: unknown) => ({ error: err instanceof Error ? err.message : String(err) })),
         apiFetch<{
           runs: RunRecordView[];
           recovery: RecoveryView | null;
@@ -142,7 +142,13 @@ export function RuntimeBranchPane({
           `/api/v2/sessions/${session.id}/contract`,
         ).catch(() => ({ contract: null })),
       ]);
-      setBranches(branchRes.branches);
+      if (loadId.current !== id) return;
+      if ('error' in branchRes) {
+        setBranchError(branchRes.error);
+      } else {
+        setBranchError('');
+        setBranches(branchRes.branches);
+      }
       setRuns(runRes.runs);
       setRecovery(runRes.recovery);
       setLatestInvocations(runRes.latestInvocations);
@@ -154,7 +160,7 @@ export function RuntimeBranchPane({
       setCandidates(candRes.candidates);
       setContract(contractRes.contract);
     } finally {
-      setLoading(false);
+      if (loadId.current === id) setLoading(false);
     }
   }, [session.id, session.workspaceDir]);
 
@@ -162,80 +168,26 @@ export function RuntimeBranchPane({
     void loadAll();
   }, [loadAll, session.updatedAt, session.activeBranchId, session.status]);
 
-  const activeBranch =
-    branches.find((b) => b.status === 'active' && b.id === session.activeBranchId) ??
-    branches.find((b) => b.status === 'active') ??
-    null;
+  const activeBranch = branches.find((b) => b.status === 'active' && b.id === session.activeBranchId);
 
   async function handleOpenBranch() {
     if (streaming || branchBusy) return;
     setBranchBusy(true);
     try {
-      const res = await apiFetch<{ ok: boolean; branch: BranchDetailView }>(
+      const res = await apiFetch<{ ok: boolean; branch: BranchDetailView; session: ChatSession }>(
         `/api/v2/sessions/${session.id}/branches`,
         {
           method: 'POST',
           body: JSON.stringify({ title: newBranchTitle.trim() || undefined }),
         },
       );
+      if (!res.ok || res.branch?.status !== 'active' || res.session?.activeBranchId !== res.branch.id) {
+        throw new Error('无法确认分支已开启，请刷新');
+      }
       setNewBranchTitle('');
+      await onSessionMutated();
+      await loadAll();
       onToast(`已开启隔离探索分支「${res.branch.title}」`);
-      await onSessionMutated();
-      await loadAll();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBranchBusy(false);
-    }
-  }
-
-  async function handleCommitBranch(branchId: string) {
-    if (streaming || branchBusy) return;
-    setBranchBusy(true);
-    try {
-      const res = await apiFetch<{
-        ok: boolean;
-        promotedTools: string[];
-        activatedAutomations: string[];
-        promotedNotes: string[];
-      }>(`/api/v2/sessions/${session.id}/branches/${branchId}/commit`, {
-        method: 'POST',
-        body: JSON.stringify({ summary: commitSummary.trim() || undefined }),
-      });
-      setCommitSummary('');
-      const extras: string[] = [];
-      if (res.promotedTools.length > 0) extras.push(`转正 ${res.promotedTools.length} 个工具`);
-      if (res.activatedAutomations.length > 0) extras.push(`激活 ${res.activatedAutomations.length} 个定时任务`);
-      if (res.promotedNotes.length > 0) extras.push(`入库 ${res.promotedNotes.length} 条经验`);
-      onToast(`已 Squash 合并到主分支${extras.length > 0 ? `（${extras.join('、')}）` : ''}`);
-      await onSessionMutated();
-      await loadAll();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBranchBusy(false);
-    }
-  }
-
-  async function handleAbortBranch(branchId: string) {
-    if (streaming || branchBusy) return;
-    setBranchBusy(true);
-    try {
-      const res = await apiFetch<{
-        ok: boolean;
-        restoredWorkspace: boolean;
-        abortedTools: number;
-        abortedAutomations: number;
-        preservedAuditTurns: number;
-      }>(`/api/v2/sessions/${session.id}/branches/${branchId}/abort`, {
-        method: 'POST',
-        body: JSON.stringify({ reason: '用户手动放弃探索分支并回滚' }),
-      });
-      onToast(
-        `已回滚分支（${res.restoredWorkspace ? '已还原工作区文件，' : ''}卸载 ${res.abortedTools} 个暂存工具，保留 ${res.preservedAuditTurns} 条审计轨迹）`,
-      );
-      await onSessionMutated();
-      await loadAll();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -546,13 +498,13 @@ export function RuntimeBranchPane({
       </section>
 
       {/* 1. Exploration Branch MVCC Staging Section */}
-      <section className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
+      <section ref={branchRef} tabIndex={-1} aria-label="探索分支管理" className="scroll-mt-3 focus-visible:outline-indigo-500 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-100">
             <GitBranch className="w-3.5 h-3.5 text-indigo-500" />
             探索分支（MVCC 隔离）
           </span>
-          {activeBranch ? (
+          {session.activeBranchId ? (
             <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-medium">
               分支隔离中
             </span>
@@ -563,60 +515,22 @@ export function RuntimeBranchPane({
           )}
         </div>
 
-        {activeBranch ? (
-          <div className="space-y-2.5">
-            <div className="rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-900/60 p-2.5 space-y-1.5">
-              <div className="font-medium text-indigo-900 dark:text-indigo-200 truncate">
-                {activeBranch.title}
-                {activeBranch.recoveryIssue && <p className="whitespace-normal break-words text-amber-700 dark:text-amber-300">撤销尚未完成。{activeBranch.recoveryIssue}。请核对文件后重试放弃。</p>}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
-                <span className="inline-flex items-center gap-1">
-                  <Wrench className="w-3 h-3" />
-                  暂存工具 {activeBranch.stagedTools.filter((t) => t.status === 'staged').length}
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <Clock className="w-3 h-3" />
-                  待激活定时 {activeBranch.stagedAutomations.filter((a) => a.status === 'pending_commit').length}
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <BookOpen className="w-3 h-3" />
-                  暂存笔记 {activeBranch.stagedNotes.filter((n) => n.status === 'staged').length}
-                </span>
-              </div>
-              <p className="text-[10px] text-indigo-700/70 dark:text-indigo-300/70 leading-relaxed">
-                分支内新建的工具与定时任务仅在当前隔离视图可见，合并后才全局生效；放弃将原子卸载并回滚文件，同时保留完整审计轨迹。
-              </p>
-            </div>
-
-            <input
-              value={commitSummary}
-              onChange={(e) => setCommitSummary(e.target.value)}
-              placeholder="可选：填写 Squash 合并结论摘要..."
-              className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
-            />
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={streaming || branchBusy || !!activeBranch.recoveryIssue}
-                onClick={() => void handleCommitBranch(activeBranch.id)}
-                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium disabled:opacity-40 transition"
-              >
-                <GitMerge className="w-3.5 h-3.5" />
-                验证合并 (Squash)
-              </button>
-              <button
-                type="button"
-                disabled={streaming || branchBusy}
-                onClick={() => void handleAbortBranch(activeBranch.id)}
-                className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[11px] font-medium disabled:opacity-40 transition"
-              >
-                <GitPullRequestClosed className="w-3.5 h-3.5" />
-                放弃回滚
-              </button>
-            </div>
+        {branchError || (session.activeBranchId && !activeBranch) ? (
+          <div className="text-xs text-zinc-600 dark:text-zinc-300">
+            {loading ? '正在读取分支…' : <>
+              {branchError || '分支状态已变化'}
+              <button className="ml-2 underline" onClick={() => void onSessionMutated().then(loadAll)}>刷新分支</button>
+            </>}
           </div>
+        ) : activeBranch ? (
+          <ActiveBranchCard
+            key={activeBranch.id}
+            session={session}
+            branch={activeBranch}
+            streaming={streaming}
+            onRefresh={async () => { await onSessionMutated(); await loadAll(); }}
+            onToast={onToast}
+          />
         ) : (
           <div className="space-y-2">
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
