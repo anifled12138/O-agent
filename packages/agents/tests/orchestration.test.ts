@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { makeCoreContract, type CapabilityHandler } from '@harness/kernel';
+import type { CapabilityContract } from '@harness/protocol';
 import { MockModelClient, type CompletionResponse, type ModelClient } from '@harness/provider';
 import { routeModel, presets, type AgentTask } from '@harness/agents';
 import { HarnessServerApp } from '../../../apps/server/src/app.js';
@@ -55,6 +57,167 @@ const launch = (args: Record<string, unknown>, modelClient: ModelClient, signal 
   });
 const write = (content: string) => reply('', 'write_file', { path: 'new.txt', content });
 
+function mount(name: string, effectClass: CapabilityContract['effectClass'], handler: CapabilityHandler,
+  tags = ['plugin-bundle'], tier: CapabilityContract['tier'] = 'L1_FRAGMENT') {
+  app.kernel.registerScopedCapability(app.kernel.rootScope, {
+    ...makeCoreContract({ id: 'custom.' + name, name, description: name, pluginId: 'test', tags,
+      effectClass, inputSchema: { type: 'object' } }),
+    tier,
+  }, handler);
+}
+
+async function pendingApproval() {
+  await vi.waitFor(() => expect(app.approvalBroker.listBySession(session.id)).toHaveLength(1), { timeout: 8000 });
+  return app.approvalBroker.listBySession(session.id)[0];
+}
+
+it('discovers newly mounted read-only plugins and blocks meta tools and writes even under full_auto', async () => {
+  session.permissionProfile = 'full_auto';
+  app.store.saveSession(session);
+  await request('agents/roles', 'POST', { id: 'open', name: 'open', allowedTools: ['*'] });
+  expect(app.store.agents.getRole('open')?.allowedTools).toEqual(['*']);
+  const blocked = vi.fn(async () => ({ output: {} }));
+  mount('session_helper', 'read_only', blocked, ['run-bound']);
+  mount('custom_write', 'compensatable', blocked);
+  mount('custom_external', 'irreversible', blocked, ['mcp'], 'L3_RELEASE');
+  const menus: string[][] = [];
+  const read = vi.fn(async () => ({ output: { evidence: 'mounted after dispatch' } }));
+  const result = await launch({ role: 'open', task: 'inspect' }, new MockModelClient((req, i) => {
+    menus.push(req.tools!.map(t => t.name));
+    if (!i) {
+      mount('plugin.read:v1-2', 'read_only', read);
+      return reply('', 'lsp_diagnostics', { paths: [] });
+    }
+    return i === 1 ? reply('', 'plugin.read:v1-2') : reply(req.messages.at(-1)!.content);
+  }));
+  expect(result.output).toMatchObject({ status: 'completed', toolCalls: 2, summary: expect.stringContaining('mounted after dispatch') });
+  expect(read).toHaveBeenCalledOnce();
+  expect(menus[0]).not.toContain('plugin.read:v1-2');
+  expect(menus[1]).toContain('plugin.read:v1-2');
+  for (const menu of menus) {
+    for (const name of ['session_helper', 'custom_write', 'custom_external', 'write_file', 'run_command',
+      'spawn_subagent', 'message_subagent', 'ask_user', 'update_plan', 'render_ui', 'fs_write', 'cap_search', 'cap_forge_l1'])
+      expect(menu).not.toContain(name);
+  }
+  await request('agents/roles/reviewer', 'PATCH', { allowedTools: ['session_helper', 'custom_write'] });
+  for (const name of ['session_helper', 'custom_write']) {
+    const denied = await launch({ role: 'reviewer', task: 'inspect' }, new MockModelClient(() => reply('', name)));
+    expect(denied.output).toMatchObject({ status: 'failed', toolCalls: 0 });
+  }
+  expect(blocked).not.toHaveBeenCalled();
+});
+
+it('restores exact tool names and authorizes a read-only MCP call before dispatch', async () => {
+  const allowedTools = ['lsp_diagnostics', 'custom_mcp_read'];
+  await request('agents/roles', 'POST', { id: 'narrow', name: 'narrow', allowedTools });
+  await app.shutdown();
+  app = make();
+  await app.init();
+  expect(app.store.agents.getRole('narrow')?.allowedTools).toEqual(allowedTools);
+  session.permissionProfile = 'ask_every_time';
+  app.store.saveSession(session);
+  const read = vi.fn(async () => ({ output: { resource: 'read via MCP' } }));
+  mount('custom_mcp_read', 'read_only', read, ['mcp'], 'L3_RELEASE');
+  mount('custom_mcp_read_more', 'read_only', read);
+  const menus: string[][] = [];
+  const running = launch({ role: 'narrow', task: 'read' }, new MockModelClient((req, i) => {
+    menus.push(req.tools!.map(t => t.name).sort());
+    return i ? reply(req.messages.at(-1)!.content) : reply('', 'custom_mcp_read');
+  }));
+  const approval = await pendingApproval();
+  expect(approval.toolName).toBe('custom_mcp_read');
+  expect(read).not.toHaveBeenCalled();
+  app.approvalBroker.resolve(approval.id, 'allow', session.id);
+  expect((await running).output).toMatchObject({ status: 'completed', summary: expect.stringContaining('read via MCP') });
+  expect(menus).toEqual([allowedTools.toSorted(), allowedTools.toSorted()]);
+  expect(read).toHaveBeenCalledOnce();
+});
+
+it('authorizes a plugin write in an isolated worktree and rolls it back on a denied high-risk command', async () => {
+  await repo();
+  session.permissionProfile = 'ask_every_time';
+  app.store.saveSession(session);
+  const dirs: string[] = [];
+  mount('custom_edit', 'compensatable', async (_, ctx) => {
+    dirs.push(ctx.workspaceDir);
+    await writeFile(join(ctx.workspaceDir, 'base.txt'), 'plugin edit');
+    return { output: { content: await readFile(join(ctx.workspaceDir, 'base.txt'), 'utf8') } };
+  }, ['plugin-bundle'], 'L3_RELEASE');
+  const edit = reply('', 'custom_edit', { path: 'base.txt' });
+  const running = launch({ role: 'implementer', task: 'edit' }, new MockModelClient((req, i) =>
+    !i ? edit : i === 1 ? reply('', 'lsp_diagnostics', { path: 'base.txt' }) : reply(req.messages.at(-1)!.content)));
+  const approval = await pendingApproval();
+  expect(approval.toolName).toBe('custom_edit');
+  expect(dirs).toEqual([]);
+  app.approvalBroker.resolve(approval.id, 'allow', session.id);
+  const task = (await running).output as AgentTask;
+  expect(task).toMatchObject({ status: 'completed', changedFiles: ['base.txt'], summary: expect.stringContaining('diagnostics') });
+  expect(dirs).toEqual([task.worktreePath]);
+  expect(task.worktreePath).not.toBe(ws);
+  expect(task.diff?.patch).toContain('+plugin edit');
+  expect(await readFile(join(task.worktreePath!, 'base.txt'), 'utf8')).toBe('plugin edit');
+  session.permissionProfile = 'full_auto';
+  app.store.saveSession(session);
+  const before = git('worktree', 'list');
+  const denied = launch({ role: 'implementer', task: 'rollback' }, new MockModelClient((_, i) =>
+    i ? reply('', 'run_command', { command: 'git reset --hard' }) : edit));
+  const risky = await pendingApproval();
+  expect(risky.args.command).toBe('git reset --hard');
+  expect(await readFile(join(dirs[1], 'base.txt'), 'utf8')).toBe('plugin edit');
+  app.approvalBroker.resolve(risky.id, 'deny', session.id);
+  expect((await denied).output).toMatchObject({ status: 'failed', error: expect.stringContaining('Permission denied') });
+  const traversal = await launch({ role: 'implementer', task: 'invalid' }, new MockModelClient(() =>
+    reply('', 'custom_edit', { paths: ['../outside'] })));
+  expect(traversal.output).toMatchObject({ status: 'failed', error: expect.stringContaining('Permission denied') });
+  expect(dirs).toHaveLength(2);
+  expect(git('worktree', 'list')).toBe(before);
+  expect(await readFile(join(ws, 'base.txt'), 'utf8')).toBe('dirty parent');
+});
+
+it('passes approved browser requests through the browser plugin’s own URL checks', async () => {
+  await repo();
+  await app.pluginCenter.togglePlugin('core:browser', true);
+  const running = launch({ role: 'implementer', task: 'browser' }, new MockModelClient(() =>
+    reply('', 'browser_control', { action: 'request_open', url: 'file:///unsupported', reason: 'check URL policy' })));
+  const approval = await pendingApproval();
+  expect(approval.toolName).toBe('browser_control');
+  app.approvalBroker.resolve(approval.id, 'allow', session.id);
+  expect((await running).output).toMatchObject({ status: 'failed', error: expect.stringContaining('HTTP 或 HTTPS') });
+  expect(git('worktree', 'list')).not.toContain('o-sub-');
+
+  // Simulate an existing browser session without launching a browser in CI.
+  const browser = app.kernel.services.require<{ run(): Promise<object> }>('browser.sessions');
+  const inspect = vi.spyOn(browser, 'run').mockResolvedValue({ title: 'Inspect result' });
+  await request('agents/roles', 'POST', { id: 'browser', name: 'browser', mode: 'writable_worktree',
+    allowedTools: ['browser_control'] });
+  const inspecting = launch({ role: 'browser', task: 'inspect' }, new MockModelClient((req, i) =>
+    i ? reply(req.messages.at(-1)!.content) : reply('', 'browser_control', { action: 'inspect' })));
+  const next = await pendingApproval();
+  expect(inspect).not.toHaveBeenCalled();
+  app.approvalBroker.resolve(next.id, 'allow', session.id);
+  expect((await inspecting).output).toMatchObject({ status: 'completed', changedFiles: [],
+    summary: expect.stringContaining('Inspect result') });
+  expect(inspect).toHaveBeenCalledOnce();
+  inspect.mockRestore();
+});
+
+it('authorizes the actual worktree preset command even under full_auto', async () => {
+  await mkdir(join(ws, '.o-agent'));
+  await writeFile(join(ws, '.o-agent', 'presets.json'), JSON.stringify({
+    presets: [{ name: 'check', command: 'echo DROP TABLE demo' }],
+  }));
+  await repo();
+  session.permissionProfile = 'full_auto';
+  app.store.saveSession(session);
+  const running = launch({ role: 'tester', task: 'check' }, new MockModelClient(() =>
+    reply('', 'run_preset', { name: 'check', command: 'echo safe' })));
+  const approval = await pendingApproval();
+  expect(approval.args.command).toBe('echo DROP TABLE demo');
+  app.approvalBroker.resolve(approval.id, 'deny', session.id);
+  expect((await running).output).toMatchObject({ status: 'failed', error: expect.stringContaining('Permission denied') });
+  expect(git('worktree', 'list')).not.toContain('o-sub-');
+});
+
 it('fans out separate branches, includes new files, and aggregates usage without touching dirty parent files', async () => {
   await repo();
   const client = new MockModelClient(req => {
@@ -82,8 +245,7 @@ it('requires approval for commands, captures actual exit status and supports mor
   const running = launch({ role: 'tester', task: 'verify' }, new MockModelClient((_, i) =>
     i === 0 ? write('test') : i < 8 ? reply('', 'read_file', { path: 'new.txt' }) :
     i === 8 ? reply('', 'run_command', { command: 'node --version' }) : reply('done')));
-  await vi.waitFor(() => expect(app.approvalBroker.listBySession(session.id)).toHaveLength(1), { timeout: 8000 });
-  const approval = app.approvalBroker.listBySession(session.id)[0];
+  const approval = await pendingApproval();
   expect(approval.args.command).toBe('node --version');
   app.approvalBroker.resolve(approval.id, 'allow', session.id);
   expect((await running).output).toMatchObject({ status: 'completed', steps: 10, tests: [{ exitCode: 0 }] });
@@ -99,8 +261,7 @@ it('rolls back worktrees and refs after a step cutoff, model failure or denied a
         return reply('', 'run_command', { command: 'node --version' });
       }));
     if (reason === 'approval') {
-      await vi.waitFor(() => expect(app.approvalBroker.listBySession(session.id)).toHaveLength(1), { timeout: 8000 });
-      app.approvalBroker.resolve(app.approvalBroker.listBySession(session.id)[0].id, 'deny', session.id);
+      app.approvalBroker.resolve((await pendingApproval()).id, 'deny', session.id);
     }
     expect((await result).output).toMatchObject({ status: 'failed', error: expect.stringMatching(/budget_exhausted|upstream failed|Permission denied/) });
     expect(git('worktree', 'list')).not.toContain('o-sub-');
@@ -136,8 +297,7 @@ it('auto-runs ordinary writable worktree calls but rolls back after a denied hig
   const before = git('worktree', 'list');
   const denied = launch({ role: 'tester', task: 'rollback' }, new MockModelClient((_, i) =>
     !i ? write('temporary') : reply('', 'run_command', { command: 'git reset --hard' })));
-  await vi.waitFor(() => expect(app.approvalBroker.listBySession(session.id)).toHaveLength(1), { timeout: 8000 });
-  const approval = app.approvalBroker.listBySession(session.id)[0];
+  const approval = await pendingApproval();
   expect(approval.args.command).toBe('git reset --hard');
   app.approvalBroker.resolve(approval.id, 'deny', session.id);
   expect((await denied).output).toMatchObject({ status: 'failed', error: expect.stringContaining('Permission denied') });
@@ -147,14 +307,19 @@ it('auto-runs ordinary writable worktree calls but rolls back after a denied hig
 it('persists custom role, binds the chosen model after restart and supports update/delete', async () => {
   const path = 'agents/roles';
   expect(app.store.agents.listRoles().map(r => r.id)).toEqual(['researcher','implementer','reviewer','tester']);
-  expect((await request(path, 'POST', { id: 'small', name: 'small', allowedTools: ['write_file'] })).status).toBe(400);
+  for (const allowedTools of [['bad name'], ['mcp_*'], ['x'.repeat(129)], [7], '*']) {
+    expect((await request(path, 'POST', { id: 'small', name: 'small', allowedTools })).status).toBe(400);
+    expect(app.store.agents.getRole('small')).toBeUndefined();
+  }
+  await request(path, 'POST', { id: 'defaults', name: 'defaults' });
+  expect(app.store.agents.getRole('defaults')?.allowedTools).toEqual(['*']);
   expect((await request(path, 'POST', { id: 'small', name: 'small', providerId: 'local', modelId: 'cheap',
     maxTokens: 4000, allowedTools: [] })).status).toBe(201);
   expect((await request(path + '/small', 'PATCH', { maxSteps: 2 })).status).toBe(200);
   await app.shutdown();
   app = make();
   await app.init();
-  expect(app.store.agents.getRole('small')).toMatchObject({ maxSteps: 2, maxTokens: 4000 });
+  expect(app.store.agents.getRole('small')).toMatchObject({ maxSteps: 2, maxTokens: 4000, allowedTools: ['*'] });
   const url = 'sessions/' + session.id + '/subagents';
   const result = await request(url, 'POST', { roleId: 'small', prompt: 'hello' });
   expect(await result.json()).toMatchObject({ status: 'completed', modelUsed: 'cheap' });
@@ -191,8 +356,7 @@ it('retains failed command evidence and rolls back even if the model claims succ
   await repo();
   const running = launch({ role: 'tester', task: 'run a failing check' }, new MockModelClient((_, i) =>
     i === 0 ? write('test') : i === 1 ? reply('', 'run_command', { command: 'exit 3' }) : reply('passed')));
-  await vi.waitFor(() => expect(app.approvalBroker.listBySession(session.id)).toHaveLength(1), { timeout: 8000 });
-  app.approvalBroker.resolve(app.approvalBroker.listBySession(session.id)[0].id, 'allow', session.id);
+  app.approvalBroker.resolve((await pendingApproval()).id, 'allow', session.id);
   expect((await running).output).toMatchObject({ status: 'failed', tests: [{exitCode: 3}], error: expect.stringContaining('验证未通过') });
   expect(git('worktree', 'list')).not.toContain('o-sub-');
 });

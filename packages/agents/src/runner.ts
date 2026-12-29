@@ -3,9 +3,14 @@ import type { CapabilityContract, ChatMessage, ReasoningStage, ReasoningStageDec
 import path from 'node:path';
 import { safeResolveReal, type Microkernel } from '@harness/kernel';
 import { requestBudget, type ModelClient } from '@harness/provider';
-import { BudgetTracker, estimateChatMessagesTokens, estimateTextTokens } from '@harness/runtime';
+import { BudgetTracker, estimateChatMessagesTokens, estimateTextTokens, type RuntimeHookRegistry } from '@harness/runtime';
 import { TaskWorktree } from './worktree.js';
 import type { Role } from './roles.js';
+
+const excludedTools = new Set([
+  'spawn_subagent', 'message_subagent', 'ask_user', 'update_plan', 'render_ui',
+  'fs_write', 'cap_search', 'cap_forge_l1',
+]);
 
 export interface AgentTask extends SubagentTaskView {
   usage: ModelUsage;
@@ -23,6 +28,7 @@ interface Execution {
   nodeId: string;
   signal: AbortSignal;
   history?: ChatMessage[];
+  hooks?: RuntimeHookRegistry;
   save(task: AgentTask): void;
   authorize(tool: CapabilityContract, call: ToolCallRequest, dir: string, signal: AbortSignal): Promise<boolean>;
   remote?: (name: string, args: Record<string, unknown>) => Promise<{ output: unknown }>;
@@ -43,6 +49,8 @@ export async function executeTask(input: Execution) {
   const signal = AbortSignal.any([input.signal, timeout]);
   const tree = role.mode === 'writable_worktree' ? new TaskWorktree(input.workspaceDir) : undefined;
   const dir = tree?.dir ?? input.workspaceDir;
+  // Older persisted profiles may still contain an empty menu.
+  const allTools = !role.allowedTools?.length || role.allowedTools.includes('*');
   const history: ChatMessage[] = [
     { role: 'system', content: [role.systemPrompt, '工作区 ' + dir,
       tree ? '只在此目录工作，不提交，不操作 Git 元数据。仅用 run_command 执行验证。' : '仅限只读调研。',
@@ -71,9 +79,10 @@ export async function executeTask(input: Execution) {
       signal.throwIfAborted();
       const lease = kernel.acquireLease();
       try {
-        const tools = model.config.limits?.tools === false ? [] : lease.listContracts().filter(c => role.allowedTools.includes(c.name)
-          && c.tier === 'BUILTIN' && c.id === 'core.' + c.name
-          && (tree || c.effectClass === 'read_only'));
+        const tools = model.config.limits?.tools === false ? [] : lease.listContracts().filter(c =>
+          !c.tags.includes('run-bound') && !excludedTools.has(c.name)
+          && (role.mode === 'writable_worktree' || c.effectClass === 'read_only')
+          && (allTools || role.allowedTools.includes(c.name)));
         const estimate = estimateChatMessagesTokens(history) + estimateTextTokens(JSON.stringify(tools));
         const budget = requestBudget(model.config, usage, estimate, limit, {
           prompt: task.prompt, retry: failedChecks.size > 0, stage,
@@ -124,19 +133,26 @@ export async function executeTask(input: Execution) {
               throw new Error('不可操作 Git 元数据');
           }
           task.toolCalls++;
-          const authorize = () => input.authorize(contract, call, dir, signal);
-          // A writable task is a separately authorized workspace agent. Read-only
-          // delegates retain the kernel's additional subagent guard.
+          if (!await input.authorize(contract, call, dir, signal)) throw new Error('Permission denied');
+          signal.throwIfAborted();
           let output: unknown;
           if (input.remote) {
-            if (!await authorize()) throw new Error('Permission denied');
             output = (await abortable(input.remote(call.name, call.arguments), signal)).output;
           } else {
-            output = (await lease.invoke(call.name, call.arguments, {
-              source: tree ? 'agent' : 'subagent', taskId: task.id, toolCallId: call.id,
+            // Invoke the exact authorized ID. The kernel's legacy subagent source only supports builtins.
+            const invoke = () => lease.invoke(contract.id, call.arguments, {
+              source: tree || contract.tier !== 'BUILTIN' ? 'agent' : 'subagent', taskId: task.id, toolCallId: call.id,
               sessionId: task.sessionId, nodeId: input.nodeId, workspaceDir: dir,
-              runtimeId: kernel.runtimeId, signal, authorize,
-            })).output;
+              runtimeId: kernel.runtimeId, signal,
+            });
+            // Browser opens require the host's per-call approval binding after the policy gate.
+            const result = input.hooks && contract.tags.includes('browser')
+              ? await input.hooks.runAroundToolExecution({
+                runId: task.id, sessionId: task.sessionId, workspaceDir: dir, stepIndex: task.steps,
+                toolCall: call, lease, isWorkspaceLocal: true, signal,
+              }, invoke)
+              : await invoke();
+            output = result.output;
           }
           if (call.name === 'run_command') {
             const r = output as Record<string, unknown>;
@@ -147,7 +163,8 @@ export async function executeTask(input: Execution) {
             else failedChecks.add(command);
             stage = 'verify';
           } else if (contract.effectClass !== 'read_only') {
-            writes++;
+            // Browser and external actions need not produce a workspace diff.
+            if (contract.permissions.fsWritePaths.length) writes++;
             stage = 'implement';
           }
           history.push({ role: 'tool', toolCallId: call.id, toolName: call.name, content: JSON.stringify(output).slice(0, 12000) });
