@@ -17,7 +17,7 @@ COPY --from=build /opt/o-agent/apps/server apps/server
 COPY --from=build /opt/o-agent/apps/web/dist apps/web/dist
 COPY deploy/*.mjs deploy/
 ENV HARNESS_RUNTIME_KIND=cloud HARNESS_HOST=0.0.0.0 HARNESS_PORT=8787 HARNESS_DATA_DIR=/var/lib/o-agent \
-    HARNESS_BROWSER_PATH=/usr/bin/chromium NODE_ENV=production HOME=/tmp LANG=C.UTF-8
+    HARNESS_BROWSER_PATH=/usr/bin/chromium HARNESS_BWRAP_EMPTY_PROC=1 NODE_ENV=production HOME=/tmp LANG=C.UTF-8
 USER node
 EXPOSE 8787
 HEALTHCHECK --interval=30s --start-period=40s --timeout=8s --retries=3 CMD ["node","deploy/probe.mjs","health"]

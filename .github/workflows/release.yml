@@ -3,7 +3,8 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      # Milestone tags such as v3.5-m5-cloud-im-relay are not desktop releases.
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       tag_name:
@@ -38,7 +39,11 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
         run: |
           set -Eeuo pipefail
-          test "$RELEASE_TAG" = "v$(jq -r .version apps/desktop/package.json)"
+          expected="v$(jq -er .version apps/desktop/package.json)"
+          if [[ "$RELEASE_TAG" != "$expected" ]]; then
+            echo "::error file=apps/desktop/package.json::Release tag must match desktop version $expected"
+            exit 1
+          fi
           git check-ref-format "refs/tags/$RELEASE_TAG"
           commit_sha="$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
           test "$(git rev-parse HEAD)" = "$commit_sha"

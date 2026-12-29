@@ -72,7 +72,9 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('supports the built workbench a
     await page.getByText('实时预览',{exact:true}).waitFor({timeout:6000});
     await button('新标签').click();
     await page.getByRole('button',{name:'关闭标签 2'}).waitFor();
-    await page.getByRole('button',{name:/^1 · /}).click();
+    const originalTab = page.getByRole('button', { name: /^#1 / });
+    await originalTab.click();
+    await page.getByRole('button', { name: /^#1 /, pressed: true }).waitFor();
     await page.getByRole('button',{name:'关闭标签 2'}).click();
     await page.getByRole('button',{name:'关闭标签 2'}).waitFor({state:'detached'});
     await page.getByAltText('浏览器预览，点击页面可操作').click({position:{x:30,y:30}});

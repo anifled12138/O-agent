@@ -33,7 +33,12 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
-      disable: true
+      # Only completed, integrity-checked snapshots are renamed to harness-*.db.
+      test: ["CMD-SHELL", "find /var/backups/o-agent -name 'harness-*.db' -type f -size +0c -mmin -1560 -print -quit | grep -q ."]
+      start_period: 40s
+      interval: 30s
+      timeout: 5s
+      retries: 3
     volumes:
       - data:/var/lib/o-agent:ro
       - backups:/var/backups/o-agent

@@ -13,7 +13,9 @@ bash deploy/compose.sh exec -T backup node deploy/backup.mjs
 bash deploy/compose.sh ps
 ```
 
-首次启动在 deploy/.env 生成凭据。命名卷 data 和 backups 分别保存服务数据与在线备份。重新部署沿用原凭据和卷。遗失环境文件时从密钥备份恢复，脚本检测到已有卷会停止重新生成密钥。正常停机用 `bash deploy/compose.sh down`，保留数据卷。
+首次启动在 deploy/.env 生成凭据。命名卷 data 和 backups 分别保存服务数据与在线备份。备份服务的健康检查要求最近 26 小时内有至少一个通过完整性校验的非空快照，为每日备份留出 2 小时余量。重新部署沿用原凭据和卷。遗失环境文件时从密钥备份恢复，脚本检测到已有卷会停止重新生成密钥。正常停机用 `bash deploy/compose.sh down`，保留数据卷。
+
+Docker 镜像设置 `HARNESS_BWRAP_EMPTY_PROC=1`。Bubblewrap 命令在独立 PID 命名空间中使用空的 `/proc` 目录，避免嵌套挂载被 Docker 的路径屏蔽策略拒绝。依赖 `/proc` 的命令（如 `ps`）在此模式下受限。直接部署到 Ubuntu 时默认挂载私有 procfs。
 
 主进程以 node 用户运行，根文件系统只读，丢弃容器能力。sandbox.json 是为 Chromium 与 Bubblewrap 配置的 Linux 系统调用允许列表，允许它们建立嵌套命名空间与挂载。启用 AppArmor 时启动脚本安装本项目容器策略。部署前应在目标内核验证隔离策略。参考 [Playwright 容器说明](https://playwright.dev/docs/docker) 和 [Docker seccomp 说明](https://docs.docker.com/engine/security/seccomp/)。
 

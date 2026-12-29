@@ -133,9 +133,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           const maxDepth = Math.min(Math.max(Number(args.depth ?? 3), 1), 8);
           const maxItems = Math.min(Math.max(Number(args.maxItems ?? 300), 1), 1000);
           let truncated = false;
-          const root = await fs
-            .realpath(path.resolve(ctx.workspaceDir))
-            .catch(() => path.resolve(ctx.workspaceDir));
+          const root = await resolveFsPath(ctx.workspaceDir, '.', ctx.allowOutsideWorkspace);
           const startDir = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
           const relBase = ctx.allowOutsideWorkspace && path.isAbsolute(rel) ? startDir : root;
           const items: Array<{ path: string; type: 'file' | 'dir'; size?: number }> = [];

@@ -44,6 +44,12 @@ jobs:
       - name: Typecheck (workspaces + web)
         run: npm run typecheck
 
+      - name: Select sandboxed Chrome for all Ubuntu tests
+        run: |
+          chrome="$(command -v google-chrome)"
+          test -x "$chrome"
+          echo "HARNESS_BROWSER_PATH=$chrome" >> "$GITHUB_ENV"
+
       - name: Run unit & harness tests
         run: npm test
 
@@ -54,23 +60,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export HARNESS_BROWSER_PATH="$(command -v google-chrome)"
-          test -x "$HARNESS_BROWSER_PATH"
-          HARNESS_BROWSER_UI=1 HARNESS_BROWSER_E2E=1 npm test -- apps/server/tests/browser
+          HARNESS_BROWSER_UI=1 HARNESS_BROWSER_E2E=1 npm test -- apps/server/tests/browser --no-file-parallelism
 
       - name: Offline engineering benchmarks with sandboxed Chrome
+        id: golden
         run: |
-          export HARNESS_BROWSER_PATH="$(command -v google-chrome)"
           node_modules/.bin/tsc -p benchmarks/tsconfig.json
           npm -w @harness/eval run golden -- --out benchmarks/data --concurrency 2 --baseline benchmarks/mock-baseline.json
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() && (steps.golden.outcome == 'success' || steps.golden.outcome == 'failure') }}
         with:
           name: golden-mock
           path: benchmarks/data/
           if-no-files-found: error
 
-      - name: Package and smoke-test Linux runtime
+      - name: Package Linux runtime
+        timeout-minutes: 10
+        env:
+          SOURCE_REF: ${{ inputs.source_ref || github.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -86,6 +93,12 @@ jobs:
             tar -czf "$GITHUB_WORKSPACE/o-agent-cloud-runtime.tar.gz" .
           )
           sha256sum o-agent-cloud-runtime.tar.gz > o-agent-cloud-runtime.tar.gz.sha256
+
+      - name: Start extracted Linux runtime and verify the served web bundle
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir "$RUNNER_TEMP/smoke"
           tar -xzf o-agent-cloud-runtime.tar.gz -C "$RUNNER_TEMP/smoke"
           cd "$RUNNER_TEMP/smoke"
@@ -98,16 +111,27 @@ jobs:
           kill "$pid"
           wait "$pid"
           trap - EXIT
-          export HARNESS_BROWSER_PATH="$(command -v google-chrome)"
-          bash deploy/ubuntu/deploy.sh --prebuilt
+
+      - name: Verify Ubuntu service, backup timer and authentication
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/smoke"
+          if ! bash deploy/ubuntu/deploy.sh --prebuilt; then
+            echo "::error::Ubuntu deployment failed"
+            sudo journalctl -u agent-harness-v2 -u agent-harness-v2-backup --no-pager -n 100 |
+              grep -Eo 'ERR_[A-Z_]+|EACCES|EROFS|ENOENT|EPERM|[A-Za-z]+Error|No usable sandbox|Operation not permitted|Permission denied|read-only file system|Cloud health probe timed out|Bubblewrap isolation failed' |
+              sort -u | sed 's/^/::error title=Service startup::/' || true
+            exit 1
+          fi
+          trap 'echo "::error::Ubuntu service check failed at line $LINENO"' ERR
           sudo systemd-analyze verify /etc/systemd/system/agent-harness-v2*.service /etc/systemd/system/agent-harness-v2-backup.timer
           sudo systemctl restart agent-harness-v2
           sudo systemctl is-active agent-harness-v2 agent-harness-v2-backup.timer
           sudo find /var/backups/o-agent -name 'harness-*.db' -size +0c | grep -q .
           curl -fsS http://127.0.0.1:8787/api/v2/health | jq -e '.ok and .authRequired'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/v2/eval/health)" = 401
-        env:
-          SOURCE_REF: ${{ inputs.source_ref || github.sha }}
       - uses: actions/upload-artifact@v4
         if: inputs.source_ref != ''
         with:
@@ -123,16 +147,32 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
-      - name: Build and probe authenticated container
+      - name: Build and start authenticated runtime
         timeout-minutes: 20
         run: |
           set -euo pipefail
-          trap 'bash deploy/compose.sh logs --tail 80; bash deploy/compose.sh down -v' EXIT
-          bash deploy/compose.sh
+          if ! bash deploy/compose.sh 2>&1 | tee "$RUNNER_TEMP/compose.log"; then
+            bash deploy/compose.sh logs --tail 80 >> "$RUNNER_TEMP/compose.log" 2>&1 || true
+            # Print only Compose state and known diagnostics, never environment or request data.
+            bash deploy/compose.sh ps -a --format '{{.Service}} {{.State}} {{.Health}} exit={{.ExitCode}}' |
+              sed 's/^/::error title=Container state::/' || true
+            grep -Eo 'ERR_[A-Z_]+|error TS[0-9]+|failed to solve|npm error code [A-Z0-9_]+|bwrap: Can.t mount [a-z]+|No usable sandbox|unhealthy|Operation not permitted|Permission denied|EACCES|EROFS|ENOENT|AppArmor parser error|Failed to move to new namespace|TimeoutError|AssertionError|read-only file system|has no healthcheck configured|database is locked|unable to open database file' \
+              "$RUNNER_TEMP/compose.log" | sort -u | head -15 | sed 's/^/::error title=Container startup::/' || true
+            exit 1
+          fi
+      - name: Probe sandboxed Chromium and authentication
+        run: |
+          set -euo pipefail
           bash deploy/compose.sh exec -T runtime node deploy/probe.mjs smoke
-          bash deploy/compose.sh exec -T backup node deploy/backup.mjs
           curl -fsS http://127.0.0.1:8787/api/v2/health | jq -e '.ok and .authRequired'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/v2/eval/health)" = 401
+      - name: Verify SQLite backup
+        run: bash deploy/compose.sh exec -T backup node deploy/backup.mjs
+      - name: Clean up Compose services
+        if: always() && hashFiles('deploy/.env') != ''
+        run: |
+          trap 'bash deploy/compose.sh down -v' EXIT
+          bash deploy/compose.sh logs --tail 80
 
   verify-windows:
     name: Typecheck & Test (Windows)
