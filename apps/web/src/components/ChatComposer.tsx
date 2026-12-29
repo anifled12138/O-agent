@@ -1,3 +1,4 @@
+import { effortChoices, effortNames } from '../api';
 import { useEffect, useMemo, useRef, type ClipboardEvent } from 'react';
 import {
   Send,
@@ -36,7 +37,7 @@ export function ChatComposer({
   providers,
   modelOrder,
   selectedProviderId,
-  selectedModel,
+  selectedModel, effort, onEffort,
   onSelectModel,
   permissionProfile,
   onChangePermission,
@@ -60,6 +61,8 @@ export function ChatComposer({
   modelOrder: string[];
   selectedProviderId: string;
   selectedModel: string;
+  effort: string;
+  onEffort: (value:string) => void;
   onSelectModel: (providerId: string, modelId: string) => void;
   permissionProfile: PermissionProfile;
   onChangePermission: (profile: PermissionProfile) => void;
@@ -79,6 +82,12 @@ export function ChatComposer({
     () => buildOrderedEnabledModels(providers, modelOrder),
     [providers, modelOrder],
   );
+
+  const current = orderedModels.find(e => e.key === selectedProviderId + '::' + selectedModel)?.model;
+  const efforts = current?.supportsReasoning ? effortChoices(current.limits?.efforts) : undefined;
+  useEffect(() => {
+    if (effort && !efforts?.includes(effort)) onEffort('');
+  }, [effort, efforts, onEffort]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -221,6 +230,14 @@ export function ChatComposer({
               )}
             </select>
 
+            {!!efforts?.length && (
+              <select aria-label="本次思考强度" title="仅本次发送有效，发送后恢复模型设置"
+                className="text-xs bg-zinc-100 dark:bg-zinc-800 rounded-lg px-2 py-1.5 max-w-36"
+                disabled={streaming} value={effort} onChange={e=>onEffort(e.target.value)}>
+                <option value="">思考 · {current?.effort ? effortNames[current.effort] ?? current.effort : '默认'}</option>
+                {efforts.map(e => <option key={e} value={e}>本次 · {effortNames[e] ?? e}</option>)}
+              </select>
+            )}
             {/* Permission Profile Selector */}
             <div className="inline-flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 rounded-lg px-2 py-1 text-xs text-zinc-600 dark:text-zinc-300">
               <Shield className="w-3 h-3 text-zinc-400 shrink-0" />

@@ -72,7 +72,7 @@ export async function saveWorkspacePreset(
     ...preset,
     name: cleanName,
     description: preset.description.trim() || preset.command.trim(),
-    command: preset.command.trim(),
+    command: preset.command,
   };
   const merged = existing.some((p) => p.name === cleanName)
     ? existing.map((p) => (p.name === cleanName ? nextPreset : p))
@@ -195,14 +195,23 @@ export class TraceCrystallizerManager {
     workspaceDir: string,
     minOccurrences = 3,
   ): Promise<CrystallizationCandidate[]> {
+    const fresh = await this.collectCandidates(workspaceDir, minOccurrences);
+    const saved = this.store.evolution.listCrystallizationCandidates({workspaceHash:computeWorkspaceHash(workspaceDir)});
+    return saved.filter(c => c.status !== 'proposed' || fresh.some(f => f.id === c.id));
+  }
+
+  private async collectCandidates(workspaceDir: string, minOccurrences: number) {
     const wsHash = computeWorkspaceHash(workspaceDir);
     const invocations = this.store.evolution.listRecentSuccessfulInvocationsForWorkspace(workspaceDir, 500);
     const presets = await loadWorkspacePresets(workspaceDir);
-    const existingPresets = new Set(presets.map(p => p.command.trim()));
-    const samples = (tool: string, field: string, value: string) => invocations.flatMap(inv => {
+    const commandKey = (command: string, cwd?: string) => JSON.stringify([command, cwd || '.']);
+    const existingPresets = new Set(presets.map(p => commandKey(p.command, p.cwd)));
+    const samples = (tool: string, field: string, value: string, cwd?: string) => invocations.flatMap(inv => {
       if (inv.toolName !== tool || !inv.modelTokensShare) return [];
       try {
-        return JSON.parse(inv.argsJson)[field] === value ? [inv.modelTokensShare] : [];
+        const args = JSON.parse(inv.argsJson);
+        if (field === 'command' && (args.cwd || '.') !== (cwd || '.')) return [];
+        return args[field] === value ? [inv.modelTokensShare] : [];
       } catch { return []; } // Historical invocation arguments may be truncated.
     });
     const existingCandidates = new Map(
@@ -215,9 +224,9 @@ export class TraceCrystallizerManager {
     for (const prev of existingCandidates.values()) {
       if (prev.status !== 'materialized' || !prev.sampleCommand) continue;
       const name = prev.materializedTarget?.split('#').at(-1);
-      if (!name || !presets.some(p => p.name === name && p.command === prev.sampleCommand)) continue;
+      if (!name || !presets.some(p => p.name === name && p.command === prev.sampleCommand && (p.cwd || '.') === (prev.sampleCwd || '.'))) continue;
       const preset = samples('run_preset', 'name', name);
-      const baseline = samples('run_command', 'command', prev.sampleCommand);
+      const baseline = samples('run_command', 'command', prev.sampleCommand, prev.sampleCwd);
       if (!preset.length || !baseline.length) continue;
       prev.roi = computeCrystallizationRoi({ form: 'preset_script', stepCount: 1, occurrences: prev.occurrences, baseline, preset });
       prev.updatedAt = now;
@@ -225,34 +234,37 @@ export class TraceCrystallizerManager {
     }
 
     // 1. Detect repeated non-trivial shell commands -> recommend `preset_script`
-    const cmdCounts = new Map<string, { count: number; command: string }>();
+    const cmdCounts = new Map<string, { count: number; command: string; cwd?: string }>();
     for (const inv of invocations) {
       if (inv.toolName !== 'run_command' && inv.toolName !== 'run_async_command') continue;
       let cmd = '';
+      let cwd: string | undefined;
       try {
-        const parsed = JSON.parse(inv.argsJson) as { command?: string };
-        cmd = String(parsed.command ?? '').trim();
+        const parsed = JSON.parse(inv.argsJson) as { command?: string; cwd?: string };
+        cmd = String(parsed.command ?? '');
+        cwd = parsed.cwd;
       } catch {
         continue;
       }
       if (!cmd || cmd.length < 4) continue;
-      const norm = cmd.replace(/\s+/g, ' ').trim();
-      if (TRIVIAL_COMMANDS.has(norm.toLowerCase()) || existingPresets.has(norm)) continue;
-      const entry = cmdCounts.get(norm) ?? { count: 0, command: norm };
+      const norm = commandKey(cmd, cwd);
+      if (TRIVIAL_COMMANDS.has(cmd.trim().toLowerCase()) || existingPresets.has(norm)) continue;
+      const entry = cmdCounts.get(norm) ?? { count: 0, command: cmd, cwd };
       entry.count += 1;
       cmdCounts.set(norm, entry);
     }
 
-    for (const [normCmd, info] of cmdCounts.entries()) {
+    for (const [key, info] of cmdCounts.entries()) {
+      const normCmd = info.command;
       if (info.count < minOccurrences) continue;
-      const fp = `cmd:${sha256Hex(normCmd).slice(0, 16)}`;
+      const fp = `cmd:${sha256Hex(key).slice(0, 16)}`;
       const prev = existingCandidates.get(fp);
       if (prev && prev.status === 'dismissed') continue;
 
       const roi = computeCrystallizationRoi({
         form: 'preset_script',
         occurrences: info.count,
-        baseline: samples('run_command', 'command', normCmd),
+        baseline: samples('run_command', 'command', normCmd, info.cwd),
         stepCount: 1,
       });
       if (roi.netUtilityTokens <= 0) continue;
@@ -265,6 +277,7 @@ export class TraceCrystallizerManager {
         recommendedForm: 'preset_script',
         occurrences: info.count,
         sampleCommand: normCmd,
+        sampleCwd: info.cwd,
         toolSequence: ['run_command'],
         roi,
         status: prev?.status ?? 'proposed',
@@ -332,7 +345,7 @@ export class TraceCrystallizerManager {
       discovered.push(candidate);
     }
 
-    return this.store.evolution.listCrystallizationCandidates({ workspaceHash: wsHash });
+    return discovered;
   }
 
   /**
@@ -345,8 +358,12 @@ export class TraceCrystallizerManager {
     workspaceDir: string,
     customName?: string,
   ): Promise<{ candidate: CrystallizationCandidate; targetPath: string }> {
-    const candidate = this.store.evolution.getCrystallizationCandidate(candidateId);
-    if (!candidate) throw new Error('结晶候选不存在');
+    const saved = this.store.evolution.getCrystallizationCandidate(candidateId);
+    if (!saved || saved.workspaceHash !== computeWorkspaceHash(workspaceDir) || saved.status !== 'proposed')
+      throw new Error('工作区没有该待提炼候选');
+    const fresh = await this.collectCandidates(workspaceDir, saved.occurrences);
+    const candidate = fresh.find(c => c.id === candidateId && c.status === 'proposed');
+    if (!candidate) throw new Error('有效执行证据已变化，请重新扫描轨迹');
 
     let targetPath: string;
     if (candidate.recommendedForm === 'preset_script' && candidate.sampleCommand) {
@@ -355,6 +372,7 @@ export class TraceCrystallizerManager {
         name,
         description: `从 ${candidate.occurrences} 次真实轨迹结晶的确定性脚本（预计净省 ${candidate.roi.netUtilityTokens} tokens）`,
         command: candidate.sampleCommand,
+        cwd: candidate.sampleCwd,
         category: 'custom',
       });
       targetPath = `${saved.path}#${name}`;
@@ -473,7 +491,7 @@ export function createTraceCrystallizerPlugin(manager: TraceCrystallizerManager)
           'core.presets.run',
           'run_preset',
           '按名称一键执行工作区预设脚本（支持同步或自动转后台异步唤醒），无需手写拼装长 Shell 命令。',
-          'compensatable',
+          'irreversible',
           {
             name: { type: 'string', description: '预设脚本名称（先通过 list_presets 查看）' },
             async: { type: 'boolean', description: '可选：强制设为 true 立即转后台并在完成后唤醒' },
@@ -491,7 +509,7 @@ export function createTraceCrystallizerPlugin(manager: TraceCrystallizerManager)
             output: { preset: preset.name, ...result },
             summary: result.backgrounded
               ? `预设「${preset.name}」已转后台运行 (${result.taskId})`
-              : `预设「${preset.name}」执行完毕 (exitCode=${result.exitCode ?? 0})`,
+              : `预设「${preset.name}」执行完毕 (exitCode=${result.exitCode ?? 'unknown'})`,
           };
         },
       );

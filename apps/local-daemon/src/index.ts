@@ -44,6 +44,7 @@ async function main() {
 
     ws.on('open', () => {
       const nodeInfo: RuntimeNodeInfo = {
+        sessionTransfer: false,
         nodeId: NODE_ID,
         name: NODE_NAME,
         kind: 'local',

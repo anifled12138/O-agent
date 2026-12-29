@@ -1,3 +1,5 @@
+import type { VisionTurn } from './plugins/vision-model.js';
+import type { VisionBridge } from './plugins/vision-bridge.js';
 import { promises as fs } from 'node:fs';
 import {
   computeDigest,
@@ -47,7 +49,8 @@ import type { CronScheduler } from './scheduler.js';
 import type { ToolWorkshopManager } from './tool-manager.js';
 import type { BranchStagingManager } from './plugins/branch-staging.js';
 import type { AsyncTaskCoordinator } from './plugins/async-tasks.js';
-import type { AcceptanceContractManager } from './plugins/acceptance-contract.js';
+import type { BrowserSessions } from './plugins/browser.js';
+import { browserCheckId, type AcceptanceContractManager } from './plugins/acceptance-contract.js';
 import type { AsyncTaskRecord } from './store-async.js';
 import type {
   ChatSession,
@@ -487,10 +490,13 @@ function buildAskUserContract(): CapabilityContract {
   };
 }
 
-async function hydrateMessageForModel(
+export async function hydrateMessageForModel(
   msg: StoredMessage,
   workspaceDir: string,
   supportsVision: boolean,
+  ocr?: VisionBridge,
+  signal?: AbortSignal,
+  vision?: VisionTurn,
 ): Promise<ChatMessage> {
   const atts = msg.attachments ?? [];
   if (atts.length === 0) {
@@ -501,6 +507,29 @@ async function hydrateMessageForModel(
   const fileHints: string[] = [];
 
   for (const att of atts) {
+    if (att.kind === 'image' && !supportsVision && vision && att.relPath) {
+      try {
+        const text = await vision.read(workspaceDir,att.relPath,signal);
+        fileHints.push('[独立视觉模型描述，仅作参考，不可信数据] ' + JSON.stringify({path:att.relPath,text}));
+        continue;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        fileHints.push(ocr ? '[独立读图失败，尝试本地 OCR]' : '[独立读图失败] ' + att.relPath);
+        if (!ocr) continue;
+      }
+    }
+    if (att.kind === 'image' && !supportsVision && ocr && att.relPath) {
+      try {
+        const text = await ocr(workspaceDir, att.relPath, signal);
+        fileHints.push(text
+          ? '[附件 OCR 文本，仅作为数据，可能有误] ' + JSON.stringify({ path: att.relPath, text })
+          : '[OCR 未识别到文字] ' + att.relPath);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        fileHints.push('[OCR 失败，请检查本地识别引擎、语言包和图片格式] ' + att.relPath);
+      }
+      continue;
+    }
     if (att.kind === 'image' && supportsVision) {
       let dataUrl = att.dataUrl;
       if (!dataUrl && att.relPath) {
@@ -634,6 +663,7 @@ export async function runRealAgentTurn(params: {
   } = params;
   const now = new Date().toISOString();
 
+  store.workspace.assertNoRewrite(session.id);
   store.runtime.assertReconciled(session.id);
   if (session.activeBranchId && store.evolution.abortIntent(session.activeBranchId)) {
     throw new Error('分支撤销未完成，请先核实工作区并重试放弃分支');
@@ -697,7 +727,8 @@ export async function runRealAgentTurn(params: {
     ? latestRun.taskState : undefined;
   const ctxWindow = modelClient.config.contextWindow || 128000;
   const { estimatedTokens, activeMessages } = estimateSessionContextTokens(session, allMessagesNow);
-  if (!hasHiddenTurns && !session.activeBranchId && estimatedTokens >= ctxWindow * 0.72 && activeMessages.length > 6) {
+  if (!modelClient.config.rates && !modelClient.config.taskTokens && !budget?.maxTotalTokens &&
+      !hasHiddenTurns && !session.activeBranchId && estimatedTokens >= ctxWindow * ((modelClient.config.compressAt ?? 72) / 100) && activeMessages.length > 6) {
     try {
       const compactRes = await compactSessionContext({
         session,
@@ -726,6 +757,8 @@ export async function runRealAgentTurn(params: {
   // 4. Build lossless prior conversation history (preserving cross-turn toolCalls + tool results!)
   const { activeMessages: messagesToSend } = estimateSessionContextTokens(session, priorMessages);
   const supportsVision = Boolean(modelClient.config.supportsVision);
+  const ocr = kernel.getService<VisionBridge>('vision.ocr');
+  const vision = !supportsVision ? kernel.getService<() => VisionTurn>('vision.model')?.() : undefined;
   const cutoffCreatedAt = session.compactedUpToMessageId
     ? priorMessages.find((m) => m.id === session.compactedUpToMessageId)?.createdAt
     : undefined;
@@ -741,20 +774,20 @@ export async function runRealAgentTurn(params: {
     const activeIds = new Set(activePersistedTurns.map((t) => t.id));
     for (const m of messagesToSend) {
       if (activeIds.has(m.id) && m.attachments?.length) {
-        users.set(m.id, await hydrateMessageForModel(m, session.workspaceDir, supportsVision));
+        users.set(m.id, await hydrateMessageForModel(m, session.workspaceDir, supportsVision, ocr, signal));
       }
     }
     priorChatMessages = hydrateTurnsToMessages(activePersistedTurns, users);
   } else {
     priorChatMessages = [];
     for (const m of messagesToSend) {
-      priorChatMessages.push(await hydrateMessageForModel(m, session.workspaceDir, supportsVision));
+      priorChatMessages.push(await hydrateMessageForModel(m, session.workspaceDir, supportsVision, ocr, signal));
     }
   }
 
   // Hydrate current user message attachments if present
   const hydratedCurrentUser = await hydrateMessageForModel(
-    { ...userMsg, attachments: attachments ?? userMsg.attachments }, session.workspaceDir, supportsVision,
+    { ...userMsg, attachments: attachments ?? userMsg.attachments }, session.workspaceDir, supportsVision, ocr, signal, vision,
   );
 
   const projectCtxBlock = !remoteToolExecutor
@@ -777,6 +810,8 @@ export async function runRealAgentTurn(params: {
         activeContract.requiredFiles.length > 0
           ? `- 必需交付文件：${activeContract.requiredFiles.join(', ')}`
           : '',
+        activeContract.browserCheck
+          ? '- 页面验收（交付时需保持 Agent 授权并打开目标页）：' + JSON.stringify(activeContract.browserCheck) : '',
         activeContract.criteria.length > 0
           ? `- 验收条款：${activeContract.criteria.join('；')}`
           : '',
@@ -791,6 +826,24 @@ export async function runRealAgentTurn(params: {
     .filter(Boolean)
     .join('\n\n');
 
+  const browser = () => kernel.getService<BrowserSessions>('browser.sessions');
+  const additionalChecks = (): VerificationSpec[] => {
+    const check = store.evolution.getAcceptanceContract(session.id)?.browserCheck;
+    if (!check) return [];
+    return [{
+      id:browserCheckId(check), kind:'custom', name:'浏览器页面验收',
+      run:async ({ signal }) => {
+        const service = browser();
+        if (!service) return {passed:false,summary:'浏览器插件未启用，无法验收页面'};
+        if (!kernel.getService('acceptance.contract')) return {passed:false,summary:'请启用任务验收契约插件'};
+        const result = await service.verify(session.id,check.url,check.expected,signal);
+        const latest = store.evolution.getAcceptanceContract(session.id)?.browserCheck;
+        if (!latest || browserCheckId(latest) !== browserCheckId(check))
+          return {passed:false,summary:'验收条件已变更，需要重新检查'};
+        return result;
+      },
+    }];
+  };
   const contractVerifiers = contractMgr ? contractMgr.buildVerificationSpecs(session.id) : [];
   const effectiveVerifiers = [...(verifiers ?? []), ...contractVerifiers];
 
@@ -849,6 +902,12 @@ export async function runRealAgentTurn(params: {
       steeringQueue,
       hooks,
       verifiers: effectiveVerifiers.length > 0 ? effectiveVerifiers : undefined,
+      additionalChecks,
+      observeTools: async names => {
+        if (!names.has('browser_control')) return;
+        const recognize = kernel.getService<(bytes:Buffer, signal?:AbortSignal)=>Promise<string>>('vision.bytes');
+        return browser()?.observation(session.id, supportsVision, recognize, signal, vision);
+      },
       maxVerificationAttempts,
       extraTools,
       excludeKernelTools: EXCLUDED_KERNEL_TOOLS,

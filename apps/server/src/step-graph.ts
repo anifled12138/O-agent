@@ -16,6 +16,7 @@ export async function rewriteWorkspace(params: {
   targetStepId: string;
   instruction: string;
   keepTarget?: boolean;
+  beforeApply?: (head: WorkspaceManifest, retained: StepEvidence[], steps: PlanStep[], invalid: string[]) => void;
 }) {
   const prepared = prepareSurgicalStepRewrite(params);
   for (const id of [...prepared.preservedDoneIds, ...prepared.invalidatedIds]) {
@@ -26,20 +27,17 @@ export async function rewriteWorkspace(params: {
       throw new Error('Missing step evidence: ' + id);
   }
   const invalidatedIds = prepared.invalidatedIds.filter((id) => !params.keepTarget || id !== params.targetStepId);
-  const head = await revertSteps(
-    params.cas,
-    params.root,
-    params.head,
-    params.history,
-    new Set(invalidatedIds),
-  );
-  if (!params.keepTarget) return { ...prepared, head };
-  return {
-    ...prepared, head, invalidatedIds,
-    preservedDoneIds: [...prepared.preservedDoneIds, params.targetStepId],
-    updatedSteps: params.steps.map((step) => invalidatedIds.includes(step.id)
+  const updatedSteps = !params.keepTarget ? prepared.updatedSteps : params.steps.map(step =>
+    invalidatedIds.includes(step.id)
       ? { ...step, status: 'pending' as const, summary: undefined, checkpointId: undefined, updatedAt: new Date().toISOString() }
-      : step),
+      : step);
+  const head = await revertSteps(
+    params.cas, params.root, params.head, params.history, new Set(invalidatedIds),
+    (target, retained) => params.beforeApply?.(target, retained, updatedSteps, invalidatedIds),
+  );
+  return {
+    ...prepared, head, invalidatedIds, updatedSteps,
+    preservedDoneIds: params.keepTarget ? [...prepared.preservedDoneIds, params.targetStepId] : prepared.preservedDoneIds,
   };
 }
 

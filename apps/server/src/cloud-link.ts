@@ -177,6 +177,7 @@ export class CloudLinkClient {
     socket.on('open', () => {
       const selfInfo = this.getSelfNodeInfo();
       const node: RuntimeNodeInfo = {
+        sessionTransfer: true,
         ...selfInfo,
         name: this.config.deviceName || selfInfo.name,
         kind: 'local',

@@ -9,7 +9,10 @@ on:
       tag_name:
         description: Existing version tag to test, package, and release
         required: true
-        default: 'v0.1.0'
+      publish:
+        description: Publish after verification (off for a dry run)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -75,71 +78,29 @@ jobs:
           test -f o-agent-cloud-runtime.tar.gz
           test -f o-agent-cloud-runtime.tar.gz.sha256
           sha256sum -c o-agent-cloud-runtime.tar.gz.sha256
-          test -f O-Windows-x64-Setup.exe
-          test -f O-win32-x64-portable.zip
-          sha256sum -c O-Windows-x64-Setup.exe.sha256
-          sha256sum -c O-win32-x64-portable.zip.sha256
-          grep -Fx "source_commit=$EXPECTED_SOURCE_SHA" WINDOWS-BUILD-INFO
-          grep -Fx 'platform=win32' WINDOWS-BUILD-INFO
-          grep -Fx 'arch=x64' WINDOWS-BUILD-INFO
-          unzip -tq O-win32-x64-portable.zip
-          unzip -p O-win32-x64-portable.zip resources/app/runtime/BUILD-INFO | cmp WINDOWS-BUILD-INFO -
-          build_info="$(tar -xOf o-agent-cloud-runtime.tar.gz ./BUILD-INFO)"
-          test "$build_info" = "source_commit=$EXPECTED_SOURCE_SHA"
-          for required in ./backend/axiom ./backend/axiom-sandbox-check ./backend/axiom-quota-helper ./frontend/standalone/server.js ./deploy/ubuntu/install-runtime.sh; do
-            tar -tzf o-agent-cloud-runtime.tar.gz | grep -Fx "$required" >/dev/null
+          sha256sum -c O-Agent-Windows-x64.zip.sha256
+          test "$(tar -xOzf o-agent-cloud-runtime.tar.gz ./BUILD-INFO)" = "source_commit=$EXPECTED_SOURCE_SHA"
+          test "$(unzip -p O-Agent-Windows-x64.zip BUILD-INFO)" = "source_commit=$EXPECTED_SOURCE_SHA"
+          unzip -tq O-Agent-Windows-x64.zip
+          unzip -Z1 O-Agent-Windows-x64.zip | grep -Fx O-Agent.exe >/dev/null
+          tar -tzf o-agent-cloud-runtime.tar.gz > "$RUNNER_TEMP/contents"
+          for required in ./apps/server/dist/index.js ./apps/web/dist/index.html ./deploy/ubuntu/deploy.sh; do
+            grep -Fx "$required" "$RUNNER_TEMP/contents" >/dev/null
           done
-      - name: Create GitHub Release
+      - name: Publish verified V2 packages
+        if: github.event_name == 'push' || inputs.publish
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.resolve-source.outputs.tag_name }}
-          name: ${{ needs.resolve-source.outputs.tag_name }} - O Windows and Linux
-          draft: false
-          prerelease: false
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             release-files/o-agent-cloud-runtime.tar.gz
             release-files/o-agent-cloud-runtime.tar.gz.sha256
-            release-files/O-Windows-x64-Setup.exe
-            release-files/O-Windows-x64-Setup.exe.sha256
-            release-files/O-win32-x64-portable.zip
-            release-files/O-win32-x64-portable.zip.sha256
-            release-files/WINDOWS-BUILD-INFO
+            release-files/O-Agent-Windows-x64.zip
+            release-files/O-Agent-Windows-x64.zip.sha256
           body: |
-            Windows x64 desktop installer and portable ZIP, plus the Ubuntu x86_64
-            cloud runtime. All packages are built and verified from this version tag;
-            both platforms must pass before this release can be published.
-
-            Windows: download O-Windows-x64-Setup.exe to install/update, or extract
-            the portable ZIP and launch O.exe. Quit the running O app before upgrading.
-            This milestone's Windows binaries are unsigned.
-
-            Linux: download the runtime tar.gz and checksum, then follow the included
-            deploy/ubuntu/README.md. Verify each download with its .sha256 file.
-            Source provenance is included in both packages.
-
-            This version moves execution location to the sidebar, verifies conversation
-            and artifact handoff before further dispatch, and gives mobile messages
-            more reading space. The mobile composer uses compact permission and
-            model controls; header controls align across desktop and mobile.
-            Desktop account sign-in advertises the computer's actual model catalog
-            and permission capabilities without sharing provider credentials.
-            Existing conversation/task state, account persistence, and packaged
-            runtime startup are checked before publication.
-      - name: Read back published runtime assets
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.resolve-source.outputs.tag_name }}
-        run: |
-          set -Eeuo pipefail
-          test "$(gh release view "$RELEASE_TAG" --json tagName --jq '.tagName')" = "$RELEASE_TAG"
-          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')" = false
-          mkdir downloaded-release
-          gh release download "$RELEASE_TAG" --dir downloaded-release
-          (cd downloaded-release && sha256sum -c o-agent-cloud-runtime.tar.gz.sha256 && sha256sum -c O-Windows-x64-Setup.exe.sha256 && sha256sum -c O-win32-x64-portable.zip.sha256)
-          for filename in o-agent-cloud-runtime.tar.gz o-agent-cloud-runtime.tar.gz.sha256 O-Windows-x64-Setup.exe O-Windows-x64-Setup.exe.sha256 O-win32-x64-portable.zip O-win32-x64-portable.zip.sha256 WINDOWS-BUILD-INFO; do
-            cmp "release-files/$filename" "downloaded-release/$filename"
-          done
+            Verify each SHA256 checksum before extracting.
+            Windows x64 portable desktop (unsigned) — extract and launch O-Agent.exe.
+            Linux x64 with Node.js 22.16+ — extract and run node apps/server/dist/index.js.
+            Both archives contain BUILD-INFO with the verified source commit.

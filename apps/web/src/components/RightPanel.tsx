@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FolderOpen,
   FileText,
@@ -25,6 +25,8 @@ import {
 import { StepDependencyGraph, StepStatusIcon } from './StepDependencyGraph';
 import { RuntimeBranchPane } from './RuntimeBranchPane';
 
+const BrowserPane = lazy(() => import('./BrowserPane'));
+
 const STATUS_LABEL: Record<PlanStep['status'], string> = {
   pending: '待执行',
   in_progress: '进行中',
@@ -33,7 +35,7 @@ const STATUS_LABEL: Record<PlanStep['status'], string> = {
   invalidated: '待重跑',
 };
 
-export type RightPanelTab = 'files' | 'steps' | 'runtime';
+export type RightPanelTab = 'files' | 'steps' | 'runtime' | 'browser';
 
 export function RightPanel({
   session,
@@ -326,9 +328,9 @@ export function RightPanel({
     : -1;
 
   return (
-    <aside className="w-80 sm:w-96 shrink-0 border-l border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 flex flex-col h-full">
+    <aside className={(tab === 'browser' ? 'w-[min(100vw,42rem)] lg:w-[46vw]' : 'w-80 sm:w-96') + ' shrink-0 border-l border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 flex flex-col h-full'}>
       <div className="h-13 px-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-1">
-        <div className="flex items-center gap-0.5 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-lg">
+        <div className="flex items-center overflow-x-auto whitespace-nowrap gap-0.5 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-lg">
           <button
             type="button"
             onClick={() => setTab('files')}
@@ -368,10 +370,16 @@ export function RightPanel({
             }`}
           >
             <Activity className="w-3.5 h-3.5" />
-            运行与分支
+            运行
             {session.activeBranchId && (
               <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" title="存在活跃隔离分支" />
             )}
+          </button>
+          <button type="button" onClick={() => setTab('browser')}
+            className={'px-2 py-1 rounded-md text-xs font-medium transition ' + (tab === 'browser'
+              ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+              : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200')}>
+            浏览器
           </button>
         </div>
         <button
@@ -383,7 +391,11 @@ export function RightPanel({
         </button>
       </div>
 
-      {tab === 'runtime' ? (
+      {tab === 'browser' ? (
+        <Suspense fallback={<p className="p-3 text-xs text-zinc-500">加载浏览器面板…</p>}>
+          <BrowserPane key={session.id} sessionId={session.id} onEnabled={onSessionMutated}/>
+        </Suspense>
+      ) : tab === 'runtime' ? (
         <RuntimeBranchPane
           session={session}
           streaming={streaming}

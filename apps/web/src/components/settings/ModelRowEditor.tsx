@@ -9,9 +9,12 @@ import {
   Brain,
   Check,
 } from 'lucide-react';
-import type { ModelOption } from '../../api';
+import { effortChoices, effortNames, type ModelOption } from '../../api';
 
 const CONTEXT_PRESETS = [
+  { label: '4K', value: 4096 },
+  { label: '8K', value: 8192 },
+  { label: '16K', value: 16384 },
   { label: '32K', value: 32768 },
   { label: '64K', value: 65536 },
   { label: '128K', value: 128000 },
@@ -27,6 +30,7 @@ function formatContext(tokens: number): string {
 
 export function ModelRowEditor({
   model,
+  local,
   isDefault,
   suggestions,
   testState,
@@ -34,9 +38,10 @@ export function ModelRowEditor({
   onSetDefault,
   onUpdate,
   onDelete,
-  onTest,
+  onTest, onProbe,
 }: {
   model: ModelOption;
+  local: boolean;
   isDefault: boolean;
   suggestions?: string[];
   testState?: { status: 'testing' | 'ok' | 'error'; detail?: string };
@@ -45,6 +50,7 @@ export function ModelRowEditor({
   onUpdate: (oldId: string, updated: ModelOption) => void;
   onDelete: () => void;
   onTest: () => void;
+  onProbe: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [draftId, setDraftId] = useState(model.id);
@@ -53,7 +59,29 @@ export function ModelRowEditor({
   const [draftVision, setDraftVision] = useState(Boolean(model.supportsVision));
   const [draftReasoning, setDraftReasoning] = useState(Boolean(model.supportsReasoning));
 
+  const [policy, setPolicy] = useState(model);
+  const limits = draftId.trim() === model.id ? model.limits : undefined;
+  const ceiling = Math.min(limits?.native ?? Infinity, limits?.deployed ?? Infinity);
+  const outputCeiling = Math.min(limits?.output ?? Infinity, Number(draftCtx) - 1);
+  const output = policy.maxTokens ?? Math.min(8192, Math.floor(Number(draftCtx) / 4));
+  const ratio = policy.compressAt ?? 75;
+  const presets = [
+    { label:'经济', context:local ? 4096 : 32768, output:local ? 1024 : 4096, ratio:65 },
+    { label:'均衡', context:local ? 8192 : 65536, output:local ? 2048 : 8192, ratio:75 },
+    { label:'性能', context:local ? 16384 : 128000, output:local ? 4096 : 16384, ratio:85 },
+  ].map(p => {
+    const context = Math.min(ceiling,p.context);
+    return { ...p, context, output:Math.min(p.output,limits?.output ?? Infinity,Math.floor(context/4)) };
+  });
+  const invalid = !Number.isSafeInteger(Number(draftCtx)) || Number(draftCtx) > ceiling ||
+    !Number.isSafeInteger(output) || output < 1 || output > outputCeiling ||
+    !Number.isInteger(ratio) || ratio < 50 || ratio > 90 ||
+    (policy.taskTokens != null && (!Number.isSafeInteger(policy.taskTokens) || policy.taskTokens < 1)) ||
+    (policy.rates && (Object.values(policy.rates).some(n => n < 0 || !Number.isFinite(n)) ||
+      !(policy.rates.input || policy.rates.output || policy.rates.cached)));
+  const field = 'w-full rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-xs';
   function openEditor() {
+    setPolicy(model);
     setDraftId(model.id);
     setDraftAlias(model.displayName ?? '');
     setDraftCtx(String(model.contextWindow || 128000));
@@ -64,10 +92,11 @@ export function ModelRowEditor({
 
   function applyEdit() {
     const cleanId = draftId.trim();
-    if (!cleanId) return;
-    const parsedCtx = Math.max(4096, Number(draftCtx) || 128000);
+    if (!cleanId || invalid) return;
+    const parsedCtx = Number(draftCtx);
     onUpdate(model.id, {
-      ...model,
+      ...policy, limits, maxTokens: output,
+      effort: draftReasoning && effortChoices(limits?.efforts)?.includes(policy.effort ?? '') ? policy.effort : undefined,
       id: cleanId,
       displayName: draftAlias.trim() || undefined,
       contextWindow: parsedCtx,
@@ -253,12 +282,27 @@ export function ModelRowEditor({
 
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-zinc-500 mr-1">上下文窗口:</span>
+              <div className="w-full flex items-center gap-1.5 text-xs text-zinc-500">
+                {local ? '本地预算' : '预算预设'}
+                {presets.map(p => <button key={p.label} type="button"
+                  aria-pressed={Number(draftCtx) === p.context && output === p.output && ratio === p.ratio}
+                  className="px-2 py-1 rounded-md bg-zinc-100 dark:bg-zinc-800 aria-pressed:bg-indigo-600 aria-pressed:text-white"
+                  title={'窗口 ' + p.context + ' · 输出 ' + p.output + ' · 压缩 ' + p.ratio + '%'}
+                  onClick={()=>{ setDraftCtx(String(p.context)); setPolicy({...policy,maxTokens:p.output,compressAt:p.ratio}); }}>
+                  {p.label}
+                </button>)}
+              </div>
+              <span className="text-[11px] text-zinc-500 mr-1">上下文预算</span>
               {CONTEXT_PRESETS.map((p) => (
                 <button
                   key={p.label}
                   type="button"
-                  onClick={() => setDraftCtx(String(p.value))}
+                  disabled={p.value > ceiling}
+                  style={{ opacity: p.value > ceiling ? 0.35 : 1 }}
+                  onClick={() => {
+                    setDraftCtx(String(p.value));
+                    setPolicy({ ...policy, maxTokens: Math.min(output, p.value / 4) });
+                  }}
                   className={`px-2 py-0.5 rounded-md text-[11px] font-mono border transition ${
                     Number(draftCtx) === p.value
                       ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-100'
@@ -270,8 +314,8 @@ export function ModelRowEditor({
               ))}
               <input
                 type="number"
-                min={4096}
-                step={1024}
+                min={2} max={Number.isFinite(ceiling) ? ceiling : undefined}
+                step={1}
                 value={draftCtx}
                 onChange={(e) => setDraftCtx(e.target.value)}
                 className="w-24 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-0.5 text-[11px] font-mono"
@@ -279,11 +323,42 @@ export function ModelRowEditor({
             </div>
           </div>
 
+          <div className="space-y-2 text-xs text-zinc-500 dark:text-zinc-400">
+            <p>模型上限 {limits?.native ?? '未知'} · 服务上限 {limits?.deployed ?? '未知'} · 输出上限 {limits?.output ?? '未知'} · 工具调用 {limits?.tools == null ? '未确认' : limits.tools ? '支持' : '不支持'}</p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <label>单次输出上限<input className={field} type="number" min={1} max={outputCeiling} value={output} onChange={e => setPolicy({...policy,maxTokens:Number(e.target.value)})}/></label>
+              <label>压缩阈值 (%)<input className={field} type="number" min={50} max={90} value={ratio} onChange={e => setPolicy({...policy,compressAt:Number(e.target.value)})}/></label>
+              <label>任务 Token 预算<input className={field} type="number" min={1} value={policy.taskTokens ?? ''} placeholder="不限" onChange={e => setPolicy({...policy,taskTokens:e.target.value ? Number(e.target.value) : undefined})}/></label>
+              <label>思考强度<select className={field} disabled={!draftReasoning || !limits?.efforts?.length} value={draftReasoning ? policy.effort ?? '' : ''} onChange={e => setPolicy({...policy, effort:e.target.value})}>
+                <option value="">厂商默认</option>
+                {effortChoices(limits?.efforts)?.map(e => <option key={e} value={e}>{effortNames[e] ?? e}</option>)}
+              </select></label>
+            </div>
+            {draftReasoning && policy.effort === 'auto' && <p>自动模式按任务复杂度、重试情况和剩余预算逐步选档，仍受输出和费用上限约束。</p>}
+            {!invalid && <p>实际压缩可能因预留输出空间、工具和小窗口提前触发。预设不会调整费率或任务预算。</p>}
+            <label className="flex items-center gap-2"><input type="checkbox" checked={!!policy.rates} onChange={e=>setPolicy({...policy,rates:e.target.checked ? {input:0,cached:0,output:0,budget:0} : undefined})}/>按每百万 Token 单价估算费用（统一币种）</label>
+            {policy.rates && <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">{(['input','cached','output','budget'] as const).map(key =>
+                <label key={key}>{{input:'输入',cached:'缓存命中',output:'输出',budget:'任务预算 (0 不限)'}[key]}
+                  <input type="number" min={0} step="any" className={field} value={policy.rates![key]} onChange={e=>setPolicy({...policy,rates:{...policy.rates!,[key]:Number(e.target.value)}})}/>
+                </label>)}</div>
+              <p>按本次运行估算，未计入阶梯价格和额外服务收费。达到预算后停止后续请求。</p>
+            </>}
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" className="rounded-md border px-2 py-1 text-indigo-600 dark:text-indigo-300 disabled:opacity-40"
+                disabled={testState?.status === 'testing' || draftId !== model.id} onClick={onProbe}>
+                检测工具与推理
+              </button>
+              <span>发送测试请求，最多输出 256 Token，可能收费。不会执行工具或改写模型配置。</span>
+            </div>
+            {invalid && <p role="alert" className="text-amber-600">请检查上下文和输出上限、50–90% 压缩阈值、预算及非零费率。</p>}
+          </div>
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex items-center gap-4 text-xs text-zinc-600 dark:text-zinc-300">
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={limits?.vision === false}
                   checked={draftVision}
                   onChange={(e) => setDraftVision(e.target.checked)}
                   className="rounded accent-indigo-600"
@@ -293,6 +368,7 @@ export function ModelRowEditor({
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={limits?.reasoning === false}
                   checked={draftReasoning}
                   onChange={(e) => setDraftReasoning(e.target.checked)}
                   className="rounded accent-indigo-600"
@@ -312,7 +388,7 @@ export function ModelRowEditor({
               <button
                 type="button"
                 onClick={applyEdit}
-                disabled={!draftId.trim()}
+                disabled={!draftId.trim() || invalid}
                 className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40"
               >
                 <Check className="w-3.5 h-3.5" />

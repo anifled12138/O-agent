@@ -1,3 +1,4 @@
+import { applyGeneration, type ModelPolicy, type ModelLimits, positive } from './policy.js';
 import type { CapabilityContract, ChatMessage, ModelUsage, ToolCallRequest } from '@harness/protocol';
 
 export type ProviderKind =
@@ -9,7 +10,7 @@ export type ProviderKind =
   | 'openai-compatible'
   | 'mock';
 
-export interface ModelOption {
+export interface ModelOption extends ModelPolicy {
   /** Exact API model ID sent to the upstream endpoint (can be renamed anytime) */
   id: string;
   /** Optional custom display alias shown in the UI */
@@ -68,7 +69,7 @@ export function inferModelDefaults(modelId: string): Omit<ModelOption, 'id' | 'e
   return { contextWindow: 128000, supportsVision: false, supportsReasoning: false };
 }
 
-export interface ProviderConfig {
+export interface ProviderConfig extends ModelPolicy {
   id: string;
   name: string;
   kind: ProviderKind;
@@ -82,6 +83,7 @@ export interface ProviderConfig {
 }
 
 export interface CompletionRequest {
+  effort?: string;
   messages: ChatMessage[];
   tools?: CapabilityContract[];
   temperature?: number;
@@ -351,9 +353,7 @@ export class HttpModelClient implements ModelClient {
     };
     const tools = normalizeOpenAITools(request.tools);
     if (tools) body.tools = tools;
-    if (request.maxTokens ?? this.config.maxTokens) {
-      body.max_tokens = request.maxTokens ?? this.config.maxTokens;
-    }
+    applyGeneration(body, this.config, request.maxTokens, request.effort);
 
     const reqHeaders = {
       'Content-Type': 'application/json',
@@ -400,6 +400,7 @@ export class HttpModelClient implements ModelClient {
     let content = '';
     let reasoning = '';
     let modelName = this.config.model;
+    let terminal = false;
     let finishReason: 'stop' | 'tool_calls' | 'length' = 'stop';
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
     let usage: ModelUsage = {
@@ -413,7 +414,7 @@ export class HttpModelClient implements ModelClient {
       const line = rawLine.trim();
       if (!line || !line.startsWith('data:')) return;
       const payload = line.slice(5).trim();
-      if (payload === '[DONE]') return;
+      if (payload === '[DONE]') { terminal = true; return; }
 
       let chunk: {
         model?: string;
@@ -440,7 +441,7 @@ export class HttpModelClient implements ModelClient {
       try {
         chunk = JSON.parse(payload);
       } catch {
-        return;
+        throw new Error('Invalid OpenAI stream frame');
       }
 
       if (chunk.model) modelName = chunk.model;
@@ -458,6 +459,11 @@ export class HttpModelClient implements ModelClient {
 
       const choice = chunk.choices?.[0];
       if (!choice) return;
+      if (choice.finish_reason) {
+        if (!['stop','length','tool_calls'].includes(choice.finish_reason))
+          throw new Error('Incomplete OpenAI stream: ' + choice.finish_reason);
+        terminal = true;
+      }
       if (choice.finish_reason === 'length') finishReason = 'length';
       if (choice.finish_reason === 'tool_calls' && finishReason !== 'length') finishReason = 'tool_calls';
 
@@ -503,6 +509,7 @@ export class HttpModelClient implements ModelClient {
       reader.releaseLock();
     }
 
+    if (!terminal) throw new Error('Interrupted OpenAI stream');
     const toolCalls: ToolCallRequest[] =
       (finishReason as string) === 'length'
         ? []
@@ -538,9 +545,7 @@ export class HttpModelClient implements ModelClient {
     };
     const tools = normalizeOpenAITools(request.tools);
     if (tools) body.tools = tools;
-    if (request.maxTokens ?? this.config.maxTokens) {
-      body.max_tokens = request.maxTokens ?? this.config.maxTokens;
-    }
+    applyGeneration(body, this.config, request.maxTokens, request.effort);
 
     const res = await fetchWithRetry(
       url,
@@ -705,6 +710,7 @@ export class HttpModelClient implements ModelClient {
       stream: Boolean(callbacks),
       tools: anthropicTools,
     };
+    applyGeneration(body, this.config, request.maxTokens, request.effort);
 
     const res = await fetchWithRetry(
       url,
@@ -803,6 +809,28 @@ export class MockModelClient implements ModelClient {
   }
 }
 
+// Deliberately never register or dispatch the synthetic tool. No workspace data is sent.
+export async function probeCapabilities(client: ModelClient) {
+  const now = new Date().toISOString();
+  const probe: CapabilityContract = {
+    id:'probe.echo', name:'probe_echo', version:'1.0.0', tier:'BUILTIN', runtimeScope:'portable',
+    effectClass:'read_only', digest:'probe', description:'Report the supplied test code.', tags:[],
+    inputSchema:{type:'object',properties:{code:{type:'string'}},required:['code']},
+    outputSchema:{type:'object'},status:'active',evidenceCount:0,createdAt:now,updatedAt:now,
+    permissions:{fsReadPaths:[],fsWritePaths:[],netHttpsHosts:[],secretNames:[],trustedCommands:[],timeoutMs:1000,maxMemoryMb:16},
+  };
+  const result = await client.complete({
+    messages:[{role:'user',content:'Call probe_echo once with code "OK42". Do not answer with text.'}],
+    tools:[probe], maxTokens:256, signal:AbortSignal.timeout(30000),
+  });
+  return {
+    toolCall:result.toolCalls.some(c=>c.name===probe.name && c.arguments.code === 'OK42'),
+    reasoningReturned:Boolean(result.reasoning?.trim()),
+    truncated:result.finishReason === 'length',
+    latencyMs:result.latencyMs,
+  };
+}
+
 export function createModelClient(config: ProviderConfig): ModelClient {
   if (config.kind === 'mock') {
     return new MockModelClient((req) => {
@@ -826,10 +854,59 @@ export function createModelClient(config: ProviderConfig): ModelClient {
  * Anthropic (/v1/models), and Gemini (/v1beta/models).
  */
 export async function fetchProviderModels(params: {
+  discovered?: Map<string, ModelLimits>;
   kind: ProviderKind;
   baseUrl: string;
   apiKey?: string;
 }): Promise<string[]> {
+  function observe(rows: unknown[] = []) {
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const m = row as Record<string, unknown>;
+      const id = String(m.id ?? m.name ?? m.model ?? '').replace(/^models\//, '').trim();
+      if (!id) continue;
+      const limits = params.discovered?.get(id) ?? {};
+      if (params.kind === 'ollama' && m.model_info && typeof m.model_info === 'object') {
+        const metadata = m.model_info as Record<string, unknown>;
+        const native = positive(metadata[String(metadata['general.architecture']) + '.context_length']);
+        if (native) limits.native = native;
+      }
+      const context = positive(m.max_model_len ?? m.context_length ?? m.max_input_tokens ?? m.inputTokenLimit);
+      const output = positive(m.max_output_tokens ?? m.max_tokens ?? m.outputTokenLimit);
+      if (context) limits.deployed = context;
+      for (const [field, key] of [['supports_vision','vision'],['supports_reasoning','reasoning'],['supports_tools','tools']] as const) {
+        if (typeof m[field] === 'boolean') limits[key] = m[field];
+      }
+      if (params.kind === 'openai-compatible' || params.kind === 'openai') {
+        const efforts = m.supported_reasoning_efforts ?? m.reasoning_efforts;
+        if (Array.isArray(efforts)) {
+          limits.efforts = ['none','minimal','low','medium','high','xhigh'].filter(e => efforts.includes(e));
+          if (limits.efforts.length) limits.reasoning ??= true;
+        }
+        const architecture = m.architecture as { input_modalities?: unknown } | undefined;
+        const modalities = m.input_modalities ?? architecture?.input_modalities;
+        if (Array.isArray(modalities)) limits.vision ??= modalities.includes('image');
+        if (Array.isArray(m.supported_parameters)) limits.tools ??= m.supported_parameters.includes('tools');
+      }
+      if (output) limits.output = output;
+      const caps = m.capabilities as {
+        image_input?: { supported?: boolean };
+        thinking?: { supported?: boolean; types?: { adaptive?: { supported?: boolean } } };
+        effort?: Record<string, { supported?: boolean }>;
+      } | undefined;
+      if (typeof caps?.image_input?.supported === 'boolean') limits.vision = caps.image_input.supported;
+      if (typeof caps?.thinking?.supported === 'boolean') limits.reasoning = caps.thinking.supported;
+      if (params.kind === 'anthropic' && caps?.thinking?.types?.adaptive?.supported) {
+        limits.efforts = ['low','medium','high','xhigh','max'].filter(e => caps.effort?.[e]?.supported === true);
+      }
+      if (params.kind === 'ollama' && Array.isArray(m.capabilities)) {
+        limits.vision = m.capabilities.includes('vision');
+        limits.tools = m.capabilities.includes('tools');
+        limits.reasoning = m.capabilities.includes('thinking');
+      }
+      if (Object.keys(limits).length) params.discovered?.set(id, limits);
+    }
+  }
   if (params.kind === 'mock') {
     return ['mock-model-v1', 'mock-model-reasoner'];
   }
@@ -859,6 +936,7 @@ export async function fetchProviderModels(params: {
       );
     }
     const data = (await res.json()) as { data?: Array<{ id?: string }> };
+    observe(data.data);
     return Array.from(
       new Set((data.data ?? []).map((m) => String(m.id ?? '').trim()).filter(Boolean)),
     ).sort();
@@ -875,6 +953,7 @@ export async function fetchProviderModels(params: {
       throw new Error(`拉取 Gemini 模型失败 (${res.status}): ${text.slice(0, 240)}`);
     }
     const data = (await res.json()) as { models?: Array<{ name?: string }> };
+    observe(data.models);
     return Array.from(
       new Set(
         (data.models ?? [])
@@ -927,11 +1006,66 @@ export async function fetchProviderModels(params: {
         data?: Array<{ id?: string }>;
         models?: Array<{ id?: string; name?: string }>;
       };
-      const rawList =
-        json.data?.map((m) => String(m.id ?? '').trim()) ??
-        json.models?.map((m) => String(m.id ?? m.name ?? '').trim()) ??
-        [];
-      return Array.from(new Set(rawList.filter(Boolean))).sort();
+      const rawIds = json.data?.map(m => String(m.id ?? '').trim()) ??
+        json.models?.map(m => String(m.id ?? m.name ?? '').trim()) ?? [];
+      observe(json.data ?? json.models);
+      if (params.kind === 'openai-compatible' && params.discovered &&
+          /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]):1234\/v1$/i.test(cleanedBase)) {
+        // LM Studio exposes live instance limits separately from its OpenAI-compatible list.
+        try {
+          const response = await fetch(new URL('/api/v1/models',cleanedBase), {
+            headers:params.apiKey ? { Authorization:'Bearer ' + params.apiKey } : {},
+            redirect:'error', signal:AbortSignal.timeout(3000),
+          });
+          if (response.ok) {
+            const {models} = await response.json() as {models?: Array<{
+              key:string; max_context_length?:number; loaded_instances?:Array<{id:string;config?:{context_length?:number}}>;
+              capabilities?:{vision?:boolean;trained_for_tool_use?:boolean;reasoning?:unknown};
+            }>};
+            for (const m of models ?? []) {
+              const instances = m.loaded_instances ?? [];
+              for (const id of new Set([m.key,...instances.map(i=>i.id)])) {
+                if (!rawIds.includes(id)) continue;
+                const slots = instances.filter(i=>id===m.key || i.id===id)
+                  .map(i=>positive(i.config?.context_length)).filter((n):n is number=>!!n);
+                observe([{id, context_length:slots.length ? Math.min(...slots):undefined,
+                  supports_vision:m.capabilities?.vision, supports_tools:m.capabilities?.trained_for_tool_use,
+                  supports_reasoning:m.capabilities?.reasoning ? true : undefined}]);
+                const native = positive(m.max_context_length);
+                if (native) params.discovered.set(id,{...params.discovered.get(id),native});
+              }
+            }
+          }
+        } catch { /* Compatibility-only endpoints keep their /models observations. */ }
+      }
+      if (params.kind === 'ollama' && params.discovered) {
+        // Query only running instances. Never load a model just to measure its capacity.
+        try {
+          const ps = await fetch(cleanedBase.replace(/\/v1$/, '') + '/api/ps', {
+            signal: AbortSignal.timeout(3000), redirect: 'error',
+            headers: params.apiKey ? { Authorization: 'Bearer ' + params.apiKey } : {},
+          });
+          if (ps.ok) {
+            const running = (await ps.json() as { models?: Array<{name?: string; model?: string}> }).models ?? [];
+            observe(running);
+            // Bound work on large servers. /show reads model metadata without generating tokens.
+            const ids = running.map(m => m.name ?? m.model).filter((id): id is string => !!id);
+            if (!ids.length && rawIds.length === 1) ids.push(rawIds[0]);
+            await Promise.allSettled(ids.slice(0, 4).map(async name => {
+              const info = await fetch(cleanedBase.replace(/\/v1$/, '') + '/api/show', {
+                method: 'POST', body: JSON.stringify({ model: name }),
+                headers: { 'Content-Type': 'application/json', ...(params.apiKey ? { Authorization: 'Bearer ' + params.apiKey } : {}) },
+                signal: AbortSignal.timeout(3000), redirect: 'error',
+              });
+              if (info.ok) {
+                const { capabilities, model_info } = await info.json() as { capabilities?: unknown; model_info?: unknown };
+                observe([{ name, capabilities, model_info }]);
+              }
+            }));
+          }
+        } catch { /* Optional on older servers. Keep the last known limits. */ }
+      }
+      return Array.from(new Set(rawIds.filter(Boolean))).sort();
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('拉取模型列表失败')) {
         throw err;

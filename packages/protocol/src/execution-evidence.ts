@@ -22,5 +22,5 @@ export interface ExecutionEvidence {
   consumedArtifactIds: string[];
   producedArtifactIds: string[];
   effectClass: EffectClass | 'unknown';
-  outcome: 'not_started' | 'confirmed_success' | 'confirmed_failure' | 'unknown';
+  outcome: 'not_started' | 'accepted' | 'confirmed_success' | 'confirmed_failure' | 'unknown';
 }

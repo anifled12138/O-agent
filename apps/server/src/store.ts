@@ -13,7 +13,7 @@ import {
   type PermissionManifest,
 } from '@harness/protocol';
 import { workspaceCAS, type WorkspaceManifest } from '@harness/dag';
-import { inferModelDefaults, type ModelOption, type ProviderConfig } from '@harness/provider';
+import { constrain, defaultWindow, type ModelLimits, inferModelDefaults, type ModelOption, type ProviderConfig } from '@harness/provider';
 import type { PermissionProfile } from './approval.js';
 import { RuntimeStore } from './store-runtime.js';
 import { WorkspaceStore } from './store-workspace.js';
@@ -326,7 +326,16 @@ export class HarnessStore {
       CREATE TRIGGER IF NOT EXISTS remove_note_revisions AFTER DELETE ON notes
       BEGIN DELETE FROM note_history WHERE id=OLD.id; END;`);
     this.runtime = new RuntimeStore(this.db);
-    this.workspace = new WorkspaceStore(this.db, workspaceCAS());
+    this.workspace = new WorkspaceStore(this.db, workspaceCAS(), intent => {
+      const session = this.getSession(intent.session);
+      if (!session) throw new Error('Missing rewrite session');
+      const original = new Map(session.planSteps.map(step => [step.id, step.dependsOn]));
+      session.planSteps = intent.steps.map(step => ({ ...step, dependsOn: original.get(step.id) }));
+      session.lastWorkspaceManifest = intent.target;
+      session.updatedAt = new Date().toISOString();
+      this.runtime.markStepsSuperseded(session.id, intent.invalid, intent.invocation);
+      this.saveSession(session);
+    });
     this.evolution = new EvolutionStore(this.db);
     this.async = new AsyncTaskStore(this.db);
   }
@@ -571,6 +580,17 @@ export class HarnessStore {
     this.db.prepare('DELETE FROM notes WHERE id = ?').run(id);
   }
 
+  private readonly pendingLimits = new Map<string, ModelLimits>();
+
+  modelPolicy(kind: ProviderConfig['kind'], base: string, model: ModelOption, observed?: ModelLimits, prior?: ModelLimits) {
+    const key = computeDigest([kind, base.trim().replace(/\/+$/, ''), model.id]);
+    if (observed) {
+      if (this.pendingLimits.size >= 4096) this.pendingLimits.delete(this.pendingLimits.keys().next().value!);
+      this.pendingLimits.set(key, observed);
+    }
+    return constrain(model, kind, base, { ...prior, ...this.pendingLimits.get(key) });
+  }
+
   saveProvider(
     cfg: ProviderConfig & {
       models?: ModelOption[];
@@ -592,12 +612,17 @@ export class HarnessStore {
         const id = m.id.trim();
         if (!id || seen.has(id)) continue;
         seen.add(id);
-        const defaults = inferModelDefaults(id);
+
         normalizedModels.push({
           id,
           displayName: m.displayName?.trim() || undefined,
           enabled: Boolean(m.enabled),
-          contextWindow: Number(m.contextWindow) > 0 ? Number(m.contextWindow) : defaults.contextWindow,
+          contextWindow: m.contextWindow,
+          maxTokens: m.maxTokens,
+          effort: m.effort,
+          compressAt: m.compressAt,
+          rates: m.rates,
+          taskTokens: m.taskTokens,
           supportsVision: Boolean(m.supportsVision),
           supportsReasoning: Boolean(m.supportsReasoning),
           origin: m.origin ?? 'custom',
@@ -620,6 +645,12 @@ export class HarnessStore {
       }));
     }
 
+    const previous = this.getProvider(cfg.id);
+    const trusted = previous?.kind === cfg.kind && previous.baseUrl === cfg.baseUrl
+      ? new Map(previous.models.map(m => [m.id, m.limits])) : undefined;
+    normalizedModels = normalizedModels.map(m => this.modelPolicy(cfg.kind, cfg.baseUrl,
+      cfg.models?.length ? m : { ...m, contextWindow: defaultWindow(cfg.kind, cfg.baseUrl) },
+      undefined, trusted?.get(m.id)));
     const enabledIds = normalizedModels.filter((m) => m.enabled).map((m) => m.id);
     if (enabledIds.length === 0 && normalizedModels.length > 0) {
       normalizedModels[0].enabled = true;
@@ -658,7 +689,7 @@ export class HarnessStore {
         JSON.stringify(enabledIds),
         JSON.stringify(availableIds),
         encryptedApiKey,
-        cfg.contextWindow,
+        normalizedModels.find(m => m.id === defaultModel)?.contextWindow ?? cfg.contextWindow,
         isDefault ? 1 : 0,
         new Date().toISOString(),
       );
@@ -730,6 +761,7 @@ export class HarnessStore {
       }));
     }
 
+    models = models.map(m => constrain(m, String(r.kind) as ProviderConfig['kind'], String(r.base_url), m.limits));
     const enabledModels = models.filter((m) => m.enabled).map((m) => m.id);
     const availableModels = models.map((m) => m.id);
 
@@ -742,7 +774,7 @@ export class HarnessStore {
       models,
       enabledModels: enabledModels.length > 0 ? enabledModels : model ? [model] : [],
       availableModels,
-      contextWindow: Number(r.context_window),
+      contextWindow: models.find(m => m.id === model)?.contextWindow ?? Number(r.context_window),
       hasApiKey: Boolean(r.encrypted_api_key),
       isDefault: Number(r.is_default) === 1,
       encryptedApiKey: r.encrypted_api_key ? String(r.encrypted_api_key) : undefined,

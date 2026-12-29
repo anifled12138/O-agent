@@ -9,6 +9,20 @@ import type { RuntimeHookRegistry, VerificationSpec } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
 import type { AcceptanceContractRecord } from '../store-evolution.js';
 
+export function browserCheckId(check: NonNullable<AcceptanceContractRecord['browserCheck']>) {
+  return 'browser_' + computeDigest(check);
+}
+
+export function normalizeBrowserCheck(check: AcceptanceContractRecord['browserCheck'] | null) {
+  if (check == null) return undefined;
+  const url = new URL(check.url);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > 2048 ||
+      !Array.isArray(check.expected) || !check.expected.length || check.expected.length > 20 ||
+      check.expected.some(t => typeof t !== 'string' || !t.trim() || t.length > 300))
+    throw new Error('请设置有效的 HTTP(S) 地址和 1–20 条页面文字，每条最多 300 字');
+  return {url:url.href,expected:cleanStringList(check.expected)};
+}
+
 const MUTATING_FILE_TOOLS = new Set(['write_file', 'edit_file', 'fs_write']);
 
 function normalizeRel(p: string): string {
@@ -58,6 +72,7 @@ export class AcceptanceContractManager {
       criteria?: string[];
       requiredFiles?: string[];
       verificationCommands?: string[];
+      browserCheck?: AcceptanceContractRecord['browserCheck'] | null;
     },
   ): AcceptanceContractRecord {
     const existing = this.store.evolution.getAcceptanceContract(sessionId);
@@ -73,6 +88,7 @@ export class AcceptanceContractManager {
         input.verificationCommands !== undefined
           ? cleanStringList(input.verificationCommands, 6)
           : (existing?.verificationCommands ?? []),
+      browserCheck: input.browserCheck === undefined ? existing?.browserCheck : normalizeBrowserCheck(input.browserCheck),
       status: 'active',
       lastViolation: undefined,
       updatedAt: new Date().toISOString(),
@@ -220,10 +236,19 @@ export function createAcceptanceContractPlugin(params: {
             }
             return { action: 'allow' };
           },
+          afterVerification: (ctx) => {
+            const contract = manager.getContract(ctx.sessionId);
+            if (contract?.browserCheck && ctx.verification.status === 'failed')
+              manager.markStatus(ctx.sessionId,'violated',ctx.verification.summary);
+          },
           beforeRunComplete: async (ctx) => {
             const contract = manager.getContract(ctx.sessionId);
             if (!contract) return;
 
+            if (contract.browserCheck && !ctx.verification?.checks.some(c =>
+              c.id === browserCheckId(contract.browserCheck!) && c.passed)) {
+              return { action:'continue', reason:'页面验收条件已变化，请按当前契约重新核验' };
+            }
             const missingFiles: string[] = [];
             for (const rel of contract.requiredFiles) {
               try {

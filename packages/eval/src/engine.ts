@@ -121,23 +121,25 @@ export class EvolutionEvalEngine {
       status: params.status ?? (this.stableGenerationId === null ? 'stable' : 'candidate'),
       createdAt: new Date().toISOString(),
     };
+    if (gen.status === 'stable' && this.stableGenerationId)
+      throw new Error('Use a current experiment to replace the stable generation');
     this.generations.set(gen.id, gen);
     if (gen.status === 'stable') {
       this.stableGenerationId = gen.id;
     }
-    return gen;
+    return structuredClone(gen);
   }
 
   getStableGeneration(): AgentGeneration | undefined {
-    return this.stableGenerationId ? this.generations.get(this.stableGenerationId) : undefined;
+    return structuredClone(this.stableGenerationId ? this.generations.get(this.stableGenerationId) : undefined);
   }
 
   listGenerations(): AgentGeneration[] {
-    return Array.from(this.generations.values());
+    return structuredClone(Array.from(this.generations.values()));
   }
 
   listExperiments(): EvalExperimentReport[] {
-    return Array.from(this.experiments.values());
+    return structuredClone(Array.from(this.experiments.values()));
   }
 
   /**
@@ -271,7 +273,7 @@ export class EvolutionEvalEngine {
       payload: { experimentId: report.id, summary: report.summary },
     });
 
-    return report;
+    return structuredClone(report);
   }
 
   /** User-gated atomic promotion backed by a passing experiment certificate. */
@@ -280,6 +282,8 @@ export class EvolutionEvalEngine {
     if (!exp || exp.status !== 'completed') {
       throw new Error(`Completed experiment ${params.experimentId} not found`);
     }
+    if (exp.baselineGenerationId !== this.stableGenerationId)
+      throw new Error('Stale experiment baseline; evaluate against the current stable generation');
     if (exp.candidateGenerationId !== params.candidateGenerationId) {
       throw new Error('Candidate ID does not match experiment certificate');
     }
@@ -291,12 +295,13 @@ export class EvolutionEvalEngine {
     const candidate = this.generations.get(params.candidateGenerationId);
     if (!candidate) throw new Error(`Generation ${params.candidateGenerationId} not found`);
 
+    if (candidate.status !== 'candidate') throw new Error('Generation is no longer a candidate');
     if (this.stableGenerationId) {
       const oldStable = this.generations.get(this.stableGenerationId);
       if (oldStable) oldStable.status = 'superseded';
     }
     candidate.status = 'stable';
     this.stableGenerationId = candidate.id;
-    return candidate;
+    return structuredClone(candidate);
   }
 }

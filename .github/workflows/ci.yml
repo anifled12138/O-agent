@@ -1,13 +1,18 @@
 name: CI/CD Pipeline (V2 Harness)
 
 on:
+  workflow_call:
+    inputs:
+      source_ref:
+        required: true
+        type: string
   push:
     branches: [ main, master, "v2/**", "feat/**", "codex/**" ]
   pull_request:
     branches: [ main, master, "v2/**" ]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: harness-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -17,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -43,12 +50,57 @@ jobs:
       - name: Build all packages and apps
         run: npm run build
 
+      - name: Exercise browser handoff and authenticated cloud sessions on Ubuntu
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HARNESS_BROWSER_PATH="$(command -v google-chrome)"
+          test -x "$HARNESS_BROWSER_PATH"
+          HARNESS_BROWSER_UI=1 HARNESS_BROWSER_E2E=1 npm test -- apps/server/tests/browser
+
+      - name: Package and smoke-test Linux runtime
+        if: inputs.source_ref != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          stage="$RUNNER_TEMP/linux-runtime"
+          mkdir -p "$stage"
+          git archive HEAD package.json package-lock.json apps packages deploy README.md LICENSE | tar -x -C "$stage"
+          cp --parents -R apps/server/dist apps/web/dist packages/*/dist "$stage"
+          (
+            cd "$stage"
+            npm ci --omit=dev --ignore-scripts
+            echo "source_commit=$SOURCE_REF" > BUILD-INFO
+            tar -czf "$GITHUB_WORKSPACE/o-agent-cloud-runtime.tar.gz" .
+          )
+          sha256sum o-agent-cloud-runtime.tar.gz > o-agent-cloud-runtime.tar.gz.sha256
+          mkdir "$RUNNER_TEMP/smoke"
+          tar -xzf o-agent-cloud-runtime.tar.gz -C "$RUNNER_TEMP/smoke"
+          cd "$RUNNER_TEMP/smoke"
+          HARNESS_HOST=127.0.0.1 HARNESS_PORT=18787 node apps/server/dist/index.js &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:18787/api/v2/health
+          curl --fail http://127.0.0.1:18787/ -o page.html
+          cmp apps/web/dist/index.html page.html
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+      - uses: actions/upload-artifact@v4
+        if: inputs.source_ref != ''
+        with:
+          name: o-agent-cloud-runtime
+          path: o-agent-cloud-runtime.tar.gz*
+          if-no-files-found: error
+
   verify-windows:
     name: Typecheck & Test (Windows)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -64,3 +116,26 @@ jobs:
 
       - name: Run unit & harness tests
         run: npm test
+
+      - name: Build and smoke-test portable Windows desktop
+        if: inputs.source_ref != ''
+        shell: pwsh
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_REF) { throw 'Unexpected source commit' }
+          npm run build:desktop
+          if ($LASTEXITCODE) { throw 'Desktop build failed' }
+          $bundle = 'release/desktop/win-unpacked'
+          Set-Content -Path "$bundle/BUILD-INFO" -Value "source_commit=$env:SOURCE_REF" -Encoding ascii -NoNewline
+          $zip = 'O-Agent-Windows-x64.zip'
+          7z a -tzip $zip "./$bundle/*"
+          if ($LASTEXITCODE) { throw 'ZIP creation failed' }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "$zip.sha256" -Value "$hash  $zip" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        if: inputs.source_ref != ''
+        with:
+          name: o-agent-windows-desktop
+          path: O-Agent-Windows-x64.zip*
+          if-no-files-found: error

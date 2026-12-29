@@ -62,6 +62,7 @@ export async function revertSteps(
   head: WorkspaceManifest,
   history: StepEvidence[],
   invalid: Set<string>,
+  beforeApply?: (target: WorkspaceManifest, retained: StepEvidence[]) => void,
 ) {
   const files = Object.assign(Object.create(null), head.files);
   const original = Object.assign(Object.create(null), head.files);
@@ -94,6 +95,7 @@ export async function revertSteps(
     retained.push({ ...h, evidence: { before, after: manifestHash(original) } });
   }
   if (manifestHash(original) !== target.workspaceTreeHash) throw new Error('Retained branch mismatch');
+  beforeApply?.(target, retained);
   await cas.apply(root, head, target);
   history.splice(0, history.length, ...retained);
   return target;

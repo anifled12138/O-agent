@@ -486,7 +486,7 @@ export class AsyncTaskCoordinator {
           finishSync();
           return;
         }
-        const exitCode = code ?? (errObj ? 1 : 0);
+        const exitCode = code ?? undefined;
         const endIso = new Date().toISOString();
         record.exitCode = exitCode;
         record.status = exitCode === 0 && !errObj ? 'completed' : 'failed';
@@ -521,7 +521,7 @@ export class AsyncTaskCoordinator {
       };
 
       child.on('error', (err) => finalize(1, err));
-      child.on('close', (code) => finalize(code));
+      child.on('close', (code, signal) => finalize(code, signal ? new Error('Command terminated: ' + signal) : undefined));
     });
   }
 
@@ -745,7 +745,7 @@ export function createAsyncTasksPlugin(params: {
           'core.async.run_command',
           'run_async_command',
           '执行支持自动转后台的命令：在 waitMsBeforeAsync 内完成则同步返回，否则自动转入后台并在完成后主动唤醒主 Agent（无需轮询）。常驻开发服务器请设 isDaemon=true。',
-          'compensatable',
+          'irreversible',
           {
             command: { type: 'string', description: '要执行的 Shell / PowerShell 命令' },
             cwd: { type: 'string', description: '可选相对工作区子目录' },
@@ -784,7 +784,7 @@ export function createAsyncTasksPlugin(params: {
             output: res,
             summary: res.backgrounded
               ? `命令已自动转后台运行 (${res.taskId})，完成后将主动唤醒`
-              : `命令同步完成 (${res.taskId}, exitCode=${res.exitCode ?? 0})`,
+              : `命令同步完成 (${res.taskId}, exitCode=${res.exitCode ?? 'unknown'})`,
           };
         },
       );

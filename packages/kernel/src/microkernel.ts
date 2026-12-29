@@ -169,12 +169,26 @@ export class Microkernel {
   private readonly pluginDefs = new Map<string, KernelPlugin>();
   private readonly suspendedPlugins = new Map<string, KernelPlugin>();
   private readonly hotSwapHistory: HotSwapRecord[] = [];
+  private serviceRefresh: Promise<void> = Promise.resolve();
+  private closing = false;
   private swapLock: Promise<void> = Promise.resolve();
 
   constructor(public readonly runtimeId: string, journal?: EventJournal) {
     this.rootScope = new Scope(`kernel:${runtimeId}`);
     this.events = new EventStore(runtimeId, journal);
     this.services = new ServiceRegistry();
+    this.services.subscribe(this.rootScope, () => {
+      this.serviceRefresh = this.serviceRefresh.then(async () => {
+        if (this.closing) return;
+        for (const id of [...this.plugins.keys()]) {
+          const plugin = this.pluginDefs.get(id);
+          if (!plugin || this.areDependenciesSatisfied(plugin.requires)) continue;
+          await this.unmountPlugin(id, { keepSuspended: true });
+          this.suspendedPlugins.set(id, plugin);
+        }
+        await this.resumeReadyDependents();
+      }).catch(error => { console.error('Plugin dependency refresh failed', error); });
+    });
   }
 
   /** Publish a scope-bound named service for decoupled cross-plugin collaboration. */
@@ -338,6 +352,7 @@ export class Microkernel {
     while (progressed) {
       progressed = false;
       for (const [id, waiting] of [...this.suspendedPlugins.entries()]) {
+        if (!this.suspendedPlugins.has(id)) continue;
         if (this.plugins.has(id)) {
           this.suspendedPlugins.delete(id);
           continue;
@@ -652,6 +667,8 @@ export class Microkernel {
   }
 
   async shutdown(): Promise<void> {
+    this.closing = true;
+    await this.serviceRefresh;
     for (const lease of Array.from(this.activeLeases.values())) {
       await lease.release();
     }

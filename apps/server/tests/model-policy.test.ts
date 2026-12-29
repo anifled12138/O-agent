@@ -1,0 +1,88 @@
+import { it, expect, vi } from 'vitest';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Microkernel } from '@harness/kernel';
+import { applyGeneration, constrain, MockModelClient, type ModelOption } from '@harness/provider';
+import { runAgentRuntime } from '@harness/runtime';
+import { HarnessServerApp } from '../src/app.js';
+import { hydrateMessageForModel } from '../src/agent-runner.js';
+import { visionBridgePlugin, type VisionBridge } from '../src/plugins/vision-bridge.js';
+
+it('retains Ollama deployment limits across restart and ignores submitted ceilings', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'o-model-'));
+  const make = () => new HarnessServerApp({ dataDir: dir, runtimeId: 'policy', runtimeName: 'test', runtimeKind: 'local', masterSecret:'test' });
+  const app = make();
+  await app.init();
+  const baseUrl = 'http://localhost:11434/v1';
+  const cfg = { id:'local', kind:'ollama' as const, name:'Local', baseUrl, model:'q:latest', contextWindow: 999999 };
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/api/ps')
+    ? Response.json({ models:[{name:cfg.model, context_length:4096}] })
+    : String(url).endsWith('/api/show')
+      ? Response.json({ capabilities:['completion','tools'], model_info:{'general.architecture':'q','q.context_length':32768} })
+      : Response.json({ data:[{id:cfg.model}] }));
+  let models: ModelOption[];
+  try {
+    const res = await app.app.request('/api/v2/providers/fetch-models', {
+      method:'POST', body: JSON.stringify(cfg), headers:{'Content-Type':'application/json'},
+    });
+    models = (await res.json() as {modelOptions:ModelOption[]}).modelOptions;
+    expect(models[0].contextWindow).toBe(4096);
+    expect(models[0].limits).toMatchObject({ native:32768, deployed:4096, tools:true, vision:false });
+  } finally { spy.mockRestore(); }
+  app.store.saveProvider({...cfg, models:[{...models[0], enabled:true, contextWindow:1000000,
+    limits:{deployed:1000000, vision:true}, supportsVision:true, maxTokens:1024, taskTokens:40000, compressAt:65}]}, null);
+  expect(app.kernel.getService('vision.ocr')).toBeUndefined();
+  await app.pluginCenter.togglePlugin('core:vision-bridge', true);
+  const second = make();
+  await second.init();
+  expect(second.resolveModelClientForCli('local').config).toMatchObject({
+    supportsVision:false, contextWindow:4096, maxTokens:1024, taskTokens:40000, compressAt:65,
+  });
+  expect(second.kernel.getService('vision.ocr')).toBeTypeOf('function');
+  await second.pluginCenter.togglePlugin('core:vision-bridge',false);
+  expect(second.kernel.getService('vision.ocr')).toBeUndefined();
+});
+
+it('applies only supported effort parameters and clamps per-request output', () => {
+  const m = {id:'gpt-5', enabled:true, contextWindow:1000000, supportsReasoning:true, supportsVision:true, effort:'high', maxTokens:2000};
+  const option = constrain(m,'openai','');
+  expect(option.contextWindow).toBe(400000);
+  const body = {temperature:0.2};
+  applyGeneration(body,{...option,kind:'openai',name:'test',baseUrl:'',model:m.id},5000);
+  expect(body).toEqual({max_completion_tokens:2000,reasoning_effort:'high'});
+  const ds = constrain({...m,id:'deepseek-v4-pro',effort:'off'},'deepseek','');
+  const d = {};
+  applyGeneration(d,{...ds,kind:'deepseek',name:'test',baseUrl:'',model:ds.id},500);
+  expect(d).toEqual({thinking:{type:'disabled'},max_tokens:500});
+  expect(constrain({...m,id:'unknown'},'openai-compatible','').effort).toBeUndefined();
+});
+
+it('stops before a billed request and accounts for cache hits', async () => {
+  const model = new MockModelClient(() => ({ content:'done', model:'test', latencyMs:1, finishReason:'stop',
+    toolCalls:[],usage:{promptTokens:100, cachedPromptTokens:80, completionTokens:10,totalTokens:110} }));
+  model.config.rates = {input:2,cached:1,output:4,budget:0.000001};
+  const run = () => runAgentRuntime({ modelClient:model,kernel:new Microkernel('test'),sessionId:'test',
+    userPrompt:'hello',systemPrompt:'test',workspaceDir:tmpdir() });
+  const blocked = await run();
+  expect(blocked.run.budgetExhaustionReason).toBe('cost_limit');
+  expect(blocked.run.usage.modelRequests).toBe(0);
+  model.config.rates.budget = 1;
+  expect((await run()).run.usage.estimatedCost).toBeCloseTo(0.00016,7);
+});
+
+it('uses cached OCR only for text models and retains paths on failure', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'o-ocr-'));
+  await writeFile(join(dir,'a.png'), 'fixture');
+  const msg = {id:'1',sessionId:'s',role:'user' as const,content:'read',createdAt:'',toolCalls:[],
+    attachments:[{id:'p',kind:'image' as const,relPath:'a.png',name:'a.png',size:7,mimeType:'image/png'}]};
+  const kernel = new Microkernel('ocr');
+  const read = vi.fn(async () => 'EXAMPLE');
+  await kernel.mountPlugin(visionBridgePlugin(read));
+  const ocr = kernel.getService<VisionBridge>('vision.ocr');
+  expect((await hydrateMessageForModel(msg,dir,true,ocr)).attachments?.[0].dataUrl).toContain('base64');
+  expect(read).not.toHaveBeenCalled();
+  for (let i=0;i<2;i++) expect((await hydrateMessageForModel(msg,dir,false,ocr)).content).toContain('EXAMPLE');
+  expect(read).toHaveBeenCalledTimes(1);
+  expect((await hydrateMessageForModel(msg,dir,false,async()=>{throw Error()})).content).toMatch(/OCR 失败.*a.png/);
+});

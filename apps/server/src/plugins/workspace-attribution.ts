@@ -14,7 +14,7 @@ import {
 import type { HarnessStore, PlanStep } from '../store.js';
 
 const FILE_EVIDENCE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'fs_write']);
-const COMMAND_EVIDENCE_TOOLS = new Set(['run_command']);
+const COMMAND_EVIDENCE_TOOLS = new Set(['run_command','run_async_command','run_preset']);
 
 /**
  * Reconciles legitimate manual user edits made BETWEEN turns so WorkspaceStore stays

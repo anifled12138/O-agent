@@ -96,6 +96,7 @@ export interface VerificationInput {
   mutatedPaths: string[];
   hasMutations: boolean;
   specs?: VerificationSpec[];
+  additionalChecks?: VerificationSpec[];
   commandFailures?: string[];
   expectedDigests?: ReadonlyMap<string, string>;
   signal?: AbortSignal;
@@ -133,6 +134,7 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
     }
   }
 
+  effectiveSpecs.push(...(input.additionalChecks ?? []));
   if (effectiveSpecs.length === 0) {
     return {
       id: newId('ver'),

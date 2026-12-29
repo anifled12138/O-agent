@@ -97,6 +97,7 @@ export interface CrystallizationCandidate {
   recommendedForm: CrystallizationForm;
   occurrences: number;
   sampleCommand?: string;
+  sampleCwd?: string;
   toolSequence: string[];
   roi: CrystallizationRoiBreakdown;
   status: 'proposed' | 'materialized' | 'dismissed';
@@ -113,6 +114,7 @@ export interface AcceptanceContractRecord {
   criteria: string[];
   requiredFiles: string[];
   verificationCommands: string[];
+  browserCheck?: { url:string; expected:string[] };
   status: 'active' | 'satisfied' | 'violated';
   lastViolation?: string;
   updatedAt: string;
@@ -241,11 +243,16 @@ export class EvolutionStore {
         criteria_json TEXT NOT NULL DEFAULT '[]',
         required_files_json TEXT NOT NULL DEFAULT '[]',
         verification_commands_json TEXT NOT NULL DEFAULT '[]',
+        browser_check_json TEXT,
         status TEXT NOT NULL DEFAULT 'active',
         last_violation TEXT,
         updated_at TEXT NOT NULL
       );
     `);
+    if (!db.prepare('PRAGMA table_info(acceptance_contracts)').all().some(row => row.name === 'browser_check_json'))
+      db.exec('ALTER TABLE acceptance_contracts ADD COLUMN browser_check_json TEXT');
+    if (!db.prepare('PRAGMA table_info(crystallization_candidates)').all().some(row => row.name === 'sample_cwd'))
+      db.exec('ALTER TABLE crystallization_candidates ADD COLUMN sample_cwd TEXT');
   }
 
   // Synchronous only. Never yield a shared SQLite connection inside this savepoint.
@@ -544,13 +551,14 @@ export class EvolutionStore {
       .prepare(
         `INSERT INTO crystallization_candidates (
            id, workspace_hash, fingerprint, title, recommended_form, occurrences,
-           sample_command, tool_sequence_json, roi_json, status, materialized_target, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           sample_command, sample_cwd, tool_sequence_json, roi_json, status, materialized_target, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workspace_hash, fingerprint) DO UPDATE SET
            title = excluded.title,
            recommended_form = excluded.recommended_form,
            occurrences = excluded.occurrences,
            sample_command = excluded.sample_command,
+           sample_cwd = excluded.sample_cwd,
            tool_sequence_json = excluded.tool_sequence_json,
            roi_json = excluded.roi_json,
            status = excluded.status,
@@ -565,6 +573,7 @@ export class EvolutionStore {
         c.recommendedForm,
         c.occurrences,
         c.sampleCommand ?? null,
+        c.sampleCwd ?? null,
         JSON.stringify(c.toolSequence),
         JSON.stringify(c.roi),
         c.status,
@@ -624,7 +633,13 @@ export class EvolutionStore {
                 json_extract(ti.evidence_json, '$.modelTokensShare') AS share
          FROM tool_invocations ti
          JOIN sessions s ON s.id = ti.session_id
-         WHERE LOWER(s.workspace_dir) = LOWER(?) AND ti.status = 'done'
+         JOIN runs r ON r.id = ti.run_id AND r.session_id = ti.session_id
+         LEFT JOIN turns t ON t.id = ti.turn_id
+         LEFT JOIN branches b ON b.id = ti.branch_id
+         WHERE s.workspace_dir = ? AND ti.status = 'done' AND r.status = 'completed'
+           AND (ti.branch_id IS NULL OR b.status = 'committed')
+           AND t.superseded_by IS NULL
+           AND (ti.evidence_json IS NULL OR json_extract(ti.evidence_json,'$.outcome') = 'confirmed_success')
          ORDER BY ti.started_at DESC, ti.rowid DESC
          LIMIT ?`,
       )
@@ -648,6 +663,7 @@ export class EvolutionStore {
       title: String(r.title),
       recommendedForm: String(r.recommended_form) as CrystallizationForm,
       occurrences: Number(r.occurrences),
+      sampleCwd: r.sample_cwd ? String(r.sample_cwd) : undefined,
       sampleCommand: r.sample_command ? String(r.sample_command) : undefined,
       toolSequence: JSON.parse(String(r.tool_sequence_json || '[]')) as string[],
       roi: JSON.parse(String(r.roi_json)) as CrystallizationRoiBreakdown,
@@ -664,8 +680,8 @@ export class EvolutionStore {
         `INSERT INTO acceptance_contracts (
            session_id, goal, allowed_paths_json, forbidden_paths_json,
            criteria_json, required_files_json, verification_commands_json,
-           status, last_violation, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           browser_check_json, status, last_violation, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id) DO UPDATE SET
            goal = excluded.goal,
            allowed_paths_json = excluded.allowed_paths_json,
@@ -673,6 +689,7 @@ export class EvolutionStore {
            criteria_json = excluded.criteria_json,
            required_files_json = excluded.required_files_json,
            verification_commands_json = excluded.verification_commands_json,
+           browser_check_json = excluded.browser_check_json,
            status = excluded.status,
            last_violation = excluded.last_violation,
            updated_at = excluded.updated_at`,
@@ -685,6 +702,7 @@ export class EvolutionStore {
         JSON.stringify(contract.criteria),
         JSON.stringify(contract.requiredFiles),
         JSON.stringify(contract.verificationCommands),
+        contract.browserCheck ? JSON.stringify(contract.browserCheck) : null,
         contract.status,
         contract.lastViolation ?? null,
         contract.updatedAt,
@@ -703,6 +721,7 @@ export class EvolutionStore {
       forbiddenPaths: JSON.parse(String(r.forbidden_paths_json || '[]')) as string[],
       criteria: JSON.parse(String(r.criteria_json || '[]')) as string[],
       requiredFiles: JSON.parse(String(r.required_files_json || '[]')) as string[],
+      browserCheck: r.browser_check_json ? JSON.parse(String(r.browser_check_json)) : undefined,
       verificationCommands: JSON.parse(String(r.verification_commands_json || '[]')) as string[],
       status: String(r.status) as AcceptanceContractRecord['status'],
       lastViolation: r.last_violation ? String(r.last_violation) : undefined,

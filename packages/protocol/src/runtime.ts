@@ -42,6 +42,8 @@ export type BudgetExhaustionReason =
   | 'max_model_requests'
   | 'max_total_tokens'
   | 'model_output_limit'
+  | 'context_limit'
+  | 'cost_limit'
   | 'max_wall_clock'
   | 'max_consecutive_failures'
   | 'max_no_progress';
@@ -56,6 +58,8 @@ export interface RunBudget {
 }
 
 export interface RunBudgetUsage {
+  estimatedCost?: number;
+  reasoningDecision?: { effort: string; reason: string };
   steps: number;
   modelRequests: number;
   promptTokens: number;

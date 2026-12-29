@@ -247,6 +247,7 @@ export async function compactInTurnMessages(params: {
   modelClient: ModelClient;
   contextWindow: number;
   thresholdRatio?: number;
+  localOnly?: boolean;
   keepTailCount?: number;
   taskState?: TaskState;
   beforeCompaction?: (estimatedTokens: number) => void | Promise<void>;
@@ -288,7 +289,7 @@ export async function compactInTurnMessages(params: {
     .join('\n');
 
   let summary = '';
-  try {
+  if (!params.localOnly) try {
     const res = await params.modelClient.complete({
       messages: [
         {
@@ -298,7 +299,7 @@ export async function compactInTurnMessages(params: {
         },
         {
           role: 'user',
-          content: `${formatTaskStateBlock(params.taskState)}\n\n待压缩的早期步骤轨迹：\n${transcript.slice(0, 24_000)}`,
+          content: `${formatTaskStateBlock(params.taskState)}\n\n待压缩的早期步骤轨迹：\n${transcript.slice(0, Math.min(24_000, Math.floor(params.contextWindow / 2)))}`,
         },
       ],
       maxTokens: 700,
@@ -306,9 +307,13 @@ export async function compactInTurnMessages(params: {
     });
     summary = res.content.trim();
   } catch {
-    // Deterministic fallback summary if model compaction call fails
+    if (params.signal?.aborted) throw params.signal.reason;
+  }
+  if (!summary) {
+    // Deterministic fallback when external summarization is disabled or fails.
     summary = [
       formatTaskStateBlock(params.taskState),
+      params.localOnly ? transcript.slice(-Math.min(1200, Math.floor(params.contextWindow / 8))) : '',
       `已压缩早期 ${oldSpan.length} 条执行记录（摘要生成降级为结构化状态）。`,
     ]
       .filter(Boolean)

@@ -31,7 +31,7 @@ it('validates budget limits and keeps independent model and step caps', () => {
   expect(normalizeRunBudget({ maxSteps: 60 })).toMatchObject({ maxSteps: 60, maxModelRequests: 40 });
 });
 
-it('accounts for a failed command and verification without repeating tool execution', async () => {
+it.each(['run_command','run_async_command','run_preset'])('accounts for failed %s without repeating execution', async commandTool => {
   const kernel = new Microkernel('rt_command');
   const hooks = new RuntimeHookRegistry();
   let executions = 0;
@@ -48,7 +48,7 @@ it('accounts for a failed command and verification without repeating tool execut
     if (!i) imageSeen = req.messages.at(-1)?.attachments?.[0]?.name === 'screen.png';
     return {
       content: 'done',
-      toolCalls: i ? [] : [{ id: 'cmd', name: 'run_command', arguments: { command: 'test' } }],
+      toolCalls: i ? [] : [{ id: 'cmd', name: commandTool, arguments: { command: 'test' } }],
       usage: { promptTokens: 10, completionTokens: 5, cachedPromptTokens: 0, totalTokens: 15 },
       finishReason: i ? 'stop' : 'tool_calls',
       model: 'mock',
@@ -76,4 +76,22 @@ it('accounts for a failed command and verification without repeating tool execut
   } finally {
     await kernel.shutdown();
   }
+});
+
+it.each([true,false])('distinguishes background acceptance from unknown command termination (%s)',async backgrounded => {
+  const kernel = new Microkernel('command_status');
+  try {
+    const result = await runAgentRuntime({
+      kernel, workspaceDir:process.cwd(), sessionId:'status', systemPrompt:'test', userPrompt:'test',
+      modelClient:new MockModelClient((_req,i) => ({
+        content:'', toolCalls:i ? [] : [{id:'cmd',name:'run_async_command',arguments:{command:'test'}}],
+        finishReason:i ? 'stop' : 'tool_calls', model:'mock',latencyMs:1,
+        usage:{promptTokens:1,completionTokens:1,totalTokens:2,cachedPromptTokens:0},
+      })),
+      budget:{maxSteps:2},
+      toolExecutor:async () => ({output:{taskId:'t',status:backgrounded?'running':'failed',backgrounded}}),
+    });
+    expect(result.invocations[0].evidence?.outcome).toBe(backgrounded?'accepted':'unknown');
+    if (!backgrounded) expect(result.run.status).toBe('needs_reconciliation');
+  } finally { await kernel.shutdown(); }
 });

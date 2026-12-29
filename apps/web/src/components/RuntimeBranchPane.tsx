@@ -24,7 +24,7 @@ import {
   ClipboardCheck,
 } from 'lucide-react';
 import {
-  apiFetch,
+  apiFetch, effortNames,
   type AcceptanceContractView,
   type AsyncTaskView,
   type BranchDetailView,
@@ -97,6 +97,8 @@ export function RuntimeBranchPane({
   const [contractGoal, setContractGoal] = useState('');
   const [contractForbidden, setContractForbidden] = useState('');
   const [contractReqFiles, setContractReqFiles] = useState('');
+  const [browserUrl, setBrowserUrl] = useState('');
+  const [browserText, setBrowserText] = useState('');
   const [contractCmds, setContractCmds] = useState('');
   const [runningPreset, setRunningPreset] = useState<string | null>(null);
   const [scanningTraces, setScanningTraces] = useState(false);
@@ -351,6 +353,8 @@ export function RuntimeBranchPane({
   }
 
   function startEditContract() {
+    setBrowserUrl(contract?.browserCheck?.url ?? '');
+    setBrowserText(contract?.browserCheck?.expected.join('\n') ?? '');
     setContractGoal(contract?.goal ?? '');
     setContractForbidden((contract?.forbiddenPaths ?? []).join(', '));
     setContractReqFiles((contract?.requiredFiles ?? []).join(', '));
@@ -371,6 +375,9 @@ export function RuntimeBranchPane({
           goal: contractGoal.trim() || '完成当前会话交付目标',
           forbiddenPaths: splitCsv(contractForbidden),
           requiredFiles: splitCsv(contractReqFiles),
+          browserCheck: browserUrl.trim() || browserText.trim() ? {
+            url:browserUrl.trim(),expected:browserText.split('\n').map(s=>s.trim()).filter(Boolean),
+          } : null,
           verificationCommands: contractCmds
             .split('\n')
             .map((x) => x.trim())
@@ -471,6 +478,16 @@ export function RuntimeBranchPane({
               placeholder="必需交付文件（逗号分隔，如：src/auth.ts, tests/auth.test.ts）"
               className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
             />
+            <div className="space-y-1 text-[11px]">
+              <label htmlFor="check-url">浏览器验收（可选）</label>
+              <input id="check-url" value={browserUrl} type="url" placeholder="完整目标地址，含路径和参数"
+                className="w-full rounded-lg border dark:border-zinc-700 bg-transparent px-2 py-1.5"
+                onChange={e=>setBrowserUrl(e.target.value)}/>
+              <textarea aria-label="页面验收文字" value={browserText} rows={2} placeholder="页面必须显示的文字，每行一项"
+                className="w-full rounded-lg border dark:border-zinc-700 bg-transparent px-2 py-1.5"
+                onChange={e=>setBrowserText(e.target.value)}/>
+              <p className="text-zinc-500">交付前需在浏览器中打开目标页并交给 Agent。地址和文字会发给模型，请勿填入凭据。</p>
+            </div>
             <textarea
               value={contractCmds}
               onChange={(e) => setContractCmds(e.target.value)}
@@ -512,6 +529,9 @@ export function RuntimeBranchPane({
                 必需文件：{contract.requiredFiles.join(', ')}
               </div>
             )}
+            {contract.browserCheck && <div className="text-[11px] break-all">
+              页面验收 · {contract.browserCheck.url} · {contract.browserCheck.expected.join('、')}
+            </div>}
             {contract.verificationCommands.length > 0 && (
               <div className="text-[10px] text-emerald-700 dark:text-emerald-400 font-mono">
                 验证命令：{contract.verificationCommands.join(' ; ')}
@@ -712,6 +732,8 @@ export function RuntimeBranchPane({
                 <div className="text-[10px] text-zinc-400">总 Token</div>
                 <div className="font-mono text-xs font-medium text-zinc-800 dark:text-zinc-200">
                   {formatTokens(latestRun.usage?.totalTokens ?? 0)}
+                  {latestRun.usage?.reasoningDecision && <div>最近自动思考 · {effortNames[latestRun.usage.reasoningDecision.effort] ?? latestRun.usage.reasoningDecision.effort} · {latestRun.usage.reasoningDecision.reason}</div>}
+                  {latestRun.usage?.estimatedCost != null && <div title="按模型设置的每百万 Token 费率估算">预估费用 {latestRun.usage.estimatedCost.toFixed(5)}</div>}
                 </div>
               </div>
               <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-1.5 border border-zinc-100 dark:border-zinc-800/80">

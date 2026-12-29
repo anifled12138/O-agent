@@ -144,6 +144,7 @@ export default function App() {
   const [draggingOver, setDraggingOver] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
+  const [turnEffort, setTurnEffort] = useState('');
   const [selectedModel, setSelectedModel] = useState<string>('');
   const [defaultPermission, setDefaultPermission] = useState<PermissionProfile>('workspace_auto');
   const [streaming, setStreaming] = useState(false);
@@ -161,6 +162,7 @@ export default function App() {
   const reconnectAbortRef = useRef<AbortController | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
+  useEffect(() => setTurnEffort(''), [activeSessionId, selectedProviderId, selectedModel]);
   const selectedModelRef = useRef<{ providerId: string; model: string }>({ providerId: '', model: '' });
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
@@ -595,10 +597,12 @@ export default function App() {
         baseDispatch(ev);
       };
 
+      setTurnEffort('');
       await streamChatTurn(
         session.id,
         {
           content: text,
+          effort: turnEffort || undefined,
           attachments: sendAttachments.length > 0 ? sendAttachments : undefined,
           providerId: selectedProviderId || undefined,
           model: selectedModel || undefined,
@@ -729,10 +733,17 @@ export default function App() {
   }
 
   async function handleStop() {
-    abortRef.current?.abort();
-    reconnectAbortRef.current?.abort();
-    if (activeSessionId) {
-      await apiFetch(`/api/v2/sessions/${activeSessionId}/stop`, { method: 'POST' }).catch(() => {});
+    const id = activeSessionId;
+    if (!id) return;
+    // Stay subscribed until the server publishes the actual terminal state.
+    try {
+      const result = await apiFetch<{status:'idle'|'stop_requested'}>('/api/v2/sessions/'+id+'/stop', { method:'POST' });
+      if (activeSessionIdRef.current !== id) return;
+      if (result.status === 'idle') await loadSessionDetail(id);
+      else showToast('已请求停止，正在等待任务退出');
+    } catch (error) {
+      showToast('停止请求未确认：'+String(error), true);
+      if (activeSessionIdRef.current === id) await loadSessionDetail(id);
     }
   }
 
@@ -909,7 +920,7 @@ export default function App() {
       } else {
         await refreshGlobal();
         setActiveSessionId(res.session.id);
-        showToast(`已将对话与 ${res.fileCount} 个工作区文件完整接管到新会话`);
+        showToast(`已将对话与 ${res.fileCount} 个工作区文件复制到新会话，历史检查点不随迁移复制`);
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
@@ -1059,7 +1070,7 @@ export default function App() {
 
             {/* Online Remote Local Desktop Nodes: inspect & pull existing PC sessions directly from Cloud */}
             {nodes
-              .filter((n) => n.nodeId !== health?.runtime.nodeId && n.status !== 'offline')
+              .filter((n) => n.sessionTransfer && n.nodeId !== health?.runtime.nodeId && n.status !== 'offline')
               .map((rn) => (
                 <RemoteNodeSessionsSection
                   key={rn.nodeId}
@@ -1260,14 +1271,14 @@ export default function App() {
                   className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
                   title={
                     health?.runtime.kind === 'local' && cloudLink?.state === 'connected'
-                      ? '将当前对话、工作区文件与自举工具完整推送到云端服务器继续执行'
-                      : '复制当前上下文与工作区文件并移交继续运行'
+                      ? '复制对话和工作区到云端，不含历史检查点与执行记录'
+                      : '复制对话和工作区，不含历史检查点与执行记录'
                   }
                 >
                   <CloudUpload className="w-3.5 h-3.5" />
                   {health?.runtime.kind === 'local' && cloudLink?.state === 'connected'
                     ? '推送到云端'
-                    : '接管继续'}
+                    : '复制会话'}
                 </button>
                 <button
                   type="button"
@@ -1497,6 +1508,8 @@ export default function App() {
                   modelOrder={modelOrder}
                   selectedProviderId={selectedProviderId}
                   selectedModel={selectedModel}
+                  effort={turnEffort}
+                  onEffort={setTurnEffort}
                   onSelectModel={(provId, modelId) => {
                     setSelectedProviderId(provId);
                     setSelectedModel(modelId);

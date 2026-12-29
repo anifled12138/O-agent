@@ -1,3 +1,4 @@
+import { VisionModelSettings } from './VisionModelSettings';
 import { useEffect, useState } from 'react';
 import {
   Blocks,
@@ -257,7 +258,9 @@ export function SubstratePluginPane({
           </button>
         </div>
 
-        {/* Tools exposed by this plugin */}
+        {plugin.id === 'core:vision-model' && <VisionModelSettings enabled={plugin.enabled} refresh={onRefresh}/>}
+        {plugin.tools.length > 0 && (
+        /* Tools exposed by this plugin */
         <div className="space-y-2">
           <div className="text-xs font-medium text-zinc-500">该插件向内核注册的工具原语</div>
           <div className="flex flex-wrap gap-2">
@@ -276,6 +279,7 @@ export function SubstratePluginPane({
           </p>
         </div>
 
+        )}
         {/* Web Search Configuration Card (Exa / Tavily / Custom) */}
         {plugin.id === 'core:web-search' && (
           <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-5 space-y-4">

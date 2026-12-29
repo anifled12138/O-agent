@@ -14,6 +14,7 @@ declare global {
 }
 
 export interface RuntimeNodeInfo {
+  sessionTransfer?: boolean;
   nodeId: string;
   name: string;
   kind: 'cloud' | 'local';
@@ -26,6 +27,14 @@ export interface RuntimeNodeInfo {
   lastHeartbeatAt: string;
 }
 
+export const effortNames: Record<string,string> = {
+  auto:'自动', none:'关闭', off:'关闭', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'极高', max:'最大',
+};
+
+export function effortChoices(levels?: string[]) {
+  return levels?.some(e => e !== 'none' && e !== 'off') ? ['auto', ...levels] : levels;
+}
+
 export interface ModelOption {
   id: string;
   displayName?: string;
@@ -33,6 +42,12 @@ export interface ModelOption {
   contextWindow: number;
   supportsVision: boolean;
   supportsReasoning?: boolean;
+  maxTokens?: number;
+  effort?: string;
+  compressAt?: number;
+  taskTokens?: number;
+  limits?: { native?: number; deployed?: number; output?: number; vision?: boolean; reasoning?: boolean; efforts?: string[]; tools?: boolean };
+  rates?: { input: number; cached: number; output: number; budget: number };
   origin?: 'remote' | 'custom';
   missingUpstream?: boolean;
 }
@@ -275,6 +290,8 @@ export interface RunRecordView {
   usage: {
     steps: number;
     modelRequests: number;
+    estimatedCost?: number;
+    reasoningDecision?: { effort: string; reason: string };
     promptTokens: number;
     completionTokens: number;
     cachedPromptTokens: number;
@@ -460,6 +477,7 @@ export interface AcceptanceContractView {
   criteria: string[];
   requiredFiles: string[];
   verificationCommands: string[];
+  browserCheck?: { url:string; expected:string[] };
   status: 'active' | 'satisfied' | 'violated';
   lastViolation?: string;
   updatedAt: string;
@@ -753,7 +771,7 @@ async function readSseStream(res: Response, onEvent: (ev: ChatStreamEvent) => vo
 
 export async function streamChatTurn(
   sessionId: string,
-  payload: { content: string; attachments?: MessageAttachment[]; providerId?: string; model?: string },
+  payload: { content: string; attachments?: MessageAttachment[]; providerId?: string; model?: string; effort?: string },
   onEvent: (ev: ChatStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {

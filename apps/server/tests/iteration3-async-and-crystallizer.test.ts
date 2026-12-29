@@ -241,6 +241,14 @@ describe('Iteration 3: Async Task Reactive Wakeup, Preset Scripts & ROI Trace Cr
     for (let i = 0; i < 3; i++) {
       const runId = newId('run');
       const baseTime = Date.now() + i * 1000;
+      const now = new Date(baseTime).toISOString();
+      server.store.runtime.saveRun({
+        id:runId, sessionId:session.id, workspaceDir:session.workspaceDir, ownerRuntimeId:'test',
+        ownerPid:process.pid, status:'completed', userPrompt:'test', createdAt:now, updatedAt:now,
+        budget:{maxConsecutiveFailures:4,maxNoProgressSteps:5},
+        usage:{steps:1,modelRequests:1,promptTokens:1,completionTokens:1,cachedPromptTokens:0,
+          totalTokens:2,elapsedMs:1,consecutiveFailures:0,noProgressSteps:0},
+      });
       const saveInv = (toolName: string, args: Record<string, unknown>, offsetMs: number) => {
         server.store.runtime.saveToolInvocation({
           id: newId('inv'),
@@ -259,6 +267,8 @@ describe('Iteration 3: Async Task Reactive Wakeup, Preset Scripts & ROI Trace Cr
       };
       saveInv('run_command', { command: 'npm run verify:all' }, 10);
       saveInv('run_command', { command: 'git status' }, 20);
+      saveInv('run_command', { command: 'echo "a  b"', cwd:'src' }, 21);
+      saveInv('run_command', { command: 'echo "a  b"', cwd:'other'+i }, 22);
       saveInv('grep_search', { query: 'AuthController' }, 30);
       saveInv('read_file', { path: 'src/auth.ts' }, 40);
     }
@@ -288,6 +298,9 @@ describe('Iteration 3: Async Task Reactive Wakeup, Preset Scripts & ROI Trace Cr
     );
     const trivialCand = candidates.find((c) => c.sampleCommand === 'git status');
 
+    const exact = candidates.filter(c => c.sampleCommand === 'echo "a  b"');
+    expect(exact).toHaveLength(1);
+    expect(exact[0]).toMatchObject({sampleCwd:'src',occurrences:3});
     expect(presetCand).toBeDefined();
     expect(presetCand!.roi.netUtilityTokens).toBeGreaterThan(0);
     expect(skillCand).toBeDefined();
@@ -316,6 +329,11 @@ describe('Iteration 3: Async Task Reactive Wakeup, Preset Scripts & ROI Trace Cr
     );
     expect(skillContent).toContain('grep_search');
     expect(skillContent).toContain('read_file');
+    const prior = server.store.runtime.listRunsBySession(session.id)[0];
+    server.store.runtime.saveRun({...prior,status:'failed'});
+    await expect(server.crystallizer.materializeCandidate(exact[0].id,session.workspaceDir,'obsolete'))
+      .rejects.toThrow(/执行证据/);
+    expect((await server.crystallizer.listPresets(session.workspaceDir)).some(p => p.name === 'obsolete')).toBe(false);
   });
 
   it('supports hot-toggling core:async-tasks and core:trace-crystallizer plugins cleanly', async () => {

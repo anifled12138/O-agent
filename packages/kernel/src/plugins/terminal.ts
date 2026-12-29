@@ -242,7 +242,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           id: 'core.run_command',
           name: 'run_command',
           pluginId,
-          effectClass: 'idempotent',
+          effectClass: 'irreversible',
           description:
             '在当前工作区目录中执行前台终端命令（Linux 下支持 bubblewrap OS 级文件系统/网络隔离沙箱）。',
           inputSchema: {
@@ -299,7 +299,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
                 command,
                 sandboxBackend: execSpec.backend,
                 platform: process.platform,
-                exitCode: typeof e.code === 'number' ? e.code : 1,
+                exitCode: typeof e.code === 'number' ? e.code : null,
                 stdout: String(e.stdout ?? '').slice(0, 12000),
                 stderr: String(e.stderr ?? e.message ?? '').slice(0, 8192),
               },
@@ -374,7 +374,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           });
           child.on('exit', (code) => {
             entry.status = 'exited';
-            entry.exitCode = code ?? 0;
+            entry.exitCode = code;
           });
           processes.set(id, entry);
 

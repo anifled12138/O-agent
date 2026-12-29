@@ -18,6 +18,8 @@ const QUICK_PRESETS = [
   { label: 'Claude', kind: 'anthropic' as const, baseUrl: 'https://api.anthropic.com' },
   { label: 'Google Gemini', kind: 'gemini' as const, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
   { label: 'One-API / 中转站', kind: 'openai-compatible' as const, baseUrl: 'https://api.openai.com/v1' },
+  { label:'本地 LM Studio', kind:'openai-compatible' as const, baseUrl:'http://127.0.0.1:1234/v1' },
+  { label:'本地 vLLM', kind:'openai-compatible' as const, baseUrl:'http://127.0.0.1:8000/v1' },
   { label: '本地 Ollama', kind: 'ollama' as const, baseUrl: 'http://127.0.0.1:11434/v1' },
 ];
 
@@ -37,6 +39,8 @@ export function ProviderDetailPane({
   const [name, setName] = useState('One-API / 中转站');
   const [kind, setKind] = useState<ProviderItem['kind']>('openai-compatible');
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
+  const local = kind === 'ollama' || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//i.test(baseUrl.trim() + '/');
+  const keyRequired = kind !== 'mock' && kind !== 'ollama' && !(kind === 'openai-compatible' && local);
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [models, setModels] = useState<ModelOption[]>([]);
@@ -156,7 +160,7 @@ export function ProviderDetailPane({
       ? nextDefaultModel
       : enabledList[0].id;
     try {
-      await apiFetch(`/api/v2/providers/${provider.id}`, {
+      const saved = await apiFetch<{ provider: ProviderItem }>(`/api/v2/providers/${provider.id}`, {
         method: 'PUT',
         body: JSON.stringify({
           name: name.trim() || provider.name,
@@ -168,6 +172,7 @@ export function ProviderDetailPane({
           isDefault: isDefaultProvider,
         }),
       });
+      setModels(current => current === nextModels ? saved.provider.models : current);
       setRenamedModels([]);
       setDirty(false);
       await onSaved(provider.id);
@@ -232,7 +237,7 @@ export function ProviderDetailPane({
     const newOpt: ModelOption = {
       id,
       enabled: true,
-      contextWindow: 128000,
+      contextWindow: local ? 8192 : 65536,
       supportsVision: false,
       supportsReasoning: false,
       origin: 'custom',
@@ -251,7 +256,6 @@ export function ProviderDetailPane({
       onToast('请先填写 Base URL', true);
       return;
     }
-    const keyRequired = kind !== 'mock' && kind !== 'ollama';
     if (isCreatingNew && keyRequired && !apiKey.trim()) {
       onToast('请先填写 API Key 再拉取模型列表', true);
       return;
@@ -284,17 +288,26 @@ export function ProviderDetailPane({
       }
 
       const fetchedSet = new Set(res.models);
+      const refreshed = new Map(res.modelOptions?.map(m => [m.id, m.limits]));
+      const refresh = (m: ModelOption) => {
+        const limits = refreshed.get(m.id) ?? m.limits;
+        const contextWindow = Math.min(m.contextWindow, limits?.native ?? Infinity, limits?.deployed ?? Infinity);
+        return { ...m, limits, contextWindow,
+          maxTokens: Math.min(m.maxTokens ?? Math.min(8192, Math.floor(contextWindow / 4)), limits?.output ?? Infinity, contextWindow - 1),
+          supportsVision: limits?.vision === false ? false : m.supportsVision,
+          supportsReasoning: limits?.reasoning === false ? false : m.supportsReasoning };
+      };
       let merged: ModelOption[];
       if (isCreatingNew) {
         // For new provider: replace cleanly with actual remote models (keep any manually added custom models)
-        const customs = models.filter((m) => m.origin === 'custom');
+        const customs = models.filter((m) => m.origin === 'custom').map(refresh);
         const customIds = new Set(customs.map((c) => c.id));
         const remoteOpts = (res.modelOptions ?? []).filter((m) => !customIds.has(m.id));
         merged = [...customs, ...remoteOpts];
       } else {
         // For existing provider: keep existing settings, flag vanished remote models, append new ones
         const updatedExisting = models.map((m) => ({
-          ...m,
+          ...refresh(m),
           missingUpstream: m.origin === 'remote' && !fetchedSet.has(m.id),
         }));
         const existingIds = new Set(updatedExisting.map((m) => m.id));
@@ -331,23 +344,27 @@ export function ProviderDetailPane({
     }
   }
 
-  async function handleTestSingleModel(modelId: string) {
+  async function handleTestSingleModel(modelId: string, probe = false) {
     setTestStates((prev) => ({ ...prev, [modelId]: { status: 'testing' } }));
     try {
-      const res = await apiFetch<{ ok: boolean; reply: string; latencyMs: number }>('/api/v2/providers/test', {
+      const res = await apiFetch<{ reply: string; latencyMs: number; probe?:{toolCall:boolean;reasoningReturned:boolean;truncated:boolean} }>('/api/v2/providers/test', {
         method: 'POST',
         body: JSON.stringify({
           providerId: !isCreatingNew && provider ? provider.id : undefined,
           name,
           kind,
           baseUrl: baseUrl.trim(),
-          model: modelId,
+          model: modelId, probe,
           apiKey: apiKey.trim() || undefined,
         }),
       });
       setTestStates((prev) => ({
         ...prev,
-        [modelId]: { status: 'ok', detail: `连接正常 · 耗时 ${res.latencyMs}ms · 回复 "${res.reply}"` },
+        [modelId]: { status: 'ok', detail: res.probe
+          ? '工具调用' + (res.probe.toolCall ? '已验证' : '未确认') +
+            ' · 推理内容' + (res.probe.reasoningReturned ? '已返回' : '未观察到') +
+            (res.probe.truncated ? ' · 响应被截断' : '') + ' · 未确认不代表不支持'
+          : `连接正常 · 耗时 ${res.latencyMs}ms · 回复 "${res.reply}"` },
       }));
     } catch (err) {
       setTestStates((prev) => ({
@@ -367,7 +384,6 @@ export function ProviderDetailPane({
       onToast('请至少启用 1 个模型，再保存配置', true);
       return;
     }
-    const keyRequired = kind !== 'mock' && kind !== 'ollama';
     if (isCreatingNew && keyRequired && !apiKey.trim()) {
       onToast('新建供应商必须填写 API Key', true);
       return;
@@ -395,6 +411,7 @@ export function ProviderDetailPane({
           method: 'PUT',
           body: JSON.stringify(payload),
         });
+        setModels(res.provider.models);
         savedId = res.provider.id;
         onToast(`已保存 "${res.provider.name}"（启用 ${enabledList.length} 个模型）`);
       } else {
@@ -402,6 +419,7 @@ export function ProviderDetailPane({
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        setModels(res.provider.models);
         savedId = res.provider.id;
         onToast(`已新增 "${res.provider.name}"（启用 ${enabledList.length} 个模型）`);
       }
@@ -541,7 +559,7 @@ export function ProviderDetailPane({
         <div>
           <div className="flex items-center justify-between mb-1">
             <label className="text-xs text-zinc-500">
-              API Key {kind === 'ollama' ? '（本地 Ollama 可留空）' : ''}
+              API Key {!keyRequired ? '（可留空）' : ''}
             </label>
             {!isCreatingNew && provider?.hasApiKey && (
               <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
@@ -558,8 +576,8 @@ export function ProviderDetailPane({
                 setDirty(true);
               }}
               placeholder={
-                kind === 'ollama'
-                  ? '本地 Ollama 无需填写 Key'
+                !keyRequired
+                  ? '本地服务未启用鉴权时可留空'
                   : !isCreatingNew && provider?.hasApiKey
                     ? '••••••••••••••••••••（留空保持不变）'
                     : 'sk-...'
@@ -709,6 +727,7 @@ export function ProviderDetailPane({
               <ModelRowEditor
                 key={m.id}
                 model={m}
+                local={local}
                 isDefault={defaultModel === m.id}
                 suggestions={models.map((x) => x.id)}
                 testState={testStates[m.id]}
@@ -720,6 +739,7 @@ export function ProviderDetailPane({
                 onUpdate={handleUpdateModel}
                 onDelete={() => handleDeleteModel(m.id)}
                 onTest={() => void handleTestSingleModel(m.id)}
+                onProbe={() => void handleTestSingleModel(m.id,true)}
               />
             ))
           )}

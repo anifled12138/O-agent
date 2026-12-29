@@ -1,0 +1,118 @@
+import type { ModelOption, ProviderConfig, ProviderKind } from './client.js';
+
+export interface ModelLimits {
+  native?: number;
+  deployed?: number;
+  output?: number;
+  vision?: boolean;
+  reasoning?: boolean;
+  efforts?: string[];
+  tools?: boolean;
+}
+
+export interface ModelPolicy {
+  limits?: ModelLimits;
+  maxTokens?: number;
+  effort?: string;
+  compressAt?: number;
+  taskTokens?: number;
+  // Optional rates in the user's currency per million tokens.
+  rates?: { input: number; cached: number; output: number; budget: number };
+}
+
+export function positive(n: unknown): number | undefined {
+  return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
+export function catalog(kind: ProviderKind, id: string): ModelLimits {
+  // Only exact vendor IDs and dated snapshots inherit the catalog. Never match proxies by substring.
+  const name = id.replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  if (kind === 'openai' && ['gpt-5.1','gpt-5.2','gpt-5.4'].includes(name))
+    return { native: name === 'gpt-5.4' ? 1050000 : 400000, output:128000, vision:true, reasoning:true,
+      efforts: ['none','low','medium','high', ...(name === 'gpt-5.1' ? [] : ['xhigh'])] };
+  if (kind === 'openai' && name === 'gpt-4o')
+    return { native:128000, output:16384, vision:true, reasoning:false };
+  if (kind === 'openai' && ['gpt-5','gpt-5-mini','gpt-5-nano'].includes(name))
+    return { native: 400000, output: 128000, vision: true, reasoning: true, efforts: ['minimal','low','medium','high'] };
+  if (kind === 'openai' && name === 'gpt-4.1')
+    return { native: 1047576, output: 32768, vision: true, reasoning: false };
+  if (kind === 'deepseek' && ['deepseek-flash','deepseek-v4-flash','deepseek-v4-flash-vision-exp','deepseek-v4-pro'].includes(id))
+    return { native: 1000000, output: 384000, reasoning: true, vision:id !== 'deepseek-v4-pro', tools:true, efforts: ['off','low','high','max'] };
+  return {};
+}
+
+export function keyOptional(kind:ProviderKind, base:string) {
+  return kind === 'mock' || kind === 'ollama' ||
+    (kind === 'openai-compatible' && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//i.test(base.trim() + '/'));
+}
+
+export function defaultWindow(kind: ProviderKind, base: string) {
+  return kind === 'ollama' || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])[:/]/i.test(base + '/') ? 8192 : 65536;
+}
+
+const rankedEfforts = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+export function allowsEffort(limits: ModelLimits | undefined, effort: string) {
+  const levels = limits?.efforts;
+  if (!levels || limits?.reasoning === false) return false;
+  return effort === 'auto' ? rankedEfforts.some(e => levels.includes(e)) : levels.includes(effort);
+}
+
+// Pick the nearest supported level at or below the target, or the lowest available.
+export function resolveAutoEffort(limits: ModelLimits | undefined, target = 'low') {
+  if (!allowsEffort(limits, 'auto')) return undefined;
+  const levels = rankedEfforts.filter(e => limits!.efforts!.includes(e));
+  const ceiling = rankedEfforts.indexOf(target);
+  return levels.filter(e => rankedEfforts.indexOf(e) <= ceiling).at(-1) ?? levels[0];
+}
+
+// Only server observations and the built-in catalog determine ceilings. Never trust submitted limits.
+export function constrain(m: ModelOption, kind: ProviderKind, base: string, remote: ModelLimits = {}): ModelOption {
+  const known = catalog(kind, m.id);
+  const limits = { ...known, ...remote };
+  if (known.native && remote.native) limits.native = Math.min(known.native, remote.native);
+  if (known.tools === false) limits.tools = false;
+  if (known.reasoning === false) limits.reasoning = false;
+  if (known.vision === false) limits.vision = false;
+  if (known.efforts && remote.efforts) limits.efforts = known.efforts.filter(e => remote.efforts!.includes(e));
+  if (limits.reasoning === false) limits.efforts = [];
+  if (known.output && remote.output) limits.output = Math.min(known.output, remote.output);
+  const contextWindow = Math.min(positive(m.contextWindow) ?? defaultWindow(kind, base),
+    limits.native ?? Infinity, limits.deployed ?? Infinity);
+  const maxTokens = Math.min(positive(m.maxTokens) ?? Math.min(8192, Math.floor(contextWindow / 4)),
+    limits.output ?? Infinity, Math.max(1, contextWindow - 1));
+  const supportsReasoning = limits.reasoning !== false && Boolean(m.supportsReasoning);
+  const rates = m.rates;
+  return { ...m, limits, contextWindow, maxTokens,
+    supportsVision: limits.vision !== false && Boolean(m.supportsVision),
+    supportsReasoning,
+    effort: supportsReasoning && m.effort && allowsEffort(limits, m.effort) ? m.effort : undefined,
+    compressAt: Math.min(90, Math.max(50, positive(m.compressAt) ?? 75)),
+    taskTokens: positive(m.taskTokens),
+    rates: rates && [rates.input,rates.cached,rates.output,rates.budget].every(n => Number.isFinite(n) && n >= 0)
+      && (rates.input || rates.output || rates.cached) ? {
+        input: rates.input, cached: rates.cached, output: rates.output, budget: rates.budget,
+      } : undefined,
+  };
+}
+
+export function applyGeneration(body: Record<string, unknown>, config: ProviderConfig, requested?: number, selected?: string) {
+  const max = Math.min(positive(requested) ?? Infinity, positive(config.maxTokens) ?? Infinity);
+  const modern = config.kind === 'openai' && /^(gpt-[5-9]|o[134])/.test(config.model);
+  if (Number.isFinite(max)) body[modern ? 'max_completion_tokens' : 'max_tokens'] = max;
+  if (modern) delete body.temperature;
+  const effort = config.effort === 'auto' ? resolveAutoEffort(config.limits, selected) : config.effort;
+  if (!effort || !config.limits?.efforts?.includes(effort)) return;
+  if (config.kind === 'deepseek') {
+    body.thinking = { type: effort === 'off' ? 'disabled' : 'enabled' };
+    if (effort !== 'off') body.reasoning_effort = effort;
+  } else if (config.kind === 'openai' || config.kind === 'openai-compatible') {
+    body.reasoning_effort = effort;
+    delete body.temperature;
+  }
+  else if (config.kind === 'anthropic') {
+    body.thinking = { type: 'adaptive' };
+    body.output_config = { effort };
+    delete body.temperature;
+  }
+}

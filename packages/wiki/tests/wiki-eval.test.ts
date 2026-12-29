@@ -111,6 +111,10 @@ describe('Domain Wiki Post-Task Reviewer, SOP-to-DAG Compilation & Paired A/B Ev
       candidateGenerationId: better.id,
     });
     expect(promoted.status).toBe('stable');
+    expect(() => evalEngine.promoteGeneration({experimentId:report.id,candidateGenerationId:better.id}))
+      .toThrow(/Stale experiment/);
+    promoted.status = 'candidate';
+    expect(evalEngine.getStableGeneration()?.status).toBe('stable');
     expect(evalEngine.getStableGeneration()?.id).toBe(better.id);
   });
 });

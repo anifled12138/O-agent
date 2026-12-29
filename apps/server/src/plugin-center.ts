@@ -1,3 +1,6 @@
+import type { VisionModels } from './plugins/vision-model.js';
+import { browserPlugin } from './plugins/browser.js';
+import { visionBridgePlugin } from './plugins/vision-bridge.js';
 import {
   createTerminalPlugin,
   createWebFetchPlugin,
@@ -125,6 +128,7 @@ export class PluginCenter {
     private readonly crystallizer?: TraceCrystallizerManager,
     private readonly acceptanceContract?: AcceptanceContractManager,
     private readonly runtimeKind: 'cloud' | 'local' = 'local',
+    readonly visionModels?: VisionModels,
   ) {
     this.registerSpec({
       id: 'core:workspace-fs',
@@ -349,6 +353,33 @@ export class PluginCenter {
       });
     }
 
+    this.registerSpec({
+      id: 'core:browser',
+      name: '浏览器与人工接管',
+      description: '在运行端启动独立 Chromium 实例。用户打开测试站点后，可在会话右侧预览、接管或交给 Agent 操作。',
+      category: 'web',
+      defaultEnabled: false,
+      tools: ['browser_control'],
+      factory: () => browserPlugin(this.runtimeKind === 'cloud'),
+    });
+
+    if (visionModels) this.registerSpec({
+      id:'core:vision-model', name:'独立视觉模型', category:'runtime', tools:[],
+      configurable:true, requiresConfig:true, defaultEnabled:false,
+      description:'为纯文本主模型分析新上传的图片和单独授权的浏览器截图。优先使用主模型原生视觉，独立模型失败时可降级到本地 OCR。',
+      factory:()=>visionModels.plugin(),
+    });
+
+    this.registerSpec({
+      id: 'core:vision-bridge',
+      name: '本地 OCR 视觉桥接',
+      description: '仅对非视觉模型提取图片文字。Windows 使用系统 OCR，其他平台需安装 Tesseract。识别文字随对话发送给当前模型。',
+      category: 'runtime',
+      defaultEnabled: false,
+      tools: [],
+      factory: () => visionBridgePlugin(),
+    });
+
     if (this.acceptanceContract && this.runtimeHooks) {
       const manager = this.acceptanceContract;
       const hooks = this.runtimeHooks;
@@ -406,6 +437,7 @@ export class PluginCenter {
       if (spec.id === 'core:web-search' && !this.getWebSearchPublicSettings().configured) {
         shouldEnable = false;
       }
+      if (spec.id === 'core:vision-model' && !this.visionModels?.settings().selected) shouldEnable = false;
       if (shouldEnable) {
         await this.kernel.mountPlugin(spec.factory());
         this.mountedIds.add(spec.id);
@@ -435,7 +467,7 @@ export class PluginCenter {
         tools: [...spec.tools],
         configurable: spec.configurable,
         requiresConfig: spec.requiresConfig,
-        configured: spec.id === 'core:web-search' ? wsPublic.configured : true,
+        configured: spec.id === 'core:vision-model' ? !!this.visionModels?.settings().selected : spec.id === 'core:web-search' ? wsPublic.configured : true,
         webSearchSettings: spec.id === 'core:web-search' ? wsPublic : undefined,
         webFetchSettings: spec.id === 'core:web-fetch' ? wfPublic : undefined,
         terminalSettings: spec.id === 'core:terminal' ? termPublic : undefined,

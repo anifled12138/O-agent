@@ -33,6 +33,7 @@ it('stops a batch on an unknown irreversible effect, persists the hold and preve
     expect(res.run.status).toBe('needs_reconciliation');
     expect(res.finalText).not.toContain('已完成上述操作');
     expect(executions).toBe(1);
+    await expect(srv.exportSessionBundle('s')).rejects.toThrow('needs_reconciliation');
     const inv = res.invocations[0];
     expect(srv.store.runtime.listToolInvocationsByRun(res.run.id)[0].evidence).toMatchObject({
       outcome: 'unknown', knowledge: [{ kind: 'note', id: 'n', digest: 'd' }],

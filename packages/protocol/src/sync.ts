@@ -3,6 +3,7 @@ import type { DAGGraph, EffectRecord } from './dag.js';
 import type { EventEnvelope } from './events.js';
 
 export interface RuntimeNodeInfo {
+  sessionTransfer?: boolean;
   nodeId: string;
   name: string;
   kind: 'cloud' | 'local';

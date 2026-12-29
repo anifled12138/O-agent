@@ -20,9 +20,10 @@ import {
 } from '@harness/protocol';
 import type { Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
+import { estimatedCost, requestBudget } from './request-budget.js';
 import { BudgetTracker, RunStateMachine } from './state-machine.js';
 import {
-  compactInTurnMessages,
+  compactInTurnMessages, estimateTextTokens, estimateChatMessagesTokens,
   createInitialTaskState,
   hydrateTurnsToMessages,
   spillToolOutputIfNeeded,
@@ -86,6 +87,9 @@ export interface RunAgentParams {
   steeringQueue?: SteeringQueue;
   hooks?: RuntimeHookRegistry;
   verifiers?: VerificationSpec[];
+  additionalChecks?: () => VerificationSpec[];
+  // A transient observation is included in the next request only, never in durable turns.
+  observeTools?: (tools: ReadonlySet<string>) => Promise<ChatMessage | undefined>;
   maxVerificationAttempts?: number;
   extraTools?: CapabilityContract[];
   excludeKernelTools?: ReadonlySet<string>;
@@ -131,6 +135,7 @@ export function withKnowledge(message: ChatMessage, knowledge: KnowledgeUse[]): 
 
 class ReconciliationRequired extends Error {}
 
+const COMMAND_TOOLS = new Set(['run_command','run_async_command','run_preset']);
 const MUTATING_TOOL_NAMES = new Set(['write_file', 'edit_file', 'fs_write', 'run_command']);
 
 function inferMutatedPath(toolName: string, args: Record<string, unknown>): string | undefined {
@@ -154,6 +159,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   const now = new Date().toISOString();
   const sm = new RunStateMachine('created');
   const budgetTracker = new BudgetTracker(params.budget, undefined, params.interactive);
+  const policy = params.modelClient.config;
+  if (policy.taskTokens) {
+    budgetTracker.budget.maxTotalTokens = Math.min(budgetTracker.budget.maxTotalTokens ?? Infinity, policy.taskTokens);
+  }
   const monitor = new StepMonitor();
   const batchHooks = params.hooks ?? new RuntimeHookRegistry();
   if (!params.hooks) batchHooks.register(createProgressAdvisor());
@@ -233,6 +242,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   let stepIndex = 0;
   let verificationAttempt = 0;
   let failedVerifications = 0;
+  let effortPrompt = params.userPrompt;
   let pluginContinuations = 0;
   const decide = async (stage: 'beforeStep' | 'beforeRunComplete', report?: VerificationReport, answer?: string) => {
     const decision = await params.hooks?.decide(stage, {
@@ -303,6 +313,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
       params.onInboxAccepted?.();
     } else params.persistence?.appendTurn(userTurn);
 
+    const completedTools = new Set<string>();
     let llmMessages: ChatMessage[] = [
       withKnowledge({ role: 'system', content: params.systemPrompt }, params.knowledge ?? []),
       ...baseHistory,
@@ -332,7 +343,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
       if (steered.length > 0) {
         monitor.resetSequence();
         for (const s of steered) {
-          if (s.source !== 'async') taskState.constraints.push(s.content.slice(0, 240));
+          if (s.source !== 'async') {
+            effortPrompt = s.content;
+            taskState.constraints.push(s.content.slice(0, 240));
+          }
           llmMessages.push({
             role: 'user',
             content: s.source === 'async' ? s.content : `[用户在执行期间补充的新约束/引导]\n${s.content}`,
@@ -363,8 +377,9 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         messages: llmMessages,
         modelClient: params.modelClient,
         contextWindow,
-        thresholdRatio: 0.78,
-        keepTailCount: 6,
+        thresholdRatio: Math.min((policy.compressAt ?? 78) / 100, 1 - (policy.maxTokens ?? Math.floor(contextWindow / 4)) / contextWindow, contextWindow <= 8192 ? 0.6 : 1),
+        localOnly: Boolean(policy.rates || budgetTracker.budget.maxTotalTokens),
+        keepTailCount: contextWindow <= 8192 ? 2 : 6,
         beforeCompaction: (estimatedTokens) => params.hooks?.emit('beforeCompaction', {
           runId, sessionId: params.sessionId, workspaceDir: params.workspaceDir,
           stepIndex, branchId, estimatedTokens, contextWindow,
@@ -404,7 +419,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         const kernelTools = lease
           .listContracts()
           .filter((c) => !params.excludeKernelTools?.has(c.name));
-        const exposedTools: CapabilityContract[] = [...kernelTools, ...(params.extraTools ?? [])];
+        const exposedTools: CapabilityContract[] = policy.limits?.tools === false ? [] : [...kernelTools, ...(params.extraTools ?? [])];
 
         await params.hooks?.emit('beforeContextBuild', {
           runId,
@@ -439,12 +454,25 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           tools: exposedTools,
         });
 
+        const observation = completedTools.size ? await params.observeTools?.(completedTools) : undefined;
+        completedTools.clear();
+        const requestMessages = observation ? [...llmMessages, observation] : llmMessages;
+        const inputEstimate = estimateChatMessagesTokens(requestMessages) + estimateTextTokens(JSON.stringify(
+          exposedTools.map(t => ({ name: t.name, description: t.description, parameters: t.inputSchema }))
+        ));
+        const allowance = requestBudget(policy, budgetTracker.usage, inputEstimate,
+          budgetTracker.budget.maxTotalTokens, { prompt: effortPrompt, retry: failedVerifications > 0 });
+        if (allowance.reason) {
+          runRecord.budgetExhaustionReason = allowance.reason;
+          transitionTo('budget_exhausted', allowance.message);
+          break;
+        }
         const knowledge = llmMessages.flatMap(m => knowledgeByMessage.get(m) ?? []);
         let stepText = '';
         let stepReasoning = '';
         const response = params.modelClient.streamComplete
           ? await params.modelClient.streamComplete(
-              { messages: llmMessages, tools: exposedTools, signal: params.signal },
+              { messages: requestMessages, tools: exposedTools, maxTokens: allowance.maxTokens, effort: allowance.decision?.effort, signal: params.signal },
               {
                 onTextDelta: (delta) => {
                   stepText += delta;
@@ -457,8 +485,9 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               },
             )
           : await params.modelClient.complete({
-              messages: llmMessages,
+              messages: requestMessages,
               tools: exposedTools,
+              maxTokens: allowance.maxTokens, effort: allowance.decision?.effort,
               signal: params.signal,
             });
 
@@ -473,11 +502,19 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           }
         }
 
+        if ((policy.rates || budgetTracker.budget.maxTotalTokens) && !response.usage.totalTokens) {
+          const completion = estimateTextTokens(response.content + (response.reasoning ?? '') + JSON.stringify(response.toolCalls));
+          response.usage = { promptTokens: inputEstimate, completionTokens: completion,
+            totalTokens: inputEstimate + completion, cachedPromptTokens: 0 };
+        }
         budgetTracker.recordModelRequest(response.usage);
+        budgetTracker.usage.reasoningDecision = allowance.decision;
+        budgetTracker.usage.estimatedCost = estimatedCost(policy, budgetTracker.usage);
         params.kernel.events.append({
           taskId: params.sessionId, kind: 'turn.model.response',
           payload: { runId, branchId, stepIndex, stepId: currentStepId,
-            finishReason: response.finishReason, toolCount: response.toolCalls.length, usage: response.usage },
+            finishReason: response.finishReason, toolCount: response.toolCalls.length, usage: response.usage,
+            reasoningDecision: allowance.decision },
         });
         await params.hooks?.emit('afterModelResponse', {
           runId,
@@ -515,6 +552,16 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         };
         params.persistence?.appendTurn(assistantTurn);
 
+        if (budgetTracker.budget.maxTotalTokens && budgetTracker.usage.totalTokens > budgetTracker.budget.maxTotalTokens) {
+          runRecord.budgetExhaustionReason = 'max_total_tokens';
+          transitionTo('budget_exhausted', '已超出任务 Token 预算，停止后续操作');
+          break;
+        }
+        if (policy.rates?.budget && (budgetTracker.usage.estimatedCost ?? 0) > policy.rates.budget) {
+          runRecord.budgetExhaustionReason = 'cost_limit';
+          transitionTo('budget_exhausted', '已超出预估费用预算，停止后续操作');
+          break;
+        }
         // A truncated tool batch is unsafe to execute, even if some calls parsed.
         if (response.finishReason === 'length') {
           runRecord.budgetExhaustionReason = 'model_output_limit';
@@ -551,6 +598,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             mutatedPaths,
             hasMutations,
             specs: params.verifiers,
+            additionalChecks: params.additionalChecks?.(),
             commandFailures: [...commandFailures.values()],
             expectedDigests,
             signal: params.signal,
@@ -845,7 +893,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           params.emit?.({ type: 'tool_start', invocation });
 
           const access: { onAccess?: (kind: 'read' | 'write', path: string) => void } = {};
-          const commandKey = JSON.stringify([effectiveArgs.command, effectiveArgs.cwd]);
+          const commandKey = JSON.stringify([tc.name, effectiveArgs.command ?? effectiveArgs.name, effectiveArgs.cwd]);
           const invokeKernel = async (
             name: string,
             args: Record<string, unknown>,
@@ -903,14 +951,18 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                 )
               : await baseExec();
 
-            if (tc.name === 'run_command') {
-              const result = execRes.output as { exitCode?: number; stderr?: string; stdout?: string } | null;
-              if (result?.exitCode !== 0) {
+            let acceptedInBackground = false;
+            if (COMMAND_TOOLS.has(tc.name)) {
+              const result = execRes.output as { exitCode?: number; backgrounded?: boolean; status?: string;
+                taskId?: string; stderr?: string; stdout?: string; output?: string } | null;
+              acceptedInBackground = tc.name !== 'run_command' && result?.backgrounded === true &&
+                !!result.taskId && result.status !== 'failed';
+              if (!acceptedInBackground && (result?.exitCode !== 0 || result?.status === 'failed')) {
                 if (typeof result?.exitCode === 'number') invocation.evidence!.outcome = 'confirmed_failure';
-                const detail = [result?.stderr, result?.stdout].filter(Boolean).join('\n').slice(-4000);
+                const detail = [result?.stderr, result?.stdout, result?.output].filter(Boolean).join('\n').slice(-4000);
                 throw new Error(`Command failed (exitCode=${result?.exitCode ?? 'unknown'}): ${detail}`);
               }
-              commandFailures.delete(commandKey);
+              if (!acceptedInBackground) commandFailures.delete(commandKey);
             }
             if (tc.name === 'read_file' && typeof effectiveArgs.path === 'string') {
               const digest = (execRes.output as { digest?: string } | null)?.digest;
@@ -940,6 +992,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             );
             const spilled = await spillToolOutputIfNeeded({
               rawOutput: rawForModel,
+              maxInlineChars: Math.min(12000, contextWindow),
               runId,
               sessionId: params.sessionId,
               toolCallId: tc.id,
@@ -956,7 +1009,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             }
 
             if (cap?.tier === 'L2_CAPSULE') invocation.evidence!.outputDigest = computeDigest(execRes.output);
-            invocation.evidence!.outcome = 'confirmed_success';
+            invocation.evidence!.outcome = acceptedInBackground ? 'accepted' : 'confirmed_success';
             invocation.status = 'done';
             invocation.summary = execRes.summary ?? `完成 ${tc.name}`;
             invocation.durationMs = Math.round(performance.now() - startedMs);
@@ -979,12 +1032,13 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               durationMs: invocation.durationMs,
             });
 
+            completedTools.add(tc.name);
             return { tc, stepId: toolStepId, content: spilled.inlineContent };
           } catch (err) {
             // Post-execution observer failures must not reclassify an already committed side effect.
             if (invocation.status === 'done') throw err;
             const errMsg = err instanceof Error ? err.message : String(err);
-            if (tc.name === 'run_command') commandFailures.set(commandKey, errMsg);
+            if (COMMAND_TOOLS.has(tc.name)) commandFailures.set(commandKey, errMsg);
             const failureClass: RuntimeFailureClass = classifyToolFailure(errMsg, tc.name);
             fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'error', errMsg]));
 

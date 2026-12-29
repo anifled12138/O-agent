@@ -164,3 +164,61 @@ it('drains sibling writes before compensating a failed file creation',async()=>{
   await expect(cas.apply(dest,before,target)).rejects.toThrow('read failure');
   expect((await cas.capture(dest,true)).workspaceTreeHash).toBe(before.workspaceTreeHash);
 });
+
+it.each([1, 2])('rejects rewrite without changing workspace or locking future writes (%i steps)', async count => {
+  const { server, session, restart } = await fixture();
+  const { id, workspaceDir: root } = session;
+  const ws = server.store.workspace;
+  server.store.saveSession({ ...server.store.getSession(id)!, planSteps:
+    ['a','b'].slice(0,count).map(id => ({ id, title: id, status: 'done' })) });
+  ws.begin(id,'edit','a',await ws.cas.capture(root,true),root);
+  await fs.writeFile(path.join(root,'file.txt'),'original');
+  ws.finish(id,'edit',await ws.cas.capture(root,true),[]);
+  if (count === 2) vi.spyOn(server as any,'resolveModelClient').mockReturnValue(new MockModelClient(() => { throw Error('unexpected call'); }));
+  const response = await server.app.request('/api/v2/sessions/'+id+'/steps/a/rewrite',
+    { method:'POST', body:JSON.stringify({ instruction:'redo' }) });
+  expect(response.status).toBe(count === 1 ? 400 : 409);
+  const resumed = await restart();
+  expect(await fs.readFile(path.join(root,'file.txt'),'utf8')).toBe('original');
+  expect(resumed.store.getSession(id)!.planSteps[0].status).toBe('done');
+  const journal = resumed.store.workspace;
+  expect(journal.retainedHistory(id)).toHaveLength(1);
+  const head = await journal.cas.capture(root,true);
+  journal.begin(id,'next','a',head,root);
+  journal.finish(id,'next',head,[]);
+});
+
+it('reports idle stop and imports only consistent workspace copies', async () => {
+  const {server,session} = await fixture();
+  const r = await server.app.request('/api/v2/sessions/'+session.id+'/stop',{method:'POST'});
+  expect(await r.json()).toMatchObject({status:'idle'});
+  const source = server.store.getSession(session.id)!;
+  server.store.saveSession({...source,planSteps:[{id:'a',title:'a',status:'done',checkpointId:'old'}]});
+  const bundle = await server.exportSessionBundle(session.id);
+  expect(bundle.session.planSteps[0].checkpointId).toBeUndefined();
+  await expect(server.importSessionBundle({...bundle,bundleVersion:2} as any)).rejects.toThrow('旧版');
+  const copy = await server.importSessionBundle(bundle);
+  expect(copy).toMatchObject({workspaceVerified:true,transferMode:'workspace_copy'});
+  expect(server.store.getSession(copy.session.id)?.planSteps[0].checkpointId).toBeUndefined();
+});
+
+it('recovers an applied rewrite after a failed plan commit without reapplying files',async () => {
+  const {server,session,restart} = await fixture();
+  const {id,workspaceDir:root} = session;
+  const ws = server.store.workspace;
+  const steps = [{id:'a',title:'A',status:'done' as const}];
+  server.store.saveSession({...server.store.getSession(id)!,planSteps:steps});
+  ws.begin(id,'edit','a',await ws.cas.capture(root,true),root);
+  await fs.writeFile(path.join(root,'a.txt'),'changed');
+  ws.finish(id,'edit',await ws.cas.capture(root,true),[]);
+  vi.spyOn(server.store,'saveSession').mockImplementationOnce(() => { throw Error('power loss'); });
+  await expect(ws.rewrite(id,'op',root,steps,'a','redo')).rejects.toThrow('power loss');
+  expect(await fs.readdir(root)).not.toContain('a.txt');
+  expect(() => ws.assertNoRewrite(id)).toThrow(/pending/);
+  const resumed = await restart();
+  const recovered = resumed.store.getSession(id)!;
+  expect(recovered.planSteps[0]).toMatchObject({goal:'redo',revision:2});
+  expect(recovered.lastWorkspaceManifest?.workspaceTreeHash).toBe((await resumed.store.workspace.cas.capture(root,true)).workspaceTreeHash);
+  expect(resumed.store.workspace.retainedHistory(id)).toEqual([]);
+  expect(() => resumed.store.workspace.assertNoRewrite(id)).not.toThrow();
+});

@@ -47,13 +47,22 @@ export class ActiveRunManager {
 
   private readonly reserved = new Set<string>();
 
-  async withIdleSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+  reserveIdle(sessionId: string) {
     if (this.isRunning(sessionId) || this.reserved.has(sessionId)) throw new Error('Session busy');
     this.reserved.add(sessionId);
+    let released = false;
+    return () => {
+      if (!released) this.reserved.delete(sessionId);
+      released = true;
+    };
+  }
+
+  async withIdleSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const release = this.reserveIdle(sessionId);
     try {
       return await fn();
     } finally {
-      this.reserved.delete(sessionId);
+      release();
     }
   }
 

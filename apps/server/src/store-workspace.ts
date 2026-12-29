@@ -7,13 +7,26 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { type WorkspaceManifest, type StepEvidence, recordStep, WorkspaceCAS } from '@harness/dag';
 
+interface RewriteIntent {
+  session: string;
+  invocation: string;
+  root: string;
+  before: string;
+  target: WorkspaceManifest;
+  retained: StepEvidence[];
+  steps: PlanStep[];
+  invalid: string[];
+}
+
 // A pending intent survives a crash. Never replay an uncertain external operation.
 export class WorkspaceStore {
   constructor(
     private readonly db: DatabaseSync,
     readonly cas: WorkspaceCAS,
+    private readonly commitPlan?: (intent: RewriteIntent) => void,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS workspace_manifests (digest TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS rewrite_intents (session TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workspace_rebases (seq INTEGER PRIMARY KEY, retained TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workspace_effects (
       seq INTEGER PRIMARY KEY, session TEXT NOT NULL, invocation TEXT NOT NULL,
@@ -59,6 +72,7 @@ export class WorkspaceStore {
     targetStepId: string,
     instruction: string,
     keepTarget = false,
+    validateBeforeApply?: () => void,
   ) {
     const last = this.db.prepare('SELECT after_json FROM workspace_effects WHERE session=? ORDER BY seq DESC LIMIT 1').get(session);
     if (!last?.after_json) throw new Error('Missing or uncertain workspace head');
@@ -67,31 +81,74 @@ export class WorkspaceStore {
     const live = await this.cas.capture(root, true);
     if (live.captureStatus !== 'complete' || live.workspaceTreeHash !== head.workspaceTreeHash)
       throw new Error('Workspace conflict before rewrite');
-    this.begin(session, invocation, targetStepId, head, root);
-    const result = await rewriteWorkspace({
-      root,
-      cas: this.cas,
-      head,
-      history,
-      steps,
-      targetStepId,
-      instruction,
-      keepTarget,
-    });
+    let intent: RewriteIntent | undefined;
+    try {
+      const result = await rewriteWorkspace({
+        root, cas: this.cas, head, history, steps, targetStepId, instruction, keepTarget,
+        beforeApply: (target, retained, updated, invalid) => {
+          validateBeforeApply?.();
+          const pending = { session, invocation, root, before: head.workspaceTreeHash, target, retained, steps: updated, invalid };
+          this.atomicRewrite(() => {
+            this.begin(session, invocation, targetStepId, head, root);
+            this.db.prepare('INSERT INTO rewrite_intents VALUES (?,?)').run(session, JSON.stringify(pending));
+          });
+          intent = pending;
+        },
+      });
+      this.commitRewrite(intent!);
+      return result;
+    } catch (error) {
+      // Only discard an intent when the filesystem still matches the verified preimage.
+      if (intent) await this.reconcileRewrite(intent, false);
+      throw error;
+    }
+  }
+
+  private atomicRewrite(fn: () => void) {
     this.db.exec('SAVEPOINT record_rewrite');
     try {
-      this.finish(session, invocation, result.head, []);
-      this.db
-        .prepare(
-          'INSERT INTO workspace_rebases SELECT seq,? FROM workspace_effects WHERE session=? AND invocation=?',
-        )
-        .run(JSON.stringify(history), session, invocation);
+      fn();
       this.db.exec('RELEASE record_rewrite');
-      return result;
     } catch (e) {
       this.db.exec('ROLLBACK TO record_rewrite; RELEASE record_rewrite');
       throw e;
     }
+  }
+
+  private commitRewrite(intent: RewriteIntent) {
+    const { session, invocation, target, retained } = intent;
+    this.atomicRewrite(() => {
+      this.finish(session, invocation, target, []);
+      this.db.prepare('INSERT INTO workspace_rebases SELECT seq,? FROM workspace_effects WHERE session=? AND invocation=?')
+        .run(JSON.stringify(retained), session, invocation);
+      this.commitPlan?.(intent);
+      this.db.prepare('DELETE FROM rewrite_intents WHERE session=?').run(session);
+    });
+  }
+
+  private async reconcileRewrite(intent: RewriteIntent, resume: boolean) {
+    const live = await this.cas.capture(intent.root, true);
+    if (live.captureStatus !== 'complete') return;
+    if (live.workspaceTreeHash === intent.before) {
+      this.atomicRewrite(() => {
+        this.db.prepare('DELETE FROM workspace_effects WHERE session=? AND invocation=? AND after_json IS NULL')
+          .run(intent.session, intent.invocation);
+        this.db.prepare('DELETE FROM rewrite_intents WHERE session=?').run(intent.session);
+      });
+    } else if (resume && live.workspaceTreeHash === intent.target.workspaceTreeHash) {
+      this.commitRewrite(intent);
+    }
+  }
+
+  async resumeRewrites() {
+    for (const row of this.db.prepare('SELECT body FROM rewrite_intents').all()) {
+      await this.reconcileRewrite(JSON.parse(String(row.body)), true);
+    }
+  }
+
+  assertNoRewrite(session: string) {
+    if (this.db.prepare('SELECT 1 FROM rewrite_intents WHERE session=?').get(session))
+      throw new Error('Workspace conflict or pending rewrite. Check files and restart to reconcile.');
   }
 
   /** A single writer per workspace. Reconcile uncertain rows before admitting new work. */

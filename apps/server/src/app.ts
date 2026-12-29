@@ -1,3 +1,5 @@
+import { VisionModels } from './plugins/vision-model.js';
+import type { BrowserSessions } from './plugins/browser.js';
 import { timingSafeEqual } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,8 +26,8 @@ import {
   type WebSearchProviderKind,
 } from '@harness/kernel';
 import {
-  createModelClient,
-  fetchProviderModels,
+  createModelClient, probeCapabilities,
+  fetchProviderModels, allowsEffort, defaultWindow, keyOptional, catalog, type ModelLimits,
   inferModelDefaults,
   SecretVault,
   type ModelOption,
@@ -75,7 +77,8 @@ import { BranchStagingManager } from './plugins/branch-staging.js';
 import { computeWorkspaceHash } from './plugins/failure-immunity.js';
 
 export interface SessionTransferBundle {
-  bundleVersion: 2;
+  bundleVersion: 3;
+  mode: 'workspace_copy';
   sourceNodeId: string;
   sourceNodeName: string;
   exportedAt: string;
@@ -286,6 +289,7 @@ export class HarnessServerApp {
       this.crystallizer,
       this.acceptanceContract,
       config.runtimeKind,
+      new VisionModels(this.store,(provider,model)=>this.resolveModelClient(provider,model)),
     );
 
     // Reactive Wakeup Dispatcher: automatically resumes idle/waiting_async sessions when background tasks finish
@@ -394,6 +398,7 @@ export class HarnessServerApp {
 
   async init(options?: { readOnly?: boolean; resumeInbox?: boolean }): Promise<void> {
     if (!options?.readOnly) {
+      await this.store.workspace.resumeRewrites();
       this.store.runtime.recoverOrphanedRunsOnBoot(this.config.runtimeId);
       this.store.async.recoverOrphanedTasksOnBoot(this.config.runtimeId);
     }
@@ -627,6 +632,8 @@ export class HarnessServerApp {
     if (!entry || entry.info.status === 'offline' || entry.ws.readyState !== 1) {
       return Promise.reject(new Error(`目标设备 "${nodeId}" 当前离线，请确认本地桌面端已连接云端`));
     }
+    if (entry.info.sessionTransfer !== true && (payload.type === 'remote.list_sessions' || payload.type === 'remote.export_session'))
+      return Promise.reject(new Error('该节点不支持会话复制，请连接新版桌面端'));
     const requestId = newId('req');
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -667,28 +674,40 @@ export class HarnessServerApp {
   async exportSessionBundle(sessionId: string): Promise<SessionTransferBundle> {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error('会话不存在');
-    const snap = await captureWorkspaceSnapshot(session.workspaceDir, true);
-    if (snap.captureStatus !== 'complete') {
-      throw new Error(`工作区快照不完整（跳过 ${snap.skipped.length} 项），无法导出无损迁移包`);
-    }
-    return {
-      bundleVersion: 2,
-      sourceNodeId: this.config.runtimeId,
-      sourceNodeName: this.config.runtimeName,
-      exportedAt: new Date().toISOString(),
-      session: {
-        title: session.title,
-        planSteps: session.planSteps,
-        permissionProfile: session.permissionProfile,
-        compactedSummary: session.compactedSummary,
-        model: session.model,
-      },
-      messages: this.store.listMessages(session.id),
-      workspaceTreeHash: snap.workspaceTreeHash,
-      workspaceFiles: snap.workspaceSnapshot,
-      customTools: this.store.listCustomTools(),
-      notes: this.store.listNotes().filter((n) => n.enabled),
-    };
+    this.store.runtime.assertReconciled(sessionId);
+    this.store.workspace.assertNoRewrite(sessionId);
+    if (session.activeBranchId || this.store.runtime.getActiveLease(sessionId) ||
+        this.store.async.listRunningTasks(sessionId).length) throw new Error('请先结束运行、后台任务和探索分支');
+    return this.runManager.withIdleSession(sessionId, async () => {
+      const snap = await captureWorkspaceSnapshot(session.workspaceDir, true);
+      this.store.runtime.assertReconciled(sessionId);
+      const latest = this.store.getSession(sessionId);
+      if (!latest || latest.activeBranchId || latest.updatedAt !== session.updatedAt ||
+          this.store.async.listRunningTasks(sessionId).length || this.store.runtime.getActiveLease(sessionId))
+        throw new Error('会话在复制期间发生变更，请重试');
+      if (snap.captureStatus !== 'complete') {
+        throw new Error(`工作区快照不完整（跳过 ${snap.skipped.length} 项），无法复制工作区`);
+      }
+      return {
+        bundleVersion: 3,
+        mode: 'workspace_copy',
+        sourceNodeId: this.config.runtimeId,
+        sourceNodeName: this.config.runtimeName,
+        exportedAt: new Date().toISOString(),
+        session: {
+          title: session.title,
+          planSteps: session.planSteps.map(s => ({...s, checkpointId:undefined})),
+          permissionProfile: session.permissionProfile,
+          compactedSummary: session.compactedSummary,
+          model: session.model,
+        },
+        messages: this.store.listMessages(session.id).map(m => ({...m, checkpointId:undefined})),
+        workspaceTreeHash: snap.workspaceTreeHash,
+        workspaceFiles: snap.workspaceSnapshot,
+        customTools: this.store.listCustomTools(),
+        notes: this.store.listNotes().filter((n) => n.enabled),
+      };
+    });
   }
 
   async importSessionBundle(
@@ -699,8 +718,11 @@ export class HarnessServerApp {
     fileCount: number;
     messageCount: number;
     importedToolCount: number;
-    verified: boolean;
+    workspaceVerified: boolean;
+    transferMode: 'workspace_copy';
   }> {
+    if (bundle.bundleVersion !== 3 || bundle.mode !== 'workspace_copy')
+      throw new Error('不支持旧版迁移包，请升级源设备并重新导出');
     for (const [rel, val] of Object.entries(bundle.workspaceFiles ?? {})) {
       if (typeof val === 'string' && val.startsWith('cas:')) {
         throw new Error(`远端迁移包包含非便携本机 CAS 引用: ${rel}`);
@@ -715,6 +737,7 @@ export class HarnessServerApp {
       bundle.workspaceTreeHash,
     );
 
+    if (!restored.verified) throw new Error('工作区复制校验失败');
     const defaultProv = this.store.listProviders()[0];
     const now = new Date().toISOString();
     const baseTitle = bundle.session?.title || '接管会话';
@@ -728,7 +751,7 @@ export class HarnessServerApp {
       permissionProfile: bundle.session?.permissionProfile ?? 'workspace_auto',
       compactedSummary: bundle.session?.compactedSummary,
       status: 'idle',
-      planSteps: Array.isArray(bundle.session?.planSteps) ? bundle.session.planSteps : [],
+      planSteps: Array.isArray(bundle.session?.planSteps) ? bundle.session.planSteps.map(step => ({ ...step, checkpointId: undefined })) : [],
       createdAt: now,
       updatedAt: now,
     };
@@ -736,7 +759,7 @@ export class HarnessServerApp {
 
     const msgs = Array.isArray(bundle.messages) ? bundle.messages : [];
     for (const m of msgs) {
-      this.store.saveMessage({ ...m, id: newId('msg'), sessionId: newSessionId });
+      this.store.saveMessage({ ...m, checkpointId: undefined, id: newId('msg'), sessionId: newSessionId });
     }
 
     // Import any missing portable custom tools so the target node inherits agent capabilities!
@@ -765,7 +788,8 @@ export class HarnessServerApp {
       fileCount: Object.keys(bundle.workspaceFiles ?? {}).length,
       messageCount: msgs.length,
       importedToolCount,
-      verified: restored.verified,
+      workspaceVerified: restored.verified,
+      transferMode: 'workspace_copy',
     };
   }
 
@@ -773,23 +797,36 @@ export class HarnessServerApp {
     return this.resolveModelClient(providerId, modelOverride);
   }
 
-  private resolveModelClient(providerId?: string | null, modelOverride?: string | null) {
+  private resolveModelClient(providerId?: string | null, modelOverride?: string | null, effort?: string) {
     const providers = this.store.listProviders();
     const picked = (providerId ? providers.find((p) => p.id === providerId) : undefined) ?? providers[0];
     if (!picked) {
       throw new Error('还没有配置大模型 API，请先点击左下角「设置与设备」添加模型密钥。');
     }
-    if (picked.kind !== 'mock' && picked.kind !== 'ollama' && !picked.encryptedApiKey) {
+    if (!keyOptional(picked.kind,picked.baseUrl) && !picked.encryptedApiKey) {
       throw new Error(`模型 "${picked.name}" 尚未填写 API Key，请在「设置与设备」中补充。`);
     }
     const apiKey = picked.encryptedApiKey ? this.vault.decrypt(picked.encryptedApiKey) : undefined;
     const activeModel = modelOverride?.trim() || picked.model || picked.enabledModels[0];
-    const matchedOpt = picked.models.find((m) => m.id === activeModel);
+    const matchedOpt = picked.models.find((m) => m.id === activeModel) ??
+      this.store.modelPolicy(picked.kind, picked.baseUrl, {
+        ...inferModelDefaults(activeModel), id: activeModel, enabled: true,
+        contextWindow: defaultWindow(picked.kind, picked.baseUrl),
+      });
+    if (effort !== undefined && (!matchedOpt.supportsReasoning || !allowsEffort(matchedOpt.limits, effort))) {
+      throw new Error('当前模型不支持该思考强度，请刷新模型列表后重试');
+    }
     return createModelClient({
       ...picked,
       model: activeModel,
       contextWindow: matchedOpt?.contextWindow ?? picked.contextWindow,
-      supportsVision: Boolean(matchedOpt?.supportsVision),
+      supportsVision: matchedOpt.supportsVision,
+      maxTokens: matchedOpt.maxTokens,
+      compressAt: matchedOpt.compressAt,
+      taskTokens: matchedOpt.taskTokens,
+      rates: matchedOpt.rates,
+      limits: matchedOpt.limits,
+      effort: effort ?? matchedOpt.effort,
       apiKey,
     });
   }
@@ -834,7 +871,7 @@ export class HarnessServerApp {
         runtime: this.getSelfNodeInfo(),
         epochSnapshot: this.kernel.getEpochSnapshot(),
         memoryMb: { rss: Math.round(mem.rss / 1024 / 1024), heapUsed: Math.round(mem.heapUsed / 1024 / 1024) },
-        hasConfiguredProvider: this.store.listProviders().some((p) => p.kind === 'mock' || p.hasApiKey),
+        hasConfiguredProvider: this.store.listProviders().some((p) => keyOptional(p.kind,p.baseUrl) || p.hasApiKey),
         authRequired: Boolean(this.config.authToken) && !alreadyAuthed,
       });
     });
@@ -1023,7 +1060,10 @@ export class HarnessServerApp {
           return c.json({ error: '请填写接口类型与 Base URL' }, 400);
         }
 
-        const fetchedIds = await fetchProviderModels({ kind, baseUrl, apiKey });
+        const discovered = new Map<string, ModelLimits>();
+        const fetchedIds = await fetchProviderModels({ kind, baseUrl, apiKey, discovered });
+        const policy = (m: ModelOption) => this.store.modelPolicy(kind!, baseUrl!, m, discovered.get(m.id),
+          existing?.baseUrl === baseUrl && existing.kind === kind ? m.limits : undefined);
         const fetchedSet = new Set(fetchedIds);
 
         // Merge newly discovered models without overwriting user customizations,
@@ -1032,27 +1072,29 @@ export class HarnessServerApp {
         const seen = new Set<string>();
         for (const m of existing?.models ?? []) {
           const isMissing = m.origin === 'remote' && !fetchedSet.has(m.id);
-          mergedOptions.push({
-            ...m,
-            missingUpstream: isMissing,
-          });
+          mergedOptions.push(policy({ ...m, missingUpstream: isMissing }));
           seen.add(m.id);
         }
         for (const id of fetchedIds) {
           if (seen.has(id)) continue;
           seen.add(id);
-          mergedOptions.push({
+          const defaults = inferModelDefaults(id);
+          const limits = { ...catalog(kind, id), ...discovered.get(id) };
+          mergedOptions.push(policy({
             id,
             enabled: false,
             origin: 'remote',
             missingUpstream: false,
-            ...inferModelDefaults(id),
-          });
+            ...defaults,
+            contextWindow: defaultWindow(kind, baseUrl),
+            supportsVision: limits?.vision ?? defaults.supportsVision,
+            supportsReasoning: limits?.reasoning ?? defaults.supportsReasoning,
+          }));
         }
 
         // Only auto-persist to DB if caller didn't alter baseUrl/apiKey in-memory without saving
         const sameEndpoint =
-          existing &&
+          existing && existing.kind === kind &&
           existing.baseUrl.replace(/\/+$/, '') === baseUrl.replace(/\/+$/, '') &&
           !body.apiKey?.trim();
         if (existing && sameEndpoint && body.persist !== false) {
@@ -1094,7 +1136,7 @@ export class HarnessServerApp {
       }
       const id = body.id ?? newId('prov');
       const existing = this.store.getProvider(id);
-      if (!existing && body.kind !== 'mock' && body.kind !== 'ollama' && !body.apiKey?.trim()) {
+      if (!existing && !keyOptional(body.kind,body.baseUrl ?? '') && !body.apiKey?.trim()) {
         return c.json({ error: '新建供应商需要填写 API Key' }, 400);
       }
 
@@ -1182,7 +1224,7 @@ export class HarnessServerApp {
 
     this.app.post('/api/v2/providers/test', async (c) => {
       try {
-        const body = (await c.req.json()) as Partial<ProviderConfig> & { providerId?: string };
+        const body = (await c.req.json()) as Partial<ProviderConfig> & { providerId?: string; probe?: boolean };
         let client;
         if (body.providerId && !body.apiKey?.trim() && !body.baseUrl?.trim()) {
           client = this.resolveModelClient(body.providerId, body.model);
@@ -1198,6 +1240,7 @@ export class HarnessServerApp {
             body.apiKey?.trim() ||
             (sameBase && existing?.encryptedApiKey ? this.vault.decrypt(existing.encryptedApiKey) : undefined);
           if (!kind || !model) return c.json({ error: '请选择或填写要测试的模型名称' }, 400);
+          const option = sameBase && existing?.kind === kind ? existing.models.find(m=>m.id===model) : undefined;
           client = createModelClient({
             id: 'test_conn',
             name: body.name ?? existing?.name ?? 'Test',
@@ -1205,9 +1248,11 @@ export class HarnessServerApp {
             baseUrl,
             model,
             apiKey,
-            contextWindow: 128000,
+            contextWindow: option?.contextWindow ?? defaultWindow(kind,baseUrl),
+            limits:option?.limits, effort:option?.effort, maxTokens:option?.maxTokens,
           });
         }
+        if (body.probe === true) return c.json({probe:await probeCapabilities(client)});
         const res = await client.complete({
           messages: [{ role: 'user', content: 'Reply with OK only.' }],
           maxTokens: 16,
@@ -1324,8 +1369,37 @@ export class HarnessServerApp {
       return c.json({ session });
     });
 
-    this.app.delete('/api/v2/sessions/:id', (c) => {
+    this.app.post('/api/v2/sessions/:id/browser', async c => {
+      c.header('Cache-Control', 'no-store');
       const id = c.req.param('id');
+      if (!this.store.getSession(id)) return c.json({ error:'会话不存在' },404);
+      const origin = c.req.header('origin');
+      if (origin && origin !== new URL(c.req.url).origin && !extraOrigins.includes(origin) &&
+          (!this.config.authToken || !this.isValidAuthToken(c.req.header('authorization')?.replace(/^Bearer\s+/i,''))))
+        return c.json({ error:'请通过 O-Agent 同源页面访问浏览器' },403);
+      if (!c.req.header('content-type')?.includes('application/json'))
+        return c.json({ error:'需要 JSON 请求' },415);
+      const browser = this.kernel.getService<BrowserSessions>('browser.sessions');
+      if (!browser) return c.json({ enabled:false, cloud:this.config.runtimeKind === 'cloud' });
+      if (browser.cloud && !this.config.authToken)
+        return c.json({ error:'服务器需先配置 HARNESS_AUTH_TOKEN 才能使用浏览器' },403);
+      try {
+        const command = await c.req.json<Record<string, unknown>>();
+        if (command.action === 'live') return await browser.live(id, Number(command.tabId), c.req.raw.signal);
+        const vision = this.pluginCenter.isEnabled('core:vision-model')
+          ? this.pluginCenter.visionModels?.settings().selected : null;
+        if (command.action === 'grant' && command.visionId && command.visionId !== vision?.endpoint)
+          return c.json({error:'视觉模型已变更，请重新授权'},409);
+        return c.json({ ...await browser.run(id, command),
+          vision:vision ? {label:vision.label,id:vision.endpoint} : undefined });
+      } catch (err) {
+        return c.json({ error:err instanceof Error ? err.message.slice(0,350) : '浏览器操作失败' },400);
+      }
+    });
+
+    this.app.delete('/api/v2/sessions/:id', async (c) => {
+      const id = c.req.param('id');
+      await this.kernel.getService<BrowserSessions>('browser.sessions')?.close(id);
       this.asyncCoordinator.killSessionTasks(id);
       this.runManager.stopRun(id);
       this.store.deleteSession(id);
@@ -1377,6 +1451,7 @@ export class HarnessServerApp {
         content: string;
         budget?: Parameters<typeof normalizeRunBudget>[0];
         taskMode?: 'continue' | 'new';
+        effort?: string;
         attachments?: MessageAttachment[];
         providerId?: string;
         model?: string;
@@ -1395,6 +1470,7 @@ export class HarnessServerApp {
         modelClient = this.resolveModelClient(
           body.providerId ?? session.providerId,
           body.model ?? session.model,
+          body.effort,
         );
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -1628,11 +1704,7 @@ export class HarnessServerApp {
           const result = await this.runManager.withIdleSession(session.id, () =>
             this.store.workspace.rewrite(session.id, op, session.workspaceDir, review.steps, stepId, '', true),
           );
-          session.planSteps = result.updatedSteps.map((s, i) => ({ ...s, dependsOn: session.planSteps[i].dependsOn }));
-          session.lastWorkspaceManifest = result.head;
-          session.updatedAt = new Date().toISOString();
-          this.store.runtime.markStepsSuperseded(session.id, result.invalidatedIds, op);
-          this.store.saveSession(session);
+          Object.assign(session, this.store.getSession(session.id)!);
           return c.json({
             ok: true, verified: true, workspaceTreeHash: result.head.workspaceTreeHash,
             invalidatedDownstreamIds: result.invalidatedIds, preservedDoneIds: result.preservedDoneIds, session,
@@ -1681,24 +1753,26 @@ export class HarnessServerApp {
 
     // Surgical step rewrite: invalidates only dependent downstream steps, preserves independent done steps & reconstructs context
     this.app.post('/api/v2/sessions/:id/steps/:stepId/rewrite', async (c) => {
-      const session = this.store.getSession(c.req.param('id'));
-      if (!session) return c.json({ error: '会话不存在' }, 404);
-      const stepId = c.req.param('stepId');
-      if (session.activeBranchId || this.runManager.isRunning(session.id)) {
-        return c.json({ error: 'Finish the active run or exploration branch before rewriting' }, 409);
-      }
       const body = (await c.req.json().catch(() => ({}))) as {
         instruction?: string;
         restoreCheckpoint?: boolean;
         recoveryPolicy?: RecoveryPolicyId;
       };
 
+      const session = this.store.getSession(c.req.param('id'));
+      if (!session) return c.json({ error: '会话不存在' }, 404);
+      const stepId = c.req.param('stepId');
+      if (session.activeBranchId || this.runManager.isRunning(session.id)) {
+        return c.json({ error: 'Finish the active run or exploration branch before rewriting' }, 409);
+      }
       let review;
       try {
         this.store.runtime.assertReconciled(session.id);
         review = inspectRecovery(this.store, session, { kind: 'step', id: stepId });
       } catch (error) { return c.json({ error: String(error) }, 409); }
       if (review.blockedInvocationIds.length) return c.json({ error: 'needs_reconciliation', blockedInvocationIds: review.blockedInvocationIds }, 409);
+      const resolve = () => this.resolveModelClient(session.providerId, session.model);
+      let modelClient!: ReturnType<typeof resolve>;
       const workspaceHistory = this.store.workspace.history(session.id);
       const preservedFilesByStep = new Map<string, string[]>();
       for (const h of workspaceHistory) {
@@ -1717,157 +1791,164 @@ export class HarnessServerApp {
         upstreamCheckpointId: string | null;
         rewritePrompt: string;
       };
-      const hasWorkspaceHistory = workspaceHistory.length > 0;
-      const rewriteOpId = newId('rew');
-      if (hasWorkspaceHistory && body.restoreCheckpoint !== false) {
-        try {
-          const rw = await this.store.workspace.rewrite(
-            session.id,
-            rewriteOpId,
-            session.workspaceDir,
-            review.steps,
-            stepId,
-            body.instruction ?? '',
-          );
-          session.lastWorkspaceManifest = rw.head;
-          prepared = rw;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/conflict|uncertain|Missing/i.test(msg)) {
-            return c.json({ error: `工作区存在未归因外部修改或冲突，已拒绝覆盖：${msg}` }, 409);
-          }
-          return c.json({ error: msg }, 400);
-        }
-      } else {
-        try {
-          prepared = prepareSurgicalStepRewrite({
-            steps: review.steps,
-            targetStepId: stepId,
-            instruction: body.instruction ?? '',
-          });
-        } catch (err) {
-          return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
-        }
-      }
-
-      let modelClient;
+      let release: () => void;
+      try { release = this.runManager.reserveIdle(session.id); }
+      catch (error) { return c.json({ error: String(error) }, 409); }
       try {
-        modelClient = this.resolveModelClient(session.providerId, session.model);
-      } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
-      }
-
-      // Optionally restore workspace to nearest stable upstream checkpoint when not using WorkspaceStore journal
-      if (!hasWorkspaceHistory && body.restoreCheckpoint !== false && prepared.upstreamCheckpointId) {
-        const ckpt = this.store.getCheckpoint(prepared.upstreamCheckpointId);
-        if (ckpt) {
+        const activeTurns = this.store.runtime.listTurnsBySession(session.id, 300);
+        const hasWorkspaceHistory = workspaceHistory.length > 0;
+        const rewriteOpId = newId('rew');
+        if (hasWorkspaceHistory && body.restoreCheckpoint !== false) {
           try {
-            await restoreWorkspaceSnapshot(
+            const rw = await this.store.workspace.rewrite(
+              session.id,
+              rewriteOpId,
               session.workspaceDir,
-              ckpt.snapshot,
-              ckpt.workspaceTreeHash,
-              session.lastWorkspaceManifest,
+              review.steps,
+              stepId,
+              body.instruction ?? '',
+              false,
+              () => { modelClient = resolve(); },
             );
+            session.lastWorkspaceManifest = rw.head;
+            prepared = rw;
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            if (/conflict|postimage|Incomplete/i.test(msg)) {
-              return c.json({ error: `工作区存在外部修改冲突，已拒绝覆盖用户改动：${msg}` }, 409);
+            if (/conflict|uncertain|Missing/i.test(msg)) {
+              return c.json({ error: `工作区存在未归因外部修改或冲突，已拒绝覆盖：${msg}` }, 409);
             }
             return c.json({ error: msg }, 400);
           }
+        } else {
+          try {
+            modelClient = resolve();
+            prepared = prepareSurgicalStepRewrite({
+              steps: review.steps,
+              targetStepId: stepId,
+              instruction: body.instruction ?? '',
+            });
+          } catch (err) {
+            return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+          }
         }
-      }
 
-      // Pluggable Selective Context Reconstruction (prunes invalidated turns, preserves prefix & sibling anchors)
-      const activeTurns = this.store.runtime.listTurnsBySession(session.id, 300);
-      const recovery = reconstructContextForRecovery({
-        policyId: body.recoveryPolicy ?? 'policy:selective-joint',
-        turns: activeTurns,
-        planSteps: session.planSteps,
-        targetStepId: stepId,
-        invalidatedStepIds: prepared.invalidatedIds,
-        preservedStepIds: prepared.preservedDoneIds,
-        preservedFilesByStep,
-        instruction: body.instruction ?? '',
-      });
-      if (recovery.report.policyId === 'policy:selective-joint' && recovery.report.prunedTurns > 0) {
-        this.store.runtime.markStepsSuperseded(session.id, prepared.invalidatedIds, rewriteOpId);
-      }
+        // Optionally restore workspace to nearest stable upstream checkpoint when not using WorkspaceStore journal
+        if (!hasWorkspaceHistory && body.restoreCheckpoint !== false && prepared.upstreamCheckpointId) {
+          const ckpt = this.store.getCheckpoint(prepared.upstreamCheckpointId);
+          if (ckpt) {
+            try {
+              await restoreWorkspaceSnapshot(
+                session.workspaceDir,
+                ckpt.snapshot,
+                ckpt.workspaceTreeHash,
+                session.lastWorkspaceManifest,
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (/conflict|postimage|Incomplete/i.test(msg)) {
+                return c.json({ error: `工作区存在外部修改冲突，已拒绝覆盖用户改动：${msg}` }, 409);
+              }
+              return c.json({ error: msg }, 400);
+            }
+          }
+        }
 
-      session.planSteps = prepared.updatedSteps.map((s, i) => ({ ...s, dependsOn: session.planSteps[i].dependsOn }));
-      session.updatedAt = new Date().toISOString();
-      this.store.saveSession(session);
+        // Pluggable Selective Context Reconstruction (prunes invalidated turns, preserves prefix & sibling anchors)
 
-      this.asyncCoordinator.resetWakeupCounter(session.id);
-
-      try {
-        this.runManager.startRun(session.id, async ({ signal, emit }) => {
-          emit({ type: 'plan_update', steps: session.planSteps });
-          emit({ type: 'recovery_applied', report: recovery.report });
-          await runRealAgentTurn({
-            interactive: true,
-            session,
-            userContent: prepared.rewritePrompt,
-            priorMessagesOverride: activeTurns.length > 0 ? recovery.messages : undefined,
-            modelClient,
-            kernel: this.kernel,
-            bootstrap: this.bootstrap,
-            toolManager: this.toolManager,
-            branchManager: this.branchManager,
-            scheduler: this.scheduler,
-            remoteToolExecutor: this.buildRemoteToolExecutor(session),
-            approvalBroker: this.approvalBroker,
-            interactionBroker: this.interactionBroker,
-            interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
-            subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
-            bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
-            uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
-            globalDataDir: this.config.dataDir,
-            steeringQueue: this.runManager.steeringQueue,
-            hooks: this.runtimeHooks,
-            store: this.store,
-            signal,
-            emit,
-          });
+        const recovery = reconstructContextForRecovery({
+          policyId: body.recoveryPolicy ?? 'policy:selective-joint',
+          turns: activeTurns,
+          planSteps: session.planSteps,
+          targetStepId: stepId,
+          invalidatedStepIds: prepared.invalidatedIds,
+          preservedStepIds: prepared.preservedDoneIds,
+          preservedFilesByStep,
+          instruction: body.instruction ?? '',
         });
-      } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
-      }
+        if (!hasWorkspaceHistory || body.restoreCheckpoint === false) {
+          if (recovery.report.policyId === 'policy:selective-joint' && recovery.report.prunedTurns > 0) {
+            this.store.runtime.markStepsSuperseded(session.id, prepared.invalidatedIds, rewriteOpId);
+          }
 
-      return streamSSE(c, async (stream) => {
-        let writeQueue = Promise.resolve();
-        let resolveClosed!: () => void;
-        const clientClosed = new Promise<void>((r) => {
-          resolveClosed = r;
-        });
-        const sub = this.runManager.subscribe(
-          session.id,
-          (ev, idx) => {
-            writeQueue = writeQueue
-              .then(() => stream.writeSSE({ id: String(idx), event: ev.type, data: JSON.stringify(ev) }))
-              .catch(() => {});
-          },
-          0,
-        );
-        stream.onAbort(() => {
-          sub.unsubscribe();
-          resolveClosed();
-        });
+          session.planSteps = prepared.updatedSteps.map((s, i) => ({ ...s, dependsOn: session.planSteps[i].dependsOn }));
+          session.updatedAt = new Date().toISOString();
+          this.store.saveSession(session);
+        } else {
+          Object.assign(session, this.store.getSession(session.id)!);
+        }
+        release();
+
+        this.asyncCoordinator.resetWakeupCounter(session.id);
+
         try {
-          await Promise.race([sub.promise, clientClosed]);
-        } finally {
-          sub.unsubscribe();
-          await writeQueue;
+          this.runManager.startRun(session.id, async ({ signal, emit }) => {
+            emit({ type: 'plan_update', steps: session.planSteps });
+            emit({ type: 'recovery_applied', report: recovery.report });
+            await runRealAgentTurn({
+              interactive: true,
+              session,
+              userContent: prepared.rewritePrompt,
+              priorMessagesOverride: activeTurns.length > 0 ? recovery.messages : undefined,
+              modelClient,
+              kernel: this.kernel,
+              bootstrap: this.bootstrap,
+              toolManager: this.toolManager,
+              branchManager: this.branchManager,
+              scheduler: this.scheduler,
+              remoteToolExecutor: this.buildRemoteToolExecutor(session),
+              approvalBroker: this.approvalBroker,
+              interactionBroker: this.interactionBroker,
+              interactionEnabled: this.pluginCenter.isEnabled('core:interaction'),
+              subagentEnabled: this.pluginCenter.isEnabled('core:subagent'),
+              bootstrapEnabled: this.pluginCenter.isEnabled('core:bootstrap'),
+              uiArtifactsEnabled: this.pluginCenter.isEnabled('core:ui-artifacts'),
+              globalDataDir: this.config.dataDir,
+              steeringQueue: this.runManager.steeringQueue,
+              hooks: this.runtimeHooks,
+              store: this.store,
+              signal,
+              emit,
+            });
+          });
+        } catch (err) {
+          return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
         }
-      });
+
+        return streamSSE(c, async (stream) => {
+          let writeQueue = Promise.resolve();
+          let resolveClosed!: () => void;
+          const clientClosed = new Promise<void>((r) => {
+            resolveClosed = r;
+          });
+          const sub = this.runManager.subscribe(
+            session.id,
+            (ev, idx) => {
+              writeQueue = writeQueue
+                .then(() => stream.writeSSE({ id: String(idx), event: ev.type, data: JSON.stringify(ev) }))
+                .catch(() => {});
+            },
+            0,
+          );
+          stream.onAbort(() => {
+            sub.unsubscribe();
+            resolveClosed();
+          });
+          try {
+            await Promise.race([sub.promise, clientClosed]);
+          } finally {
+            sub.unsubscribe();
+            await writeQueue;
+          }
+        });
+      } finally { release(); }
     });
 
     // Stop an active generation explicitly
     this.app.post('/api/v2/sessions/:id/stop', (c) => {
       const id = c.req.param('id');
       this.asyncCoordinator.cancelPendingWakeups(id);
-      this.runManager.stopRun(id);
-      return c.json({ ok: true });
+      const requested = this.runManager.stopRun(id);
+      return c.json({ status: requested ? 'stop_requested' : 'idle' });
     });
 
     // Inject real-time steering guidance or queue a follow-up instruction
@@ -2007,9 +2088,14 @@ export class HarnessServerApp {
         criteria?: string[];
         requiredFiles?: string[];
         verificationCommands?: string[];
+        browserCheck?: {url:string;expected:string[]} | null;
       };
-      const contract = this.acceptanceContract.upsertContract(id, body);
-      return c.json({ ok: true, contract });
+      try {
+        const contract = this.acceptanceContract.upsertContract(id, body);
+        return c.json({ ok: true, contract });
+      } catch (error) {
+        return c.json({error:error instanceof Error ? error.message : '验收条件无效'},400);
+      }
     });
 
     this.app.delete('/api/v2/sessions/:id/contract', (c) => {
@@ -2071,13 +2157,17 @@ export class HarnessServerApp {
       if (!session) return c.json({ error: '会话不存在' }, 404);
       const body = (await c.req.json().catch(() => ({}))) as { async?: boolean };
       try {
+        this.store.runtime.assertReconciled(id);
+        this.store.workspace.assertNoRewrite(id);
         const out = await this.crystallizer.runPreset({
           sessionId: id,
           workspaceDir: session.workspaceDir,
           name,
           asyncOverride: body.async,
         });
-        return c.json({ ok: true, ...out, session: this.store.getSession(id) });
+        if (out.result.status === 'failed')
+          return c.json({ error: '预设执行失败', ...out, session: this.store.getSession(id) }, 422);
+        return c.json({ ok: !out.result.backgrounded, ...out, session: this.store.getSession(id) });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
@@ -2172,6 +2262,10 @@ export class HarnessServerApp {
     this.app.post('/api/v2/sessions/:id/fork', async (c) => {
       const session = this.store.getSession(c.req.param('id'));
       if (!session) return c.json({ error: '会话不存在' }, 404);
+      try {
+        this.store.runtime.assertReconciled(session.id);
+        this.store.workspace.assertNoRewrite(session.id);
+      } catch (error) { return c.json({error:String(error)},409); }
       const { messageId } = (await c.req.json().catch(() => ({}))) as { messageId?: string };
       const allMsgs = this.store.listMessages(session.id);
       const cutIdx = messageId ? allMsgs.findIndex((m) => m.id === messageId) : allMsgs.length - 1;
@@ -2272,13 +2366,14 @@ export class HarnessServerApp {
       return c.json({ ok: true, restoredFiles, messages: remaining });
     });
 
-    // 7. Real Cloud <-> Local Context Handoff (export, import, push to cloud, or local clone)
+    // Copy portable files and chat only. Historical checkpoints stay on their original node.
     this.app.get('/api/v2/sessions/:id/export-bundle', async (c) => {
       try {
         const bundle = await this.exportSessionBundle(c.req.param('id'));
         return c.json({ ok: true, bundle });
       } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : String(err) }, 404);
+        const error = err instanceof Error ? err.message : String(err);
+        return c.json({ error }, error === '会话不存在' ? 404 : 409);
       }
     });
 
@@ -2330,12 +2425,14 @@ export class HarnessServerApp {
           const data = (await res.json().catch(() => ({}))) as {
             ok?: boolean;
             session?: ChatSession;
+            workspaceVerified?: boolean;
+            transferMode?: string;
             fileCount?: number;
             messageCount?: number;
             importedToolCount?: number;
             error?: string;
           };
-          if (!res.ok || !data.session) {
+          if (!res.ok || !data.session || !data.workspaceVerified || data.transferMode !== 'workspace_copy') {
             return c.json({ error: data.error ?? `推送到云端失败 (${res.status})` }, 400);
           }
           return c.json({
@@ -2353,7 +2450,9 @@ export class HarnessServerApp {
         }
       }
 
-      const bundle = await this.exportSessionBundle(session.id);
+      let bundle;
+      try { bundle = await this.exportSessionBundle(session.id); }
+      catch (error) { return c.json({ error: String(error) }, 409); }
       const cloned = await this.importSessionBundle(bundle, '（已接管）');
       if (body.targetNodeId && body.targetNodeId !== this.config.runtimeId) {
         cloned.session.executionNodeId = body.targetNodeId;
@@ -2564,6 +2663,18 @@ export class HarnessServerApp {
         return c.json({ ok: true, plugin, epoch: this.kernel.currentEpoch });
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
+
+    this.app.get('/api/v2/plugins/vision-model/settings', c => c.json(this.pluginCenter.visionModels!.settings()));
+    this.app.put('/api/v2/plugins/vision-model/settings', async c => {
+      try {
+        const body = await c.req.json<{providerId:string; model:string} | null>();
+        if (this.pluginCenter.isEnabled('core:vision-model'))
+          return c.json({error:'请先停用独立视觉模型，再更改配置'},409);
+        return c.json(this.pluginCenter.visionModels!.save(body));
+      } catch (error) {
+        return c.json({error:error instanceof Error ? error.message : '保存视觉模型失败'},400);
       }
     });
 
