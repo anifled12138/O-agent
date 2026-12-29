@@ -153,8 +153,10 @@ jobs:
           set -euo pipefail
           if ! bash deploy/compose.sh 2>&1 | tee "$RUNNER_TEMP/compose.log"; then
             bash deploy/compose.sh logs --tail 80 >> "$RUNNER_TEMP/compose.log" 2>&1 || true
-            # Only surface recognized errors, never whole log lines with credentials.
-            grep -Eo 'ERR_[A-Z_]+|error TS[0-9]+|failed to solve|npm error code [A-Z0-9_]+|bwrap: Can.t (mount|bind mount|remount|create|make|set|open|write|read) [A-Za-z /:.-]+|No usable sandbox|unhealthy|Operation not permitted|Permission denied|EACCES|EROFS|ENOENT|AppArmor parser error|Failed to move to new namespace|TimeoutError|AssertionError|read-only file system' \
+            # Print only Compose state and known diagnostics, never environment or request data.
+            bash deploy/compose.sh ps -a --format '{{.Service}} {{.State}} {{.Health}} exit={{.ExitCode}}' |
+              sed 's/^/::error title=Container state::/' || true
+            grep -Eo 'ERR_[A-Z_]+|error TS[0-9]+|failed to solve|npm error code [A-Z0-9_]+|bwrap: Can.t mount [a-z]+|No usable sandbox|unhealthy|Operation not permitted|Permission denied|EACCES|EROFS|ENOENT|AppArmor parser error|Failed to move to new namespace|TimeoutError|AssertionError|read-only file system|has no healthcheck configured|database is locked|unable to open database file' \
               "$RUNNER_TEMP/compose.log" | sort -u | head -15 | sed 's/^/::error title=Container startup::/' || true
             exit 1
           fi
