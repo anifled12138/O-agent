@@ -1,11 +1,13 @@
 import { promises as fs } from 'node:fs';
 import {
   computeDigest,
+  type BrowserCheckProposal,
   type CapabilityContract,
   type JsonSchema,
 } from '@harness/protocol';
 import { safeResolveReal, type KernelPlugin } from '@harness/kernel';
 import type { RuntimeHookRegistry, VerificationSpec } from '@harness/runtime';
+import { allowedTarget } from './browser.js';
 import type { HarnessStore } from '../store.js';
 import type { AcceptanceContractRecord } from '../store-evolution.js';
 
@@ -13,14 +15,15 @@ export function browserCheckId(check: NonNullable<AcceptanceContractRecord['brow
   return 'browser_' + computeDigest(check);
 }
 
-export function normalizeBrowserCheck(check: AcceptanceContractRecord['browserCheck'] | null) {
+export function normalizeBrowserCheck(check: BrowserCheckProposal | null | undefined, cloud = false) {
   if (check == null) return undefined;
-  const url = new URL(check.url);
+  const url = allowedTarget(check.url,cloud);
+  if (check.requireVisible !== undefined && typeof check.requireVisible !== 'boolean') throw new Error('requireVisible 必须为布尔值');
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > 2048 ||
       !Array.isArray(check.expected) || !check.expected.length || check.expected.length > 20 ||
       check.expected.some(t => typeof t !== 'string' || !t.trim() || t.length > 300))
     throw new Error('请设置有效的 HTTP(S) 地址和 1–20 条页面文字，每条最多 300 字');
-  return {url:url.href,expected:cleanStringList(check.expected)};
+  return {url:url.href,expected:cleanStringList(check.expected),requireVisible:check.requireVisible ?? true};
 }
 
 const MUTATING_FILE_TOOLS = new Set(['write_file', 'edit_file', 'fs_write']);
@@ -57,7 +60,21 @@ function cleanStringList(input: unknown, maxItems = 20): string[] {
  * - Feeds verification commands into VerificationGate and checks required files in `beforeRunComplete`.
  */
 export class AcceptanceContractManager {
+  private cloud = true;
   constructor(private readonly store: HarnessStore) {}
+
+  configureBrowserPolicy(cloud:boolean) { this.cloud = cloud; }
+
+  proposeBrowserCheck(sessionId:string, proposal:BrowserCheckProposal) {
+    const next = normalizeBrowserCheck(proposal,this.cloud);
+    if (!next) throw new Error('Agent 不能清除页面验收条件');
+    const previous:BrowserCheckProposal | undefined = this.getContract(sessionId)?.browserCheck;
+    if (previous && (previous.url !== next.url || previous.expected.some(text=>!next.expected.includes(text)) ||
+        (previous.requireVisible !== false && !next.requireVisible))) {
+      throw new Error('Agent 不可替换或放宽已有页面验收条件');
+    }
+    return next;
+  }
 
   getContract(sessionId: string): AcceptanceContractRecord | undefined {
     return this.store.evolution.getAcceptanceContract(sessionId);
@@ -72,7 +89,7 @@ export class AcceptanceContractManager {
       criteria?: string[];
       requiredFiles?: string[];
       verificationCommands?: string[];
-      browserCheck?: AcceptanceContractRecord['browserCheck'] | null;
+      browserCheck?: BrowserCheckProposal | null;
     },
   ): AcceptanceContractRecord {
     const existing = this.store.evolution.getAcceptanceContract(sessionId);
@@ -88,13 +105,15 @@ export class AcceptanceContractManager {
         input.verificationCommands !== undefined
           ? cleanStringList(input.verificationCommands, 6)
           : (existing?.verificationCommands ?? []),
-      browserCheck: input.browserCheck === undefined ? existing?.browserCheck : normalizeBrowserCheck(input.browserCheck),
+      browserCheck: input.browserCheck === undefined ? existing?.browserCheck : normalizeBrowserCheck(input.browserCheck,this.cloud),
       status: 'active',
       lastViolation: undefined,
       updatedAt: new Date().toISOString(),
     };
     this.store.evolution.saveAcceptanceContract(record);
-    return record;
+    const stored = this.getContract(sessionId);
+    if (!stored || computeDigest(stored) !== computeDigest(record)) throw new Error('验收契约保存后校验失败');
+    return stored;
   }
 
   markStatus(
@@ -141,6 +160,11 @@ export class AcceptanceContractManager {
 function buildContractToolSchema(): CapabilityContract {
   const now = new Date().toISOString();
   const properties: Record<string, JsonSchema> = {
+    browserCheck: {
+      type:'object',required:['url','expected'],additionalProperties:false,
+      properties:{url:{type:'string'},expected:{type:'array',items:{type:'string'}},requireVisible:{type:'boolean'}},
+      description:'允许来源的完整网址及 1–20 条预期文字，默认只检查可见文字。仅可补充已有条件，不能授权访问。',
+    },
     goal: { type: 'string', description: '明确的任务交付目标' },
     allowedPaths: { type: 'array', items: { type: 'string' }, description: '允许修改的目录或文件前缀（可选）' },
     forbiddenPaths: { type: 'array', items: { type: 'string' }, description: '禁止修改的目录或文件前缀（强制拦截）' },
@@ -192,6 +216,8 @@ export function createAcceptanceContractPlugin(params: {
       kernel.registerScopedCapability(scope, buildContractToolSchema(), async (args, ctx) => {
         const sessionId = ctx.sessionId ?? ctx.taskId;
         const saved = manager.upsertContract(sessionId, {
+          browserCheck: args.browserCheck === undefined ? undefined :
+            manager.proposeBrowserCheck(sessionId,args.browserCheck as BrowserCheckProposal),
           goal: args.goal ? String(args.goal) : undefined,
           allowedPaths: Array.isArray(args.allowedPaths) ? args.allowedPaths.map(String) : undefined,
           forbiddenPaths: Array.isArray(args.forbiddenPaths) ? args.forbiddenPaths.map(String) : undefined,
