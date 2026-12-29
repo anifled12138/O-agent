@@ -10,6 +10,23 @@ export type StoredMemory = MemoryRecord & MemoryCard & {
   staleReason?: 'counterexamples' | 'idle';
 };
 export type MemoryContext = { projectId?: string; workspaceId?: string; sessionId?: string; workspaceHash?: string };
+export interface MemoryPrivacySettings {
+  autoLearnPaused: boolean;
+  isolatedProjectIds: string[];
+  updatedAt: string;
+}
+type PrivacyPatch = Partial<Omit<MemoryPrivacySettings, 'updatedAt'>>;
+
+function validatePrivacy(patch: PrivacyPatch) {
+  if (Object.keys(patch).some(key => key !== 'autoLearnPaused' && key !== 'isolatedProjectIds'))
+    throw new MemoryInputError('未知的隐私设置');
+  if ('autoLearnPaused' in patch && typeof patch.autoLearnPaused !== 'boolean')
+    throw new MemoryInputError('autoLearnPaused 必须为布尔值');
+  if ('isolatedProjectIds' in patch && (!Array.isArray(patch.isolatedProjectIds) ||
+      patch.isolatedProjectIds.some(id => typeof id !== 'string' || !id.trim())))
+    throw new MemoryInputError('isolatedProjectIds 必须为非空字符串组成的数组');
+}
+
 type Draft = Pick<MemoryCard, 'scope' | 'title' | 'content'> & Partial<MemoryCard> &
   Pick<Partial<MemoryRecord>, 'workspaceHash' | 'enabled'>;
 type Changes = Partial<Pick<Draft, 'title' | 'content' | 'enabled' | 'tags' | 'pinned' | 'kind' |
@@ -49,6 +66,13 @@ function safeItem(item: EvolutionInboxItem): EvolutionInboxItem {
   return { ...item, title: redactMemory(item.title), summary: redactMemory(item.summary), payload };
 }
 
+function snapshotText(value: string) {
+  // A previously redacted auth scheme can still be followed by its credentials.
+  return redactMemory(value)
+    .replace(/(\b(?:authorization|cookie|set-cookie)["']?\s*[:=：])[^\r\n]*/gi, '$1 [redacted]')
+    .replace(/(["'])\[redacted\][^"'\r\n]*\1/g, '$1[redacted]$1');
+}
+
 // All access paths (including linked cards) use the same scope predicate.
 function visibility(ctx: MemoryContext) {
   return {
@@ -60,13 +84,32 @@ function visibility(ctx: MemoryContext) {
   };
 }
 
+// Shared by recall, conflict detection and export, including the exclusive end of validity.
+function effectiveAt(when: string) {
+  return {
+    sql: `status='active' AND json_extract(data,'$.enabled')=1 AND invalidated_at IS NULL
+      AND superseded_by IS NULL AND recorded_at<=? AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)`,
+    args: [when, when, when],
+  };
+}
+
 export class MemoryStore {
+  private readonly learningJobs = new Map<string, {
+    sessionId: string; projectId: string; controller: AbortController;
+  }>();
+
   constructor(public readonly db: DatabaseSync) {
     this.transaction(() => this.migrate());
   }
 
   private migrate() {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_settings (
+        key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO memory_settings(key,value_json,updated_at)
+        VALUES('privacy','{"autoLearnPaused":false,"isolatedProjectIds":[]}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        ON CONFLICT(key) DO NOTHING;
       CREATE TABLE IF NOT EXISTS memories (
         id TEXT PRIMARY KEY, data TEXT NOT NULL,
         workspace_hash TEXT AS (json_extract(data,'$.workspaceHash')),
@@ -101,6 +144,9 @@ export class MemoryStore {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS memory_scope ON memories(scope,project_id,workspace_id,session_id);
       CREATE INDEX IF NOT EXISTS memory_core ON memories(pinned,status);
+      CREATE INDEX IF NOT EXISTS memory_conflicts ON memories(scope,subject,predicate) WHERE status='active';
+      CREATE INDEX IF NOT EXISTS memory_source_session ON memories(source_session_id);
+      CREATE INDEX IF NOT EXISTS inbox_source_session ON evolution_inbox(json_extract(data,'$.sourceSessionId'));
       CREATE TABLE IF NOT EXISTS memory_links (
         from_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
         to_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
@@ -152,6 +198,45 @@ export class MemoryStore {
     }
   }
 
+  getPrivacySettings(): MemoryPrivacySettings {
+    const row = this.db.prepare("SELECT value_json,updated_at FROM memory_settings WHERE key='privacy'").get();
+    if (!row) throw new Error('记忆隐私设置缺失');
+    const settings = JSON.parse(String(row.value_json));
+    validatePrivacy(settings);
+    if (settings.autoLearnPaused === undefined || settings.isolatedProjectIds === undefined)
+      throw new Error('记忆隐私设置不完整');
+    return { ...settings, updatedAt: String(row.updated_at) };
+  }
+
+  updatePrivacySettings(patch: PrivacyPatch): MemoryPrivacySettings {
+    validatePrivacy(patch);
+    const settings = this.transaction(() => {
+      const current = this.getPrivacySettings();
+      const next = {
+        autoLearnPaused: patch.autoLearnPaused ?? current.autoLearnPaused,
+        isolatedProjectIds: patch.isolatedProjectIds?.map(id => id.trim()) ?? current.isolatedProjectIds,
+      };
+      const updatedAt = new Date().toISOString();
+      const changed = this.db.prepare("UPDATE memory_settings SET value_json=?,updated_at=? WHERE key='privacy'")
+        .run(JSON.stringify(next), updatedAt);
+      const saved = this.getPrivacySettings();
+      if (!changed.changes || JSON.stringify(saved) !== JSON.stringify({ ...next, updatedAt }))
+        throw new Error('记忆隐私设置校验失败');
+      return saved;
+    });
+    for (const job of this.learningJobs.values()) {
+      if (settings.autoLearnPaused || settings.isolatedProjectIds.includes(job.projectId)) job.controller.abort();
+    }
+    return settings;
+  }
+
+  // Keep only in-flight jobs. A revoke must also fence writes from an already queued review or trace scan.
+  trackDistillation(runId: string, sessionId: string, projectId: string): { signal: AbortSignal; release: () => void } {
+    const controller = new AbortController();
+    this.learningJobs.set(runId, { sessionId, projectId, controller });
+    return { signal: controller.signal, release: () => this.learningJobs.delete(runId) };
+  }
+
   get(id: string) {
     const row = this.db.prepare('SELECT data FROM memories WHERE id=?').get(id);
     return row && decode<StoredMemory>(row);
@@ -164,6 +249,58 @@ export class MemoryStore {
     const rows = this.db.prepare(`SELECT data FROM memories WHERE ${filter.sql}
       ${pinnedOnly ? "AND pinned=1 AND status='active'" : ''} ORDER BY rowid DESC`).all(...filter.args);
     return rows.map(row => this.govern(decode<StoredMemory>(row), now));
+  }
+
+  private effectiveCards(filter: { sql: string; args: (string | null)[] }, now: number) {
+    const active = effectiveAt(new Date(now).toISOString());
+    const rows = this.db.prepare(`SELECT data FROM memories WHERE ${filter.sql} AND ${active.sql}
+      ORDER BY recorded_at DESC, id`).all(...filter.args, ...active.args);
+    return rows.map(decode<StoredMemory>).filter(card =>
+      !decayReason(card, card.lastHitAt, card.counterexamples, now));
+  }
+
+  findConflicts(scope: MemoryCard['scope'], projectId: string | undefined, workspaceId: string | undefined,
+    subject: string, predicate: string, excludeId?: string): StoredMemory[] {
+    if (!subject.trim() || !predicate.trim()) return [];
+    // Project facts are shared across worktrees. Only the new card identifies a particular session.
+    const sessionId = scope === 'session' && excludeId ? this.get(excludeId)?.sessionId : undefined;
+    if (scope === 'session' && !sessionId) return [];
+    const visible = visibility({ projectId, workspaceId, sessionId: sessionId ?? undefined });
+    const matches = this.effectiveCards({
+      sql: `scope=? AND subject=? AND predicate=? AND ${visible.sql}`,
+      args: [scope, subject, predicate, ...visible.args],
+    }, Date.now());
+    if (excludeId && !matches.some(m => m.id === excludeId)) return [];
+    return matches.filter(m => m.id !== excludeId);
+  }
+
+  exportMarkdown(ctx?: MemoryContext): string {
+    return this.markdownSnapshot(ctx).markdown;
+  }
+
+  markdownSnapshot(ctx?: MemoryContext) {
+    const now = Date.now();
+    const cards = this.effectiveCards(ctx ? visibility(ctx) : { sql: '1', args: [] }, now);
+    const scopes = { user: '用户偏好', project: '项目事实', workspace: '工作区', session: '会话' };
+    const kinds = { preference: '偏好', fact: '事实', decision: '决策', pitfall: '避坑', sop: '操作流程' };
+    const lines = ['# 记忆快照', ''];
+    for (const [scope, label] of Object.entries(scopes)) {
+      const scoped = cards.filter(m => m.scope === scope);
+      if (!scoped.length) continue;
+      lines.push('## ' + label, '');
+      for (const [kind, name] of Object.entries(kinds)) {
+        const group = scoped.filter(m => m.kind === kind);
+        if (!group.length) continue;
+        lines.push('### ' + name, '');
+        for (const card of group) {
+          // Render untrusted memory as literal text, never embedded HTML or remote images.
+          const title = snapshotText(card.title).replace(/\s+/g, ' ').replace(/[\\`*_[\]<>]/g, '\\$&');
+          const content = snapshotText(card.content).replace(/\r\n?/g, '\n').replace(/^/gm, '    ');
+          lines.push('#### ' + title, '', content, '');
+        }
+      }
+    }
+    return { markdown: lines.join('\n'), count: cards.length, exportedAt: new Date(now).toISOString() };
   }
 
   create(draft: Draft, approved?: EvolutionInboxItem) {
@@ -259,24 +396,49 @@ export class MemoryStore {
   }
 
   hardDelete(id: string) {
-    this.transaction(() => {
-      this.db.prepare('DELETE FROM memory_links WHERE from_id=? OR to_id=?').run(id, id);
-      this.db.prepare('DELETE FROM memory_versions WHERE memory_id=?').run(id);
-      this.db.prepare('DELETE FROM memories WHERE id=?').run(id);
-      // Approved proposals retain a copy of the card. Remove it along with the revision history.
-      this.db.prepare("DELETE FROM evolution_inbox WHERE json_extract(data,'$.payload.memoryId')=?").run(id);
-      for (const table of ['memories', 'memory_versions']) {
-        this.db.prepare(`UPDATE ${table} SET data=json_remove(data,'$.supersededBy')
-          WHERE json_extract(data,'$.supersededBy')=?`).run(id);
-        if (this.db.prepare(`SELECT 1 FROM ${table} WHERE json_extract(data,'$.supersededBy')=?`).get(id))
-          throw new Error('替代关系清理失败');
-      }
-      if (this.get(id) || this.history(id).length ||
-          this.db.prepare('SELECT 1 FROM memory_fts WHERE memory_id=?').get(id) ||
-          this.db.prepare('SELECT 1 FROM memory_links WHERE from_id=? OR to_id=?').get(id, id) ||
-          this.db.prepare("SELECT 1 FROM evolution_inbox WHERE json_extract(data,'$.payload.memoryId')=?").get(id))
-        throw new Error('删除记忆失败');
+    this.transaction(() => this.purge([id]));
+  }
+
+  revokeSessionDerived(sessionId: string): { deletedMemories: number; deletedInbox: number } {
+    if (!sessionId.trim()) throw new MemoryInputError('缺少来源会话');
+    const counts = this.transaction(() => {
+      const derived = "source_session_id=? AND json_extract(data,'$.source')='auto_distilled'";
+      const ids = this.db.prepare(`SELECT id FROM memories WHERE ${derived}`).all(sessionId).map(r => String(r.id));
+      const result = this.purge(ids, sessionId);
+      if (result.deletedMemories !== ids.length ||
+          this.db.prepare(`SELECT 1 FROM memories WHERE ${derived}`).get(sessionId))
+        throw new Error('会话衍生记忆撤销失败');
+      return result;
     });
+    for (const job of this.learningJobs.values()) {
+      if (job.sessionId === sessionId) job.controller.abort();
+    }
+    return counts;
+  }
+
+  // Freeze IDs before deleting parents so the same set can be checked after cascades and FTS cleanup.
+  private purge(ids: string[], sessionId?: string) {
+    const targets = 'IN (SELECT value FROM json_each(?))';
+    const json = JSON.stringify(ids);
+    const links = `from_id ${targets} OR to_id ${targets}`;
+    const inbox = `json_extract(data,'$.payload.memoryId') ${targets} OR json_extract(data,'$.sourceSessionId')=?`;
+    this.db.prepare(`DELETE FROM memory_links WHERE ${links}`).run(json, json);
+    this.db.prepare(`DELETE FROM memory_versions WHERE memory_id ${targets}`).run(json);
+    const memories = this.db.prepare(`DELETE FROM memories WHERE id ${targets}`).run(json);
+    const proposals = this.db.prepare(`DELETE FROM evolution_inbox WHERE ${inbox}`).run(json, sessionId ?? null);
+    for (const table of ['memories', 'memory_versions']) {
+      const reference = `json_extract(data,'$.supersededBy') ${targets}`;
+      this.db.prepare(`UPDATE ${table} SET data=json_remove(data,'$.supersededBy') WHERE ${reference}`).run(json);
+      if (this.db.prepare(`SELECT 1 FROM ${table} WHERE ${reference}`).get(json))
+        throw new Error('替代关系清理失败');
+    }
+    if (this.db.prepare(`SELECT 1 FROM memories WHERE id ${targets}`).get(json) ||
+        this.db.prepare(`SELECT 1 FROM memory_versions WHERE memory_id ${targets}`).get(json) ||
+        this.db.prepare(`SELECT 1 FROM memory_fts WHERE memory_id ${targets}`).get(json) ||
+        this.db.prepare(`SELECT 1 FROM memory_links WHERE ${links}`).get(json, json) ||
+        this.db.prepare(`SELECT 1 FROM evolution_inbox WHERE ${inbox}`).get(json, sessionId ?? null))
+      throw new Error('删除记忆失败');
+    return { deletedMemories: Number(memories.changes), deletedInbox: Number(proposals.changes) };
   }
 
   recall(request: RecallMemoryRequest | Record<string, unknown>, ctx: MemoryContext = {}): RecallMemoryResult {
@@ -292,14 +454,15 @@ export class MemoryStore {
       if (scope) { filters.push('scope=?'); args.push(scope); }
       if (mode === 'history') {
         filters.push(asOf ? "status IN ('active','archived')" : "status='archived'");
+        if (asOf) {
+          const when = timestamp(asOf);
+          filters.push('valid_from<=? AND (valid_to IS NULL OR valid_to>?)');
+          args.push(when, when);
+        }
       } else {
-        filters.push("status='active' AND json_extract(data,'$.enabled')=1 AND invalidated_at IS NULL AND superseded_by IS NULL AND recorded_at<=?");
-        args.push(new Date(now).toISOString());
-      }
-      if (mode !== 'history' || asOf) {
-        const when = asOf ? timestamp(asOf) : new Date(now).toISOString();
-        filters.push('valid_from<=? AND (valid_to IS NULL OR valid_to>?)');
-        args.push(when, when);
+        const active = effectiveAt(new Date(now).toISOString());
+        filters.push(active.sql);
+        args.push(...active.args);
       }
       const where = filters.join(' AND ');
       if (ids?.length && mode !== 'search') {
@@ -357,7 +520,17 @@ export class MemoryStore {
     });
   }
 
-  private count(record: StoredMemory, field: 'retrievedCount' | 'usedCount') {
+  recordVerifiedSuccess(ids: string[]) {
+    this.transaction(() => {
+      for (const id of new Set(ids)) {
+        const card = this.get(id);
+        // The user may have revoked or deleted this card while the run was in progress.
+        if (card) this.count(card, 'verifiedSuccessCount');
+      }
+    });
+  }
+
+  private count(record: StoredMemory, field: 'retrievedCount' | 'usedCount' | 'verifiedSuccessCount') {
     const expected = record[field] + 1;
     if (field === 'usedCount') this.hit([record.id]);
     this.db.prepare(`UPDATE memories SET data=json_set(data,'$.${field}',?) WHERE id=?`).run(expected, record.id);
@@ -394,6 +567,7 @@ export class MemoryStore {
   }
 
   propose(proposal: Proposal) {
+    if (proposal.sourceRunId) this.learningJobs.get(proposal.sourceRunId)?.controller.signal.throwIfAborted();
     const item = safeItem({ ...proposal, status: 'pending', createdAt: new Date().toISOString() });
     this.db.prepare('INSERT INTO evolution_inbox(id,data) VALUES(?,?) ON CONFLICT(id) DO NOTHING')
       .run(item.id, JSON.stringify(item));

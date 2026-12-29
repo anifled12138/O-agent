@@ -16,12 +16,14 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
   return {
     id: 'core:memory', name: '分层记忆与经验审核', provides: ['prompt.contributor.memory'],
     setup(kernel, scope) {
+      const reads = new Map<string, Set<string>>();
       const context = (session: { workspaceDir: string; id: string }) =>
         ({ ...resolveProjectIdentity(session.workspaceDir), sessionId: session.id });
       registerRunTool(kernel, scope, makeCoreContract({
         pluginId: 'core:memory', id: 'core.recall_memory', name: 'recall_memory', effectClass: 'read_only',
         description: '按需查询当前范围的记忆。search 默认返回最多 5 条索引，零召回时无需继续。' +
-          'read 按 ids 读取正文、来源和关联并计次。history 按关键词查归档，或用 asOf 查看当时有效的记忆。' +
+          'read 按 ids 读取正文、来源和关联并计次。运行完成且验收未失败时，每条已读记忆另记一次成功。' +
+          'history 按关键词查归档，或用 asOf 查看当时有效的记忆。' +
           MEMORY_REFERENCE_ONLY,
         inputSchema: {
           type: 'object', additionalProperties: false, required: ['query'],
@@ -34,8 +36,13 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
             scope: { type: 'string', enum: ['user', 'project', 'workspace', 'session'] },
           },
         },
-      }), async ({ session }, args) => {
+      }), async ({ session, hooks }, args, { runId }) => {
         const output = memory.recall(args, context(session));
+        if (runId && hooks && hooks === runtimeHooks && output.mode === 'read' && output.items.length) {
+          const ids = reads.get(runId) ?? new Set<string>();
+          for (const item of output.items) ids.add(item.id);
+          reads.set(runId, ids);
+        }
         return { output, summary: `记忆 ${output.mode} · ${output.items.length} 条` };
       });
       kernel.provideService<PromptContributor>(scope, 'prompt.contributor.memory', ({ session }) => {
@@ -43,7 +50,8 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
         return selectMemory(records, '', L1_CORE_MEMORY_TOKEN_LIMIT, estimateTextTokens).block;
       });
 
-      async function distill(sessionId: string, runId: string, workspaceDir: string) {
+      async function distill(sessionId: string, runId: string, workspaceDir: string, signal: AbortSignal) {
+        if (signal.aborted || memory.getPrivacySettings().autoLearnPaused) return;
         const run = store.runtime.getRun(runId);
         if (!run || run.sessionId !== sessionId || run.status !== 'completed' || run.workspaceDir !== workspaceDir ||
             store.getSession(sessionId)?.workspaceDir !== workspaceDir) return;
@@ -60,7 +68,7 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
             os: process.platform, arch: process.arch, nodeVersion: process.version, runtimeKind,
             installedCapabilitiesDigest: computeDigest(kernel.listActiveCapabilities().map(c => c.digest)),
           });
-          if (!result) return;
+          if (!result || signal.aborted) return;
           const { entry, content } = result;
           memory.propose({
             ...source, id: 'sop_' + sha256Hex(JSON.stringify([workspaceHash, entry.title, content])),
@@ -71,19 +79,31 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
         const manager = kernel.getService<TraceCrystallizerManager>('crystallizer.manager');
         const results = await Promise.allSettled([review(), manager?.scanWorkspaceTraces(workspaceDir, 3, source)]);
         for (const result of results) {
-          if (result.status === 'rejected') console.error('memory.distillation_failed', runId, result.reason);
+          if (result.status === 'rejected' && result.reason !== signal.reason)
+            console.error('memory.distillation_failed', runId, result.reason);
         }
       }
 
       // Yield to foreground work between jobs. Drain accepted work before SQLite closes.
       let tail = Promise.resolve();
-      scope.beforeDispose(() => tail);
+      scope.beforeDispose(() => { reads.clear(); return tail; });
       runtimeHooks?.register({
         id: 'plugin:memory', priority: 1000,
-        onRunEnd({ sessionId, runId, workspaceDir, status, branchId }) {
-          if (scope.isDisposed || status !== 'completed' || (branchId && branchId !== 'main')) return;
-          tail = tail.then(() => setImmediate()).then(() => distill(sessionId, runId, workspaceDir))
-            .catch(error => console.error('memory.distillation_failed', runId, error));
+        onRunEnd({ sessionId, runId, workspaceDir, status, branchId, verification }) {
+          const used = reads.get(runId);
+          reads.delete(runId);
+          if (scope.isDisposed || status !== 'completed') return;
+          if (used && verification?.status !== 'failed' && store.runtime.getRun(runId)?.status === 'completed')
+            memory.recordVerifiedSuccess([...used]);
+          if (branchId && branchId !== 'main') return;
+          const privacy = memory.getPrivacySettings();
+          if (privacy.autoLearnPaused) return;
+          const { projectId } = resolveProjectIdentity(workspaceDir);
+          if (privacy.isolatedProjectIds.includes(projectId)) return;
+          const job = memory.trackDistillation(runId, sessionId, projectId);
+          tail = tail.then(() => setImmediate()).then(() => distill(sessionId, runId, workspaceDir, job.signal))
+            .catch(error => console.error('memory.distillation_failed', runId, error))
+            .finally(job.release);
         },
       }, scope);
     },
