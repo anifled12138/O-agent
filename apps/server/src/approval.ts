@@ -81,12 +81,17 @@ function workspacePath(value: string, root?: string): string | undefined {
   return path.isAbsolute(rel) || /^(?:\.\.)(?:[\\/]|$)/.test(rel) ? undefined : rel;
 }
 
-// Check literal shell operands too. Root/parent deletion commands must prompt.
-function hasUnsafeOperand(command: string, root?: string): boolean {
-  if (!command) return false;
+// Ordinary absolute paths can be reviewed. Relative traversal remains forbidden.
+function operandPolicy(command: string, root?: string): PolicyDecision {
   const words = command.replace(/["']/g, '').replace(/^\s*cmd(?:\.exe)?(?:\s+\/[cdks])+\s+/i, '')
     .split(/[\s;|&<>=]+/);
-  return words.some(word => !/^https?:\/\//i.test(word) && workspacePath(word, root) === undefined);
+  let decision: PolicyDecision = 'allow';
+  for (const word of words) {
+    if (/^https?:\/\//i.test(word) || workspacePath(word, root) !== undefined) continue;
+    if (/(^|[\\/])\.\.([\\/]|$)/.test(word) || !/^(?:[a-z]:)?[\\/]/i.test(word)) return 'deny';
+    decision = 'ask';
+  }
+  return decision;
 }
 
 function toolPaths(tool: string, args: Record<string, unknown>): string[] {
@@ -171,6 +176,7 @@ export function evaluateToolApproval(
   );
   const match = (d: PolicyDecision) => rules.some((r) => r.decision === d);
   const commandRisk = isHighRiskCommand(command);
+  const operand = commandRisk ? 'allow' : operandPolicy(command, options.workspaceDir);
   const highRisk = commandRisk ||
     (typeof args.sql === 'string' && destructiveSql.test(args.sql)) ||
     (typeof args.query === 'string' && destructiveSql.test(args.query)) ||
@@ -179,9 +185,9 @@ export function evaluateToolApproval(
   const externalRead = toolName === 'web_fetch' || toolName === 'web_search';
   let decision: PolicyDecision = 'ask';
   if (match('deny') || relative.includes(undefined) || command.includes('\0') ||
-      (!commandRisk && hasUnsafeOperand(command, options.workspaceDir)) || (source === 'subagent' && !read)) {
+      operand === 'deny' || (source === 'subagent' && !read)) {
     decision = 'deny';
-  } else if (highRisk || match('ask')) decision = 'ask';
+  } else if (highRisk || operand === 'ask' || match('ask')) decision = 'ask';
   else if (read && !(profile === 'ask_every_time' && externalRead)) decision = 'allow';
   else if (profile === 'full_auto' || (profile === 'workspace_auto' &&
       (match('allow') || (!external && workspaceAllowed(toolName, args, existingToolTier, effect))))) {
@@ -191,7 +197,7 @@ export function evaluateToolApproval(
   return {
     decision,
     requiresApproval: decision !== 'allow',
-    reason: [decision, source, toolName, highRisk ? '高危操作' : targetTier ?? effect].join(' '),
+    reason: [decision, source, toolName, highRisk ? '高危操作' : operand === 'ask' ? '工作区外路径' : targetTier ?? effect].join(' '),
   };
 }
 

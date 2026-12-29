@@ -36,6 +36,7 @@ export interface CapabilityExecutionContext {
   sessionId?: string;
   runId?: string;
   source?: 'agent' | 'cron' | 'subagent';
+  maxInlineChars?: number;
   onOutput?: (stream: 'stdout' | 'stderr', text: string) => void;
   onAccess?: (kind: 'read' | 'write', path: string) => void;
   authorize?: (contract: CapabilityContract, args: Record<string, unknown>) => Promise<boolean>;
@@ -45,6 +46,8 @@ export interface CapabilityExecutionResult {
   output: Record<string, unknown>;
   /** Optional smaller projection for the model, leaving the full result for the host. */
   llmOverrideOutput?: unknown;
+  /** Full captured text for durable storage when output is only a preview. */
+  artifactOutput?: string;
   compensation?: CompensationSpec;
   summary?: string;
 }

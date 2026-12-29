@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { safeResolveReal } from '@harness/kernel';
 
 export interface DiscoveredSkill {
   name: string;
@@ -11,11 +12,13 @@ export interface DiscoveredSkill {
 export interface WorkspaceProjectContext {
   rulesFile?: string;
   rulesContent?: string;
+  rulesTruncated: boolean;
+  rulesPath?: string;
+  rulesBytes: number;
   skills: DiscoveredSkill[];
 }
 
 const RULE_CANDIDATES = ['AGENTS.md', '.oagent/rules.md', 'CLAUDE.md'];
-const MAX_RULES_CHARS = 6000;
 
 function parseSkillFrontmatter(raw: string, fallbackName: string): { name: string; description: string } {
   const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
@@ -68,16 +71,26 @@ async function scanSkillsDir(
 export async function loadWorkspaceProjectContext(
   workspaceDir: string,
   globalDataDir?: string,
+  options: { contextWindow?: number } = {},
 ): Promise<WorkspaceProjectContext> {
   let rulesFile: string | undefined;
   let rulesContent: string | undefined;
+  let rulesBytes = 0;
+  let rulesTruncated = false;
+  const window = options.contextWindow || 128_000;
+  const quota = Math.max(8_000, Math.min(200_000, Math.floor(window * 0.45)));
 
   for (const candidate of RULE_CANDIDATES) {
-    const full = path.join(workspaceDir, candidate);
-    const content = await fs.readFile(full, 'utf8').catch(() => null);
+    const full = await safeResolveReal(workspaceDir, candidate);
+    const content = await fs.readFile(full, 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
     if (content && content.trim()) {
       rulesFile = candidate;
-      rulesContent = content.trim().slice(0, MAX_RULES_CHARS);
+      rulesBytes = Buffer.byteLength(content);
+      rulesTruncated = content.length > quota;
+      const hint = '\n[规则文件过长，已转为文件指针：完整路径 ' + candidate + '（共 ' + rulesBytes + ' 字节），请使用 read_file 分段读取全文]';
+      rulesContent = rulesTruncated ? content.slice(0, quota - hint.length) + hint : content;
       break;
     }
   }
@@ -96,7 +109,7 @@ export async function loadWorkspaceProjectContext(
     skills.push(sk);
   }
 
-  return { rulesFile, rulesContent, skills };
+  return { rulesFile, rulesContent, rulesTruncated, rulesPath: rulesFile, rulesBytes, skills };
 }
 
 export function formatProjectContextForPrompt(ctx: WorkspaceProjectContext): string {

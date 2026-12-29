@@ -16,7 +16,7 @@ import {
   type SteeringMessage,
   type VerificationReport,
 } from '@harness/protocol';
-import { safeResolveReal, type Microkernel } from '@harness/kernel';
+import { safeResolveReal, type Microkernel, type Scope } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
 import type { BootstrapEngine } from '@harness/bootstrap';
 import { captureWorkspaceSnapshot } from '@harness/dag';
@@ -100,12 +100,40 @@ export type PromptContributor = (ctx: {
   isRemote: boolean;
 }) => Promise<string | undefined> | string | undefined;
 
-const PROMPT_CONTRIBUTOR_SERVICES = [
-  'prompt.contributor.memory',
-  'prompt.contributor.code_intel',
-  'prompt.contributor.agents',
-  'prompt.contributor.a2a',
-] as const;
+type PromptContributors = Map<string, PromptContributor>;
+
+export function registerPromptContributor(kernel: Microkernel, scope: Scope, id: string, fn: PromptContributor): void {
+  const key = id.trim();
+  if (!key || scope.isDisposed || kernel.rootScope.isDisposed) throw new Error('Invalid prompt contributor or scope');
+  let registry = kernel.getService<PromptContributors>('prompt.contributors');
+  if (!registry) {
+    registry = new Map();
+    kernel.provideService(kernel.rootScope, 'prompt.contributors', registry);
+  }
+  if (registry.has(key)) throw new Error('Duplicate prompt contributor: ' + key);
+  scope.effect('prompt.contributor:' + key, () => { registry.delete(key); });
+  registry.set(key, fn);
+}
+
+async function promptBlocks(kernel: Microkernel, tools: ReadonlySet<string>, ctx: Parameters<PromptContributor>[0]) {
+  const registry = kernel.getService<PromptContributors>('prompt.contributors');
+  // Keep legacy ordering and let a migrated plugin supply the same ID only once.
+  const ids = new Set(['memory', 'code_intel', 'agents', 'a2a', ...registry?.keys() ?? []]);
+  const blocks: string[] = [];
+  for (const id of ids) {
+    if (id === 'agents' && !tools.has('spawn_subagent')) continue;
+    const dynamic = registry?.get(id);
+    const fn = dynamic ?? kernel.getService<PromptContributor>('prompt.contributor.' + id);
+    if (!fn) continue;
+    try {
+      const block = (await fn(ctx))?.trim();
+      if (block && (!dynamic || registry?.get(id) === fn)) blocks.push(block);
+    } catch (error) {
+      console.warn('Prompt contributor failed', id, error);
+    }
+  }
+  return blocks;
+}
 
 function buildSystemPrompt(
   session: ChatSession,
@@ -126,14 +154,8 @@ function buildSystemPrompt(
   const extraBlocks =
     extensionBlocks.length > 0 ? `\n\n${extensionBlocks.join('\n\n')}` : '';
 
-  return `你是一个高效、务实、可直接操作工作区和终端的智能助手（O-Agent）。
-当前工作区目录：${session.workspaceDir}
-
-工作原则：
-1. 尽量直接用工具验证事实和完成任务，不要凭空猜测文件内容或命令结果。
-${tools.has('update_plan') ? '2. 简单问题直接回答；涉及 3 步以上的复杂任务，先调用 update_plan 列出清晰步骤（支持 dependsOn 依赖关系）并随进度更新状态。' : ''}
-${tools.has('create_tool') ? '3. **能力自举优先**：遇到重复性数据处理、特定领域解析、外部 API 适配或项目自动化需求时，可先用 inspect_tool 查看已有自定义工具；没有则用 create_tool 现场编写（纯计算用 L1；需要工作区文件/HTTPS 时申请 L3 受控插件并由用户批准）；若已有工具遇边界错误，用 update_tool 自主修复并热更新；总结出的稳定方法论可用 save_skill 沉淀为可复用技能。' : ''}
-4. 回答使用简洁清晰的中文和 Markdown 格式。${projectContextBlock}${summaryBlock}${stateBlock}${notesBlock}${extraBlocks}`;
+  return `当前工作区目录：${session.workspaceDir}
+用工具核实工作区事实和执行结果。按需规划${tools.has('update_plan') ? '，可用 update_plan 跟踪进度' : ''}。默认跟随用户的语言回复。${projectContextBlock}${summaryBlock}${stateBlock}${notesBlock}${extraBlocks}`;
 }
 
 export async function hydrateMessageForModel(
@@ -444,7 +466,7 @@ export async function runRealAgentTurn(params: {
 
     const projectCtxBlock = !remoteToolExecutor
       ? formatProjectContextForPrompt(
-          await loadWorkspaceProjectContext(session.workspaceDir, globalDataDir).catch(() => ({ skills: [] })),
+          await loadWorkspaceProjectContext(session.workspaceDir, globalDataDir, { contextWindow: modelClient.config.contextWindow }),
         )
       : '';
     const contractMgr = kernel.getService<AcceptanceContractManager>('acceptance.contract');
@@ -504,16 +526,7 @@ export async function runRealAgentTurn(params: {
     const capabilities = kernel.listActiveCapabilities(effectiveBranchId).filter(c => !excluded.has(c.name));
     const tools = new Set(capabilities.map(c => c.name));
     const notes = lookup ? await lookup(userContent, capabilities, !!remoteToolExecutor) : [];
-    const extensionBlocks: string[] = [];
-    for (const serviceName of PROMPT_CONTRIBUTOR_SERVICES) {
-      if (serviceName === 'prompt.contributor.agents' && !tools.has('spawn_subagent')) continue;
-      const contributor = kernel.getService<PromptContributor>(serviceName);
-      if (!contributor) continue;
-      const block = await Promise.resolve(
-        contributor({ session, userContent, isRemote: Boolean(remoteToolExecutor) }),
-      ).catch(() => undefined);
-      if (block?.trim()) extensionBlocks.push(block.trim());
-    }
+    const extensionBlocks = await promptBlocks(kernel, tools, { session, userContent, isRemote: !!remoteToolExecutor });
     const systemPrompt = buildSystemPrompt(session, notes, tools, projectCtxBlock, combinedStateBlock, extensionBlocks);
     // A plugin may have been unloaded while assembling the context.
     if (registry && registry.get(runtimeStrategyId) !== strategy) {

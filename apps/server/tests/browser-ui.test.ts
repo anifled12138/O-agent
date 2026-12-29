@@ -131,7 +131,7 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('supports the built workbench a
     await button('结束').click();
     await button('打开').waitFor();
     expect(await service.run(id,{action:'frame'})).toMatchObject({open:false});
-    await page.getByText('工具与扩展',{exact:true}).click();
+    await page.getByRole('button',{name:/^工具与生态/}).click();
     await page.getByText('独立视觉模型',{exact:true}).first().click();
     const picker = page.getByLabel('辅助读图模型');
     await picker.selectOption({label:'demo · gpt-5.2'});
