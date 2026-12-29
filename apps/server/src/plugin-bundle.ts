@@ -4,6 +4,8 @@ import {
   computeDigest,
   type CapabilityContract,
   type PermissionManifest,
+  type PluginSettingFieldSchema,
+  type PluginUiPanelSpec,
 } from '@harness/protocol';
 import {
   safeResolveReal,
@@ -17,6 +19,7 @@ import {
   runBrokeredCapability,
   runPureFragment,
 } from '@harness/sandbox';
+import type { SecretVault } from '@harness/provider';
 import type { HarnessStore } from './store.js';
 import type { WorkspacePresetScript } from './plugins/trace-crystallizer.js';
 import { DEFAULT_L1_PERMS, DEFAULT_L3_PERMS } from './tool-manager.js';
@@ -36,14 +39,19 @@ export interface PluginBundleManifest {
   version: string;
   description: string;
   author?: string;
+  apiVersion?: 1 | 2;
+  engineVersion?: string;
+  changelog?: string;
   requires?: string[];
   tools?: PluginBundleToolSpec[];
   skills?: string[];
   presetsFile?: string;
+  uiPanels?: PluginUiPanelSpec[];
+  settingsSchema?: PluginSettingFieldSchema[];
 }
 
 export interface PortablePluginBundlePackage {
-  format: 'o-agent-plugin-bundle/v1';
+  format: 'o-agent-plugin-bundle/v1' | 'o-agent-plugin-bundle/v2';
   exportedAt: string;
   manifest: PluginBundleManifest;
   /** Map of relative posix file path -> UTF-8 file content (excluding plugin.json which is in `manifest`). */
@@ -54,6 +62,8 @@ export interface LoadedPluginBundleView {
   id: string;
   name: string;
   version: string;
+  apiVersion: 1 | 2;
+  engineVersion?: string;
   description: string;
   author?: string;
   sourceDir: string;
@@ -63,8 +73,16 @@ export interface LoadedPluginBundleView {
   tools: string[];
   skills: Array<{ name: string; content: string; relPath: string }>;
   presets: WorkspacePresetScript[];
+  uiPanels: PluginUiPanelSpec[];
+  settingsSchema: PluginSettingFieldSchema[];
   error?: string;
 }
+
+export type PluginBundleChangeEvent = {
+  kind: 'loaded' | 'toggled' | 'deleted' | 'upgraded' | 'rolled_back';
+  pluginId: string;
+  version?: string;
+};
 
 interface InternalBundleRecord {
   manifest: PluginBundleManifest;
@@ -95,12 +113,31 @@ function sanitizeDirName(pluginId: string): string {
  */
 export class PluginBundleManager {
   private readonly bundles = new Map<string, InternalBundleRecord>();
+  private readonly listeners = new Set<(event: PluginBundleChangeEvent) => void>();
 
   constructor(
     private readonly kernel: Microkernel,
     private readonly store: HarnessStore,
     public readonly pluginsRootDir: string,
+    public readonly vault?: SecretVault,
   ) {}
+
+  subscribe(listener: (event: PluginBundleChangeEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  protected notifyChange(event: PluginBundleChangeEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate observer errors
+      }
+    }
+  }
 
   private getEnabledOverrides(): Record<string, boolean> {
     return this.store.getSetting<Record<string, boolean>>('plugin_bundle_overrides', {});
@@ -206,6 +243,7 @@ export class PluginBundleManager {
     if (shouldEnable) {
       await this.mountRecord(rec);
     }
+    this.notifyChange({ kind: 'loaded', pluginId: manifest.id, version: manifest.version });
     return this.toView(rec);
   }
 
@@ -280,12 +318,17 @@ export class PluginBundleManager {
     } else {
       await this.kernel.unmountPlugin(id);
     }
+    this.notifyChange({ kind: 'toggled', pluginId: id, version: rec.manifest.version });
     return this.toView(rec);
   }
 
   async importBundle(pkg: PortablePluginBundlePackage): Promise<LoadedPluginBundleView> {
-    if (!pkg || pkg.format !== 'o-agent-plugin-bundle/v1' || !pkg.manifest?.id) {
-      throw new Error('无效的插件包格式（需要 format = o-agent-plugin-bundle/v1）');
+    if (
+      !pkg ||
+      (pkg.format !== 'o-agent-plugin-bundle/v1' && pkg.format !== 'o-agent-plugin-bundle/v2') ||
+      !pkg.manifest?.id
+    ) {
+      throw new Error('无效的插件包格式（需要 format = o-agent-plugin-bundle/v1 或 v2）');
     }
     const targetDir = path.join(this.pluginsRootDir, sanitizeDirName(pkg.manifest.id));
     await fs.mkdir(targetDir, { recursive: true });
@@ -336,6 +379,12 @@ export class PluginBundleManager {
     await this.kernel.unmountPlugin(id);
     this.bundles.delete(id);
     await fs.rm(rec.sourceDir, { recursive: true, force: true }).catch(() => {});
+    this.notifyChange({ kind: 'deleted', pluginId: id });
+  }
+
+  getBundle(id: string): LoadedPluginBundleView | undefined {
+    const rec = this.bundles.get(id);
+    return rec ? this.toView(rec) : undefined;
   }
 
   listBundles(): LoadedPluginBundleView[] {
@@ -359,6 +408,8 @@ export class PluginBundleManager {
       id: rec.manifest.id,
       name: rec.manifest.name,
       version: rec.manifest.version,
+      apiVersion: rec.manifest.apiVersion === 2 ? 2 : 1,
+      engineVersion: rec.manifest.engineVersion,
       description: rec.manifest.description,
       author: rec.manifest.author,
       sourceDir: rec.sourceDir,
@@ -368,6 +419,8 @@ export class PluginBundleManager {
       tools: rec.toolSources.map((t) => t.spec.name),
       skills: rec.skills,
       presets: rec.presets,
+      uiPanels: Array.isArray(rec.manifest.uiPanels) ? rec.manifest.uiPanels : [],
+      settingsSchema: Array.isArray(rec.manifest.settingsSchema) ? rec.manifest.settingsSchema : [],
       error: rec.error,
     };
   }

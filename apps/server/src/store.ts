@@ -23,6 +23,8 @@ import { GitStore } from './store-git.js';
 import { AgentsStore } from './store-agents.js';
 import { MemoryStore } from './store-memory.js';
 import { A2AStore } from './store-a2a.js';
+import { PluginsStore } from './store-plugins.js';
+import { OpsStore } from './store-ops.js';
 
 export interface PlanStep {
   id: string;
@@ -182,6 +184,8 @@ export class HarnessStore {
   public readonly agents: AgentsStore;
   public readonly memory: MemoryStore;
   public readonly a2a: A2AStore;
+  public readonly plugins: PluginsStore;
+  public readonly ops: OpsStore;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -350,6 +354,8 @@ export class HarnessStore {
     this.agents = new AgentsStore(this.db);
     this.memory = new MemoryStore(this.db);
     this.a2a = new A2AStore(this.db);
+    this.plugins = new PluginsStore(this.db);
+    this.ops = new OpsStore(this.db);
   }
 
   getRawDb(): DatabaseSync {

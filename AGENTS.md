@@ -37,32 +37,33 @@ These instructions apply to the whole repository (branch `v2/harness` and derive
 | `packages/eval` | Paired experiments, live-model E2E golden-loop benchmarks & headless evaluation (Track 7) | Active (Track 7) |
 | `packages/sync`, `apps/local-daemon` | Research/experimental modules; do not wire new production dependencies here without explicit architectural decision | Frozen / Experimental |
 
-## Multi-Agent Parallel Development Guardrails (7-Track Ownership Matrix)
+## Multi-Agent Parallel Development Guardrails
 
 Both **Windows Desktop** and **Linux Cloud unattended server** are co-equal P0 deployment targets.
-All parallel work runs in isolated `git worktree` checkouts branched from `v2/harness` (never share a single dirty checkout):
+All parallel work runs in isolated `git worktree` checkouts branched from `v2/harness` (never share a single dirty checkout).
+
+### Phase 2 Active Parallel Tracks (4-Track Ownership Matrix)
 
 | Track | Owner | Branch / Worktree | Exclusive Writable Paths |
 |---|---|---|---|
-| **Track 1** | **Antigravity** | `feat/t1-ui-workbench` (`D:\o-agent-wt\t1-ui`) | `apps/web/**` |
-| **Track 2** | **Codex #1** | `feat/t2-code-intel-git` (`D:\o-agent-wt\t2-code-git`) | `packages/code-intel/**`, `packages/kernel/src/plugins/{git,lsp,patch}.ts`, `apps/server/src/routes/git.ts`, `apps/server/src/plugins/extensions/track2-code-git.ts`, `apps/server/src/store-git.ts` |
-| **Track 3** | **Codex #2** | `feat/t3-subagent-tier` (`D:\o-agent-wt\t3-agents`) | `packages/agents/**`, `packages/provider/**`, `packages/runtime/src/request-budget.ts`, `apps/server/src/routes/{providers,agents}.ts`, `apps/server/src/plugins/extensions/track3-agents.ts`, `apps/server/src/store-agents.ts` |
-| **Track 4** | **Codex #3** | `feat/t4-browser-vision` (`D:\o-agent-wt\t4-browser`) | `apps/server/src/plugins/{browser,live-preview,vision-bridge,vision-model,acceptance-contract}.ts`, `apps/server/src/routes/browser.ts`, `apps/server/tests/browser*.test.ts`, `apps/server/tests/vision-model.test.ts` |
-| **Track 5** | **Codex #4** | `feat/t5-memory-auto` (`D:\o-agent-wt\t5-memory`) | `packages/wiki/**`, `apps/server/src/plugins/{domain-wiki,trace-crystallizer,failure-immunity,memory}.ts`, `apps/server/src/routes/{evolution,memory}.ts`, `apps/server/src/plugins/extensions/track5-memory.ts`, `apps/server/src/store-memory.ts` |
-| **Track 6** | **Codex #5** | `feat/t6-a2a-mcp` (`D:\o-agent-wt\t6-a2a-mcp`) | `packages/a2a/**`, `apps/server/src/mcp-manager.ts`, `apps/server/src/routes/{a2a,mcp}.ts`, `apps/server/src/plugins/extensions/track6-a2a.ts`, `apps/server/src/store-a2a.ts` |
-| **Track 7** | **Codex #6** | `feat/t7-eval-release` (`D:\o-agent-wt\t7-eval-ops`) | `packages/eval/**`, `apps/desktop/**`, `deploy/**`, `.github/workflows/**`, `benchmarks/**`, `apps/server/src/routes/eval.ts` |
+| **Track P2-UI** | **Antigravity** | `feat/p2-frontend-platform` (`D:\o-agent-wt\p2-frontend`) | `apps/web/**` |
+| **Track 8B** | **Codex #1** | `feat/t8-ui-plugins-backend` (`D:\o-agent-wt\t8-ui-backend`) | `apps/server/src/routes/ui-plugins.ts`, `apps/server/src/plugins/extensions/track8-ui-plugins.ts`, `apps/server/src/plugins/ui-plugin-*.ts`, `apps/server/tests/ui-plugins*.test.ts` |
+| **Track 9B** | **Codex #2** | `feat/t9-plugin-lifecycle` (`D:\o-agent-wt\t9-plugin-lifecycle`) | `apps/server/src/plugin-bundle.ts`, `apps/server/src/store-plugins.ts`, `apps/server/src/routes/plugin-lifecycle.ts`, `apps/server/src/plugins/extensions/track9-plugin-lifecycle.ts`, `apps/server/tests/plugin-lifecycle*.test.ts` |
+| **Track 10B** | **Codex #3** | `feat/t10-cloud-ops` (`D:\o-agent-wt\t10-cloud-ops`) | `apps/server/src/store-ops.ts`, `apps/server/src/routes/ops.ts`, `apps/server/src/plugins/extensions/track10-ops.ts`, `apps/server/src/ops/**`, `apps/server/tests/ops-*.test.ts` |
+
+> **Phase 1 (Merged into `v2/harness` @ `v2.2-phase1-merged`)**: Track 1 (`apps/web`), Track 2 (`packages/code-intel`), Track 3 (`packages/agents`, `packages/provider`), Track 4 (`browser`, `vision-bridge`, `acceptance-contract`), Track 5 (`packages/wiki`, `memory`, `evolution`), Track 6 (`packages/a2a`, `mcp`), Track 7 (`packages/eval`, `apps/desktop`, `deploy`, `benchmarks`).
 
 ### Strict Parallel Rules
 1. **Frozen Shared Files** (do NOT edit inside parallel track branches; if a contract change is needed, merge a tiny dedicated PR on `v2/harness` first and rebase):
-   - `apps/server/src/app.ts`, `apps/server/src/store.ts`, `apps/server/src/plugin-center.ts`, `apps/server/src/agent-runner.ts`, `apps/server/src/routes/index.ts`, `apps/server/src/routes/context.ts`
+   - `apps/server/src/app.ts`, `apps/server/src/store.ts`, `apps/server/src/plugin-center.ts`, `apps/server/src/agent-runner.ts`, `apps/server/src/approval.ts`, `apps/server/src/interaction.ts`, `apps/server/src/routes/index.ts`, `apps/server/src/routes/context.ts`, `apps/server/src/plugins/extensions/index.ts`, `apps/server/src/plugins/extensions/types.ts`
    - `packages/protocol/src/index.ts`, `packages/protocol/src/api/**` (must remain 100% browser-safe with zero `node:*` imports)
    - Root `package.json`, `tsconfig.typecheck.json`, `vitest.config.ts`, `apps/server/package.json`
 2. **Use Pre-Wired Extension Slots**:
-   - HTTP routes: implement inside your track's pre-mounted `apps/server/src/routes/<track>.ts`.
-   - Kernel plugins & hooks: register inside `apps/server/src/plugins/extensions/track<N>-*.ts`.
-   - SQLite tables: define inside `apps/server/src/store-<domain>.ts` (mounted on `store.git` / `store.agents` / `store.memory` / `store.a2a`).
-   - System prompt augmentation: provide `prompt.contributor.{memory,code_intel,agents,a2a}` via `kernel.provideService`.
-   - Subagent execution override: provide `agents.runner` via `kernel.provideService`.
+   - HTTP routes: implement inside your track's pre-mounted `apps/server/src/routes/{ui-plugins,plugin-lifecycle,ops}.ts`.
+   - Kernel plugins & hooks: register inside `apps/server/src/plugins/extensions/track{8,9,10}-*.ts`.
+   - SQLite tables: define inside `apps/server/src/store-{plugins,ops}.ts` (mounted as `store.plugins` / `store.ops`; Track 9B must preserve `PluginsStore`'s `kvGet`/`kvSet`/`kvDelete`/`kvList`/`kvPurge`/`kvUsageBytes` methods consumed by Track 8B).
+   - Plugin bundle contract: Track 9B must preserve `PluginBundleManager`'s `listBundles()`, `getBundle()`, `importBundle()`, and `subscribe()` signatures consumed by Track 8B.
+   - Public signed endpoints (such as `/plugin-ui/:ticket/*`, `/hooks/:triggerId`, `/ops/callback/:token`) live outside `/api/v2/*` and MUST enforce their own cryptographic capability ticket / HMAC verification and never expose `HARNESS_AUTH_TOKEN`.
 3. Ignore untracked legacy V1 directories (`/backend/`, `/frontend/`, `/desktop/`) if present locally — they are obsolete and gitignored.
 
 ## Verification

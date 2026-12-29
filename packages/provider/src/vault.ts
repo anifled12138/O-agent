@@ -8,33 +8,43 @@ export const LEGACY_DEV_MASTER_SECRET = 'dev-harness-v2-master-secret-change-in-
  * Loads or generates a per-installation random 32-byte master secret stored in `<dataDir>/.master.key` (mode 0600).
  * Falls back transparently when decrypting legacy secrets created under the old dev default.
  */
-export function loadOrCreateMasterSecret(dataDir: string, envSecret?: string): {
+export function loadOrCreateMasterSecret(
+  dataDir: string,
+  envSecret?: string,
+  extraFallbackEnv = process.env.HARNESS_FALLBACK_MASTER_SECRETS,
+): {
   masterSecret: string;
   fallbackSecrets: string[];
 } {
+  const extraFallbacks = (extraFallbackEnv ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const withFallbacks = (masterSecret: string, defaults: string[]) => ({
+    masterSecret,
+    fallbackSecrets: Array.from(new Set([...extraFallbacks, ...defaults])).filter((s) => s && s !== masterSecret),
+  });
   if (envSecret && envSecret.trim()) {
-    return {
-      masterSecret: envSecret.trim(),
-      fallbackSecrets: envSecret.trim() === LEGACY_DEV_MASTER_SECRET ? [] : [LEGACY_DEV_MASTER_SECRET],
-    };
+    const primary = envSecret.trim();
+    return withFallbacks(primary, primary === LEGACY_DEV_MASTER_SECRET ? [] : [LEGACY_DEV_MASTER_SECRET]);
   }
   if (!dataDir || dataDir === ':memory:') {
-    return { masterSecret: randomBytes(32).toString('hex'), fallbackSecrets: [LEGACY_DEV_MASTER_SECRET] };
+    return withFallbacks(randomBytes(32).toString('hex'), [LEGACY_DEV_MASTER_SECRET]);
   }
   const keyPath = path.join(dataDir, '.master.key');
   try {
     if (existsSync(keyPath)) {
       const existing = readFileSync(keyPath, 'utf8').trim();
       if (existing.length >= 32) {
-        return { masterSecret: existing, fallbackSecrets: [LEGACY_DEV_MASTER_SECRET] };
+        return withFallbacks(existing, [LEGACY_DEV_MASTER_SECRET]);
       }
     }
     mkdirSync(dataDir, { recursive: true });
     const generated = randomBytes(32).toString('hex');
     writeFileSync(keyPath, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
-    return { masterSecret: generated, fallbackSecrets: [LEGACY_DEV_MASTER_SECRET] };
+    return withFallbacks(generated, [LEGACY_DEV_MASTER_SECRET]);
   } catch {
-    return { masterSecret: LEGACY_DEV_MASTER_SECRET, fallbackSecrets: [] };
+    return withFallbacks(LEGACY_DEV_MASTER_SECRET, []);
   }
 }
 
@@ -68,6 +78,13 @@ export class SecretVault {
   }
 
   decrypt(ciphertext: string): string {
+    return this.decryptDetailed(ciphertext).plaintext;
+  }
+
+  /**
+   * Decrypts a ciphertext and reports whether it required a fallback master secret.
+   */
+  decryptDetailed(ciphertext: string): { plaintext: string; usedFallback: boolean } {
     if (!ciphertext.startsWith('enc:v1:')) {
       throw new Error('Invalid encrypted secret format');
     }
@@ -79,16 +96,32 @@ export class SecretVault {
     const tag = Buffer.from(parts[3], 'base64');
     const data = Buffer.from(parts[4], 'base64');
     try {
-      return this.decryptWithKey(this.key, iv, tag, data);
+      return { plaintext: this.decryptWithKey(this.key, iv, tag, data), usedFallback: false };
     } catch (primaryErr) {
       for (const fbKey of this.fallbackKeys) {
         try {
-          return this.decryptWithKey(fbKey, iv, tag, data);
+          return { plaintext: this.decryptWithKey(fbKey, iv, tag, data), usedFallback: true };
         } catch {
           // try next fallback
         }
       }
       throw primaryErr;
     }
+  }
+
+  /**
+   * Re-encrypts a secret with the primary key if it was encrypted using a fallback key (or when force=true).
+   */
+  reencrypt(ciphertext: string, force = false): { ciphertext: string; changed: boolean } {
+    const { plaintext, usedFallback } = this.decryptDetailed(ciphertext);
+    if (!usedFallback && !force) {
+      return { ciphertext, changed: false };
+    }
+    const next = this.encrypt(plaintext);
+    const verified = this.decryptDetailed(next);
+    if (verified.usedFallback || verified.plaintext !== plaintext) {
+      throw new Error('Secret re-encryption verification failed');
+    }
+    return { ciphertext: next, changed: true };
   }
 }

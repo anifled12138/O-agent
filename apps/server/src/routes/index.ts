@@ -14,6 +14,9 @@ import { registerAgentRoutes } from './agents.js';
 import { registerMemoryRoutes } from './memory.js';
 import { registerA2ARoutes } from './a2a.js';
 import { registerEvalRoutes } from './eval.js';
+import { registerUiPluginRoutes } from './ui-plugins.js';
+import { registerPluginLifecycleRoutes } from './plugin-lifecycle.js';
+import { registerOpsRoutes } from './ops.js';
 
 export const API_ROUTE_REGISTRARS: readonly RouteRegistrar[] = [
   registerSystemRoutes,
@@ -32,6 +35,10 @@ export const API_ROUTE_REGISTRARS: readonly RouteRegistrar[] = [
   registerMemoryRoutes,
   registerA2ARoutes,
   registerEvalRoutes,
+  // Phase 2 reserved track extension slots (Track 8B / 9B / 10B)
+  registerUiPluginRoutes,
+  registerPluginLifecycleRoutes,
+  registerOpsRoutes,
 ];
 
 export { registerStaticWebRoutes };

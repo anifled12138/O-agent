@@ -134,6 +134,10 @@ export function policyAuthorizer(params: {
   };
 }
 
+export type ApprovalBrokerEvent =
+  | { type: 'requested'; approval: PendingApproval }
+  | { type: 'resolved'; approval: PendingApproval; decision: ApprovalDecision };
+
 /**
  * Real-time in-flight Approval Broker for interactive tool confirmation.
  */
@@ -145,6 +149,24 @@ export class ApprovalBroker {
       resolve: (decision: ApprovalDecision) => void;
     }
   >();
+  private readonly listeners = new Set<(event: ApprovalBrokerEvent) => void>();
+
+  subscribe(listener: (event: ApprovalBrokerEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(event: ApprovalBrokerEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Non-blocking observer isolation
+      }
+    }
+  }
 
   request(
     params: Omit<PendingApproval, 'id' | 'createdAt'>,
@@ -160,6 +182,7 @@ export class ApprovalBroker {
     const promise = new Promise<ApprovalDecision>((resolve) => {
       const onAbort = () => {
         if (this.pending.delete(approval.id)) {
+          this.notify({ type: 'resolved', approval, decision: 'deny' });
           resolve('deny');
         }
       };
@@ -174,9 +197,11 @@ export class ApprovalBroker {
         resolve: (decision) => {
           signal.removeEventListener('abort', onAbort);
           this.pending.delete(approval.id);
+          this.notify({ type: 'resolved', approval, decision });
           resolve(decision);
         },
       });
+      this.notify({ type: 'requested', approval });
     });
 
     return { approval, promise };
@@ -188,6 +213,14 @@ export class ApprovalBroker {
     if (expectedSessionId && entry.info.sessionId !== expectedSessionId) return false;
     entry.resolve(decision);
     return true;
+  }
+
+  get(approvalId: string): PendingApproval | undefined {
+    return this.pending.get(approvalId)?.info;
+  }
+
+  listAll(): PendingApproval[] {
+    return Array.from(this.pending.values()).map((v) => v.info);
   }
 
   listBySession(sessionId: string): PendingApproval[] {

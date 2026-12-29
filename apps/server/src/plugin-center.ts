@@ -1,4 +1,7 @@
 import type { VisionModels } from './plugins/vision-model.js';
+import type { ApprovalBroker } from './approval.js';
+import type { InteractionBroker } from './interaction.js';
+import type { PluginBundleManager } from './plugin-bundle.js';
 import { browserPlugin } from './plugins/browser.js';
 import { visionBridgePlugin } from './plugins/vision-bridge.js';
 import {
@@ -130,6 +133,12 @@ export class PluginCenter {
     private readonly acceptanceContract?: AcceptanceContractManager,
     private readonly runtimeKind: 'cloud' | 'local' = 'local',
     readonly visionModels?: VisionModels,
+    private readonly extras?: {
+      pluginBundleManager?: PluginBundleManager;
+      approvalBroker?: ApprovalBroker;
+      interactionBroker?: InteractionBroker;
+      dataDir?: string;
+    },
   ) {
     this.registerSpec({
       id: 'core:workspace-fs',
@@ -404,6 +413,10 @@ export class PluginCenter {
         vault: this.vault,
         runtimeHooks: this.runtimeHooks,
         runtimeKind: this.runtimeKind,
+        pluginBundleManager: this.extras?.pluginBundleManager,
+        approvalBroker: this.extras?.approvalBroker,
+        interactionBroker: this.extras?.interactionBroker,
+        dataDir: this.extras?.dataDir,
       });
     }
   }

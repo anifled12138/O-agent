@@ -238,7 +238,7 @@ export class HarnessServerApp {
       this.config.dataDir === ':memory:'
         ? path.join(os.tmpdir(), `o-agent-plugins-${this.config.runtimeId}`)
         : path.join(this.config.dataDir, 'plugins');
-    this.pluginBundleManager = new PluginBundleManager(this.kernel, this.store, pluginsRootDir);
+    this.pluginBundleManager = new PluginBundleManager(this.kernel, this.store, pluginsRootDir, this.vault);
     this.pluginCenter = new PluginCenter(
       this.kernel,
       this.store,
@@ -250,6 +250,12 @@ export class HarnessServerApp {
       this.acceptanceContract,
       config.runtimeKind,
       new VisionModels(this.store, (provider, model) => this.resolveModelClient(provider, model)),
+      {
+        pluginBundleManager: this.pluginBundleManager,
+        approvalBroker: this.approvalBroker,
+        interactionBroker: this.interactionBroker,
+        dataDir: this.config.dataDir,
+      },
     );
 
     // Reactive Wakeup Dispatcher

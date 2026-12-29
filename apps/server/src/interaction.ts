@@ -16,12 +16,38 @@ interface PendingEntry {
   reject: (err: Error) => void;
 }
 
+export type InteractionBrokerEvent =
+  | { type: 'asked'; question: PendingQuestion }
+  | { type: 'answered'; question: PendingQuestion; answer: string };
+
 /**
  * Live Promise gate for the `ask_user` interaction plugin.
  * Suspends the in-flight agent loop while the frontend renders a structured option card.
  */
 export class InteractionBroker {
   private readonly pending = new Map<string, PendingEntry>();
+  private readonly listeners = new Set<(event: InteractionBrokerEvent) => void>();
+
+  subscribe(listener: (event: InteractionBrokerEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(event: InteractionBrokerEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Non-blocking observer isolation
+      }
+    }
+  }
+
+  listAll(): PendingQuestion[] {
+    return Array.from(this.pending.values()).map((e) => e.question);
+  }
 
   listBySession(sessionId: string): PendingQuestion[] {
     const out: PendingQuestion[] = [];
@@ -61,6 +87,7 @@ export class InteractionBroker {
         question,
         resolve: (answer) => {
           cleanup();
+          this.notify({ type: 'answered', question, answer });
           resolve(answer);
         },
         reject: (err) => {
@@ -68,6 +95,7 @@ export class InteractionBroker {
           reject(err);
         },
       });
+      this.notify({ type: 'asked', question });
     });
 
     return { question, promise };
