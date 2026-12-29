@@ -148,8 +148,11 @@ export class DomainWikiEngine {
    * and extracts failure anti-patterns from recovery plans.
    */
   async reviewCompletedTask(params: {
-    graph: DAGGraph;
-    recoveryHistory: RecoveryPlan[];
+    graph: Pick<DAGGraph, 'taskId' | 'status' | 'title' | 'edges'> & {
+      nodes: Record<string, Pick<DAGGraph['nodes'][string],
+        'id' | 'title' | 'goal' | 'toolName' | 'effectClass' | 'status' | 'postVerifiers'>>;
+    };
+    recoveryHistory: Pick<RecoveryPlan, 'failureClass' | 'reason' | 'failedNodeId' | 'action' | 'antiConstraint'>[];
     domain: string;
     intentTags: string[];
     env: EnvFingerprint;

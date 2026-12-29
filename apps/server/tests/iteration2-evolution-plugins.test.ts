@@ -329,7 +329,7 @@ describe('Iteration 2: Pluggable MVCC Branch Staging & Zero-Resident-Token Failu
     expect(activeMainTurns.some((t) => t.content.includes('[探索分支已验证并 Squash 合并'))).toBe(true);
   });
 
-  it('distills zero-resident-token immunity cards (>=2 confirmations), injects on match, and decays on counterexamples', async () => {
+  it('distills zero-resident-token immunity cards (explicit approval), injects on match, and decays on counterexamples', async () => {
     const { server } = await createTestServer('o-iter2-immunity-');
 
     const sessRes = await server.app.request('/api/v2/sessions', {
@@ -406,11 +406,22 @@ describe('Iteration 2: Pluggable MVCC Branch Staging & Zero-Resident-Token Failu
     expect(cards1[0].status).toBe('candidate');
     expect(cards1[0].confirmations).toBe(1);
 
-    // Occurrence 2: promotes to `active` (>=2 confirmations)
+    // Repetition adds evidence, but only the inbox decision can enable automatic hints.
     await runFailureRecoveryLoop('第2次尝试读取');
     const cardAfter2 = server.store.evolution.getImmunityCard(cards1[0].id)!;
-    expect(cardAfter2.status).toBe('active');
+    expect(cardAfter2.status).toBe('candidate');
     expect(cardAfter2.confirmations).toBe(2);
+    expect(capturedRequests.flatMap(r => r.messages).some(m => m.content.includes('[踩坑免疫]'))).toBe(false);
+    expect(server.store.memory.item(cardAfter2.id)?.status).toBe('pending');
+    const decision = await server.app.request(`/api/v2/evolution/inbox/${cardAfter2.id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'accept', editedContent: '核验目标文件存在再读取' }),
+    });
+    expect(decision.status).toBe(200);
+    expect(server.store.evolution.getImmunityCard(cardAfter2.id)).toMatchObject({
+      status: 'active', recommendedFix: '核验目标文件存在再读取',
+    });
 
     // Verify 0 resident tokens in System Prompt before error occurs, and concise hint injection ONLY on match
     capturedRequests.length = 0;

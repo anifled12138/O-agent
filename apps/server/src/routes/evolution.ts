@@ -159,26 +159,40 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
   });
 
   app.patch('/api/v2/immunity/:id', async (c) => {
-    const card = ctx.store.evolution.getImmunityCard(c.req.param('id'));
-    if (!card) return c.json({ error: '免疫卡片不存在' }, 404);
     const body = (await c.req.json()) as {
       status?: 'candidate' | 'active' | 'deprecated';
       recommendedFix?: string;
       avoidAction?: string;
     };
+    const card = ctx.store.evolution.getImmunityCard(c.req.param('id'));
+    if (!card) return c.json({ error: '免疫卡片不存在' }, 404);
+    if (ctx.store.memory.item(card.id)?.status === 'pending') {
+      return c.json({ error: '请在演化收件箱审核或编辑候选' }, 409);
+    }
     if (body.status && ['candidate', 'active', 'deprecated'].includes(body.status)) {
       card.status = body.status;
-      if (body.status === 'active' && card.confidence < 0.75) card.confidence = 0.8;
+      if (body.status === 'active') {
+        card.confidence = Math.max(card.confidence, 0.8);
+        card.expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      }
     }
     if (body.recommendedFix !== undefined) card.recommendedFix = body.recommendedFix.trim();
     if (body.avoidAction !== undefined) card.avoidAction = body.avoidAction.trim();
     card.updatedAt = new Date().toISOString();
     ctx.store.evolution.saveImmunityCard(card);
-    return c.json({ ok: true, card });
+    const saved = ctx.store.evolution.getImmunityCard(card.id);
+    if (saved?.status !== card.status) throw new Error('更新免疫卡失败');
+    return c.json({ ok: true, card: saved });
   });
 
   app.delete('/api/v2/immunity/:id', (c) => {
-    ctx.store.evolution.deleteImmunityCard(c.req.param('id'));
+    const id = c.req.param('id');
+    ctx.store.memory.transaction(() => {
+      const item = ctx.store.memory.item(id);
+      if (item?.status === 'pending') ctx.store.memory.resolve(item, 'dismissed');
+      ctx.store.evolution.deleteImmunityCard(id);
+      if (ctx.store.evolution.getImmunityCard(id)) throw new Error('删除免疫卡失败');
+    });
     return c.json({ ok: true });
   });
 
