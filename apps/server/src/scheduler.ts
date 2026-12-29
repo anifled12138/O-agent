@@ -1,13 +1,13 @@
 import { cronContext } from './approval.js';
 import { newId, type RunStatus } from '@harness/protocol';
-import type { HarnessStore, ScheduledJob } from './store.js';
+import type { HarnessStore, ScheduledJob as JobRecord } from './store.js';
 
 function parseCronField(field: string, min: number, max: number): Set<number> {
   const values = new Set<number>();
   const parts = field.trim().split(',');
   for (const part of parts) {
     const stepSplit = part.split('/');
-    if (stepSplit.length > 2) throw new Error(`无效的 Cron 字段: "${field}"`);
+    if (!/^(?:\*|\d+(?:-\d+)?)(?:\/\d+)?$/.test(part)) throw new Error(`无效的 Cron 字段: "${field}"`);
     const rangePart = stepSplit[0];
     const step = stepSplit[1] !== undefined ? Number(stepSplit[1]) : 1;
     if (!Number.isInteger(step) || step <= 0) {
@@ -66,15 +66,76 @@ export function parseCronExpression(expr: string): ParsedCron {
   };
 }
 
-export function matchesCron(expr: string, date: Date): boolean {
+export type MisfirePolicy = 'skip' | 'run_once' | 'catch_up';
+export interface ScheduledJob extends JobRecord {
+  timezone?: string;
+  misfirePolicy: MisfirePolicy;
+  misfireCount: number;
+  lastMisfiredAt?: string;
+  /** UTC occurrence supplied to the executor, distinct from actual start time. */
+  scheduledFor?: string;
+}
+
+const minute = 60_000;
+const catchUpLimit = 5;
+const lookback = 31 * 24 * 60 * minute;
+
+function cronMatcher(expr: string, timezone?: string) {
   const parsed = parseCronExpression(expr);
-  return (
-    parsed.minutes.has(date.getMinutes()) &&
-    parsed.hours.has(date.getHours()) &&
-    parsed.daysOfMonth.has(date.getDate()) &&
-    parsed.months.has(date.getMonth() + 1) &&
-    parsed.daysOfWeek.has(date.getDay())
-  );
+  if (timezone !== undefined && (typeof timezone !== 'string' || /^[+-]/.test(timezone))) {
+    throw new Error('Expected an IANA timezone');
+  }
+  const clock = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone, year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', hourCycle: 'h23',
+  });
+  const offsetAt = (instant: number) => {
+    const p = Object.fromEntries(clock.formatToParts(instant).map(part => [part.type, Number(part.value)]));
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - instant;
+  };
+  // Catch-up scans backwards. Reuse the UTC offset within a stable hour and ask Intl for
+  // individual minutes across transitions, including half-hour DST changes.
+  let hourStart = NaN;
+  let offset: number | undefined;
+  return (instant: number) => {
+    const slot = Math.floor(instant / minute) * minute;
+    const hour = Math.floor(slot / (60 * minute)) * 60 * minute;
+    if (hourStart !== hour) {
+      hourStart = hour;
+      const first = offsetAt(hour);
+      offset = first === offsetAt(hour + 59 * minute) ? first : undefined;
+    }
+    const local = new Date(slot + (offset ?? offsetAt(slot)));
+    return parsed.minutes.has(local.getUTCMinutes()) && parsed.hours.has(local.getUTCHours()) &&
+      parsed.daysOfMonth.has(local.getUTCDate()) && parsed.months.has(local.getUTCMonth() + 1) &&
+      parsed.daysOfWeek.has(local.getUTCDay());
+  };
+}
+
+export function matchesCron(expr: string, date: Date, timezone?: string): boolean {
+  return cronMatcher(expr, timezone)(date.getTime());
+}
+
+// Walk real UTC minutes so nonexistent wall times never run and a DST fold has two distinct slots.
+// Count up to 31 days of downtime. Keep the newest slots and run them oldest first.
+// A matching current minute shares the per-tick budget, including run_once's single execution.
+function due(job: ScheduledJob, lastTick: number | null, now: number) {
+  const matches = cronMatcher(job.cronExpression, job.timezone);
+  const current = Math.floor(now / minute) * minute;
+  const slots = matches(current) ? [current] : [];
+  const cap = job.misfirePolicy === 'catch_up' ? catchUpLimit : job.misfirePolicy === 'run_once' ? 1 : 0;
+  let missed = 0;
+  let lastMissed: string | undefined;
+  if (lastTick !== null && now - lastTick > minute) {
+    const start = Math.max(lastTick, current - lookback - minute);
+    for (let slot = current - minute; slot > start; slot -= minute) {
+      if (!matches(slot)) continue;
+      missed++;
+      lastMissed ??= new Date(slot).toISOString();
+      if (slots.length < cap) slots.unshift(slot);
+    }
+  }
+  return { slots, missed, lastMissed };
 }
 
 /**
@@ -83,7 +144,6 @@ export function matchesCron(expr: string, date: Date): boolean {
  */
 export class CronScheduler {
   private timer: ReturnType<typeof setInterval> | null = null;
-  private readonly lastFiredMinute = new Map<string, string>();
   private readonly runningJobs = new Set<string>();
 
   constructor(
@@ -96,7 +156,7 @@ export class CronScheduler {
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      void this.tick(new Date());
+      void this.tick(new Date()).catch(() => this.store.ops.log('error', 'scheduler', 'Scheduler tick failed'));
     }, 30_000);
     // Avoid blocking Node exit in tests
     this.timer.unref?.();
@@ -109,6 +169,49 @@ export class CronScheduler {
     }
   }
 
+  private state(id: string) {
+    return this.store.ops.db.prepare('SELECT * FROM ops_schedules WHERE job_id=?').get(id);
+  }
+
+  private hydrate(job: JobRecord, row = this.state(job.id)): ScheduledJob {
+    return {
+      ...job,
+      timezone: row?.timezone ? String(row.timezone) : undefined,
+      misfirePolicy: (row?.policy ?? 'skip') as MisfirePolicy,
+      misfireCount: Number(row?.misfire_count ?? 0),
+      lastMisfiredAt: row?.last_misfired_at ? String(row.last_misfired_at) : undefined,
+    };
+  }
+
+  listJobs() {
+    return this.store.listScheduledJobs().map(job => this.hydrate(job));
+  }
+
+  getJob(id: string) {
+    const job = this.store.getScheduledJob(id);
+    if (!job) throw new Error('定时任务不存在');
+    return this.hydrate(job);
+  }
+
+  private save(job: ScheduledJob, mode: 'execution' | 'configure' | 'reschedule' = 'execution') {
+    if (mode !== 'execution') {
+      cronMatcher(job.cronExpression, job.timezone);
+      if (!['skip', 'run_once', 'catch_up'].includes(job.misfirePolicy)) throw new Error('Invalid misfire policy');
+    }
+    return this.store.ops.transaction(() => {
+      this.store.saveScheduledJob(job);
+      if (mode !== 'execution') this.store.ops.db.prepare(`INSERT INTO ops_schedules(job_id,timezone,policy) VALUES(?,?,?)
+        ON CONFLICT(job_id) DO UPDATE SET timezone=excluded.timezone, policy=excluded.policy,
+        last_tick=CASE WHEN ? THEN NULL ELSE last_tick END`)
+        .run(job.id, job.timezone ?? null, job.misfirePolicy, Number(mode === 'reschedule'));
+      const saved = this.getJob(job.id);
+      for (const key of Object.keys(job) as (keyof ScheduledJob)[]) {
+        if (saved[key] !== job[key]) throw new Error('Schedule write failed');
+      }
+      return saved;
+    });
+  }
+
   createJob(input: {
     name: string;
     cronExpression: string;
@@ -117,13 +220,14 @@ export class CronScheduler {
     providerId?: string;
     model?: string;
     enabled?: boolean;
+    timezone?: string;
+    misfirePolicy?: MisfirePolicy;
   }): ScheduledJob {
     const name = input.name?.trim();
     const prompt = input.prompt?.trim();
     const cron = input.cronExpression?.trim();
     if (!name) throw new Error('任务名称不能为空');
     if (!prompt) throw new Error('执行指令不能为空');
-    parseCronExpression(cron);
 
     const now = new Date().toISOString();
     const job: ScheduledJob = {
@@ -135,23 +239,28 @@ export class CronScheduler {
       providerId: input.providerId?.trim() || undefined,
       model: input.model?.trim() || undefined,
       enabled: input.enabled ?? true,
+      timezone: input.timezone,
+      misfirePolicy: input.misfirePolicy ?? 'skip',
+      misfireCount: 0,
       lastStatus: 'idle',
       runCount: 0,
       createdAt: now,
       updatedAt: now,
     };
-    this.store.saveScheduledJob(job);
-    return job;
+    return this.save(job, 'configure');
   }
 
   updateJob(
     id: string,
-    patch: Partial<Pick<ScheduledJob, 'name' | 'cronExpression' | 'prompt' | 'enabled' | 'workspaceDir'>>,
+    patch: Partial<Pick<ScheduledJob, 'name' | 'cronExpression' | 'prompt' | 'enabled' | 'workspaceDir' | 'timezone' | 'misfirePolicy'>>,
   ): ScheduledJob {
-    const existing = this.store.getScheduledJob(id);
-    if (!existing) throw new Error('定时任务不存在');
+    const existing = this.getJob(id);
+    const reset = (patch.enabled !== undefined && patch.enabled !== existing.enabled) ||
+      (patch.cronExpression !== undefined && patch.cronExpression.trim() !== existing.cronExpression) ||
+      (patch.timezone !== undefined && patch.timezone !== existing.timezone);
+    if (patch.timezone !== undefined) existing.timezone = patch.timezone;
+    if (patch.misfirePolicy !== undefined) existing.misfirePolicy = patch.misfirePolicy;
     if (patch.cronExpression !== undefined) {
-      parseCronExpression(patch.cronExpression);
       existing.cronExpression = patch.cronExpression.trim();
     }
     if (patch.name !== undefined && patch.name.trim()) existing.name = patch.name.trim();
@@ -159,34 +268,50 @@ export class CronScheduler {
     if (patch.enabled !== undefined) existing.enabled = Boolean(patch.enabled);
     if (patch.workspaceDir !== undefined) existing.workspaceDir = patch.workspaceDir.trim() || undefined;
     existing.updatedAt = new Date().toISOString();
-    this.store.saveScheduledJob(existing);
-    return existing;
+    return this.save(existing, reset ? 'reschedule' : 'configure');
   }
 
   async tick(now: Date): Promise<string[]> {
-    const minuteKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
+    const instant = now.getTime();
+    if (!Number.isFinite(instant)) throw new Error('Invalid tick');
     const triggered: string[] = [];
-    for (const job of this.store.listScheduledJobs()) {
-      if (!job.enabled || this.runningJobs.has(job.id)) continue;
-      if (this.lastFiredMinute.get(job.id) === minuteKey) continue;
+    await Promise.all(this.store.listScheduledJobs().map(async record => {
+      if (!record.enabled) return;
       try {
-        if (matchesCron(job.cronExpression, now)) {
-          this.lastFiredMinute.set(job.id, minuteKey);
+        const row = this.state(record.id);
+        const last = row?.last_tick == null ? null : Number(row.last_tick);
+        if (last !== null && Math.floor(last / minute) >= Math.floor(instant / minute)) return;
+        // A busy job is still observed by a healthy scheduler. Advancing its cursor prevents
+        // slow executions from recursively generating their own catch-up backlog.
+        if (this.runningJobs.has(record.id)) {
+          this.store.ops.db.prepare('UPDATE ops_schedules SET last_tick=? WHERE job_id=? AND last_tick IS ?')
+            .run(instant, record.id, last);
+          return;
+        }
+        const job = this.hydrate(record, row);
+        const { slots, missed, lastMissed } = due(job, last, instant);
+        const claimed = this.store.ops.db.prepare(`INSERT INTO ops_schedules(job_id,policy,last_tick)
+          VALUES(?, 'skip', ?) ON CONFLICT(job_id) DO UPDATE SET last_tick=excluded.last_tick,
+          misfire_count=misfire_count+?, last_misfired_at=coalesce(?,last_misfired_at)
+          WHERE last_tick IS ? RETURNING last_tick`).get(job.id, instant, missed, lastMissed ?? null, last);
+        if (claimed?.last_tick !== instant) return;
+        for (const slot of slots) {
+          const latest = this.state(job.id);
+          if (!this.store.getScheduledJob(job.id)?.enabled || latest?.last_tick == null ||
+              latest.policy !== job.misfirePolicy) break;
           triggered.push(job.id);
-          void this.runJob(job.id).catch(() => {
-            // Failure is already persisted to scheduled_jobs.last_status='error'; never crash server
-          });
+          const result = await this.runJob(job.id, new Date(slot).toISOString());
+          if (result.lastStatus !== 'ok') break;
         }
       } catch {
-        // Ignore malformed cron
+        this.store.ops.log('error', 'scheduler', 'Schedule evaluation or execution failed');
       }
-    }
+    }));
     return triggered;
   }
 
-  async runJob(id: string): Promise<ScheduledJob> {
-    const job = this.store.getScheduledJob(id);
-    if (!job) throw new Error('定时任务不存在');
+  async runJob(id: string, scheduledFor?: string): Promise<ScheduledJob> {
+    const job = this.getJob(id);
     if (this.runningJobs.has(id)) {
       throw new Error('该定时任务当前正在运行中');
     }
@@ -195,32 +320,31 @@ export class CronScheduler {
     job.lastStatus = 'running';
     job.lastRunAt = new Date().toISOString();
     job.updatedAt = job.lastRunAt;
-    this.store.saveScheduledJob(job);
-
     try {
-      const res = await cronContext.run(true, () => this.executeJob(job));
-      const latest = this.store.getScheduledJob(id) ?? job;
+      this.save(job);
+      const res = await cronContext.run(true, () => this.executeJob({ ...job, scheduledFor }));
+      const latest = this.getJob(id);
       latest.sessionId = res.sessionId;
       if (res.runStatus === 'budget_exhausted') {
         latest.lastStatus = 'budget_exhausted';
       } else if (res.runStatus === 'interrupted' || res.runStatus === 'needs_reconciliation') {
         latest.lastStatus = 'interrupted';
-      } else if (res.runStatus === 'failed' || res.runStatus === 'cancelled') {
+      } else if (res.runStatus !== undefined && res.runStatus !== 'completed') {
         latest.lastStatus = 'error';
       } else {
         latest.lastStatus = 'ok';
       }
-      latest.lastOutput = res.summary.slice(0, 600);
+      latest.lastOutput = res.summary.slice(0, 600) || undefined;
       latest.runCount = (latest.runCount ?? 0) + 1;
       latest.updatedAt = new Date().toISOString();
-      this.store.saveScheduledJob(latest);
-      return latest;
+      return this.save(latest);
     } catch (err) {
-      const latest = this.store.getScheduledJob(id) ?? job;
+      if (!this.store.getScheduledJob(id)) throw err;
+      const latest = this.getJob(id);
       latest.lastStatus = 'error';
-      latest.lastOutput = err instanceof Error ? err.message : String(err);
+      latest.lastOutput = (err instanceof Error ? err.message : String(err)) || 'Scheduled execution failed';
       latest.updatedAt = new Date().toISOString();
-      this.store.saveScheduledJob(latest);
+      this.save(latest);
       throw err;
     } finally {
       this.runningJobs.delete(id);
