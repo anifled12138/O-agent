@@ -8,7 +8,6 @@ import type {
   UiBridgeRpcResponse,
 } from '@harness/api-contracts';
 import { uiPluginsApi } from '../../services/platformApi';
-import { PREVIEW_SANDBOX_PLUGIN_HTML } from '../../services/platformMock';
 
 const HANDSHAKE_TIMEOUT_MS = 6000;
 
@@ -38,7 +37,6 @@ export function SandboxIframeHost({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const portRef = useRef<MessagePort | null>(null);
   const [ticketUrl, setTicketUrl] = useState<string | null>(null);
-  const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [nonce, setNonce] = useState('');
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -73,18 +71,13 @@ export function SandboxIframeHost({
     setStatus('loading');
     setErrorMsg(null);
     setTicketUrl(null);
-    setSrcDoc(null);
 
     void uiPluginsApi
       .mintTicket(panel.pluginId, panel.panelId)
       .then((res) => {
         if (cancelled) return;
         setNonce(res.nonce);
-        if (res.entryUrl === 'about:srcdoc') {
-          setSrcDoc(PREVIEW_SANDBOX_PLUGIN_HTML);
-        } else {
-          setTicketUrl(res.entryUrl);
-        }
+        setTicketUrl(res.entryUrl);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -110,7 +103,7 @@ export function SandboxIframeHost({
 
   // Handshake timeout circuit breaker
   useEffect(() => {
-    if (status !== 'loading' || (!ticketUrl && !srcDoc)) return;
+    if (status !== 'loading' || !ticketUrl) return;
     const timer = setTimeout(() => {
       const msg = '插件沙箱握手超时（超过 6 秒未响应 bridge:ready）';
       setStatus('error');
@@ -118,7 +111,7 @@ export function SandboxIframeHost({
       ctxRef.current.onReportCrash(msg);
     }, HANDSHAKE_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [status, ticketUrl, srcDoc]);
+  }, [status, ticketUrl]);
 
   // Cleanup MessagePort on unmount
   useEffect(() => {
@@ -293,7 +286,7 @@ export function SandboxIframeHost({
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
         >
           <RefreshCw className="w-3.5 h-3.5" />
-          重新加载沙箱
+          重试
         </button>
       </div>
     );
@@ -329,13 +322,12 @@ export function SandboxIframeHost({
         </div>
       </div>
 
-      {(ticketUrl || srcDoc) && (
+      {ticketUrl && (
         <iframe
           ref={iframeRef}
           title={`${panel.pluginName} - ${panel.title}`}
           sandbox="allow-scripts"
-          src={ticketUrl ?? undefined}
-          srcDoc={srcDoc ?? undefined}
+          src={ticketUrl}
           onLoad={handleIframeLoad}
           style={inlineAutoHeight ? { height: `${frameHeight}px` } : undefined}
           className={`w-full border-0 bg-transparent ${inlineAutoHeight ? '' : 'flex-1 min-h-[360px]'}`}

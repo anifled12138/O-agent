@@ -1,3 +1,5 @@
+import { LoadStatus } from '../LoadStatus';
+import { type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
@@ -5,12 +7,10 @@ import {
   Database,
   History,
   Layers,
-  Package,
   RefreshCw,
   RotateCcw,
   Settings2,
   ShieldAlert,
-  Sparkles,
   Trash2,
   Upload,
   X,
@@ -20,7 +20,7 @@ import type {
   PluginBundleLifecycleSummary,
   PluginUpgradePreview,
 } from '@harness/api-contracts';
-import { pluginLifecycleApi, type DataSourceKind } from '../../services/platformApi';
+import { pluginLifecycleApi } from '../../services/platformApi';
 import { PermissionDiffModal } from './PermissionDiffModal';
 import { PluginSettingsForm } from './PluginSettingsForm';
 
@@ -32,19 +32,15 @@ function formatBytes(bytes: number): string {
 
 export function PluginBundlesPane({
   mountedPanels,
-  contractMock,
-  onToggleContractMock,
   onRefreshGlobal,
   onToast,
 }: {
   mountedPanels: MountedUiPanelView[];
-  contractMock: boolean;
-  onToggleContractMock: () => void;
   onRefreshGlobal: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
   const [items, setItems] = useState<PluginBundleLifecycleSummary[]>([]);
-  const [source, setSource] = useState<DataSourceKind>('unavailable');
+  const [loadState, setLoadState] = useState<DomainState>();
   const [loading, setLoading] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<'versions' | 'settings' | 'ui'>('versions');
@@ -68,12 +64,13 @@ export function PluginBundlesPane({
     try {
       const res = await pluginLifecycleApi.listLifecycles();
       setItems(res.data);
-      setSource(res.source);
+      setLoadState(res);
       setSelectedId((prev) => (prev && res.data.some((b) => b.id === prev) ? prev : (res.data[0]?.id ?? null)));
+      return res;
     } finally {
       setLoading(false);
     }
-  }, [contractMock]);
+  }, []);
 
   useEffect(() => {
     void loadAll();
@@ -81,6 +78,20 @@ export function PluginBundlesPane({
 
   const selected = items.find((b) => b.id === selectedId) ?? null;
   const selectedPanels = selected ? mountedPanels.filter((p) => p.pluginId === selected.id) : [];
+
+  async function refreshVersion(id: string, version: string) {
+    const result = await loadAll();
+    await onRefreshGlobal();
+    if (result.source !== 'live') throw new Error('无法确认当前插件版本，请刷新后检查');
+    const current = result.data.find(item => item.id === id);
+    if (current?.pendingUpgrade?.version === version) {
+      onToast(`插件 ${id} v${version} 等待权限审批`);
+    } else if (current?.activeVersion === version) {
+      onToast(`当前插件版本为 ${id} v${version}`);
+    } else {
+      throw new Error('插件版本尚未生效');
+    }
+  }
 
   async function handlePreviewImport() {
     let parsed: Record<string, unknown>;
@@ -112,9 +123,7 @@ export function PluginBundlesPane({
       await pluginLifecycleApi.installVersion(parsed, false);
       setImporting(false);
       setImportJson('');
-      onToast(`已安装并激活 ${preview.pluginName} v${preview.targetVersion}`);
-      await loadAll();
-      await onRefreshGlobal();
+      await refreshVersion(preview.pluginId, preview.targetVersion);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -133,10 +142,8 @@ export function PluginBundlesPane({
         setImporting(false);
         setImportJson('');
       }
-      onToast(`已批准扩权并切换至 ${diffModal.pluginName} v${diffModal.targetVersion}`);
       setDiffModal(null);
-      await loadAll();
-      await onRefreshGlobal();
+      await refreshVersion(diffModal.pluginId, diffModal.targetVersion);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -150,8 +157,12 @@ export function PluginBundlesPane({
       setBusyAction(true);
       try {
         await pluginLifecycleApi.rejectUpgrade(diffModal.pluginId, diffModal.targetVersion);
-        onToast(`已拒绝升级 v${diffModal.targetVersion}，保留当前运行版本`);
-        await loadAll();
+        const result = await loadAll();
+        const current = result.data.find(item => item.id === diffModal.pluginId);
+        if (!current || current.pendingUpgrade?.version === diffModal.targetVersion) {
+          throw new Error('未能确认升级审批状态');
+        }
+        onToast(`已拒绝升级 v${diffModal.targetVersion}`);
       } catch (err) {
         onToast(err instanceof Error ? err.message : String(err), true);
       } finally {
@@ -166,9 +177,7 @@ export function PluginBundlesPane({
     setBusyAction(true);
     try {
       await pluginLifecycleApi.rollback(pluginId, version);
-      onToast(`已校验摘要并回滚至 v${version}`);
-      await loadAll();
-      await onRefreshGlobal();
+      await refreshVersion(pluginId, version);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -181,8 +190,11 @@ export function PluginBundlesPane({
     setBusyAction(true);
     try {
       await pluginLifecycleApi.purgeData(pluginId);
-      onToast('已彻底清除插件私有存储与配置');
-      await loadAll();
+      const result = await loadAll();
+      if (result.data.find(item => item.id === pluginId)?.kvBytesUsed !== 0) {
+        throw new Error('未能确认插件私有存储已清空');
+      }
+      onToast('插件私有存储已清空');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -197,9 +209,12 @@ export function PluginBundlesPane({
     setBusyAction(true);
     try {
       await pluginLifecycleApi.uninstall(pluginId);
-      onToast(`已卸载插件 ${pluginName}`);
-      await loadAll();
+      const result = await loadAll();
       await onRefreshGlobal();
+      if (result.source !== 'live' || result.data.some(item => item.id === pluginId)) {
+        throw new Error('未能确认插件卸载结果');
+      }
+      onToast(`已卸载插件 ${pluginName}`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -207,28 +222,8 @@ export function PluginBundlesPane({
     }
   }
 
-  if (source === 'unavailable') {
-    return (
-      <div className="max-w-3xl mx-auto px-6 py-10">
-        <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
-          <Package className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
-          <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-            插件版本治理与权限 Diff 服务尚未挂载
-          </div>
-          <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
-            等待 Track 9B 后端合入后自动呈现多版本归档、一键回滚、扩权再审批与自动设置表单；可先开启契约预览体验完整交互。
-          </p>
-          <button
-            type="button"
-            onClick={onToggleContractMock}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            开启契约预览
-          </button>
-        </div>
-      </div>
-    );
+  if (loadState?.source !== 'live') {
+    return <LoadStatus label="插件包" state={loadState} retry={loadAll} />;
   }
 
   return (
@@ -238,11 +233,6 @@ export function PluginBundlesPane({
         <div className="p-3.5 border-b border-zinc-200/80 dark:border-zinc-800 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">插件包与版本</span>
-            {source === 'contract_preview' && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium shrink-0">
-                预览
-              </span>
-            )}
           </div>
           <div className="flex items-center gap-1 shrink-0">
             <button

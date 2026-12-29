@@ -262,12 +262,12 @@ export function ToolDetailPane({
             </span>
             <span className="text-[11px] text-zinc-400">累计验证 {tool.evidenceCount} 次</span>
             {tool.suspendedForFailures && <span className="text-xs text-amber-700 dark:text-amber-300">连续三个任务执行失败，已暂停。修复或回滚后可重新启用。</span>}
-            {tool.stats && <span className="text-xs text-zinc-500">成功 {tool.stats.successes} · 失败 {tool.stats.failures}</span>}
+            {tool.stats && <span className="text-xs text-zinc-500">成功 {tool.stats.successes} / 失败 {tool.stats.failures}</span>}
           </div>
         </div>
 
         {tool.tier === 'L1_FRAGMENT' && <details className="w-full text-xs text-zinc-500">
-          <summary className="cursor-pointer">固化校验 · 输入至少两组不同的测试用例</summary>
+          <summary className="cursor-pointer">固化校验 / 输入至少两组不同的测试用例</summary>
           <textarea value={assertions} onChange={e => setAssertions(e.target.value)} rows={3}
             aria-label="固化测试用例" placeholder={'[{"input":{"x":1},"expected":{"y":2}},{"input":{"x":3},"expected":{"y":6}}]'}
             className="mt-2 w-full rounded-lg border bg-transparent p-2 font-mono" />

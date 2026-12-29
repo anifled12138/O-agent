@@ -1,3 +1,5 @@
+import { LoadStatus } from '../components/LoadStatus';
+import { type DomainState } from '../services/httpClient';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -25,7 +27,6 @@ import type {
 import { apiFetch, type ExperienceNote } from '../api';
 import {
   memoryApi,
-  type DataSourceKind,
   type MemoryPrivacySettingsView,
 } from '../services/workbenchApi';
 import { MemoryRecallSandbox } from '../components/memory/MemoryRecallSandbox';
@@ -48,15 +49,11 @@ function estimateTokensApprox(text: string): number {
 export function NotesPage({
   notes,
   activeWorkspaceDir,
-  contractMock = false,
-  onToggleContractMock,
   onRefresh,
   onToast,
 }: {
   notes: ExperienceNote[];
   activeWorkspaceDir?: string;
-  contractMock?: boolean;
-  onToggleContractMock?: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
@@ -75,7 +72,8 @@ export function NotesPage({
 
   // O-Memory V2 state
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
-  const [memSource, setMemSource] = useState<DataSourceKind>('unavailable');
+  const [privacyState, setPrivacyState] = useState<DomainState>();
+  const [memSource, setMemSource] = useState<DomainState>();
   const [creatingMem, setCreatingMem] = useState(false);
   const [newMemScope, setNewMemScope] = useState<MemoryScope>(activeWorkspaceDir ? 'project' : 'user');
   const [newMemKind, setNewMemKind] = useState<MemoryCardKind>('fact');
@@ -88,7 +86,7 @@ export function NotesPage({
   const [conflictHint, setConflictHint] = useState<MemoryRecord[] | null>(null);
 
   const [inbox, setInbox] = useState<EvolutionInboxItem[]>([]);
-  const [inboxSource, setInboxSource] = useState<DataSourceKind>('unavailable');
+  const [inboxSource, setInboxSource] = useState<DomainState>();
   const [privacy, setPrivacy] = useState<MemoryPrivacySettingsView | null>(null);
   const [exportingMd, setExportingMd] = useState(false);
   const [migratingNotes, setMigratingNotes] = useState(false);
@@ -99,14 +97,16 @@ export function NotesPage({
     const [mRes, iRes, pRes] = await Promise.all([
       memoryApi.listMemories({ workspaceDir: activeWorkspaceDir }),
       memoryApi.listEvolutionInbox(activeWorkspaceDir),
-      memoryApi.getPrivacy().catch(() => ({ data: null, source: 'unavailable' as DataSourceKind })),
+      memoryApi.getPrivacy(),
     ]);
     setMemories(mRes.data);
-    setMemSource(mRes.source);
+    setMemSource(mRes);
     setInbox(iRes.data);
-    setInboxSource(iRes.source);
+    setInboxSource(iRes);
+    setPrivacyState(pRes);
     setPrivacy(pRes.data);
-  }, [activeWorkspaceDir, contractMock]);
+    return mRes;
+  }, [activeWorkspaceDir]);
 
   useEffect(() => {
     void loadMemoryData();
@@ -233,6 +233,11 @@ export function NotesPage({
     onToast('已删除笔记');
   }
 
+  async function refreshMemoryCards() {
+    const result = await loadMemoryData();
+    if (result.source !== 'live') throw new Error(result.error);
+  }
+
   async function handleSaveMemory() {
     if (!newMemTitle.trim() || !newMemContent.trim()) return;
     try {
@@ -254,6 +259,8 @@ export function NotesPage({
       setNewMemContent('');
       setNewMemTags('');
       setNewMemPinned(false);
+      const refreshed = await loadMemoryData();
+      if (!refreshed.data.some(memory => memory.id === res.data.id)) throw new Error('未能确认记忆已保存');
       if (res.conflicts && res.conflicts.length > 0) {
         setConflictHint(res.conflicts);
         onToast(`已保存记忆，检测到 ${res.conflicts.length} 条同主题候选冲突，可考虑使用「替代升级」`);
@@ -261,7 +268,6 @@ export function NotesPage({
         setConflictHint(null);
         onToast('已保存记忆卡片');
       }
-      await loadMemoryData();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -375,7 +381,7 @@ export function NotesPage({
             <Download className="w-3.5 h-3.5" />
             {exportingMd ? '导出中...' : '导出 Markdown'}
           </button>
-          {notes.length > 0 && memSource === 'live' && (
+          {notes.length > 0 && memSource?.source === 'live' && (
             <button
               type="button"
               disabled={migratingNotes}
@@ -386,7 +392,7 @@ export function NotesPage({
               {migratingNotes ? '归并中...' : `归并 ${notes.length} 条旧笔记`}
             </button>
           )}
-          {memSource !== 'unavailable' && (
+          {memSource?.source === 'live' && (
             <button
               type="button"
               onClick={() =>
@@ -405,40 +411,44 @@ export function NotesPage({
         </div>
       </div>
 
-      {/* L1 KV-Cache Core Budget Strip */}
-      <div className="rounded-2xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-2.5">
-          <Pin className="w-4 h-4 text-emerald-500 shrink-0" />
-          <div>
-            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-              L1 常驻核心记忆快照 ({pinnedL1.length} 条置顶)
+      <LoadStatus label="隐私设置" state={privacyState} retry={loadMemoryData} />
+      {memSource?.source !== 'live' ? (
+        <LoadStatus label="长期记忆" state={memSource} retry={loadMemoryData} />
+      ) : (
+        <div className="rounded-2xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5">
+            <Pin className="w-4 h-4 text-emerald-500 shrink-0" />
+            <div>
+              <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                L1 常驻核心记忆快照 ({pinnedL1.length} 条置顶)
+              </span>
+              <span className="text-zinc-500 ml-2">
+                仅置顶项进入稳定 System Prompt 前缀，按 ID 确定性排序，零时间戳扰动
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5 tabular-nums">
+            <span
+              className={`font-mono font-medium ${
+                l1EstimatedTokens > L1_TOKEN_BUDGET
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-emerald-600 dark:text-emerald-400'
+              }`}
+            >
+              约 {l1EstimatedTokens} / {L1_TOKEN_BUDGET} Tokens
             </span>
-            <span className="text-zinc-500 ml-2">
-              仅置顶项进入稳定 System Prompt 前缀，按 ID 确定性排序，零时间戳扰动
-            </span>
+            <div className="w-24 h-1.5 rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">
+              <div
+                className={`h-full ${l1EstimatedTokens > L1_TOKEN_BUDGET ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                style={{ width: `${Math.min(100, (l1EstimatedTokens / L1_TOKEN_BUDGET) * 100)}%` }}
+              />
+            </div>
           </div>
         </div>
-        <div className="flex items-center gap-2.5 tabular-nums">
-          <span
-            className={`font-mono font-medium ${
-              l1EstimatedTokens > L1_TOKEN_BUDGET
-                ? 'text-amber-600 dark:text-amber-400'
-                : 'text-emerald-600 dark:text-emerald-400'
-            }`}
-          >
-            约 {l1EstimatedTokens} / {L1_TOKEN_BUDGET} Tokens
-          </span>
-          <div className="w-24 h-1.5 rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">
-            <div
-              className={`h-full ${l1EstimatedTokens > L1_TOKEN_BUDGET ? 'bg-amber-500' : 'bg-emerald-500'}`}
-              style={{ width: `${Math.min(100, (l1EstimatedTokens / L1_TOKEN_BUDGET) * 100)}%` }}
-            />
-          </div>
-        </div>
-      </div>
+      )}
 
       {/* Live Two-Stage Recall Debugger */}
-      {memSource !== 'unavailable' && (
+      {memSource?.source === 'live' && (
         <MemoryRecallSandbox activeWorkspaceDir={activeWorkspaceDir} onToast={onToast} />
       )}
 
@@ -569,30 +579,13 @@ export function NotesPage({
       {/* Memory Card Views: preferences / facts / pitfalls / archived */}
       {(view === 'preferences' || view === 'facts' || view === 'pitfalls' || view === 'archived') && (
         <div className="space-y-3">
-          {memSource === 'unavailable' ? (
-            <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
-              <Brain className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
-              <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-                当前未连接到长期记忆后端
-              </div>
-              {onToggleContractMock && (
-                <button
-                  type="button"
-                  onClick={onToggleContractMock}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  开启契约预览
-                </button>
-              )}
-            </div>
-          ) : currentMemoryList.length === 0 ? (
+          {memSource?.source !== 'live' ? null : currentMemoryList.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center text-xs text-zinc-400">
               该分类下暂无记忆卡片
             </div>
           ) : (
             currentMemoryList.map((m) => (
-              <MemoryCardItem key={m.id} memory={m} onMutated={loadMemoryData} onToast={onToast} />
+              <MemoryCardItem key={m.id} memory={m} onMutated={refreshMemoryCards} onToast={onToast} />
             ))
           )}
         </div>
@@ -605,7 +598,7 @@ export function NotesPage({
             <div className="space-y-3">
               <div className="text-xs font-semibold text-zinc-500">已转正的常用流程 (SOP 记忆卡片)</div>
               {sopMemories.map((m) => (
-                <MemoryCardItem key={m.id} memory={m} onMutated={loadMemoryData} onToast={onToast} />
+                <MemoryCardItem key={m.id} memory={m} onMutated={refreshMemoryCards} onToast={onToast} />
               ))}
             </div>
           )}
@@ -776,15 +769,8 @@ export function NotesPage({
       {/* View: Auto-Distilled Evolution Inbox */}
       {view === 'inbox' && (
         <div className="space-y-3">
-          {inboxSource === 'contract_preview' && (
-            <div className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-              契约预览数据
-            </div>
-          )}
-          {inboxSource === 'unavailable' ? (
-            <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center text-xs text-zinc-400">
-              当前未连接到自动沉淀队列
-            </div>
+          {inboxSource?.source !== 'live' ? (
+            <LoadStatus label="自动沉淀队列" state={inboxSource} retry={loadMemoryData} />
           ) : inbox.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center text-xs text-zinc-400">
               当前没有待审核的自动沉淀建议

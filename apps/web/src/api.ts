@@ -1,3 +1,5 @@
+import { apiFetch, subscribeAuthSse } from './services/httpClient';
+export { apiFetch, getAuthToken, setAuthToken, clearAuthToken } from './services/httpClient';
 import type { PermissionProfile } from '../../../packages/protocol/src/permissions';
 export { DEFAULT_PERMISSION_PROFILE, PERMISSION_PROFILES, type PermissionProfile } from '../../../packages/protocol/src/permissions';
 
@@ -756,91 +758,17 @@ export type ChatStreamEvent =
   | { type: 'done'; message: ChatMessageItem; runStatus?: RunStatus; runId?: string }
   | { type: 'error'; error: string };
 
-let authToken = localStorage.getItem('o_agent_token') ?? '';
-
-export function setAuthToken(t: string) {
-  authToken = t;
-  localStorage.setItem('o_agent_token', t);
-}
-
-export function getAuthToken() {
-  return authToken;
-}
-
-export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(init?.headers as Record<string, string> | undefined),
-  };
-  if (authToken) headers.Authorization = `Bearer ${authToken}`;
-  const res = await fetch(url, { ...init, headers });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) throw new Error(data.error ?? `请求失败 (${res.status})`);
-  return data;
-}
-
-async function readSseStream(res: Response, onEvent: (ev: ChatStreamEvent) => void): Promise<void> {
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error ?? `请求失败 (${res.status})`);
-  }
-  if (!res.body) return;
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  const dispatchFrames = (rawFrames: string[]) => {
-    for (const frame of rawFrames) {
-      const dataLine = frame
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).trim())
-        .join('\n');
-      if (!dataLine) continue;
-      try {
-        onEvent(JSON.parse(dataLine) as ChatStreamEvent);
-      } catch {
-        // ignore malformed frame
-      }
-    }
-  };
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() ?? '';
-      dispatchFrames(frames);
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      dispatchFrames(buffer.split(/\r?\n\r?\n/));
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 export async function streamChatTurn(
   sessionId: string,
   payload: { content: string; attachments?: MessageAttachment[]; providerId?: string; model?: string; effort?: string },
   onEvent: (ev: ChatStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (authToken) headers.Authorization = `Bearer ${authToken}`;
-
-  const res = await fetch(`/api/v2/sessions/${sessionId}/chat`, {
+  return subscribeAuthSse(`/api/v2/sessions/${sessionId}/chat`, onEvent, {
     method: 'POST',
-    headers,
     body: JSON.stringify(payload),
     signal,
   });
-
-  await readSseStream(res, onEvent);
 }
 
 export async function streamStepRewrite(
@@ -850,17 +778,11 @@ export async function streamStepRewrite(
   onEvent: (ev: ChatStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (authToken) headers.Authorization = `Bearer ${authToken}`;
-
-  const res = await fetch(`/api/v2/sessions/${sessionId}/steps/${encodeURIComponent(stepId)}/rewrite`, {
+  return subscribeAuthSse(`/api/v2/sessions/${sessionId}/steps/${encodeURIComponent(stepId)}/rewrite`, onEvent, {
     method: 'POST',
-    headers,
     body: JSON.stringify(payload),
     signal,
   });
-
-  await readSseStream(res, onEvent);
 }
 
 export async function subscribeSessionStream(
@@ -869,16 +791,7 @@ export async function subscribeSessionStream(
   signal?: AbortSignal,
   fromIndex = 0,
 ): Promise<void> {
-  const headers: Record<string, string> = {};
-  if (authToken) headers.Authorization = `Bearer ${authToken}`;
-
-  const res = await fetch(`/api/v2/sessions/${sessionId}/stream?from=${fromIndex}`, {
-    method: 'GET',
-    headers,
-    signal,
-  });
-
-  await readSseStream(res, onEvent);
+  return subscribeAuthSse(`/api/v2/sessions/${sessionId}/stream?from=${fromIndex}`, onEvent, { signal });
 }
 
 // Re-export browser-safe frozen API contracts for Track 1 frontend consumers

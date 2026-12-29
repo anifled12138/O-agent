@@ -1,3 +1,5 @@
+import { LoadStatus } from './LoadStatus';
+import { getDomain, type DomainState } from '../services/httpClient';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   X,
@@ -21,7 +23,6 @@ import {
   History,
 } from 'lucide-react';
 import {
-  apiFetch,
   type AsyncTaskView,
   type BranchDetailView,
   type ChatMessageItem,
@@ -163,6 +164,7 @@ export function TrajectoryTimeline({
   onClose: () => void;
 }) {
   const [loading, setLoading] = useState(false);
+  const [failure, setFailure] = useState<DomainState>();
   const [runs, setRuns] = useState<RunRecordView[]>([]);
   const [invocations, setInvocations] = useState<ToolInvocationView[]>([]);
   const [verifications, setVerifications] = useState<VerificationReportView[]>([]);
@@ -180,34 +182,30 @@ export function TrajectoryTimeline({
     setLoading(true);
     try {
       const [runRes, branchRes, asyncRes, evRes] = await Promise.all([
-        apiFetch<{
+        getDomain<{
           runs: RunRecordView[];
           latestInvocations: ToolInvocationView[];
           latestVerifications: VerificationReportView[];
           artifacts: RunArtifactView[];
-        }>(`/api/v2/sessions/${session.id}/runs`).catch(() => ({
-          runs: [],
-          latestInvocations: [],
-          latestVerifications: [],
-          artifacts: [],
-        })),
-        apiFetch<{ branches: BranchDetailView[] }>(
+        }>(`/api/v2/sessions/${session.id}/runs`),
+        getDomain<{ branches: BranchDetailView[] }>(
           `/api/v2/sessions/${session.id}/branches`,
-        ).catch(() => ({ branches: [] })),
-        apiFetch<{ tasks: AsyncTaskView[] }>(
+        ),
+        getDomain<{ tasks: AsyncTaskView[] }>(
           `/api/v2/sessions/${session.id}/async-tasks`,
-        ).catch(() => ({ tasks: [] })),
-        apiFetch<{ events: KernelEventRecord[] }>(
+        ),
+        getDomain<{ events: KernelEventRecord[] }>(
           `/api/v2/events?afterId=start&taskId=${encodeURIComponent(session.id)}&limit=500`,
-        ).catch(() => ({ events: [] })),
+        ),
       ]);
-      setRuns(runRes.runs);
-      setInvocations(runRes.latestInvocations);
-      setVerifications(runRes.latestVerifications);
-      setArtifacts(runRes.artifacts);
-      setBranches(branchRes.branches);
-      setAsyncTasks(asyncRes.tasks);
-      setEvents(evRes.events);
+      setFailure([runRes, branchRes, asyncRes, evRes].find(result => result.source !== 'live'));
+      setRuns(runRes.data?.runs ?? []);
+      setInvocations(runRes.data?.latestInvocations ?? []);
+      setVerifications(runRes.data?.latestVerifications ?? []);
+      setArtifacts(runRes.data?.artifacts ?? []);
+      setBranches(branchRes.data?.branches ?? []);
+      setAsyncTasks(asyncRes.data?.tasks ?? []);
+      setEvents(evRes.data?.events ?? []);
     } finally {
       setLoading(false);
     }
@@ -271,7 +269,7 @@ export function TrajectoryTimeline({
         timestamp: inv.startedAt,
         category: ok ? 'tools' : 'verification',
         kind: ok ? 'tool_ok' : 'tool_err',
-        title: `调用工具 · ${inv.toolName}`,
+        title: `调用工具 / ${inv.toolName}`,
         subtitle: inv.error || inv.summary || `状态：${inv.status}`,
         statusLabel: ok ? '成功' : inv.status === 'denied' ? '已拦截' : '失败',
         statusTone: ok ? 'emerald' : 'rose',
@@ -316,8 +314,8 @@ export function TrajectoryTimeline({
         timestamp: br.createdAt,
         category: 'branches',
         kind: 'branch',
-        title: `开启探索分支 · ${br.title}`,
-        subtitle: `隔离暂存 ${br.stagedTools.length} 个工具 · ${br.stagedAutomations.length} 个待激活定时任务`,
+        title: `开启探索分支 / ${br.title}`,
+        subtitle: `隔离暂存 ${br.stagedTools.length} 个工具 / ${br.stagedAutomations.length} 个待激活定时任务`,
         statusLabel: br.status === 'active' ? '隔离中' : br.status === 'committed' ? '已合并' : '已回滚支线',
         statusTone: br.status === 'committed' ? 'emerald' : br.status === 'aborted' ? 'zinc' : 'violet',
         branchId: br.id,
@@ -331,7 +329,7 @@ export function TrajectoryTimeline({
           timestamp: br.closedAt,
           category: 'branches',
           kind: 'branch',
-          title: br.status === 'committed' ? `Squash 合并分支 · ${br.title}` : `放弃并回滚分支 · ${br.title}`,
+          title: br.status === 'committed' ? `Squash 合并分支 / ${br.title}` : `放弃并回滚分支 / ${br.title}`,
           subtitle: br.summary || (br.status === 'committed' ? '资产已转正并合入主分支' : '已原子回收工作区与暂存能力，保留审计日志'),
           statusLabel: br.status === 'committed' ? 'Squash 合并' : '原子回滚',
           statusTone: br.status === 'committed' ? 'emerald' : 'amber',
@@ -350,7 +348,7 @@ export function TrajectoryTimeline({
         timestamp: t.createdAt,
         category: 'tools',
         kind: 'async_task',
-        title: `${t.kind === 'subagent' ? '并行子代理' : t.kind === 'timer' ? '定时唤醒' : '后台命令'} · ${t.title}`,
+        title: `${t.kind === 'subagent' ? '并行子代理' : t.kind === 'timer' ? '定时唤醒' : '后台命令'} / ${t.title}`,
         subtitle: t.error || t.resultSummary?.slice(0, 120) || (t.command ? `命令：${t.command}` : `状态：${t.status}`),
         statusLabel:
           t.status === 'completed'
@@ -390,10 +388,10 @@ export function TrajectoryTimeline({
         timestamp: ev.timestamp,
         category: ev.kind.includes('recovery') ? 'branches' : isAlert ? 'verification' : 'conversation',
         kind: isAlert ? 'tool_err' : 'event',
-        title: `内核审计 · ${ev.kind}`,
+        title: `内核审计 / ${ev.kind}`,
         subtitle:
           String(ev.payload.reason ?? ev.payload.summary ?? ev.payload.status ?? '') ||
-          `Epoch #${ev.epoch} · Seq #${ev.seq}`,
+          `Epoch #${ev.epoch} / Seq #${ev.seq}`,
         statusLabel: `Seq #${ev.seq}`,
         statusTone: isAlert ? 'amber' : 'zinc',
         rawPayload: ev,
@@ -472,17 +470,17 @@ export function TrajectoryTimeline({
             </span>
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-                执行轨迹时间轴 · {session.title}
+                执行轨迹时间轴 / {session.title}
               </h2>
               <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-                <span>运行 {kpi.runs} 轮 · {kpi.steps} 步</span>
+                <span>运行 {kpi.runs} 轮 / {kpi.steps} 步</span>
                 <span className="font-mono">总计 {formatTokens(kpi.totalTok)} tok</span>
                 {kpi.cacheRate > 0 && (
                   <span className="font-mono text-emerald-600 dark:text-emerald-400">
                     缓存命中 {kpi.cacheRate}%
                   </span>
                 )}
-                <span>分支 {kpi.branches} · 产物 {kpi.artifacts}</span>
+                <span>分支 {kpi.branches} / 产物 {kpi.artifacts}</span>
               </div>
             </div>
           </div>
@@ -507,7 +505,7 @@ export function TrajectoryTimeline({
           </div>
         </div>
 
-        {/* Filter & Search Toolbar */}
+        {failure && <LoadStatus label="部分轨迹数据" state={failure} retry={loadData} />}
         <div className="px-5 py-2.5 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/70 dark:bg-zinc-950/50 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
           <div className="flex flex-wrap items-center gap-1">
             {(

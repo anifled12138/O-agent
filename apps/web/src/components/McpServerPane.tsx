@@ -243,7 +243,7 @@ export function McpServerPane({
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">{server.name}</h2>
                 <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
-                  MCP · {server.transport}
+                  MCP / {server.transport}
                 </span>
                 {server.status === 'connected' ? (
                   <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400">

@@ -110,7 +110,7 @@ export function StepDependencyGraph({
             <div className="space-y-1.5">
               <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-400 px-0.5">
                 阶段 {layerIdx + 1}
-                {layer.length > 1 ? ` · ${layer.length} 个可并行步骤` : ''}
+                {layer.length > 1 ? ` / ${layer.length} 个可并行步骤` : ''}
               </div>
               <div className={layer.length > 1 ? 'grid grid-cols-2 gap-2' : 'space-y-2'}>
                 {layer.map(({ step, index }) => {

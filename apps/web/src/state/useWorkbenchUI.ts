@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { isContractMockEnabled, setContractMockEnabled } from '../services/contractMock';
 
 export type PageKey = 'chat' | 'tools' | 'notes' | 'settings' | 'plugin';
 export type BuiltinDrawerTab = 'changes' | 'browser' | 'tasks' | 'insights';
@@ -20,7 +19,6 @@ export function useWorkbenchUI() {
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [contractMock, setContractMockState] = useState<boolean>(() => isContractMockEnabled());
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -63,20 +61,6 @@ export function useWorkbenchUI() {
     setActivePluginPage({ pluginId, panelId });
     setPage('plugin');
   }, []);
-
-  const toggleContractMock = useCallback(
-    (explicit?: boolean) => {
-      const next = explicit !== undefined ? explicit : !contractMock;
-      setContractMockEnabled(next);
-      setContractMockState(next);
-      showToast(
-        next
-          ? '已开启契约预览模式（动态 UI 插件宿主、版本治理、飞书/TG/企业微信通知与监控将展示示例契约数据）'
-          : '已关闭契约预览模式，恢复仅显示后端实时数据',
-      );
-    },
-    [contractMock, showToast],
-  );
 
   const dismissOnboarding = useCallback(() => {
     localStorage.setItem(ONBOARDING_SEEN_KEY, '1');
@@ -134,8 +118,6 @@ export function useWorkbenchUI() {
     setOnboardingOpen,
     dismissOnboarding,
     maybePromptOnboarding,
-    contractMock,
-    toggleContractMock,
     toast,
     showToast,
   };

@@ -23,6 +23,7 @@ import {
   type SteeringMessageView,
   type WorkspaceFile,
 } from '../api';
+import { domainFailure, getDomain, type DomainState } from '../services/httpClient';
 import { workspaceContextApi, type WorkspaceProjectContextView } from '../services/workbenchApi';
 import type { PageKey, RightDrawerTab } from './useWorkbenchUI';
 
@@ -112,6 +113,7 @@ export function useActiveSession(params: {
   const [lastCompactSavings, setLastCompactSavings] = useState<CompactSavingsView | null>(null);
 
   // Live workspace context & files for @ mentions in MinimalComposer
+  const [sessionFailure, setSessionFailure] = useState<DomainState>();
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFile[]>([]);
   const [workspaceContext, setWorkspaceContext] = useState<WorkspaceProjectContextView>({
     rulesFile: null,
@@ -326,7 +328,7 @@ export function useActiveSession(params: {
             pendingSteering?: SteeringMessageView[];
             contextStats?: ContextStats;
           }>(`/api/v2/sessions/${id}`),
-          apiFetch<{ files: WorkspaceFile[] }>(`/api/v2/sessions/${id}/files`).catch(() => ({ files: [] })),
+          getDomain<{ files: WorkspaceFile[] }>(`/api/v2/sessions/${id}/files`),
           workspaceContextApi.getContext(id),
         ]);
         if (seq !== loadSeqRef.current || activeSessionIdRef.current !== id) return;
@@ -340,8 +342,9 @@ export function useActiveSession(params: {
           setPendingSteerCount(0);
         }
         setContextStats(res.contextStats ?? null);
-        setWorkspaceFiles(filesRes.files ?? []);
-        setWorkspaceContext(wsCtx);
+        setSessionFailure([filesRes, wsCtx].find(result => result.source !== 'live'));
+        setWorkspaceFiles(filesRes.data?.files ?? []);
+        setWorkspaceContext(wsCtx.data ?? { rulesFile: null, skills: [] });
         setSessions((prev) =>
           prev.map((s) =>
             s.id === id ? { ...res.session, lastPauseReason: res.lastPauseReason ?? null } : s,
@@ -356,7 +359,9 @@ export function useActiveSession(params: {
           setStreaming(true);
           const onEvent = createStreamDispatcher(id, { isReconnect: true });
           void subscribeSessionStream(id, onEvent, ctrl.signal, 0)
-            .catch(() => {})
+            .catch((err) => {
+              if (!ctrl.signal.aborted && activeSessionIdRef.current === id) setSessionFailure(domainFailure(err));
+            })
             .finally(() => {
               if (reconnectAbortRef.current === ctrl) {
                 reconnectAbortRef.current = null;
@@ -367,8 +372,8 @@ export function useActiveSession(params: {
               }
             });
         }
-      } catch {
-        // ignore transient switch error
+      } catch (err) {
+        if (seq === loadSeqRef.current && activeSessionIdRef.current === id) setSessionFailure(domainFailure(err));
       }
     },
     [createStreamDispatcher, setSessions],
@@ -386,6 +391,7 @@ export function useActiveSession(params: {
     setLastRecoveryReport(null);
     setLastCompactSavings(null);
     setAttachments([]);
+    setSessionFailure(undefined);
     if (activeSessionId) {
       void loadSessionDetail(activeSessionId);
     } else {
@@ -1031,6 +1037,7 @@ export function useActiveSession(params: {
     lastCompactSavings,
     workspaceFiles,
     workspaceContext,
+    sessionFailure,
     loadSessionDetail,
     createNewSession,
     handleNewChat,

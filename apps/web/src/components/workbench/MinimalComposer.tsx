@@ -57,7 +57,6 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
   { id: 'insights', command: '/insights', label: '契约与洞察', description: '查看任务验收契约、分支隔离与待审沉淀队列' },
   { id: 'compact', command: '/compact', label: '压缩上下文', description: '压缩早期对话，可在命令后加空格和保留重点' },
   { id: 'new', command: '/new', label: '新建任务', description: '开启一个干净的新对话工作台' },
-  { id: 'mock', command: '/mock', label: '切换契约预览', description: '开启或关闭未合入后端模块的契约预览数据' },
   { id: 'onboarding', command: '/onboarding', label: '新手引导', description: '重新打开 3 步工作台快速上手向导' },
 ];
 
@@ -100,7 +99,6 @@ export function MinimalComposer({
   workspaceContext,
   notes,
   runtimeKind,
-  contractMock,
   onRunSlashCommand,
 }: {
   input: string;
@@ -135,7 +133,6 @@ export function MinimalComposer({
   workspaceContext: WorkspaceProjectContextView;
   notes: ExperienceNote[];
   runtimeKind: 'cloud' | 'local';
-  contractMock: boolean;
   onRunSlashCommand: (commandId: string) => void;
 }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -561,9 +558,6 @@ export function MinimalComposer({
                 规范: {workspaceContext.rulesFile}
                 {workspaceContext.rulesTruncated ? ' (超长指针)' : ''}
               </span>
-            )}
-            {contractMock && (
-              <span className="text-amber-600 dark:text-amber-400 font-medium">契约预览已开启</span>
             )}
           </div>
 

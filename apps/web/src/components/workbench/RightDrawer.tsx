@@ -26,10 +26,8 @@ export function RightDrawer({
   streaming,
   fileToOpen,
   lastRecoveryReport,
-  contractMock,
   dark = false,
   drawerPanels = [],
-  onToggleContractMock,
   onRewriteStep,
   onRollbackStep,
   onOpenArtifactFile,
@@ -47,10 +45,8 @@ export function RightDrawer({
   streaming: boolean;
   fileToOpen?: string | null;
   lastRecoveryReport: ContextRecoveryReport | null;
-  contractMock: boolean;
   dark?: boolean;
   drawerPanels?: MountedUiPanelView[];
-  onToggleContractMock: () => void;
   onRewriteStep: (stepId: string, instruction: string, restoreCheckpoint: boolean) => Promise<void>;
   onRollbackStep: (stepId: string) => Promise<void>;
   onOpenArtifactFile: (relPath: string) => void;
@@ -135,8 +131,6 @@ export function RightDrawer({
         <DiffReviewPane
           session={session}
           fileToOpen={fileToOpen}
-          contractMock={contractMock}
-          onToggleContractMock={onToggleContractMock}
           onToast={onToast}
         />
       )}
@@ -156,8 +150,6 @@ export function RightDrawer({
       {activeTab === 'tasks' && (
         <TasksAgentsPane
           session={session}
-          contractMock={contractMock}
-          onToggleContractMock={onToggleContractMock}
           onSessionMutated={onSessionMutated}
           onToast={onToast}
         />
@@ -169,8 +161,6 @@ export function RightDrawer({
           session={session}
           streaming={streaming}
           lastRecoveryReport={lastRecoveryReport}
-          contractMock={contractMock}
-          onToggleContractMock={onToggleContractMock}
           onRewriteStep={onRewriteStep}
           onRollbackStep={onRollbackStep}
           onOpenArtifactFile={onOpenArtifactFile}

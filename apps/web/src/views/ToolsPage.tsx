@@ -58,8 +58,6 @@ export function ToolsPage({
   plugins,
   mcpServers,
   mountedPanels = [],
-  contractMock = false,
-  onToggleContractMock = () => {},
   onRefresh,
   onToast,
 }: {
@@ -67,8 +65,6 @@ export function ToolsPage({
   plugins: SubstratePluginInfo[];
   mcpServers: McpServerStatusView[];
   mountedPanels?: MountedUiPanelView[];
-  contractMock?: boolean;
-  onToggleContractMock?: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
@@ -374,14 +370,10 @@ export function ToolsPage({
         <div className="flex-1 overflow-y-auto">
           {agentsTab === 'roles' ? (
             <SubagentRolesPane
-              contractMock={contractMock}
-              onToggleContractMock={onToggleContractMock}
               onToast={onToast}
             />
           ) : (
             <A2APeersPane
-              contractMock={contractMock}
-              onToggleContractMock={onToggleContractMock}
               onToast={onToast}
             />
           )}
@@ -643,8 +635,6 @@ export function ToolsPage({
         /* Tab 1A: Unified Versioned Plugin Bundles */
         <PluginBundlesPane
           mountedPanels={mountedPanels}
-          contractMock={contractMock}
-          onToggleContractMock={onToggleContractMock}
           onRefreshGlobal={onRefresh}
           onToast={onToast}
         />

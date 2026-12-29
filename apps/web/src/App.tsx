@@ -1,3 +1,4 @@
+import { LoadStatus } from './components/LoadStatus';
 import { lazy, Suspense, useState, type DragEvent } from 'react';
 import { AuthGate } from './components/AuthGate';
 import { WorkbenchShell } from './layouts/WorkbenchShell';
@@ -38,7 +39,7 @@ export default function App() {
 
   const ui = useWorkbenchUI();
   const data = useGlobalData(ui.maybePromptOnboarding);
-  const uiPanels = useMountedUiPanels(ui.contractMock);
+  const uiPanels = useMountedUiPanels(data.initialLoaded && !data.authLocked);
   const sess = useActiveSession({
     health: data.health,
     nodes: data.nodes,
@@ -97,9 +98,6 @@ export default function App() {
         break;
       case 'new':
         sess.handleNewChat();
-        break;
-      case 'mock':
-        ui.toggleContractMock();
         break;
       case 'onboarding':
         ui.setOnboardingOpen(true);
@@ -209,7 +207,6 @@ export default function App() {
             rightOpen={ui.rightOpen}
             rightTab={ui.rightTab}
             timelineOpen={ui.timelineOpen}
-            contractMock={ui.contractMock}
             topbarWidgets={topbarWidgets}
             activeTopbarWidgetKey={activeTopbarWidget ? openTopbarWidgetKey : null}
             activePluginTitle={activeSidebarPlugin?.title ?? null}
@@ -223,20 +220,24 @@ export default function App() {
             onSaveWorkspace={sess.handleSaveWorkspace}
             onSwitchNode={sess.handleSwitchNode}
             onHandoff={sess.handleHandoff}
-            onToggleContractMock={() => ui.toggleContractMock()}
             onClickTopbarWidget={handleClickTopbarWidget}
           />
         }
         main={
           <Suspense fallback={LazyFallback}>
+            {data.failure && <LoadStatus label="工作台数据" state={data.failure} retry={data.refreshGlobal} />}
+            {uiPanels.failure && <LoadStatus label="插件面板同步" state={uiPanels.failure} retry={uiPanels.retry} />}
+            {ui.page === 'chat' && sess.sessionFailure && sess.activeSessionId && (
+              <LoadStatus label="会话数据" state={sess.sessionFailure} retry={() => {
+                if (sess.activeSessionId) void sess.loadSessionDetail(sess.activeSessionId);
+              }} />
+            )}
             {ui.page === 'tools' && (
               <ToolsPage
                 tools={data.tools}
                 plugins={data.plugins}
                 mcpServers={data.mcpServers}
                 mountedPanels={uiPanels.panels}
-                contractMock={ui.contractMock}
-                onToggleContractMock={() => ui.toggleContractMock()}
                 onRefresh={async () => {
                   await data.refreshGlobal();
                   await uiPanels.refreshPanels();
@@ -277,8 +278,6 @@ export default function App() {
               <NotesPage
                 notes={data.notes}
                 activeWorkspaceDir={sess.activeSession?.workspaceDir}
-                contractMock={ui.contractMock}
-                onToggleContractMock={() => ui.toggleContractMock()}
                 onRefresh={data.refreshGlobal}
                 onToast={ui.showToast}
               />
@@ -292,8 +291,6 @@ export default function App() {
                 cloudLink={data.cloudLink}
                 dark={ui.dark}
                 settingsPanels={settingsPanels}
-                contractMock={ui.contractMock}
-                onToggleContractMock={() => ui.toggleContractMock()}
                 onOrderChanged={data.setModelOrder}
                 onPulledSession={(sid) => {
                   sess.setActiveSessionId(sid);
@@ -354,7 +351,6 @@ export default function App() {
                 workspaceContext={sess.workspaceContext}
                 notes={data.notes}
                 runtimeKind={runtimeKind}
-                contractMock={ui.contractMock}
                 pluginCtx={{
                   matchToolCards: uiPanels.matchToolCards,
                   dark: ui.dark,
@@ -390,10 +386,8 @@ export default function App() {
                 streaming={sess.streaming}
                 fileToOpen={ui.fileToOpen}
                 lastRecoveryReport={sess.lastRecoveryReport}
-                contractMock={ui.contractMock}
                 dark={ui.dark}
                 drawerPanels={drawerPanels}
-                onToggleContractMock={() => ui.toggleContractMock()}
                 onRewriteStep={sess.handleRewriteStep}
                 onRollbackStep={sess.handleRollbackStep}
                 onOpenArtifactFile={ui.openWorkspaceFile}
@@ -431,7 +425,6 @@ export default function App() {
         open={ui.commandPaletteOpen}
         sessions={data.sessions}
         dark={ui.dark}
-        contractMock={ui.contractMock}
         onClose={() => ui.setCommandPaletteOpen(false)}
         onNewChat={sess.handleNewChat}
         onSelectSession={(sid) => {
@@ -441,7 +434,6 @@ export default function App() {
         onSelectPage={ui.setPage}
         onOpenDrawerTab={(tab) => void ensureSessionAndOpenDrawer(tab)}
         onToggleDark={() => ui.setDark((d) => !d)}
-        onToggleContractMock={() => ui.toggleContractMock()}
         onOpenOnboarding={() => ui.setOnboardingOpen(true)}
       />
 

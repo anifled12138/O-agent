@@ -1,18 +1,16 @@
+import { LoadStatus } from '../LoadStatus';
+import { type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useState } from 'react';
-import { Globe, Network, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
+import { Globe, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import type { A2AAgentCard, A2APeerRecord, A2ATaskSummary } from '@harness/api-contracts';
-import { a2aApi, type DataSourceKind } from '../../services/workbenchApi';
+import { a2aApi } from '../../services/workbenchApi';
 
 export function A2APeersPane({
-  contractMock,
-  onToggleContractMock,
   onToast,
 }: {
-  contractMock: boolean;
-  onToggleContractMock: () => void;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [source, setSource] = useState<DataSourceKind>('unavailable');
+  const [loadState, setLoadState] = useState<DomainState>();
   const [card, setCard] = useState<A2AAgentCard | null>(null);
   const [peers, setPeers] = useState<A2APeerRecord[]>([]);
   const [tasks, setTasks] = useState<A2ATaskSummary[]>([]);
@@ -26,14 +24,15 @@ export function A2APeersPane({
     setLoading(true);
     try {
       const res = await a2aApi.getOverview();
-      setSource(res.source);
+      setLoadState(res);
       setCard(res.data.card);
       setPeers(res.data.peers);
       setTasks(res.data.tasks);
+      return res;
     } finally {
       setLoading(false);
     }
-  }, [contractMock]);
+  }, []);
 
   useEffect(() => {
     void loadOverview();
@@ -42,7 +41,7 @@ export function A2APeersPane({
   async function handleAdd() {
     if (!url.trim()) return;
     try {
-      await a2aApi.addPeer({
+      const added = await a2aApi.addPeer({
         name: name.trim() || undefined,
         agentCardUrl: url.trim(),
         token: token.trim() || undefined,
@@ -51,8 +50,9 @@ export function A2APeersPane({
       setName('');
       setUrl('');
       setToken('');
-      onToast('已发现并连接外部 A2A 代理节点');
-      await loadOverview();
+      const result = await loadOverview();
+      if (!result.data.peers.some(peer => peer.id === added.data.id)) throw new Error('未能确认节点已添加');
+      onToast('已添加 A2A 外部代理');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -61,8 +61,9 @@ export function A2APeersPane({
   async function handleDelete(id: string) {
     try {
       await a2aApi.deletePeer(id);
+      const result = await loadOverview();
+      if (result.source !== 'live' || result.data.peers.some(peer => peer.id === id)) throw new Error('未能确认节点已移除');
       onToast('已移除 A2A 外部代理');
-      await loadOverview();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -74,11 +75,6 @@ export function A2APeersPane({
         <div>
           <div className="flex items-center gap-2">
             <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">A2A 开放多智能体协议</h2>
-            {source === 'contract_preview' && (
-              <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-                契约预览
-              </span>
-            )}
           </div>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
             对外通过 `/.well-known/agent-card.json` 暴露 O-Agent 能力，并接入外部标准 A2A 代理进行跨系统任务委派。
@@ -93,7 +89,7 @@ export function A2APeersPane({
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
-          {source !== 'unavailable' && source !== 'auth_required' && (
+          {loadState?.source === 'live' && (
             <button
               type="button"
               onClick={() => setAdding(true)}
@@ -148,42 +144,8 @@ export function A2APeersPane({
         </div>
       )}
 
-      {source === 'auth_required' ? (
-        <div className="rounded-2xl border border-dashed border-amber-300/80 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/15 p-10 text-center space-y-3">
-          <Network className="w-8 h-8 text-amber-500 mx-auto" />
-          <div className="text-sm font-medium text-zinc-800 dark:text-zinc-100">
-            A2A 协议需要启用服务端鉴权令牌
-          </div>
-          <p className="text-xs text-zinc-600 dark:text-zinc-400 max-w-md mx-auto leading-relaxed">
-            为防止未授权的跨网络代理调用，A2A 端点要求后端配置 `HARNESS_AUTH_TOKEN`（Electron 桌面端与 Linux 云端部署会自动启用）。本地无鉴权开发模式下可先开启契约预览查看交互。
-          </p>
-          <button
-            type="button"
-            onClick={onToggleContractMock}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            开启契约预览
-          </button>
-        </div>
-      ) : source === 'unavailable' ? (
-        <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
-          <Network className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
-          <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-            等待 Track 6（A2A 协议桥接）后端合并
-          </div>
-          <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
-            当前后端尚未挂载 `/.well-known/agent-card.json` 与 `/api/v2/a2a/*`。可先开启契约预览查看 Agent Card 与委派历史界面。
-          </p>
-          <button
-            type="button"
-            onClick={onToggleContractMock}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            开启契约预览
-          </button>
-        </div>
+      {loadState?.source !== 'live' ? (
+        <LoadStatus label="A2A 服务" state={loadState} retry={loadOverview} />
       ) : (
         <div className="space-y-4">
           {card && (

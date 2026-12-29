@@ -1,19 +1,17 @@
+import { LoadStatus } from '../LoadStatus';
+import { type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useState } from 'react';
-import { Bot, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
+import { Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import type { SubagentMode, SubagentRoleProfile } from '@harness/api-contracts';
-import { agentsApi, type DataSourceKind } from '../../services/workbenchApi';
+import { agentsApi } from '../../services/workbenchApi';
 
 export function SubagentRolesPane({
-  contractMock,
-  onToggleContractMock,
   onToast,
 }: {
-  contractMock: boolean;
-  onToggleContractMock: () => void;
   onToast: (msg: string, err?: boolean) => void;
 }) {
   const [roles, setRoles] = useState<SubagentRoleProfile[]>([]);
-  const [source, setSource] = useState<DataSourceKind>('unavailable');
+  const [loadState, setLoadState] = useState<DomainState>();
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
@@ -27,11 +25,12 @@ export function SubagentRolesPane({
     try {
       const res = await agentsApi.listRoles();
       setRoles(res.data);
-      setSource(res.source);
+      setLoadState(res);
+      return res;
     } finally {
       setLoading(false);
     }
-  }, [contractMock]);
+  }, []);
 
   useEffect(() => {
     void loadRoles();
@@ -63,8 +62,9 @@ export function SubagentRolesPane({
       setName('');
       setDescription('');
       setSystemPrompt('');
+      const result = await loadRoles();
+      if (!result.data.some(role => role.id === id && role.mode === mode)) throw new Error('未能确认角色配置已生效');
       onToast('已保存子代理角色配置');
-      await loadRoles();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -73,8 +73,9 @@ export function SubagentRolesPane({
   async function handleDelete(id: string) {
     try {
       await agentsApi.deleteRole(id);
+      const result = await loadRoles();
+      if (result.source !== 'live' || result.data.some(role => role.id === id)) throw new Error('未能确认角色已删除');
       onToast('已删除自定义角色');
-      await loadRoles();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -86,11 +87,6 @@ export function SubagentRolesPane({
         <div>
           <div className="flex items-center gap-2">
             <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">子代理角色库</h2>
-            {source === 'contract_preview' && (
-              <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-                契约预览
-              </span>
-            )}
           </div>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
             为调研、编码、审查、测试配置独立的执行模式（只读或独立 Git Worktree 可写隔离）、工具白名单与模型推理策略。
@@ -105,7 +101,7 @@ export function SubagentRolesPane({
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
-          {source !== 'unavailable' && (
+          {loadState?.source === 'live' && (
             <button
               type="button"
               onClick={() => setCreating(true)}
@@ -174,24 +170,8 @@ export function SubagentRolesPane({
         </div>
       )}
 
-      {source === 'unavailable' ? (
-        <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
-          <Bot className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
-          <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-            等待 Track 3（可写多代理编排）后端合并
-          </div>
-          <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
-            当前后端尚未挂载 `/api/v2/agents/roles` 接口。你可以开启契约预览查看内置的 4 套角色模板与配置流。
-          </p>
-          <button
-            type="button"
-            onClick={onToggleContractMock}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            开启契约预览
-          </button>
-        </div>
+      {loadState?.source !== 'live' ? (
+        <LoadStatus label="子代理角色" state={loadState} retry={loadRoles} />
       ) : (
         <div className="grid sm:grid-cols-2 gap-3.5">
           {roles.map((role) => (

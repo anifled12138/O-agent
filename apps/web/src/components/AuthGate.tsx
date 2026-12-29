@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { KeyRound, Eye, EyeOff, Loader2, ShieldCheck } from 'lucide-react';
-import { setAuthToken } from '../api';
+import { ApiError, apiFetch, setAuthToken } from '../services/httpClient';
 
 export function AuthGate({
   runtimeName,
@@ -21,21 +21,13 @@ export function AuthGate({
     setChecking(true);
     setError(null);
     try {
-      const res = await fetch('/api/v2/nodes', {
-        headers: { Authorization: `Bearer ${cleaned}` },
-      });
-      if (res.status === 401) {
-        setError('访问口令不正确，请重新输入');
-        return;
-      }
-      if (!res.ok) {
-        setError(`验证失败 (${res.status})`);
-        return;
-      }
+      await apiFetch('/api/v2/nodes', { token: cleaned });
       setAuthToken(cleaned);
       await onUnlocked();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '网络请求失败');
+      setError(err instanceof ApiError && err.status === 401
+        ? '访问口令不正确，请重新输入'
+        : err instanceof Error ? err.message : '网络请求失败');
     } finally {
       setChecking(false);
     }
