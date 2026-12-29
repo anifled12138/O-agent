@@ -15,7 +15,7 @@ function profileIcon(profile: PermissionProfile) {
 
 const SHORT_LABELS: Record<PermissionProfile, string> = {
   workspace_auto: '工作区自动',
-  full_auto: '全自动',
+  full_auto: '完全免审',
   ask_every_time: '每次确认',
 };
 

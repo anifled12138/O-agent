@@ -149,14 +149,14 @@ export interface ToolCallTrace {
 
 export const permissionLabels: Record<PermissionProfile, string> = {
   workspace_auto: '工作区自动（推荐）',
-  full_auto: '全自动（高危确认）',
+  full_auto: '完全免审',
   ask_every_time: '每次确认',
 };
 
 export const permissionDescriptions: Record<PermissionProfile, string> = {
-  workspace_auto: '自动执行工作区内可逆修改和预设脚本，其他命令、外部工具与动态 UI 需确认',
-  full_auto: '仅高危破坏操作与提问需确认',
-  ask_every_time: '修改文件、执行命令与外部调用前逐一确认',
+  workspace_auto: '全盘只读与工作区内可逆修改自动放行，工作区外写入、终端命令与外部工具需确认',
+  full_auto: '所有读写、跨目录操作、终端命令与外部工具零弹窗放行（可在运行监控中开关密钥库保护）',
+  ask_every_time: '全盘只读放行，修改文件、执行命令与外部调用前逐一确认',
 };
 
 export interface MessageAttachment {
@@ -612,6 +612,7 @@ export interface ChatSession {
   compactedSummary?: string;
   compactedUpToMessageId?: string;
   activeBranchId?: string | null;
+  lastPauseReason?: string | null;
   status:
     | 'idle'
     | 'running'

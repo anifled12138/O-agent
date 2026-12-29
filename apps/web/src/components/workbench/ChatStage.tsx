@@ -269,7 +269,7 @@ export function ChatStage({
                 <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                 <span className="truncate">
                   {activeSession.status === 'budget_exhausted'
-                    ? '本轮执行已自动暂停（检查点已保留），点击可继续恢复。'
+                    ? activeSession.lastPauseReason || '本轮执行已自动暂停（检查点已保留），点击可继续恢复。'
                     : '检测到上次执行意外中断，已保留全部轨迹与检查点，可一键续跑。'}
                 </span>
               </div>

@@ -428,6 +428,19 @@ export const pluginLifecycleApi = {
     }
     await apiFetch(`/api/v2/plugin-bundles/${encodeURIComponent(pluginId)}/data`, { method: 'DELETE' });
   },
+
+  async migrateLegacyTools(): Promise<{ ok: boolean; migrated: number; skipped: number }> {
+    return apiFetch<{ ok: boolean; migrated: number; skipped: number }>(
+      '/api/v2/plugin-bundles/migrate-legacy-tools',
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  },
+
+  async getBundleSource(pluginId: string): Promise<{ files: Record<string, string> }> {
+    return apiFetch<{ files: Record<string, string> }>(
+      `/api/v2/plugin-bundles/${encodeURIComponent(pluginId)}/source`,
+    );
+  },
 };
 
 /* ============================================================================
@@ -782,6 +795,34 @@ export const runtimeStrategiesApi = {
       defaultStrategyId: res.defaultStrategyId,
       strategies: res.strategies,
     };
+  },
+};
+
+export interface ApprovalSettingsView {
+  protectVaultFiles: boolean;
+}
+
+export const approvalSettingsApi = {
+  async get(): Promise<DomainResult<ApprovalSettingsView | null>> {
+    return fetchPlatformWithFallback(
+      async () => {
+        const res = await apiFetch<{ protectVaultFiles?: boolean; settings?: ApprovalSettingsView }>(
+          '/api/v2/settings/approval',
+        );
+        return res.settings ?? { protectVaultFiles: res.protectVaultFiles !== false };
+      },
+      () => ({ protectVaultFiles: true }),
+      null,
+    );
+  },
+
+  async update(patch: ApprovalSettingsView): Promise<ApprovalSettingsView> {
+    if (isContractMockEnabled()) return patch;
+    const res = await apiFetch<{ protectVaultFiles?: boolean; settings?: ApprovalSettingsView }>(
+      '/api/v2/settings/approval',
+      { method: 'PUT', body: JSON.stringify(patch) },
+    );
+    return res.settings ?? { protectVaultFiles: res.protectVaultFiles !== false };
   },
 };
 

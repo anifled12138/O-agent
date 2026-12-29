@@ -529,6 +529,13 @@ export const memoryApi = {
     return apiFetch<{ markdown: string; count: number; exportedAt: string }>(`/api/v2/memory/export${qs}`);
   },
 
+  async migrateLegacyNotes(): Promise<{ ok: boolean; migrated: number; skipped: number }> {
+    return apiFetch<{ ok: boolean; migrated: number; skipped: number }>('/api/v2/memory/migrate-legacy-notes', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
   async deleteMemory(id: string, hard = false): Promise<void> {
     if (isContractMockEnabled()) {
       contractPreviewStore.memories = contractPreviewStore.memories.filter((m) => m.id !== id);

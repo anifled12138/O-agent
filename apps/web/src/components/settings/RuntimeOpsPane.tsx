@@ -9,13 +9,16 @@ import {
   RefreshCw,
   RotateCcw,
   ScrollText,
+  ShieldCheck,
   Sparkles,
   Terminal,
 } from 'lucide-react';
 import type { RuntimeLogEntry, RuntimeOpsMetrics, SubprocessKind } from '@harness/api-contracts';
 import {
+  approvalSettingsApi,
   opsApi,
   runtimeStrategiesApi,
+  type ApprovalSettingsView,
   type DataSourceKind,
   type RuntimeStrategiesSnapshot,
 } from '../../services/platformApi';
@@ -39,23 +42,47 @@ export function RuntimeOpsPane({
   const [recyclingId, setRecyclingId] = useState<string | null>(null);
   const [runtimeStrategies, setRuntimeStrategies] = useState<RuntimeStrategiesSnapshot | null>(null);
   const [switchingStrategy, setSwitchingStrategy] = useState<string | null>(null);
+  const [approvalSettings, setApprovalSettings] = useState<ApprovalSettingsView | null>(null);
+  const [savingApproval, setSavingApproval] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [mRes, lRes, rsRes] = await Promise.all([
+      const [mRes, lRes, rsRes, apRes] = await Promise.all([
         opsApi.getMetrics(),
         opsApi.getLogs(levelFilter, moduleFilter),
         runtimeStrategiesApi.list().catch(() => ({ data: null, source: 'unavailable' as DataSourceKind })),
+        approvalSettingsApi.get().catch(() => ({ data: null, source: 'unavailable' as DataSourceKind })),
       ]);
       setSource(mRes.source);
       setMetrics(mRes.data);
       setLogs(lRes.data);
       setRuntimeStrategies(rsRes.data);
+      setApprovalSettings(apRes.data);
     } finally {
       setLoading(false);
     }
   }, [contractMock, levelFilter, moduleFilter]);
+
+  async function handleToggleVaultProtection() {
+    if (!approvalSettings) return;
+    setSavingApproval(true);
+    try {
+      const next = await approvalSettingsApi.update({
+        protectVaultFiles: !approvalSettings.protectVaultFiles,
+      });
+      setApprovalSettings(next);
+      onToast(
+        next.protectVaultFiles
+          ? '已开启免审模式下的密钥库与数据库 (.master.key / harness.db) 保护'
+          : '已关闭免审模式下的密钥库保护（完全零拦截）',
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '更新免审保护开关失败', true);
+    } finally {
+      setSavingApproval(false);
+    }
+  }
 
   async function handleSelectStrategy(strategyId: string) {
     setSwitchingStrategy(strategyId);
@@ -145,6 +172,34 @@ export function RuntimeOpsPane({
           </button>
         </div>
       </div>
+
+      {approvalSettings && (
+        <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <ShieldCheck className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
+            <div className="space-y-0.5">
+              <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                完全免审模式保护密钥库与数据库
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                开启时，「完全免审」放行一切常规读写与命令，仅对 O-Agent 自身的 .master.key 与 harness.db 询问确认。
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={savingApproval}
+            onClick={() => void handleToggleVaultProtection()}
+            className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition shrink-0 disabled:opacity-40 ${
+              approvalSettings.protectVaultFiles
+                ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            {approvalSettings.protectVaultFiles ? '已开启保护' : '已关闭（零拦截）'}
+          </button>
+        </section>
+      )}
 
       {runtimeStrategies && runtimeStrategies.strategies.length > 0 && (
         <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden">

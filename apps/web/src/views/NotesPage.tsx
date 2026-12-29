@@ -91,6 +91,7 @@ export function NotesPage({
   const [inboxSource, setInboxSource] = useState<DataSourceKind>('unavailable');
   const [privacy, setPrivacy] = useState<MemoryPrivacySettingsView | null>(null);
   const [exportingMd, setExportingMd] = useState(false);
+  const [migratingNotes, setMigratingNotes] = useState(false);
 
   const split = (value: string) => value.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
 
@@ -294,6 +295,20 @@ export function NotesPage({
     }
   }
 
+  async function handleMigrateLegacyNotes() {
+    setMigratingNotes(true);
+    try {
+      const res = await memoryApi.migrateLegacyNotes();
+      onToast(`已将 ${res.migrated} 条旧笔记归并入统一记忆库 SOP（跳过 ${res.skipped} 条）`);
+      await loadMemoryData();
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '归并旧笔记失败', true);
+    } finally {
+      setMigratingNotes(false);
+    }
+  }
+
   async function handleDecideInbox(id: string, action: 'accept' | 'dismiss') {
     try {
       await memoryApi.decideInboxItem(id, { action });
@@ -360,6 +375,17 @@ export function NotesPage({
             <Download className="w-3.5 h-3.5" />
             {exportingMd ? '导出中...' : '导出 Markdown'}
           </button>
+          {notes.length > 0 && memSource === 'live' && (
+            <button
+              type="button"
+              disabled={migratingNotes}
+              onClick={() => void handleMigrateLegacyNotes()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-950/20 font-medium disabled:opacity-40"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {migratingNotes ? '归并中...' : `归并 ${notes.length} 条旧笔记`}
+            </button>
+          )}
           {memSource !== 'unavailable' && (
             <button
               type="button"
