@@ -1,17 +1,44 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { realpath } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { applyTransaction, snapshot, type Change } from './transaction.js';
 
 const exec = promisify(execFile);
 
 async function git(cwd: string, args: string[], signal?: AbortSignal) {
-  const { stdout } = await exec('git', ['-c', 'core.hooksPath=', '-c', 'core.quotePath=false', ...args], {
+  const { stdout } = await exec('git', ['--no-optional-locks', '-c', 'core.hooksPath=', '-c', 'core.quotePath=false', ...args], {
     cwd, windowsHide: true, signal, timeout: 60000, maxBuffer: 8 * 1024 * 1024,
   });
   return stdout;
+}
+
+const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color',
+  '--src-prefix=a/', '--dst-prefix=b/', '--ignore-submodules=none'];
+
+export interface WorktreeMergeResult {
+  applied: boolean;
+  baseSha: string;
+  files: Array<{ relPath: string; additions: number; deletions: number; binary: boolean }>;
+  conflicts: Array<{ relPath: string; reason: string }>;
+  error?: string;
+}
+
+export type MergePolicy = 'atomic_all' | 'skip_conflicting';
+export interface WorktreeMergeOptions {
+  signal?: AbortSignal;
+  /** Dirty targets are always protected, even when false. */
+  rejectDirtyTargets?: boolean;
+}
+
+function overlaps(left: string, right: string) {
+  const a = process.platform === 'win32' ? left.toLowerCase() : left;
+  const b = process.platform === 'win32' ? right.toLowerCase() : right;
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
 // Each task owns a fresh branch. Never reset, stage or clean the parent checkout.
@@ -22,9 +49,11 @@ export class TaskWorktree {
   private base = '';
   private added = false;
 
-  constructor(private readonly root: string) {}
+  private readonly root: string;
+  constructor(root: string) { this.root = path.resolve(root); }
 
   async open(signal: AbortSignal) {
+    if (this.base) throw new Error('Worktree already opened');
     const top = (await git(this.root, ['rev-parse', '--show-toplevel'], signal)).trim();
     if (await realpath(top) !== await realpath(this.root)) throw new Error('可写任务必须使用 Git 仓库根目录');
     this.base = (await git(this.root, ['rev-parse', '--verify', 'HEAD'], signal)).trim();
@@ -37,27 +66,136 @@ export class TaskWorktree {
       throw new Error('工作树起点校验失败');
   }
 
-  async review(signal: AbortSignal) {
+  private async files(signal?: AbortSignal) {
+    if (!this.added) throw new Error('Worktree is not open');
     // Intent-to-add includes new files without staging their contents.
-    await git(this.dir, ['add', '-N', '--', '.'], signal);
-    const args = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames'];
-    const stats = await git(this.dir, [...args, '--numstat', '-z', this.base, '--'], signal);
-    const files = stats.split('\0').filter(Boolean).map(line => {
+    const intent = () => git(this.dir, ['add', '-N', '--', '.'], signal);
+    try {
+      await intent();
+    } catch (error) {
+      // Concurrent Windows checkouts can race to install the shared empty blob.
+      if (process.platform !== 'win32' || !String(error).includes('cannot create an empty blob')) throw error;
+      await delay(100);
+      await intent();
+    }
+    const stats = await git(this.dir, [...diff, '--numstat', '-z', this.base, '--'], signal);
+    return stats.split('\0').filter(Boolean).map(line => {
       const [added, deleted, ...name] = line.split('\t');
       return { relPath: name.join('\t'), binary: added === '-', additions: Number(added) || 0, deletions: Number(deleted) || 0 };
     });
-    const patch = await git(this.dir, [...args, this.base, '--'], signal);
+  }
+
+  async review(signal: AbortSignal) {
+    const files = await this.files(signal);
+    const patch = await git(this.dir, [...diff, this.base, '--'], signal);
     return { baseSha: this.base, files, patch: patch.slice(0, 64000), truncated: patch.length > 64000 };
+  }
+
+  async mergeBack(options: WorktreeMergeOptions = {}): Promise<WorktreeMergeResult> {
+    return (await TaskWorktree.mergeBatch([this], 'atomic_all', options))[0];
+  }
+
+  private async checkPatch(signal?: AbortSignal) {
+    const temp = await mkdtemp(path.join(tmpdir(), 'o-patch-'));
+    try {
+      const patch = path.join(temp, 'changes.patch');
+      await git(this.dir, [...diff, '--binary', '--full-index', '--output=' + patch, this.base, '--'], signal);
+      await git(this.root, ['apply', '--check', '--whitespace=nowarn', patch], signal);
+    } finally {
+      await rm(temp, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+
+  // Preflight the entire batch before the first write. All accepted tasks share
+  // one undo log, including when skipping tasks with conflicting paths.
+  static async mergeBatch(trees: TaskWorktree[], policy: MergePolicy, { signal }: WorktreeMergeOptions = {}) {
+    const results: WorktreeMergeResult[] = trees.map(t => ({
+      applied: false, baseSha: t.base, files: [], conflicts: [],
+    }));
+    if (!trees.length) return results;
+    const root = trees[0].root;
+    try {
+      for (const [i, tree] of trees.entries()) {
+        if (tree.root !== root) throw new Error('Cannot merge different repositories');
+        results[i].files = await tree.files(signal);
+      }
+      const plans = results.map((): Change[] => []);
+      for (const [i, result] of results.entries()) {
+        for (const { relPath } of result.files) {
+          if (results.some(other => other !== result && other.files.some(f => overlaps(f.relPath, relPath)))) {
+            result.conflicts.push({ relPath, reason: 'Overlapping subagent targets' });
+            continue;
+          }
+          signal?.throwIfAborted();
+          try {
+            plans[i].push(await snapshot(root, trees[i].dir, relPath));
+          } catch (error) {
+            result.conflicts.push({ relPath, reason: String(error) });
+          }
+        }
+      }
+      // Check after capturing preimages: edits made during preparation show up
+      // here, and later edits fail the kernel's compare-and-replace check.
+      const status = await git(root, ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'], signal);
+      const dirty = status.split('\0').filter(Boolean).map(row => row.slice(3));
+      // Status can hide assume-unchanged and skip-worktree entries.
+      const tracked = await git(root, ['ls-files', '-v', '-z'], signal);
+      for (const row of tracked.split('\0')) if (/^[a-zS] /.test(row)) dirty.push(row.slice(2));
+      const head = (await git(root, ['rev-parse', '--verify', 'HEAD'], signal)).trim();
+      const accepted: WorktreeMergeResult[] = [];
+      const changes: Change[] = [];
+      for (const [i, result] of results.entries()) {
+        for (const { relPath } of result.files) {
+          if (dirty.some(name => overlaps(name, relPath)))
+            result.conflicts.push({ relPath, reason: 'Dirty or hidden parent target (uncommitted or untracked)' });
+          if (head !== result.baseSha) result.conflicts.push({ relPath, reason: 'Parent HEAD changed' });
+        }
+        if (result.conflicts.length) continue;
+        if (plans[i].length) {
+          try {
+            await trees[i].checkPatch(signal);
+          } catch (error) {
+            signal?.throwIfAborted();
+            result.error = String(error);
+            for (const { relPath } of result.files)
+              result.conflicts.push({ relPath, reason: 'git apply --check failed' });
+            continue;
+          }
+        }
+        changes.push(...plans[i]);
+        accepted.push(result);
+      }
+      if (policy !== 'skip_conflicting' && accepted.length !== trees.length)
+        throw new Error('Atomic merge blocked by conflicts');
+      await applyTransaction(changes, signal);
+      for (const result of accepted) result.applied = true;
+    } catch (error) {
+      for (const result of results) result.error ??= String(error);
+    }
+    return results;
   }
 
   async rollback() {
     if (!this.base) return;
-    if (this.added) await git(this.root, ['worktree', 'remove', '--force', this.dir]);
-    // Delete only the private ref, and only if it still points to the starting commit.
     const ref = 'refs/heads/' + this.branch;
-    if ((await git(this.root, ['for-each-ref', '--format=%(refname)', ref])).trim() === ref)
-      await git(this.root, ['update-ref', '-d', ref, this.base]);
-    const entries = await git(this.root, ['worktree', 'list', '--porcelain']);
-    if (entries.includes(this.key)) throw new Error('隔离目录清理未完成: ' + this.dir);
+    const registered = async () => (await git(this.root, ['worktree', 'list', '--porcelain'])).includes(this.key);
+    const hasRef = async () => (await git(this.root, ['for-each-ref', '--format=%(refname)', ref])).trim() === ref;
+    // A Windows file handle can briefly outlive the verification process.
+    // Re-query on retry: removal may already have unregistered this tree.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (this.added || await registered()) await git(this.root, ['worktree', 'remove', '--force', this.dir]);
+        this.added = false;
+        if (await hasRef()) await git(this.root, ['branch', '-D', this.branch]);
+        if (await registered() || await hasRef() || lstatSync(this.dir, { throwIfNoEntry: false }))
+          throw new Error('隔离目录清理未完成: ' + this.dir);
+        this.base = '';
+        return;
+      } catch (error) {
+        this.added = false;
+        if (attempt >= 3) throw error;
+        await delay(100 * (attempt + 1));
+      }
+    }
   }
 }
