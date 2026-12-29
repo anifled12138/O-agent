@@ -15,6 +15,7 @@ import {
 } from '@harness/provider';
 import type { ServerRouteContext } from './context.js';
 import type { StoredProvider } from '../store.js';
+import { providerApiKey } from '../store-providers.js';
 
 function matchesEndpoint(provider: StoredProvider, kind: ProviderConfig['kind'], baseUrl: string) {
   return provider.kind === kind && provider.baseUrl.trim().replace(/\/+$/, '') === baseUrl.trim().replace(/\/+$/, '');
@@ -99,7 +100,7 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
         baseUrl = baseUrl || existing.baseUrl;
         // Only attach stored secret when baseUrl matches the saved provider endpoint (prevents key exfiltration)
         if (!apiKey && matchesEndpoint(existing, kind, baseUrl) && existing.encryptedApiKey) {
-          apiKey = ctx.vault.decrypt(existing.encryptedApiKey);
+          apiKey = providerApiKey(existing, ctx.vault);
         }
       }
 
@@ -300,7 +301,7 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
         const sameBase = existing && matchesEndpoint(existing, kind, baseUrl);
         const apiKey =
           body.apiKey?.trim() ||
-          (sameBase && existing?.encryptedApiKey ? ctx.vault.decrypt(existing.encryptedApiKey) : undefined);
+          (sameBase ? providerApiKey(existing, ctx.vault) : undefined);
         const option = sameBase ? existing.models.find((m) => m.id === model) : undefined;
         client = createModelClient({
           id: 'test_conn',
@@ -323,7 +324,7 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
         const option = existing?.models.find(m => m.id === model);
         if (probe.truncated || !existing || !option || !matchesEndpoint(existing, kind, baseUrl) ||
             !isDeepStrictEqual(existing, ctx.store.getProvider(existing.id)) ||
-            (body.apiKey?.trim() && (!existing.encryptedApiKey || apiKey !== ctx.vault.decrypt(existing.encryptedApiKey)))) {
+            (body.apiKey?.trim() && (!existing.encryptedApiKey || apiKey !== providerApiKey(existing, ctx.vault)))) {
           return c.json({ probe, applied: false });
         }
         const provider = applyProbe(ctx, existing, option, probe);

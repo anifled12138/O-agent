@@ -1,0 +1,196 @@
+import { computeDigest, type CapabilityContract, type PluginPublicSettingsView } from '@harness/protocol';
+import type { KernelPlugin, Microkernel } from '@harness/kernel';
+import { HostResourceBroker, runBrokeredCapability, runPureFragment } from '@harness/sandbox';
+import type { SecretVault } from '@harness/provider';
+import type { HarnessStore } from './store.js';
+import { legacyBundleKey, readToolSecrets } from './tool-manager-runtime.js';
+import { toolEffectClass } from './tool-manager-definitions.js';
+import { dependency, validateField } from './plugins/extensions/track9-plugin-lifecycle.js';
+import type { InternalBundleRecord } from './plugin-bundle-types.js';
+
+export class BundleRuntime {
+  constructor(
+    private readonly kernel: Microkernel,
+    private readonly store: HarnessStore,
+    private readonly bundles: ReadonlyMap<string, InternalBundleRecord>,
+    private readonly vault?: SecretVault,
+  ) {}
+
+  private get dao() { return this.store.plugins; }
+
+  async unmount(id: string) {
+    const report = await this.kernel.unmountPlugin(id);
+    if (report.errors.length || this.kernel.getPluginState(id) !== 'unmounted')
+      throw new Error('卸载插件失败：' + report.errors.join(', '));
+    return report.suspendedDependents;
+  }
+
+  requireBundle(id: string) {
+    const rec = this.bundles.get(id);
+    if (!rec) throw new Error('插件包不存在');
+    return rec;
+  }
+
+  getSettings(id: string): PluginPublicSettingsView {
+    const schema = structuredClone(this.requireBundle(id).manifest.settingsSchema ?? []);
+    const saved = this.dao.settings(id);
+    const values: PluginPublicSettingsView['values'] = {};
+    const secretHints: PluginPublicSettingsView['secretHints'] = {};
+    for (const field of schema) {
+      const key = field.key;
+      if (field.type === 'secret') {
+        secretHints[key] = saved.encrypted[key] ? { configured: true, hint: '••••••••' } : { configured: false };
+      } else {
+        const value = saved.values[key] ?? field.default;
+        if (value !== undefined) values[key] = value;
+      }
+    }
+    return { pluginId: id, schema, values, secretHints, updatedAt: saved.updatedAt };
+  }
+
+  putSettings(id: string, values: Record<string, unknown>, secrets: Record<string, unknown> = {}) {
+    const { schema } = this.getSettings(id);
+    for (const [secret, data] of [[false, values], [true, secrets]] as const) {
+      if (!data || typeof data !== 'object' || Array.isArray(data) ||
+          Object.keys(data).some(k => !schema.some(f => f.key === k && (f.type === 'secret') === secret)))
+        throw new Error('未知字段或 secret 分区错误');
+    }
+    const next = this.dao.settings(id);
+    for (const f of schema) {
+      const k = f.key;
+      if (f.type === 'secret') {
+        delete next.values[k];
+        const rawSecret = Object.hasOwn(secrets, k) ? secrets[k] :
+          next.encrypted[k] ? this.vault?.decrypt(next.encrypted[k]) : undefined;
+        const value = rawSecret === null ? undefined : rawSecret;
+        validateField(f, value);
+        if (value === '' || value === undefined) delete next.encrypted[k];
+        else {
+          if (!this.vault || typeof value !== 'string') throw new Error('插件密钥不可用');
+          next.encrypted[k] = this.vault.encrypt(value);
+          if (this.vault.decrypt(next.encrypted[k]) !== value) throw new Error('密钥加密校验失败');
+        }
+      } else {
+        const value = Object.hasOwn(values, k) ? values[k] : f.default;
+        validateField(f, value);
+        if (value === undefined) delete next.values[k];
+        else next.values[k] = value as string | number | boolean;
+      }
+    }
+    return this.dao.atomic(() => {
+      this.dao.saveSettings(id, next);
+      return this.getSettings(id);
+    });
+  }
+
+  private async invokeRelease(rec: InternalBundleRecord, item: InternalBundleRecord['toolSources'][number],
+    contract: CapabilityContract, workspace: string, args: Record<string, unknown>) {
+    const { id } = rec.manifest;
+    if (this.bundles.get(id) !== rec || this.kernel.getPluginState(id) !== 'mounted')
+      throw new Error('插件版本已失效');
+    const { schema, values, secretHints } = this.getSettings(id);
+    // A converted tool retains grants only for the same code, permissions and selected bundle.
+    const original = item.permissions.secretNames.length && this.store.getCustomTool(item.spec.name);
+    const secrets = original && this.store.getSetting(legacyBundleKey(original.id), '') === id
+      ? readToolSecrets(this.store, this.vault, original.id, item.sourceCode, item.permissions)
+      : new Map<string, string>();
+    const { encrypted } = this.dao.settings(id);
+    for (const field of schema) {
+      const key = field.key;
+      if (field.type !== 'secret') validateField(field, values[key]);
+      else {
+        if (field.required && !secretHints[key].configured) throw new Error('插件密钥尚未配置');
+        if (item.permissions.secretNames.includes(key) && encrypted[key]) {
+          if (!this.vault) throw new Error('插件 Vault 不可用');
+          const value = this.vault.decrypt(encrypted[key]);
+          validateField(field, value);
+          secrets.set(key, value);
+        }
+      }
+    }
+    const broker = new HostResourceBroker(contract.id, workspace, item.permissions, secrets);
+    // JSON worker transfer drops frozen descriptors. Freeze the scalar-only schema
+    // snapshot inside the worker. Only the broker receives the scoped secret map.
+    const sourceCode = schema.length ? `(input, broker) => {
+      const settings = Object.freeze(input.settings);
+      Object.defineProperty(input, 'settings', { value: settings, writable: false, configurable: false });
+      return (\n${item.sourceCode}\n)(input, Object.freeze({ ...broker, settings }), settings);
+    }` : item.sourceCode;
+    try {
+      const result = await runBrokeredCapability({ sourceCode, broker,
+        input: schema.length ? { ...args, settings: values } : args,
+        timeoutMs: item.permissions.timeoutMs, maxMemoryMb: item.permissions.maxMemoryMb });
+      if (secrets.size) {
+        const serialized = JSON.stringify(result.output);
+        for (const value of secrets.values()) {
+          if (serialized.includes(JSON.stringify(value).slice(1, -1))) throw new Error('密钥回显');
+        }
+      }
+      return result;
+    } catch (err) {
+      if (secrets.size) throw new Error('插件执行失败或输出包含受保护的密钥');
+      throw err;
+    }
+  }
+
+  async mountRecord(rec: InternalBundleRecord, suspended = false): Promise<void> {
+    const plugin: KernelPlugin = {
+      id: rec.manifest.id,
+      name: rec.manifest.name,
+      requires: rec.manifest.requires?.map(raw => dependency(raw).id),
+      setup: (kernel, scope) => {
+        for (const item of rec.toolSources) {
+          const { spec, sourceCode, permissions } = item;
+          const now = new Date().toISOString();
+          const tier = spec.tier ?? 'L1_FRAGMENT';
+          if (tier === 'L2_CAPSULE') {
+            // A portable manifest alone cannot confer local replay verification.
+            const proof = computeDigest({ tier, name: spec.name, version: rec.manifest.version, sourceCode, permissions });
+            if (!this.store.getSetting('verified:' + proof, false) && this.store.getCustomTool(spec.name)?.digest !== proof)
+              throw new Error('L2 工具缺少本地回放验证记录');
+          }
+          const contract: CapabilityContract = {
+            id: `bundle.${rec.manifest.id}.${spec.name}`,
+            name: spec.name,
+            version: rec.manifest.version,
+            tier,
+            digest: computeDigest({ version: rec.manifest.version, bundleId: rec.manifest.id, name: spec.name, sourceCode, permissions }),
+            runtimeScope: 'portable',
+            effectClass: toolEffectClass(tier, permissions),
+            description: `[插件包:${rec.manifest.name}] ${spec.description}`,
+            tags: ['plugin-bundle', rec.manifest.id, tier.toLowerCase()],
+            inputSchema: { type: 'object' },
+            outputSchema: { type: 'object' },
+            permissions,
+            status: 'active',
+            sourceCode,
+            evidenceCount: 1,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          kernel.registerScopedCapability(scope, contract, async (args, ctx) => {
+            const res = tier === 'L3_RELEASE'
+              ? await this.invokeRelease(rec, item, contract, ctx.workspaceDir, args)
+              : await runPureFragment({
+                  sourceCode,
+                  input: args,
+                  timeoutMs: permissions.timeoutMs,
+                  maxMemoryMb: permissions.maxMemoryMb,
+                });
+            return { output: res.output, summary: `调用插件包工具 ${spec.name} (${res.durationMs}ms)` };
+          });
+        }
+      },
+    };
+    await this.kernel.mountPlugin(plugin);
+    const expected = suspended ? 'suspended' : 'mounted';
+    const active = this.kernel.listActiveCapabilities();
+    if (this.kernel.getPluginState(plugin.id) !== expected || (!suspended && rec.toolSources.some(item =>
+        !active.some(c => c.id === `bundle.${plugin.id}.${item.spec.name}` && c.name === item.spec.name &&
+          c.version === rec.manifest.version && c.status === 'active' && c.sourceCode === item.sourceCode)))) {
+      await this.unmount(plugin.id);
+      throw new Error('内核挂载状态校验失败');
+    }
+  }
+}
