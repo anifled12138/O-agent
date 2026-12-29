@@ -27,6 +27,7 @@ export interface SubagentLaunchInput {
 export interface SubagentOrchestratorService {
   listRoles(): SubagentRoleProfile[];
   listTasks(sessionId: string): SubagentTaskView[];
+  cancelTask(sessionId: string, taskId: string): boolean;
   launch(input: SubagentLaunchInput): Promise<SubagentTaskView>;
 }
 export * from './roles.js';

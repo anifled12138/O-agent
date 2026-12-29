@@ -46,6 +46,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
         }, scope);
         const stop = new AbortController();
         const pending = new Map<string, { role: Role; parent: Dispatch }>();
+        const active = new Map<string, { task: AgentTask; controller: AbortController; asyncId?: string }>();
         const running = new Set<ReturnType<typeof executeTask>>();
         scope.beforeDispose(async () => {
           stop.abort();
@@ -53,7 +54,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
         });
         const host = () => kernel.services.require<Host>('agents.host');
         const run = async (parent: Dispatch, role: Role, prompt: string, id: string,
-          history?: Parameters<SubagentExecutor>[0]['history']) => {
+          history?: Parameters<SubagentExecutor>[0]['history'], asyncId?: string) => {
           const { session } = parent;
           if (role.mode === 'writable_worktree' && parent.remoteToolExecutor)
             throw new Error('远程会话不可派发可写任务');
@@ -70,10 +71,12 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
             ? host().resolveModelClient(role.providerId ?? session.providerId,
               selected ?? (role.providerId ? undefined : session.model), role.defaultEffort ?? undefined)
             : parent.modelClient;
+          const controller = new AbortController();
+          active.set(id, { task, controller, asyncId });
           const result = executeTask({
             task, role, kernel, model, history, hooks: runtimeHooks, nodeId: session.executionNodeId,
             workspaceDir: session.workspaceDir, remote: parent.remoteToolExecutor,
-            signal: AbortSignal.any([stop.signal, parent.signal]),
+            signal: AbortSignal.any([stop.signal, parent.signal, controller.signal]),
             save: t => store.agents.saveTask(t),
             authorize: async (tool, call, dir, signal) => {
               const latest = store.getSession(session.id);
@@ -89,7 +92,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
                 ask: async (_, args) => {
                   const { approval, promise } = host().approvalBroker.request({
                     sessionId: session.id, toolCallId: call.id, toolName: tool.name, args,
-                    reason: '子代理 ' + role.name + ' · ' + id + ' · ' + dir,
+                    reason: '子代理 ' + role.name + ' / ' + id + ' / ' + dir,
                   }, signal);
                   parent.emit?.({ type: 'approval_required', approval });
                   const decision = await promise;
@@ -101,7 +104,10 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
             },
           });
           running.add(result);
-          try { return await result; } finally { running.delete(result); }
+          try { return await result; } finally {
+            active.delete(id);
+            running.delete(result);
+          }
         };
 
         const asyncRun: SubagentExecutor = async ({ sessionId, taskId, role: name, prompt, signal, history }) => {
@@ -117,7 +123,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
           };
           // A follow-up has its own result and review directory. Never overwrite an earlier diff.
           const executionId = prior ? newId('sub') : taskId;
-          const { task, history: messages } = await run({ ...parent, signal }, role, prompt, executionId, history);
+          const { task, history: messages } = await run({ ...parent, signal }, role, prompt, executionId, history, taskId);
           if (task.status !== 'completed') throw new Error(task.error);
           return { toolCalls: task.toolCalls, history: messages, reply: JSON.stringify({
             taskId, executionId, worktreePath: task.worktreePath, branchName: task.branchName,
@@ -159,6 +165,24 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
         const service: SubagentOrchestratorService = {
           listRoles: () => store.agents.listRoles(),
           listTasks: id => store.agents.listTasks(id),
+          cancelTask(sessionId, taskId) {
+            const entry = active.get(taskId);
+            if (!entry || entry.task.sessionId !== sessionId || entry.controller.signal.aborted) return false;
+            const { task, controller, asyncId } = entry;
+            if (task.status !== 'running' && task.status !== 'queued') return false;
+            controller.abort();
+            if (asyncId) {
+              kernel.services.require<AsyncTaskCoordinator>('async.coordinator').killTask(sessionId, asyncId);
+              const record = store.async.getTask(asyncId);
+              if (record?.sessionId !== sessionId || record.status !== 'killed' || !record.endedAt)
+                throw new Error('异步子任务取消校验失败');
+            }
+            task.status = 'cancelled';
+            task.endedAt = task.finishedAt = new Date().toISOString();
+            // The DAO verifies the full persisted row. Cleanup can still add rollback diagnostics.
+            store.agents.saveTask(task);
+            return true;
+          },
           async launch(input) {
             const session = store.getSession(input.sessionId);
             if (!session || session.workspaceDir !== input.workspaceDir) throw new Error('会话工作区不匹配');

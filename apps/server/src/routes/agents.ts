@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import { newId } from '@harness/protocol';
-import type { Role } from '@harness/agents';
+import type { Role, SubagentOrchestratorService } from '@harness/agents';
 import type { ServerRouteContext } from './context.js';
 import type { SubagentExecutor } from '../plugins/async-tasks.js';
 import type { CustomSubagentDispatcher } from '../agent-runner.js';
@@ -44,6 +44,18 @@ export function registerAgentRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.get(tasks, c => {
     const id = c.req.param('id');
     return store.getSession(id) ? c.json({ tasks: dao.listTasks(id) }) : c.json({ error: '会话不存在' }, 404);
+  });
+  app.post(tasks + '/:taskId/cancel', c => {
+    const id = c.req.param('id')!;
+    const taskId = c.req.param('taskId')!;
+    if (!store.getSession(id)) return c.json({ error: '会话不存在' }, 404);
+    const runner = kernel.getService<SubagentOrchestratorService>('agents.runner');
+    const cancelled = runner?.cancelTask?.(id, taskId);
+    const task = dao.listTasks(id).find(t => t.id === taskId);
+    if (!task) return c.json({ error: '子任务不存在' }, 404);
+    if (!cancelled || task.status !== 'cancelled' || !task.endedAt)
+      return c.json({ error: '子任务无法取消', status: task.status }, 409);
+    return c.json({ ok: true, status: task.status });
   });
   app.post(tasks, async c => {
     const session = store.getSession(c.req.param('id'));

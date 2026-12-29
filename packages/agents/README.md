@@ -32,6 +32,8 @@
 
 失败或取消时清理任务工作树和私有分支。成功时保留未提交改动，由主代理依据 `worktreePath`、`diff.baseSha`、`diff.files` 与 `diff.patch` 审阅。补丁最多返回 64,000 个字符，截断时 `diff.truncated` 为 true。需在工作树中查看二进制文件和完整改动。不会自动提交或合并。
 
+向 `POST /api/v2/sessions/:id/subagents/:taskId/cancel` 请求取消运行中的同步或异步子任务。请使用 GET 列表中的执行 ID。取消后返回 `{ "ok": true, "status": "cancelled" }`，列表中的 `endedAt` 记录取消时间。会话或任务不存在时返回 404，任务已结束或当前没有可取消的执行时返回 409。工作树清理失败会写入任务的 `error` 字段。
+
 ## 推理与用量
 
 主任务的 `GET /api/v2/sessions/:id/runs` 返回 `usage.reasoningSteps`，保留旧版 `usage.reasoningDecision` 摘要。自动档依据提示、已执行步数、失败与重验信号和剩余预算选择已声明支持的等级。

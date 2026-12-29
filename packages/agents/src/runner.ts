@@ -13,6 +13,7 @@ const excludedTools = new Set([
 ]);
 
 export interface AgentTask extends SubagentTaskView {
+  endedAt?: string;
   usage: ModelUsage;
   decisions: Array<ReasoningStageDecision & { step: number }>;
   diff?: Awaited<ReturnType<TaskWorktree['review']>>;
@@ -185,7 +186,8 @@ export async function executeTask(input: Execution) {
     } catch (rollbackError) {
       task.error += ' / rollback failed: ' + String(rollbackError);
     }
-    task.finishedAt = new Date().toISOString();
+    task.finishedAt = task.endedAt ?? new Date().toISOString();
+    if (task.status === 'cancelled') task.endedAt = task.finishedAt;
     save(task);
     return { task, history };
   }
