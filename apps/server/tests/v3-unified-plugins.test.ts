@@ -217,6 +217,7 @@ it('keeps bootstrap tools callable and removes their schemas from the first serv
         usage: { totalTokens: 100, promptTokens: 80, completionTokens: 20, cachedPromptTokens: 0 } };
     }),
   });
-  expect(requests[0]).toContain('list_files');
+  expect(requests[0]).toContain('read_file');
+  expect(requests[0]).toContain('glob_files');
   expect(requests[0].filter(name => names.includes(name))).toEqual([]);
 });

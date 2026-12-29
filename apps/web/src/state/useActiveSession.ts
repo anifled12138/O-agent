@@ -168,7 +168,15 @@ export function useActiveSession(params: {
           showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} → ${ev.afterTokens} tokens）`);
         } else if (ev.type === 'run_status') {
           const nextStatus = mapRunStatusToSessionStatus(ev.status);
-          setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, status: nextStatus } : s)));
+          const pauseReason =
+            ev.status === 'budget_exhausted' || ev.status === 'interrupted'
+              ? ev.reason ?? null
+              : null;
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId ? { ...s, status: nextStatus, lastPauseReason: pauseReason } : s,
+            ),
+          );
           if (ev.status === 'budget_exhausted' || ev.status === 'interrupted') {
             showToast(ev.reason || '任务已按预算或中断边界暂停，可随时一键恢复');
           }
@@ -275,6 +283,7 @@ export function useActiveSession(params: {
             session: ChatSession;
             messages: ChatMessageItem[];
             isRunning?: boolean;
+            lastPauseReason?: string;
             pendingApprovals?: PendingApproval[];
             pendingEffects?: PendingEffect[];
             pendingQuestions?: PendingQuestion[];
@@ -291,7 +300,11 @@ export function useActiveSession(params: {
         setContextStats(res.contextStats ?? null);
         setWorkspaceFiles(filesRes.files ?? []);
         setWorkspaceContext(wsCtx);
-        setSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === id ? { ...res.session, lastPauseReason: res.lastPauseReason ?? null } : s,
+          ),
+        );
         if (res.session.providerId) setSelectedProviderId(res.session.providerId);
         if (res.session.model) setSelectedModel(res.session.model);
 
