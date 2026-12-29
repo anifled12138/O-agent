@@ -189,7 +189,7 @@ export function useActiveSession(params: {
             `局部联合恢复完成：保留 ${ev.report.preservedFiles.length} 个独立文件，节省 ${ev.report.savedTokens} tokens`,
           );
         } else if (ev.type === 'artifact_created') {
-          showToast(`长输出已溢写至产物：${ev.artifact.relPath}`);
+          // Silent internal spill to .o-artifacts/ — AI already receives the pointer in tool output
         } else if (ev.type === 'async_task_started') {
           showToast(`后台异步任务已启动：${ev.task.title}`);
         } else if (ev.type === 'async_task_completed') {

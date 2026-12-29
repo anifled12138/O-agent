@@ -177,27 +177,49 @@ export function evaluateToolApproval(
   const match = (d: PolicyDecision) => rules.some((r) => r.decision === d);
   const commandRisk = isHighRiskCommand(command);
   const operand = commandRisk ? 'allow' : operandPolicy(command, options.workspaceDir);
+  const touchesSensitive = paths.some(file => sensitiveFile.test(file));
+  const outsidePath = relative.includes(undefined);
   const highRisk = commandRisk ||
     (typeof args.sql === 'string' && destructiveSql.test(args.sql)) ||
     (typeof args.query === 'string' && destructiveSql.test(args.query)) ||
     (toolName === 'manage_task' && typeof args.input === 'string' && isHighRiskCommand(args.input)) ||
-    (!read && paths.some(file => sensitiveFile.test(file)));
+    touchesSensitive;
+  const fullAutoAgent = profile === 'full_auto' && source === 'agent';
+  const hasNullByte = command.includes('\0') || paths.some(file => file.includes('\0'));
   const externalRead = toolName === 'web_fetch' || toolName === 'web_search';
   let decision: PolicyDecision = 'ask';
-  if (match('deny') || relative.includes(undefined) || command.includes('\0') ||
-      operand === 'deny' || (source === 'subagent' && !read)) {
+  if (
+    match('deny') ||
+    hasNullByte ||
+    (source === 'subagent' && !read) ||
+    (source !== 'agent' && (outsidePath || operand !== 'allow'))
+  ) {
     decision = 'deny';
-  } else if (highRisk || operand === 'ask' || match('ask')) decision = 'ask';
-  else if (read && !(profile === 'ask_every_time' && externalRead)) decision = 'allow';
-  else if (profile === 'full_auto' || (profile === 'workspace_auto' &&
-      (match('allow') || (!external && workspaceAllowed(toolName, args, existingToolTier, effect))))) {
+  } else if (highRisk || match('ask')) {
+    decision = 'ask';
+  } else if (read && !(profile === 'ask_every_time' && externalRead)) {
+    // Interactive read-only tools (read_file, list_files, grep_search, glob_files) work across directories without a jail.
+    decision = 'allow';
+  } else if (fullAutoAgent) {
+    decision = 'allow';
+  } else if (outsidePath || operand !== 'allow') {
+    decision = 'ask';
+  } else if (
+    profile === 'workspace_auto' &&
+    (match('allow') || (!external && workspaceAllowed(toolName, args, existingToolTier, effect)))
+  ) {
     decision = 'allow';
   }
   if (source !== 'agent' && decision === 'ask') decision = 'deny';
   return {
     decision,
     requiresApproval: decision !== 'allow',
-    reason: [decision, source, toolName, highRisk ? '高危操作' : operand === 'ask' ? '工作区外路径' : targetTier ?? effect].join(' '),
+    reason: [
+      decision,
+      source,
+      toolName,
+      highRisk ? '高危操作' : (!fullAutoAgent && (outsidePath || operand !== 'allow')) ? '工作区外路径' : targetTier ?? effect,
+    ].join(' '),
   };
 }
 

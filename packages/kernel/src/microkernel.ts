@@ -37,6 +37,7 @@ export interface CapabilityExecutionContext {
   runId?: string;
   source?: 'agent' | 'cron' | 'subagent';
   maxInlineChars?: number;
+  allowOutsideWorkspace?: boolean;
   onOutput?: (stream: 'stdout' | 'stderr', text: string) => void;
   onAccess?: (kind: 'read' | 'write', path: string) => void;
   authorize?: (contract: CapabilityContract, args: Record<string, unknown>) => Promise<boolean>;

@@ -119,6 +119,7 @@ export interface RunAgentParams {
     },
   ) => Promise<RuntimeToolExecResult>;
   isWorkspaceLocal?: boolean;
+  allowOutsideWorkspace?: boolean | (() => boolean);
   signal?: AbortSignal;
   emit?: (event: RuntimeEvent) => void;
 }
@@ -923,9 +924,14 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             name: string,
             args: Record<string, unknown>,
           ): Promise<RuntimeToolExecResult> => {
+            const allowOutsideWorkspace =
+              typeof params.allowOutsideWorkspace === 'function'
+                ? params.allowOutsideWorkspace()
+                : params.allowOutsideWorkspace;
             const res = await lease.invoke(name, args, {
               onAccess: access.onAccess,
               maxInlineChars,
+              allowOutsideWorkspace,
               runId,
               taskId: params.sessionId,
               sessionId: params.sessionId,

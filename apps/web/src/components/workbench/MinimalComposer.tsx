@@ -1,6 +1,8 @@
 import { PermissionSelector } from '../PermissionSelector';
+import { ModelEffortPopover } from './ModelEffortPopover';
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
 import {
+  ArrowUp,
   BookOpen,
   CornerDownRight,
   FileCode2,
@@ -10,7 +12,6 @@ import {
   Loader2,
   Minimize2,
   Paperclip,
-  Send,
   Sparkles,
   Square,
   Terminal,
@@ -19,7 +20,6 @@ import {
 import {
   buildOrderedEnabledModels,
   effortChoices,
-  effortNames,
   type ContextStats,
   type ExperienceNote,
   type MessageAttachment,
@@ -449,46 +449,15 @@ export function MinimalComposer({
                 <Paperclip className="w-4 h-4" />
               </button>
 
-              <select
-                aria-label="选择模型"
-                value={selectedProviderId && selectedModel ? `${selectedProviderId}::${selectedModel}` : ''}
-                onChange={(e) => {
-                  const [provId, ...modelParts] = e.target.value.split('::');
-                  const modelId = modelParts.join('::');
-                  if (provId && modelId) onSelectModel(provId, modelId);
-                }}
-                className="text-xs bg-zinc-100 dark:bg-zinc-800/90 text-zinc-700 dark:text-zinc-200 rounded-lg px-2.5 py-1.5 focus:outline-none max-w-[220px] truncate"
-              >
-                {orderedModels.length === 0 ? (
-                  <option value="">未配置模型</option>
-                ) : (
-                  orderedModels.map((entry) => (
-                    <option key={entry.key} value={entry.key}>
-                      {entry.model.displayName || entry.model.id} ({entry.providerName})
-                    </option>
-                  ))
-                )}
-              </select>
-
-              {!!efforts?.length && (
-                <select
-                  aria-label="本次思考强度"
-                  title="仅本次发送有效，发送后恢复模型设置"
-                  className="text-xs bg-zinc-100 dark:bg-zinc-800/90 text-zinc-700 dark:text-zinc-200 rounded-lg px-2 py-1.5 max-w-36"
-                  disabled={streaming}
-                  value={effort}
-                  onChange={(e) => onEffort(e.target.value)}
-                >
-                  <option value="">
-                    思考: {currentModel?.effort ? effortNames[currentModel.effort] ?? currentModel.effort : '默认'}
-                  </option>
-                  {efforts.map((e) => (
-                    <option key={e} value={e}>
-                      本次: {effortNames[e] ?? e}
-                    </option>
-                  ))}
-                </select>
-              )}
+              <ModelEffortPopover
+                orderedModels={orderedModels}
+                selectedProviderId={selectedProviderId}
+                selectedModel={selectedModel}
+                effort={effort}
+                disabled={streaming}
+                onSelectModel={onSelectModel}
+                onEffort={onEffort}
+              />
 
               <PermissionSelector value={permissionProfile} onChange={onChangePermission} />
             </div>
@@ -534,10 +503,15 @@ export function MinimalComposer({
                   <button
                     type="button"
                     onClick={onStop}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium transition"
+                    aria-label="停止生成"
+                    title="停止生成"
+                    className="relative inline-flex items-center justify-center w-8 h-8 rounded-full bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 active:scale-95 transition shadow-xs"
                   >
-                    <Square className="w-3 h-3 fill-current" />
-                    停止
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-full ring-2 ring-zinc-900/20 dark:ring-zinc-100/25 animate-pulse"
+                    />
+                    <Square className="w-3 h-3 fill-current rounded-[2px]" />
                   </button>
                 </>
               ) : (
@@ -545,10 +519,15 @@ export function MinimalComposer({
                   type="button"
                   onClick={compactCommand ? submitCompact : onSend}
                   disabled={compacting || (!input.trim() && attachments.length === 0)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 disabled:opacity-35 transition"
+                  aria-label={compactCommand ? '压缩上下文' : '发送消息'}
+                  title={compactCommand ? '压缩上下文 (Enter)' : '发送消息 (Enter)'}
+                  className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 active:scale-95 disabled:opacity-30 disabled:scale-100 transition shadow-xs"
                 >
-                  <Send className="w-3.5 h-3.5" />
-                  {compactCommand ? '压缩' : '发送'}
+                  {compactCommand ? (
+                    <Minimize2 className="w-4 h-4" />
+                  ) : (
+                    <ArrowUp className="w-4 h-4 stroke-[2.25]" />
+                  )}
                 </button>
               )}
             </div>
@@ -593,25 +572,51 @@ export function MinimalComposer({
                   上下文 {formatK(contextStats.estimatedTokens)} / {formatK(contextStats.contextWindow)} ({pct}%)
                   <Minimize2 className={`w-3 h-3 ${compacting ? 'animate-spin' : ''}`} />
                 </summary>
-                <div className="absolute bottom-full right-0 z-30 mb-2 w-64 rounded-xl border border-zinc-200 bg-white p-3 text-xs text-zinc-700 shadow-lg dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
-                  <label className="flex items-center justify-between gap-2">
-                    压缩阈值
-                    <select aria-label="当前会话压缩阈值" disabled={savingCompressAt}
-                      className="rounded-md bg-zinc-100 px-2 py-1.5 dark:bg-zinc-800"
-                      value={compressAt ?? ''}
-                      onChange={e => onCompressAt(e.target.value ? Number(e.target.value) : null)}>
-                      <option value="">跟随模型 ({modelThreshold}%)</option>
-                      {Array.from({ length: 41 }, (_, i) => i + 50).map(n => <option key={n} value={n}>{n}%</option>)}
-                    </select>
-                  </label>
-                  <p className="my-2 leading-5 text-zinc-500 dark:text-zinc-400">
+                <div className="absolute bottom-full right-0 z-30 mb-2 w-64 rounded-2xl border border-zinc-200/90 bg-white p-3.5 text-xs text-zinc-700 shadow-2xl dark:border-zinc-700/80 dark:bg-[#18181d] dark:text-zinc-200 space-y-2.5">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium">自动压缩阈值</span>
+                      <div className="flex items-center gap-1.5 tabular-nums">
+                        <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+                          {threshold}%
+                        </span>
+                        {compressAt != null && (
+                          <button
+                            type="button"
+                            disabled={savingCompressAt}
+                            onClick={() => onCompressAt(null)}
+                            className="text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                          >
+                            恢复默认
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="当前会话压缩阈值"
+                      min={50}
+                      max={90}
+                      step={5}
+                      disabled={savingCompressAt}
+                      value={threshold}
+                      onChange={e => onCompressAt(Number(e.target.value))}
+                      className="w-full accent-indigo-600 cursor-pointer"
+                    />
+                    <div className="flex justify-between text-[10px] text-zinc-400 tabular-nums">
+                      <span>50%</span>
+                      <span>模型默认 {modelThreshold}%</span>
+                      <span>90%</span>
+                    </div>
+                  </div>
+                  <p className="leading-5 text-zinc-500 dark:text-zinc-400">
                     {contextStats.compactorEnabled
                       ? '手动压缩保留最近 4 条消息。输入 /compact 加空格可指定保留重点。'
                       : '压缩插件已停用，仅保留回合内应急压缩。'}
                   </p>
                   <button type="button" disabled={!canCompact || compacting || streaming}
                     onClick={() => onCompact()}
-                    className="w-full rounded-lg bg-zinc-100 py-2 font-medium hover:bg-zinc-200 disabled:opacity-50 dark:bg-zinc-800 dark:hover:bg-zinc-700">
+                    className="w-full rounded-xl bg-zinc-100 py-2 font-medium hover:bg-zinc-200 disabled:opacity-50 dark:bg-zinc-800 dark:hover:bg-zinc-700 transition">
                     {compacting ? '压缩中…' : '立即压缩'}
                   </button>
                 </div>

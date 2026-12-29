@@ -3,6 +3,14 @@ import path from 'node:path';
 import type { KernelPlugin } from '../microkernel.js';
 import { IGNORED_DIRS, makeCoreContract, safeResolveReal } from './shared.js';
 
+async function resolveSearchPath(workspaceDir: string, targetPath: string, allowOutside?: boolean): Promise<string> {
+  if (allowOutside) {
+    if (!targetPath || targetPath.includes('\0')) throw new Error('无效路径');
+    return path.resolve(workspaceDir, targetPath);
+  }
+  return safeResolveReal(workspaceDir, targetPath);
+}
+
 function globToRegExp(pattern: string): RegExp {
   const normalized = pattern.trim().replace(/\\/g, '/');
   let re = '^';
@@ -79,7 +87,8 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           const wsRoot = await fs
             .realpath(path.resolve(ctx.workspaceDir))
             .catch(() => path.resolve(ctx.workspaceDir));
-          const startDir = await safeResolveReal(ctx.workspaceDir, relRoot);
+          const startDir = await resolveSearchPath(ctx.workspaceDir, relRoot, ctx.allowOutsideWorkspace);
+          const displayRoot = ctx.allowOutsideWorkspace && path.isAbsolute(relRoot) ? startDir : wsRoot;
           const regex = globToRegExp(pattern.includes('/') ? pattern : `**/${pattern}`);
           const baseRegex = globToRegExp(pattern);
           const matches: Array<{ path: string; size: number }> = [];
@@ -94,7 +103,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
               if (entry.isDirectory()) {
                 await walk(full, depth + 1);
               } else if (entry.isFile()) {
-                const relPath = path.relative(wsRoot, full).split(path.sep).join('/');
+                const relPath = path.relative(displayRoot, full).split(path.sep).join('/');
                 if (regex.test(relPath) || baseRegex.test(entry.name)) {
                   const st = await fs.stat(full).catch(() => null);
                   ctx.onAccess?.('read', relPath);
@@ -154,13 +163,14 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           const wsRoot = await fs
             .realpath(path.resolve(ctx.workspaceDir))
             .catch(() => path.resolve(ctx.workspaceDir));
-          const target = await safeResolveReal(ctx.workspaceDir, relStart);
+          const target = await resolveSearchPath(ctx.workspaceDir, relStart, ctx.allowOutsideWorkspace);
+          const displayRoot = ctx.allowOutsideWorkspace && path.isAbsolute(relStart) ? path.dirname(target) : wsRoot;
           const matches: Array<{ path: string; line: number; text: string }> = [];
           let scannedFiles = 0;
 
           async function scanFile(fullPath: string) {
             if (matches.length >= maxMatches || scannedFiles >= 800) return;
-            const relPath = path.relative(wsRoot, fullPath).split(path.sep).join('/');
+            const relPath = path.relative(displayRoot, fullPath).split(path.sep).join('/');
             if (fileFilter && !fileFilter.test(path.basename(fullPath)) && !fileFilter.test(relPath)) {
               return;
             }

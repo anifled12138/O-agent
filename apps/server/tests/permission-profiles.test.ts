@@ -99,6 +99,41 @@ it('executes a regular command, waits for an answer and protects sensitive write
   expect(app.store.getSession(session.id)?.permissionProfile).toBe('full_auto');
 });
 
+it('allows cross-directory read_file in workspace_auto and full_auto without prompting', async () => {
+  const outsideDir = await mkdtemp(join(tmpdir(), 'outside-access-'));
+  const outsideFile = join(outsideDir, 'hello.txt');
+  await writeFile(outsideFile, 'outside-content-ok', 'utf8');
+  try {
+    const wsSession = await create('workspace_auto');
+    const wsApprovals: unknown[] = [];
+    const wsMsg = await turn(wsSession, [['read_file', {path: outsideFile}]], ev => {
+      if (ev.type === 'approval_required') {
+        wsApprovals.push(ev.approval);
+        app.approvalBroker.resolve(ev.approval.id, 'deny', wsSession.id);
+      }
+    });
+    expect(wsApprovals).toEqual([]);
+    expect(wsMsg.toolCalls[0]).toMatchObject({status: 'done', output: {content: 'outside-content-ok'}});
+
+    const fullSession = await create('full_auto');
+    const fullApprovals: unknown[] = [];
+    const fullMsg = await turn(fullSession, [
+      ['read_file', {path: outsideFile}],
+      ['run_command', {command: `node -p "require('fs').readFileSync('${outsideFile.replaceAll('\\', '/')}','utf8')"`}],
+    ], ev => {
+      if (ev.type === 'approval_required') {
+        fullApprovals.push(ev.approval);
+        app.approvalBroker.resolve(ev.approval.id, 'deny', fullSession.id);
+      }
+    });
+    expect(fullApprovals).toEqual([]);
+    expect(fullMsg.toolCalls[0]).toMatchObject({status: 'done', output: {content: 'outside-content-ok'}});
+    expect(fullMsg.toolCalls[1]).toMatchObject({status: 'done', output: {exitCode: 0}});
+  } finally {
+    await rm(outsideDir, {recursive: true, force: true});
+  }
+});
+
 it('observes a changed profile on the next call and checks the actual preset command', async () => {
   const session = await create('full_auto');
   await mkdir(join(session.workspaceDir, '.o-agent'), {recursive: true});
@@ -185,17 +220,26 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('renders the three modes and re
     await openSession();
     const selector = page.getByLabel('权限策略');
     await selector.waitFor();
-    expect(await selector.locator('option').allTextContents()).toEqual(['工作区自动（推荐）','全自动（高危确认）','每次确认']);
-    await selector.selectOption('full_auto');
-    const warning = page.getByText('仅高危破坏操作与提问需确认', {exact: true});
-    await warning.waitFor();
+    await selector.click();
+    const listbox = page.getByRole('listbox', { name: '选择权限策略' });
+    await listbox.waitFor();
+    const options = await listbox.getByRole('option').allTextContents();
+    expect(options.map(t => ['工作区自动（推荐）', '全自动（高危确认）', '每次确认'].find(label => t.includes(label)))).toEqual([
+      '工作区自动（推荐）',
+      '全自动（高危确认）',
+      '每次确认',
+    ]);
+    await listbox.getByRole('option', { name: /全自动（高危确认）/ }).click();
+    await page.locator('[aria-label="权限策略"][data-profile="full_auto"]').waitFor();
+    expect(await selector.getAttribute('title')).toContain('仅高危破坏操作与提问需确认');
     expect(app.store.getSession(session.id)?.permissionProfile).toBe('full_auto');
     await page.reload();
     await openSession();
-    await warning.waitFor();
-    expect(await selector.inputValue()).toBe('full_auto');
-    await selector.selectOption('ask_every_time');
-    await warning.waitFor({state: 'hidden'});
+    await page.locator('[aria-label="权限策略"][data-profile="full_auto"]').waitFor();
+    expect(await selector.textContent()).toContain('全自动');
+    await selector.click();
+    await page.getByRole('listbox', { name: '选择权限策略' }).getByRole('option', { name: /每次确认/ }).click();
+    await page.locator('[aria-label="权限策略"][data-profile="ask_every_time"]').waitFor();
     expect(app.store.getSession(session.id)?.permissionProfile).toBe('ask_every_time');
   } finally {
     await browser.close();

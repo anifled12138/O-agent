@@ -8,6 +8,14 @@ import { computeStructuredDiff, IGNORED_DIRS, makeCoreContract, safeResolveReal 
 const MAX_READ_CHARS = 64_000;
 const MAX_READ_BYTES = 10 * 1024 * 1024;
 
+async function resolveFsPath(workspaceDir: string, targetPath: string, allowOutside?: boolean): Promise<string> {
+  if (allowOutside) {
+    if (!targetPath || targetPath.includes('\0')) throw new Error('无效路径');
+    return path.resolve(workspaceDir, targetPath);
+  }
+  return safeResolveReal(workspaceDir, targetPath);
+}
+
 /**
  * Built-in Replaceable Substrate Plugin: `core:workspace-fs`
  * Exposes `list_files`, `read_file`, `write_file`, `edit_file` (with structured line diffs + rollback snapshots).
@@ -48,7 +56,8 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           const root = await fs
             .realpath(path.resolve(ctx.workspaceDir))
             .catch(() => path.resolve(ctx.workspaceDir));
-          const startDir = await safeResolveReal(ctx.workspaceDir, rel);
+          const startDir = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
+          const relBase = ctx.allowOutsideWorkspace && path.isAbsolute(rel) ? startDir : root;
           const items: Array<{ path: string; type: 'file' | 'dir'; size?: number }> = [];
 
           async function walk(dir: string, d: number) {
@@ -60,7 +69,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
                 break;
               }
               const full = path.join(dir, entry.name);
-              const relPath = path.relative(root, full).split(path.sep).join('/');
+              const relPath = path.relative(relBase, full).split(path.sep).join('/');
               if (entry.isDirectory()) {
                 items.push({ path: relPath, type: 'dir' });
                 await walk(full, d + 1);
@@ -102,7 +111,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         }),
         async (args, ctx) => {
           const rel = String(args.path ?? '');
-          const target = await safeResolveReal(ctx.workspaceDir, rel);
+          const target = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
           const st = await fs.stat(target);
           if (!st.isFile()) throw new Error(`"${rel}" 不是常规文件`);
           if (st.size > MAX_READ_BYTES) {
@@ -158,7 +167,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
       const writeHandler = async (args: Record<string, unknown>, ctx: CapabilityExecutionContext) => {
         const rel = String(args.path ?? '');
         const content = String(args.content ?? '');
-        const target = await safeResolveReal(ctx.workspaceDir, rel);
+        const target = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
         let prevBase64: string | null = null;
         let prevDigest: string | null = null;
         let prevStr = '';
@@ -269,7 +278,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           if (!targetText) {
             throw new Error('target 不能为空字符串');
           }
-          const fullPath = await safeResolveReal(ctx.workspaceDir, rel);
+          const fullPath = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
           const st = await fs.stat(fullPath);
           if (st.size > MAX_READ_BYTES) {
             throw new Error(`文件 "${rel}" 体积超过 10 MiB 编辑上限`);

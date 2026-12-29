@@ -572,6 +572,7 @@ export async function runRealAgentTurn(params: {
       excludeKernelTools: excluded,
       parallelReadOnlyTools: PARALLEL_SAFE_TOOLS,
       isWorkspaceLocal: !remoteToolExecutor,
+      allowOutsideWorkspace: () => !remoteToolExecutor,
       canRunToolWithoutApproval: (tc) => {
         const cap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
         return !evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments, cap?.tier, {

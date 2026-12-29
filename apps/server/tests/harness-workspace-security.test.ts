@@ -135,28 +135,41 @@ it.each([
   expect(check('cron').decision).toBe('deny');
 });
 
-it('preserves hard guards and policy precedence in full_auto', () => {
-  for (const path of ['../x', 'a/../x', 'a\\..\\x', 'C:\\Windows\\test', '/etc/test', '\\\\host\\share', 'x\0y']) {
-    expect(evaluateToolApproval('full_auto', 'write_file', {path}, undefined, {
+it('preserves hard guards and policy precedence while allowing cross-dir reads in all modes and writes in full_auto', () => {
+  for (const p of ['../x', 'a/../x', 'a\\..\\x', 'C:\\Windows\\test', '/etc/test', '\\\\host\\share']) {
+    expect(evaluateToolApproval('workspace_auto', 'read_file', {path: p}, 'BUILTIN', {effect: 'read_only'}).decision).toBe('allow');
+    expect(evaluateToolApproval('workspace_auto', 'write_file', {path: p}, undefined, {
       rules: [{decision: 'allow'}],
+    }).decision).toBe('ask');
+    expect(evaluateToolApproval('workspace_auto', 'write_file', {path: p}, undefined, {
+      source: 'cron', rules: [{decision: 'allow'}],
     }).decision).toBe('deny');
   }
+  expect(evaluateToolApproval('full_auto', 'write_file', {path: 'x\0y'}).decision).toBe('deny');
+  expect(evaluateToolApproval('workspace_auto', 'write_file', {path: 'x\0y'}).decision).toBe('deny');
   const root = path.resolve('workspace');
-  const absolute = (file: string) => evaluateToolApproval('full_auto', 'write_file', {path: file}, 'BUILTIN',
+  const absoluteWs = (file: string) => evaluateToolApproval('workspace_auto', 'write_file', {path: file}, 'BUILTIN',
     {workspaceDir: root, effect: 'compensatable'}).decision;
-  expect(absolute(path.join(root, 'inside'))).toBe('allow');
-  expect(absolute(path.join(root + '-other', 'outside'))).toBe('deny');
-  for (const command of ['echo test > /etc/config', 'type C:\\Windows\\test'])
-    expect(evaluateToolApproval('full_auto', 'run_command', {command}).decision).toBe('ask');
-  for (const command of ['cat ../secret', 'cd ..'])
-    expect(evaluateToolApproval('full_auto', 'run_command', {command}).decision).toBe('deny');
-  for (const args of [{cwd: '../other'}, {paths: ['ok', '../other']}, {files: {'../other': ''}}])
-    expect(evaluateToolApproval('full_auto', 'custom', args).decision).toBe('deny');
-  for (const path of ['.master.key', 'db/harness.db', '.o-agent\\HARNESS.DB-wal'])
-    expect(evaluateToolApproval('full_auto', 'edit_file', {path}).decision).toBe('ask');
+  expect(absoluteWs(path.join(root, 'inside'))).toBe('allow');
+  expect(absoluteWs(path.join(root + '-other', 'outside'))).toBe('ask');
+  expect(evaluateToolApproval('full_auto', 'write_file', {path: path.join(root + '-other', 'outside')}, 'BUILTIN',
+    {workspaceDir: root, effect: 'compensatable'}).decision).toBe('allow');
+  for (const command of ['echo test > /etc/config', 'type C:\\Windows\\test', 'cat ../secret', 'cd ..']) {
+    expect(evaluateToolApproval('workspace_auto', 'run_command', {command}).decision).toBe('ask');
+    expect(evaluateToolApproval('full_auto', 'run_command', {command}).decision).toBe('allow');
+    expect(evaluateToolApproval('full_auto', 'run_command', {command}, undefined, {source: 'cron'}).decision).toBe('deny');
+  }
+  for (const args of [{cwd: '../other'}, {paths: ['ok', '../other']}, {files: {'../other': ''}}]) {
+    expect(evaluateToolApproval('workspace_auto', 'custom', args).decision).toBe('ask');
+    expect(evaluateToolApproval('workspace_auto', 'custom', args, undefined, {source: 'cron'}).decision).toBe('deny');
+  }
+  for (const p of ['.master.key', 'db/harness.db', '.o-agent\\HARNESS.DB-wal']) {
+    expect(evaluateToolApproval('full_auto', 'edit_file', {path: p}).decision).toBe('ask');
+    expect(evaluateToolApproval('workspace_auto', 'read_file', {path: p}, 'BUILTIN', {effect: 'read_only'}).decision).toBe('ask');
+  }
   expect(evaluateToolApproval('full_auto', 'apply_patch', {patch: '--- a/harness.db\n+++ b/harness.db'}).decision).toBe('ask');
   expect(evaluateToolApproval('full_auto', 'database', {sql: 'DROP TABLE test'}).decision).toBe('ask');
-  const check = (path: string) => evaluateToolApproval('full_auto', 'custom', {path}, 'BUILTIN', {
+  const check = (p: string) => evaluateToolApproval('full_auto', 'custom', {path: p}, 'BUILTIN', {
     effect: 'compensatable', rules: [
       {decision: 'allow'}, {decision: 'ask', pathPrefix: 'src'}, {decision: 'deny', pathPrefix: 'src/private'},
     ],

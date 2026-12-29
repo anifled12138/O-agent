@@ -74,12 +74,13 @@ export function normalizeRunBudget(partial?: Partial<RunBudget>, interactive = f
   if (partial !== undefined && (!partial || typeof partial !== 'object' || Array.isArray(partial))) {
     throw new Error('budget must be an object');
   }
-  // Interactive sessions opt out of defaults only. Explicit caller limits still apply.
+  // Interactive sessions opt out of hard step/time ceilings and relax consecutive-failure fuse.
   const budget = { ...DEFAULT_RUN_BUDGET };
   if (interactive) {
     delete budget.maxSteps;
     delete budget.maxModelRequests;
     delete budget.maxWallClockMs;
+    budget.maxConsecutiveFailures = Math.max(budget.maxConsecutiveFailures, 20);
   }
   for (const [key, value] of Object.entries(partial ?? {})) {
     if (key !== 'maxTotalTokens' && !Object.hasOwn(DEFAULT_RUN_BUDGET, key)) {

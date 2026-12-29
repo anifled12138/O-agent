@@ -168,15 +168,22 @@ it('rejects a desktop extra origin resolving to a private address before browser
   expect(await browser.run('s', { action: 'status' })).toMatchObject({ open: false });
 });
 
-it('asks an interactive user about an absolute external operand and denies it in cron', () => {
+it('allows cross-dir reads in all interactive modes, writes/commands in full_auto, asks in workspace_auto, and denies in cron', () => {
   const workspaceDir = join(tmpdir(), 'project');
-  const check = (path: string) => evaluateToolApproval('full_auto', 'run_command',
-    { command: 'cat "' + path + '"' }, undefined, { workspaceDir });
+  const checkWs = (p: string) => evaluateToolApproval('workspace_auto', 'run_command',
+    { command: 'cat "' + p + '"' }, undefined, { workspaceDir });
+  const checkFull = (p: string) => evaluateToolApproval('full_auto', 'run_command',
+    { command: 'cat "' + p + '"' }, undefined, { workspaceDir });
   const outside = join(tmpdir(), 'project-other', 'notes.txt');
-  expect(check(join(workspaceDir, 'notes.txt')).decision).toBe('allow');
-  expect(check(outside)).toMatchObject({ decision: 'ask', requiresApproval: true, reason: expect.stringContaining('工作区外') });
-  expect(cronContext.run(true, () => check(outside)).decision).toBe('deny');
-  expect(check('../notes.txt').decision).toBe('deny');
+  expect(evaluateToolApproval('workspace_auto', 'read_file', { path: outside }, 'BUILTIN', { workspaceDir, effect: 'read_only' }).decision).toBe('allow');
+  expect(evaluateToolApproval('ask_every_time', 'read_file', { path: outside }, 'BUILTIN', { workspaceDir, effect: 'read_only' }).decision).toBe('allow');
+  expect(checkFull(join(workspaceDir, 'notes.txt')).decision).toBe('allow');
+  expect(checkFull(outside).decision).toBe('allow');
+  expect(checkFull('../notes.txt').decision).toBe('allow');
+  expect(checkWs(outside)).toMatchObject({ decision: 'ask', requiresApproval: true, reason: expect.stringContaining('工作区外') });
+  expect(checkWs('../notes.txt').decision).toBe('ask');
+  expect(cronContext.run(true, () => checkFull(outside)).decision).toBe('deny');
+  expect(cronContext.run(true, () => checkWs(outside)).decision).toBe('deny');
 });
 
 it('injects a dynamic contributor into real turns only while its scope is active', async () => {
