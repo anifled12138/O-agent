@@ -161,8 +161,8 @@
 | **V4-02** | Done | `v4.2-runtime-pipeline` (`55a8027`) | `runner.ts` 1,384 -> 262 lines (9 pipeline modules), `agent-runner.ts` 776 -> 359 lines, `routes/sessions.ts` 917 -> 14 lines (5 route modules); 519 passed / 0 failed (+29 tests), 0 TS errors, 16/16 build; live `v3-regression` 5/5 PASS (`coreToolCount=11`, `schemaTokens=1493`, L1 prefix 100% identical) | - |
 | **V4-03** | Done | `v4.3-provider-adapters` (`0b2d985`) | `packages/provider/src/client.ts` 1,120 -> 65 lines (9 protocol adapter modules, largest 250 lines); Anthropic `cache_control` breakpoints, OpenAI Responses streaming, `Retry-After` backoff; **65 new real HTTP protocol tests PASS** | - |
 | **V4-04** | Done | `v4.4-act1-release` (`ab65c14`) | `store.ts` 1,168 -> 261 lines (versioned SQLite `schema_migrations` + 4 domain repos), `app.ts` 838 -> 100 lines, `plugin-bundle.ts` 1,049 -> 330 lines, `tool-manager.ts` 754 -> 377 lines, legacy compat markers cut 80.3%; **590 passed / 0 failed**, 0 TS errors, 16/16 build | Cloud `1.15.153.41` active (`index-BpDoqIvW.js`, backup `harness-2026-12-29T18-47-52.373Z.db`, live cloud `v3-regression` 5/5 PASS), Desktop `ab65c14` smoke-verified |
-| **V4-05** | Pending | - | - | - |
-| **V4-06** | Pending | - | - | - |
+| **V4-05** | Done | `v4.5-code-intel-2` (`05f7f35`) | Rust/Python/Go/TS LSP discovery, `lsp_hover` + `lsp_workspace_symbols` over live stdio JSON-RPC (deferred via `tool_search`), TypeScript Compiler API AST `repoMap` + structured Python/Go/Rust outline + cross-file reference ranking; Turn-1 core tools 11/12 (`1,493` tokens) | - |
+| **V4-06** | Done | `v4.6-multi-agents` (`87e3a3f`) | Binary-safe `TaskWorktree.mergeBack()` with dirty-target protection, conflict detection, symlink rejection & transactional rollback; parallel `runFanOutSubagents()` with inherited budgets & narrowed permissions; 10 real-Git integration tests; **607 passed / 0 failed**, 0 TS errors, 16/16 build | - |
 | **V4-07** | Pending | - | - | - |
 | **V4-08** | Pending | - | - | Required (Act 2 Release) |
 | **V4-09** | Pending | - | - | - |
