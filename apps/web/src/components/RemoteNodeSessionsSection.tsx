@@ -1,3 +1,5 @@
+import { LoadStatus } from './LoadStatus';
+import { getDomain, type DomainState } from '../services/httpClient';
 import { useCallback, useEffect, useState } from 'react';
 import { Laptop, RefreshCw, ChevronDown, ChevronRight, CloudDownload, Radio, Loader2 } from 'lucide-react';
 import { apiFetch, type ChatSession, type RuntimeNodeInfo } from '../api';
@@ -14,17 +16,17 @@ export function RemoteNodeSessionsSection({
   const [open, setOpen] = useState(true);
   const [loading, setLoading] = useState(false);
   const [pullingKey, setPullingKey] = useState<string | null>(null);
+  const [loadState, setLoadState] = useState<DomainState>();
   const [remoteSessions, setRemoteSessions] = useState<ChatSession[]>([]);
 
   const loadSessions = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<{ sessions: ChatSession[] }>(
+      const res = await getDomain<{ sessions: ChatSession[] }>(
         `/api/v2/nodes/${encodeURIComponent(remoteNode.nodeId)}/sessions`,
       );
-      setRemoteSessions(res.sessions.filter((s) => (s.messageCount ?? 1) > 0 || s.planSteps.length > 0));
-    } catch {
-      // ignore transient errors while node reconnects
+      setLoadState(res);
+      setRemoteSessions(res.data?.sessions.filter((s) => (s.messageCount ?? 1) > 0 || s.planSteps.length > 0) ?? []);
     } finally {
       setLoading(false);
     }
@@ -86,7 +88,9 @@ export function RemoteNodeSessionsSection({
 
       {open && (
         <div className="space-y-1">
-          {remoteSessions.length === 0 ? (
+          {loadState?.source !== 'live' ? (
+            <LoadStatus label="远程会话" state={loadState} retry={loadSessions} />
+          ) : remoteSessions.length === 0 ? (
             <div className="px-3 py-2 text-[11px] text-zinc-400">
               {loading ? '读取桌面端会话…' : '桌面端暂无可接管的历史会话'}
             </div>

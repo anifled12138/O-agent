@@ -1,5 +1,5 @@
 import { useEffect, useState, type Dispatch, type SetStateAction } from 'react';
-import { getAuthToken } from '../api';
+import { authFetch } from '../services/httpClient';
 import type { Frame } from './BrowserPane';
 
 export function useBrowserPreview(endpoint: string, tabId: number | undefined, update: Dispatch<SetStateAction<Frame | undefined>>) {
@@ -24,15 +24,13 @@ export function useBrowserPreview(endpoint: string, tabId: number | undefined, u
       timeout = window.setTimeout(() => abort.abort(), 9000);
     }
     async function stream() {
-      const token = getAuthToken();
       arm();
       try {
-        const response = await fetch(endpoint, {
+        const response = await authFetch(endpoint, {
           method: 'POST', signal: abort.signal,
-          headers: { 'Content-Type':'application/json', ...(token ? { Authorization:'Bearer ' + token } : {}) },
           body: JSON.stringify({ action:'live', tabId }),
         });
-        if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('application/x-ndjson')) return;
+        if (!response.body || !response.headers.get('content-type')?.includes('application/x-ndjson')) return;
         const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
         let pending = '';
         let received = false;

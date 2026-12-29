@@ -80,7 +80,6 @@ export function ChatStage({
   workspaceContext,
   notes,
   runtimeKind,
-  contractMock,
   pluginCtx,
   onGoSettings,
   onOpenOnboarding,
@@ -131,7 +130,6 @@ export function ChatStage({
   workspaceContext: WorkspaceProjectContextView;
   notes: ExperienceNote[];
   runtimeKind: 'cloud' | 'local';
-  contractMock: boolean;
   pluginCtx?: MessagePluginHostContext;
   onGoSettings: () => void;
   onOpenOnboarding: () => void;
@@ -413,7 +411,6 @@ export function ChatStage({
           workspaceContext={workspaceContext}
           notes={notes}
           runtimeKind={runtimeKind}
-          contractMock={contractMock}
           onRunSlashCommand={onRunSlashCommand}
         />
       )}

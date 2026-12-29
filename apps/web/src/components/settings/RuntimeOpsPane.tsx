@@ -1,6 +1,7 @@
+import { LoadStatus } from '../LoadStatus';
+import { type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Activity,
   CheckCircle2,
   Copy,
   Cpu,
@@ -10,7 +11,6 @@ import {
   RotateCcw,
   ScrollText,
   ShieldCheck,
-  Sparkles,
   Terminal,
 } from 'lucide-react';
 import type { RuntimeLogEntry, RuntimeOpsMetrics, SubprocessKind } from '@harness/api-contracts';
@@ -19,21 +19,19 @@ import {
   opsApi,
   runtimeStrategiesApi,
   type ApprovalSettingsView,
-  type DataSourceKind,
   type RuntimeStrategiesSnapshot,
 } from '../../services/platformApi';
 import { copyTextToClipboard } from '../../utils/clipboard';
 
 export function RuntimeOpsPane({
-  contractMock,
-  onToggleContractMock,
   onToast,
 }: {
-  contractMock: boolean;
-  onToggleContractMock: () => void;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [source, setSource] = useState<DataSourceKind>('unavailable');
+  const [logState, setLogState] = useState<DomainState>();
+  const [strategyState, setStrategyState] = useState<DomainState>();
+  const [approvalState, setApprovalState] = useState<DomainState>();
+  const [loadState, setLoadState] = useState<DomainState>();
   const [metrics, setMetrics] = useState<RuntimeOpsMetrics | null>(null);
   const [logs, setLogs] = useState<RuntimeLogEntry[]>([]);
   const [levelFilter, setLevelFilter] = useState<'all' | 'info' | 'warn' | 'error'>('all');
@@ -51,10 +49,13 @@ export function RuntimeOpsPane({
       const [mRes, lRes, rsRes, apRes] = await Promise.all([
         opsApi.getMetrics(),
         opsApi.getLogs(levelFilter, moduleFilter),
-        runtimeStrategiesApi.list().catch(() => ({ data: null, source: 'unavailable' as DataSourceKind })),
-        approvalSettingsApi.get().catch(() => ({ data: null, source: 'unavailable' as DataSourceKind })),
+        runtimeStrategiesApi.list(),
+        approvalSettingsApi.get(),
       ]);
-      setSource(mRes.source);
+      setLoadState(mRes);
+      setLogState(lRes);
+      setStrategyState(rsRes);
+      setApprovalState(apRes);
       setMetrics(mRes.data);
       setLogs(lRes.data);
       setRuntimeStrategies(rsRes.data);
@@ -62,7 +63,7 @@ export function RuntimeOpsPane({
     } finally {
       setLoading(false);
     }
-  }, [contractMock, levelFilter, moduleFilter]);
+  }, [levelFilter, moduleFilter]);
 
   async function handleToggleVaultProtection() {
     if (!approvalSettings) return;
@@ -114,26 +115,8 @@ export function RuntimeOpsPane({
     }
   }
 
-  if (source === 'unavailable') {
-    return (
-      <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
-        <Activity className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
-        <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-          暂时无法获取运行数据
-        </div>
-        <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
-          请检查服务连接，或使用预览数据查看模型用量、缓存命中率、子进程状态和诊断日志。
-        </p>
-        <button
-          type="button"
-          onClick={onToggleContractMock}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-        >
-          <Sparkles className="w-3.5 h-3.5" />
-          开启契约预览
-        </button>
-      </div>
-    );
+  if (loadState?.source !== 'live') {
+    return <LoadStatus label="运行指标" state={loadState} retry={loadAll} />;
   }
 
   return (
@@ -143,11 +126,6 @@ export function RuntimeOpsPane({
           <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
             模型用量与运行监控
           </h2>
-          {source === 'contract_preview' && (
-            <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-              契约预览
-            </span>
-          )}
         </div>
         <div className="flex items-center gap-1.5">
           <button
@@ -173,6 +151,7 @@ export function RuntimeOpsPane({
         </div>
       </div>
 
+      <LoadStatus label="审批设置" state={approvalState} retry={loadAll} />
       {approvalSettings && (
         <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-start gap-2.5 min-w-0">
@@ -201,6 +180,7 @@ export function RuntimeOpsPane({
         </section>
       )}
 
+      <LoadStatus label="运行时策略" state={strategyState} retry={loadAll} />
       {runtimeStrategies && runtimeStrategies.strategies.length > 0 && (
         <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden">
           <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
@@ -437,7 +417,9 @@ export function RuntimeOpsPane({
           </div>
         </div>
         <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80 max-h-64 overflow-y-auto font-mono text-[11px]">
-          {logs.length === 0 ? (
+          {logState?.source !== 'live' ? (
+            <LoadStatus label="诊断日志" state={logState} retry={loadAll} />
+          ) : logs.length === 0 ? (
             <div className="p-6 text-center text-zinc-400 font-sans">暂无匹配日志</div>
           ) : (
             logs.map((log) => (

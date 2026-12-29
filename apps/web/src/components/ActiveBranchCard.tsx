@@ -86,7 +86,7 @@ function ImpactDialog({ action, title, view, busy, streaming, onCancel, onSubmit
             <section className="rounded-lg bg-indigo-50 dark:bg-indigo-950/40 p-3 space-y-2">
               <h3 className="font-semibold">保留分支，只回退工作区文件</h3>
               {checkpoint && view.checkpointDiff ? <>
-                <p>{new Date(checkpoint.createdAt).toLocaleString()} · {checkpoint.fileCount} 个文件 · 保留对话和暂存资产</p>
+                <p>{new Date(checkpoint.createdAt).toLocaleString()} / {checkpoint.fileCount} 个文件 / 保留对话和暂存资产</p>
                 <details>
                   <summary className="cursor-pointer">查看这次回退会影响的 {view.checkpointDiff.totalChanged} 个文件</summary>
                   <FileList diff={view.checkpointDiff} rollback />

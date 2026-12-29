@@ -100,7 +100,7 @@ export function GlobalModelsOverview({
       });
       setTestDetails((prev) => ({
         ...prev,
-        [entry.key]: { ok: true, text: `正常 · ${res.latencyMs}ms · "${res.reply}"` },
+        [entry.key]: { ok: true, text: `正常 / ${res.latencyMs}ms / "${res.reply}"` },
       }));
     } catch (err) {
       setTestDetails((prev) => ({

@@ -133,7 +133,7 @@ export function OnboardingModal({
                   <strong className="text-zinc-900 dark:text-zinc-100">输入 @ 与 /</strong> — 在对话框直接引用工作区文件、技能和经验知识，或输入 <code className="font-mono">/diff</code>、<code className="font-mono">/browser</code> 快速展开右侧面板。
                 </li>
                 <li className="rounded-xl bg-zinc-50 dark:bg-zinc-900/80 px-3 py-2">
-                  <strong className="text-zinc-900 dark:text-zinc-100">按 Ctrl + K</strong> — 随时唤起全局命令面板，秒切会话、抽屉面板和契约预览模式。
+                  <strong className="text-zinc-900 dark:text-zinc-100">按 Ctrl + K</strong> — 随时唤起全局命令面板，快速切换会话和抽屉面板。
                 </li>
                 <li className="rounded-xl bg-zinc-50 dark:bg-zinc-900/80 px-3 py-2">
                   <strong className="text-zinc-900 dark:text-zinc-100">按需展开右侧工作台</strong> — 日常保持干净对话流，需要时展开变更审阅、实时浏览器、并发子代理与演进洞察。

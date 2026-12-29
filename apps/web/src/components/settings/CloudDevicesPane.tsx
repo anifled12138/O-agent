@@ -1,3 +1,5 @@
+import { LoadStatus } from '../LoadStatus';
+import { domainFailure, type DomainState } from '../../services/httpClient';
 import { useEffect, useState } from 'react';
 import {
   Cloud,
@@ -38,19 +40,23 @@ export function CloudDevicesPane({
   const [remoteSessions, setRemoteSessions] = useState<ChatSession[]>([]);
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [pullingId, setPullingId] = useState<string | null>(null);
+  const [auditFailure, setAuditFailure] = useState<DomainState>();
   const [auditInfo, setAuditInfo] = useState<{
     chain: { totalEvents: number; valid: boolean };
     stats: { totalTokens: number; totalCachedPromptTokens: number; cacheHitRate: number; totalEvents: number };
   } | null>(null);
 
-  useEffect(() => {
+  function loadAudit() {
+    setAuditFailure(undefined);
     void apiFetch<{
       chain: { totalEvents: number; valid: boolean };
       stats: { totalTokens: number; totalCachedPromptTokens: number; cacheHitRate: number; totalEvents: number };
     }>('/api/v2/events?limit=1')
       .then((res) => setAuditInfo({ chain: res.chain, stats: res.stats }))
-      .catch(() => {});
-  }, []);
+      .catch(err => setAuditFailure(domainFailure(err)));
+  }
+
+  useEffect(loadAudit, []);
 
   async function handleExportProfile() {
     try {
@@ -395,7 +401,7 @@ export function CloudDevicesPane({
                     {n.status === 'offline' ? '离线' : n.status === 'busy' ? '运行中' : '在线'}
                   </span>
                 </div>
-                <div className="text-[11px] text-zinc-400 font-mono truncate">{n.os} · {n.arch}</div>
+                <div className="text-[11px] text-zinc-400 font-mono truncate">{n.os} / {n.arch}</div>
                 <div className="text-[11px] text-zinc-400 font-mono truncate" title={n.workspaceRoot}>
                   {n.workspaceRoot}
                 </div>
@@ -442,6 +448,7 @@ export function CloudDevicesPane({
           </div>
         </div>
 
+        {auditFailure && <LoadStatus label="审计统计" state={auditFailure} retry={loadAudit} />}
         {auditInfo && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3">

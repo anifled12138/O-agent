@@ -1,3 +1,5 @@
+import { LoadStatus } from '../LoadStatus';
+import type { DomainState } from '../../services/httpClient';
 import { useEffect, useState } from 'react';
 import { KeyRound, Save, ShieldCheck, Trash2 } from 'lucide-react';
 import type { PluginPublicSettingsView } from '@harness/api-contracts';
@@ -13,7 +15,8 @@ export function PluginSettingsForm({
   onToast: (msg: string, err?: boolean) => void;
 }) {
   const [settings, setSettings] = useState<PluginPublicSettingsView | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadState, setLoadState] = useState<DomainState>();
+  const [attempt, setAttempt] = useState(0);
   const [values, setValues] = useState<Record<string, string | number | boolean | undefined>>({});
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
   const [clearedSecrets, setClearedSecrets] = useState<Record<string, boolean>>({});
@@ -21,11 +24,13 @@ export function PluginSettingsForm({
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
+    setLoadState(undefined);
     setSecretDrafts({});
     setClearedSecrets({});
-    void pluginLifecycleApi.getSettings(pluginId).then((res) => {
+    void pluginLifecycleApi.getSettings(pluginId).then((result) => {
       if (cancelled) return;
+      setLoadState(result);
+      const res = result.data;
       setSettings(res);
       if (res) {
         const initVals: Record<string, string | number | boolean | undefined> = {};
@@ -38,15 +43,14 @@ export function PluginSettingsForm({
         }
         setValues(initVals);
       }
-      setLoading(false);
     });
     return () => {
       cancelled = true;
     };
-  }, [pluginId]);
+  }, [pluginId, attempt]);
 
-  if (loading) {
-    return <div className="py-6 text-xs text-zinc-400">正在加载插件配置 Schema...</div>;
+  if (loadState?.source !== 'live') {
+    return <LoadStatus label="插件配置" state={loadState} retry={() => setAttempt(n => n + 1)} />;
   }
 
   if (!settings || settings.schema.length === 0) {

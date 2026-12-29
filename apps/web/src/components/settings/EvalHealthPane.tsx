@@ -1,20 +1,16 @@
+import { LoadStatus } from '../LoadStatus';
+import { type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useState } from 'react';
-import { Activity, CheckCircle2, Play, RefreshCw, ShieldCheck, Sparkles, XCircle } from 'lucide-react';
+import { CheckCircle2, Play, RefreshCw, ShieldCheck, XCircle } from 'lucide-react';
 import type { DeploymentHealthSummary, EvalSuiteSummary } from '@harness/api-contracts';
-import { evalApi, type DataSourceKind } from '../../services/workbenchApi';
+import { evalApi } from '../../services/workbenchApi';
 
 export function EvalHealthPane({
-  runtimeKind,
-  contractMock,
-  onToggleContractMock,
   onToast,
 }: {
-  runtimeKind: 'cloud' | 'local';
-  contractMock: boolean;
-  onToggleContractMock: () => void;
   onToast?: (msg: string, err?: boolean) => void;
 }) {
-  const [source, setSource] = useState<DataSourceKind>('unavailable');
+  const [loadState, setLoadState] = useState<DomainState>();
   const [suites, setSuites] = useState<EvalSuiteSummary[]>([]);
   const [health, setHealth] = useState<DeploymentHealthSummary | null>(null);
   const [loading, setLoading] = useState(false);
@@ -23,14 +19,14 @@ export function EvalHealthPane({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await evalApi.getOverview(runtimeKind);
-      setSource(res.source);
+      const res = await evalApi.getOverview();
+      setLoadState(res);
       setSuites(res.data.suites);
       setHealth(res.data.health);
     } finally {
       setLoading(false);
     }
-  }, [runtimeKind, contractMock]);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -52,26 +48,8 @@ export function EvalHealthPane({
     }
   }
 
-  if (source === 'unavailable') {
-    return (
-      <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
-        <Activity className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
-        <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-          等待 Track 7（真实模型评测与双端部署体检）后端合并
-        </div>
-        <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
-          后端 `/api/v2/eval/*` 合入后将自动呈现端到端基准通过率、缓存命中率以及桌面端/Linux 云端环境自检状态。
-        </p>
-        <button
-          type="button"
-          onClick={onToggleContractMock}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-        >
-          <Sparkles className="w-3.5 h-3.5" />
-          开启契约预览
-        </button>
-      </div>
-    );
+  if (loadState?.source !== 'live') {
+    return <LoadStatus label="评测与部署体检" state={loadState} retry={load} />;
   }
 
   return (
@@ -79,11 +57,6 @@ export function EvalHealthPane({
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold">部署环境体检与 E2E 黄金闭环评测</span>
-          {source === 'contract_preview' && (
-            <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-              契约预览
-            </span>
-          )}
         </div>
         <button
           type="button"
@@ -145,7 +118,7 @@ export function EvalHealthPane({
                   </span>
                 </>
               )}
-              {(suite.id === 'omemory-bench' || suite.id === 'v3-regression') && source === 'live' && (
+              {(suite.id === 'omemory-bench' || suite.id === 'v3-regression') && (
                 <button
                   type="button"
                   disabled={runningSuiteId === suite.id}

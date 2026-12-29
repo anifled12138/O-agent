@@ -1,3 +1,5 @@
+import { LoadStatus } from '../LoadStatus';
+import { type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useState } from 'react';
 import {
   Archive,
@@ -6,25 +8,20 @@ import {
   KeyRound,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
 import type { BackupExportSummary, VaultRotateResult } from '@harness/api-contracts';
-import { opsApi, type DataSourceKind } from '../../services/platformApi';
+import { opsApi } from '../../services/platformApi';
 
 function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function BackupMigrationPane({
-  contractMock,
-  onToggleContractMock,
   onToast,
 }: {
-  contractMock: boolean;
-  onToggleContractMock: () => void;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [source, setSource] = useState<DataSourceKind>('unavailable');
+  const [loadState, setLoadState] = useState<DomainState>();
   const [backups, setBackups] = useState<BackupExportSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -36,12 +33,13 @@ export function BackupMigrationPane({
     setLoading(true);
     try {
       const res = await opsApi.listBackups();
-      setSource(res.source);
+      setLoadState(res);
       setBackups(res.data);
+      return res;
     } finally {
       setLoading(false);
     }
-  }, [contractMock]);
+  }, []);
 
   useEffect(() => {
     void loadBackups();
@@ -51,8 +49,10 @@ export function BackupMigrationPane({
     setExporting(true);
     try {
       const bkp = await opsApi.exportBackup();
-      onToast(`一致性备份已生成并校验 (${bkp.backupId}, ${bkp.filesCount} 个文件)`);
-      await loadBackups();
+      const result = await loadBackups();
+      const saved = result.data.find(item => item.backupId === bkp.backupId);
+      if (!saved?.verified) throw new Error('未能确认备份完整性，请刷新后检查');
+      onToast(`一致性备份已生成并校验 (${saved.backupId}, ${saved.filesCount} 个文件)`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -84,6 +84,7 @@ export function BackupMigrationPane({
     setRotating(true);
     try {
       const res = await opsApi.rotateVault();
+      if (!res.ok || !res.verifiedAt) throw new Error('主密钥轮换未通过验证');
       setLastRotate(res);
       onToast(`主密钥轮换成功：重加密 ${res.rotatedCount} 条凭据，跳过 ${res.skippedCount} 条`);
     } catch (err) {
@@ -93,26 +94,8 @@ export function BackupMigrationPane({
     }
   }
 
-  if (source === 'unavailable') {
-    return (
-      <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
-        <Archive className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
-        <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-          一键全量备份与主密钥轮换服务尚未挂载
-        </div>
-        <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
-          等待 Track 10B 后端合入后即可在界面一键执行 SQLite WAL 在线一致性备份、SHA-256 验签及主密钥原子轮换。
-        </p>
-        <button
-          type="button"
-          onClick={onToggleContractMock}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-        >
-          <Sparkles className="w-3.5 h-3.5" />
-          开启契约预览
-        </button>
-      </div>
-    );
+  if (loadState?.source !== 'live') {
+    return <LoadStatus label="备份列表" state={loadState} retry={loadBackups} />;
   }
 
   return (
@@ -126,11 +109,6 @@ export function BackupMigrationPane({
               <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 全量一致性备份与跨端迁移（Desktop / Linux Cloud）
               </h2>
-              {source === 'contract_preview' && (
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-                  契约预览
-                </span>
-              )}
             </div>
             <p className="text-zinc-500">
               在线执行 SQLite WAL 一致性快照并归档 <code className="font-mono">plugins/</code> 与全文件 SHA-256 清单，支持无损迁移至新机器。

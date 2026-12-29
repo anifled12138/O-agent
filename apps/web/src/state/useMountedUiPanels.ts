@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MountedUiPanelView, PluginUiPanelSlot } from '@harness/api-contracts';
-import { uiPluginsApi, type DataSourceKind } from '../services/platformApi';
+import { ApiError, domainFailure, type DomainState } from '../services/httpClient';
+import { uiPluginsApi } from '../services/platformApi';
 
 const MAX_CRASHES_BEFORE_QUARANTINE = 3;
 
@@ -8,35 +9,58 @@ export function panelKey(pluginId: string, panelId: string): string {
   return `${pluginId}::${panelId}`;
 }
 
-export function useMountedUiPanels(contractMock: boolean) {
+export function useMountedUiPanels(enabled: boolean) {
   const [panels, setPanels] = useState<MountedUiPanelView[]>([]);
-  const [source, setSource] = useState<DataSourceKind>('unavailable');
+  const [failure, setFailure] = useState<DomainState>();
+  const [streamFailure, setStreamFailure] = useState<DomainState>();
+  const [attempt, setAttempt] = useState(0);
+  const revision = useRef(0);
   const [epoch, setEpoch] = useState(0);
   const [crashCounts, setCrashCounts] = useState<Record<string, { count: number; lastError: string }>>({});
 
   const refreshPanels = useCallback(async () => {
+    const request = ++revision.current;
     const res = await uiPluginsApi.listPanels();
-    setSource(res.source);
+    if (request !== revision.current) return;
+    setFailure(res.source === 'live' ? undefined : res);
     setEpoch(res.data.epoch);
     setPanels(res.data.panels);
-  }, [contractMock]);
+  }, []);
 
   useEffect(() => {
+    if (!enabled) return;
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    setStreamFailure(undefined);
     void refreshPanels();
-  }, [refreshPanels]);
-
-  // Live SSE hot-mount / hot-unmount whenever backend plugins load, toggle, upgrade, or rollback
-  useEffect(() => {
-    return uiPluginsApi.subscribePanelEvents((ev) => {
-      setEpoch(ev.epoch);
-      if (Array.isArray(ev.panels)) {
-        setPanels(ev.panels);
-        setSource('live');
-      } else {
-        void refreshPanels();
+    async function listen() {
+      try {
+        await uiPluginsApi.subscribePanelEvents((ev) => {
+          if (ctrl.signal.aborted) return;
+          if (!ev.panels) {
+            void refreshPanels();
+            return;
+          }
+          ++revision.current;
+          setFailure(undefined);
+          setEpoch(ev.epoch);
+          setPanels(ev.panels);
+        }, ctrl.signal);
+        throw new Error('连接已中断');
+      } catch (err) {
+        if (ctrl.signal.aborted) return;
+        setStreamFailure(domainFailure(err));
+        if (err instanceof ApiError && [401, 403, 404].includes(err.status)) return;
+        timer = setTimeout(() => setAttempt(n => n + 1), 5000);
       }
-    });
-  }, [contractMock, refreshPanels]);
+    }
+    void listen();
+    return () => {
+      ++revision.current;
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [enabled, attempt, refreshPanels]);
 
   const reportPanelCrash = useCallback((pluginId: string, panelId: string, reason: string) => {
     const key = panelKey(pluginId, panelId);
@@ -92,7 +116,8 @@ export function useMountedUiPanels(contractMock: boolean) {
 
   return {
     panels: effectivePanels,
-    source,
+    failure: failure ?? streamFailure,
+    retry: () => setAttempt(n => n + 1),
     epoch,
     refreshPanels,
     bySlot,

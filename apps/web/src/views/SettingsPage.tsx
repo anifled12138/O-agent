@@ -37,8 +37,6 @@ export function SettingsPage({
   cloudLink,
   dark = false,
   settingsPanels = [],
-  contractMock = false,
-  onToggleContractMock = () => {},
   onOrderChanged,
   onPulledSession,
   onReportPanelCrash = () => {},
@@ -53,8 +51,6 @@ export function SettingsPage({
   cloudLink: CloudLinkStatus | null;
   dark?: boolean;
   settingsPanels?: MountedUiPanelView[];
-  contractMock?: boolean;
-  onToggleContractMock?: () => void;
   onOrderChanged: (nextOrder: string[]) => void;
   onPulledSession: (sessionId: string) => void;
   onReportPanelCrash?: (pluginId: string, panelId: string, reason: string) => void;
@@ -215,8 +211,6 @@ export function SettingsPage({
       {/* Track 10: Feishu / Telegram / WeCom Notifications & Inbound Triggers */}
       {section === 'notifications' && (
         <TriggersNotificationsPane
-          contractMock={contractMock}
-          onToggleContractMock={onToggleContractMock}
           onToast={onToast}
         />
       )}
@@ -224,8 +218,6 @@ export function SettingsPage({
       {/* Track 10: Runtime Observability, Token Usage & Subprocess Hygiene */}
       {section === 'ops' && (
         <RuntimeOpsPane
-          contractMock={contractMock}
-          onToggleContractMock={onToggleContractMock}
           onToast={onToast}
         />
       )}
@@ -233,8 +225,6 @@ export function SettingsPage({
       {/* Track 10: Full Consistent Backup & Atomic Master Secret Rotation */}
       {section === 'backup' && (
         <BackupMigrationPane
-          contractMock={contractMock}
-          onToggleContractMock={onToggleContractMock}
           onToast={onToast}
         />
       )}
@@ -242,9 +232,6 @@ export function SettingsPage({
       {/* E2E Benchmarks & Deployment Health (Track 7 Contract) */}
       {section === 'eval' && (
         <EvalHealthPane
-          runtimeKind={runtimeKind}
-          contractMock={contractMock}
-          onToggleContractMock={onToggleContractMock}
           onToast={onToast}
         />
       )}

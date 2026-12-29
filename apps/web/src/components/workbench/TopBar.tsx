@@ -46,7 +46,6 @@ export function TopBar({
   rightOpen,
   rightTab,
   timelineOpen,
-  contractMock,
   topbarWidgets = [],
   activeTopbarWidgetKey = null,
   activePluginTitle = null,
@@ -57,7 +56,6 @@ export function TopBar({
   onSaveWorkspace,
   onSwitchNode,
   onHandoff,
-  onToggleContractMock,
   onClickTopbarWidget,
 }: {
   page: PageKey;
@@ -68,7 +66,6 @@ export function TopBar({
   rightOpen: boolean;
   rightTab: RightDrawerTab;
   timelineOpen: boolean;
-  contractMock: boolean;
   topbarWidgets?: MountedUiPanelView[];
   activeTopbarWidgetKey?: string | null;
   activePluginTitle?: string | null;
@@ -79,7 +76,6 @@ export function TopBar({
   onSaveWorkspace: (dir: string) => Promise<void>;
   onSwitchNode: (nodeId: string) => Promise<void>;
   onHandoff: () => Promise<void>;
-  onToggleContractMock: () => void;
   onClickTopbarWidget?: (panel: MountedUiPanelView) => void;
 }) {
   const [editingWs, setEditingWs] = useState(false);
@@ -218,17 +214,6 @@ export function TopBar({
             activeWidgetKey={activeTopbarWidgetKey}
             onClickWidget={onClickTopbarWidget}
           />
-        )}
-
-        {contractMock && (
-          <button
-            type="button"
-            onClick={onToggleContractMock}
-            className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/12 text-amber-700 dark:text-amber-300 text-[11px] font-medium hover:bg-amber-500/20 transition"
-            title="当前启用了契约预览数据，点击关闭并仅显示实时后端数据"
-          >
-            契约预览
-          </button>
         )}
 
         {page === 'chat' && activeSession && (

@@ -1,3 +1,5 @@
+import { LoadStatus } from '../LoadStatus';
+import { getDomain, type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BookmarkCheck,
@@ -12,18 +14,16 @@ import {
   PencilLine,
   Play,
   RotateCcw,
-  Sparkles,
   X,
 } from 'lucide-react';
 import type { EvolutionInboxItem } from '@harness/api-contracts';
 import {
-  apiFetch,
   type AcceptanceContractView,
   type ChatSession,
   type ContextRecoveryReport,
   type PlanStep,
 } from '../../api';
-import { memoryApi, type DataSourceKind } from '../../services/workbenchApi';
+import { memoryApi } from '../../services/workbenchApi';
 import { StepDependencyGraph, StepStatusIcon } from '../StepDependencyGraph';
 import { RuntimeBranchPane } from '../RuntimeBranchPane';
 
@@ -40,8 +40,6 @@ export function InsightsPane({
   branchRef,
   streaming,
   lastRecoveryReport,
-  contractMock,
-  onToggleContractMock,
   onRewriteStep,
   onRollbackStep,
   onOpenArtifactFile,
@@ -52,8 +50,6 @@ export function InsightsPane({
   branchRef?: (section: HTMLElement | null) => void;
   streaming: boolean;
   lastRecoveryReport: ContextRecoveryReport | null;
-  contractMock: boolean;
-  onToggleContractMock: () => void;
   onRewriteStep: (stepId: string, instruction: string, restoreCheckpoint: boolean) => Promise<void>;
   onRollbackStep: (stepId: string) => Promise<void>;
   onOpenArtifactFile: (relPath: string) => void;
@@ -66,9 +62,10 @@ export function InsightsPane({
   const [rewriteText, setRewriteText] = useState('');
   const [restoreUpstream, setRestoreUpstream] = useState(true);
 
+  const [contractState, setContractState] = useState<DomainState>();
   const [contract, setContract] = useState<AcceptanceContractView | null>(null);
   const [inboxItems, setInboxItems] = useState<EvolutionInboxItem[]>([]);
-  const [inboxSource, setInboxSource] = useState<DataSourceKind>('unavailable');
+  const [inboxSource, setInboxSource] = useState<DomainState>();
   const [inboxOpen, setInboxOpen] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(Boolean(session.activeBranchId));
 
@@ -79,15 +76,14 @@ export function InsightsPane({
 
   const loadInsights = useCallback(async () => {
     const [contractRes, inboxRes] = await Promise.all([
-      apiFetch<{ contract: AcceptanceContractView | null }>(`/api/v2/sessions/${session.id}/contract`).catch(() => ({
-        contract: null,
-      })),
+      getDomain<{ contract: AcceptanceContractView | null }>(`/api/v2/sessions/${session.id}/contract`),
       memoryApi.listEvolutionInbox(session.workspaceDir),
     ]);
-    setContract(contractRes.contract);
+    setContractState(contractRes);
+    setContract(contractRes.data?.contract ?? null);
     setInboxItems(inboxRes.data);
-    setInboxSource(inboxRes.source);
-  }, [session.id, session.workspaceDir, contractMock]);
+    setInboxSource(inboxRes);
+  }, [session.id, session.workspaceDir]);
 
   useEffect(() => {
     void loadInsights();
@@ -315,7 +311,9 @@ export function InsightsPane({
             </span>
           )}
         </div>
-        {contract ? (
+        {contractState?.source !== 'live' ? (
+          <LoadStatus label="验收契约" state={contractState} retry={loadInsights} />
+        ) : contract ? (
           <div className="space-y-1 text-[11px] text-zinc-600 dark:text-zinc-300">
             <div className="font-medium text-zinc-800 dark:text-zinc-100">{contract.goal}</div>
             {contract.requiredFiles.length > 0 && (
@@ -352,29 +350,14 @@ export function InsightsPane({
             <span>待审核自动沉淀队列</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
-            {inboxSource === 'contract_preview' && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-                契约预览
-              </span>
-            )}
             <span className="text-[11px] font-normal tabular-nums text-zinc-400">{pendingInbox.length}</span>
           </span>
         </button>
 
         {inboxOpen && (
           <div className="px-3 pb-3 pt-1 border-t border-zinc-100 dark:border-zinc-800/80 space-y-2">
-            {inboxSource === 'unavailable' ? (
-              <div className="text-[11px] text-zinc-500 space-y-1.5 py-1">
-                <p>任务后零打扰自动沉淀接口待 Track 5 合入后生效。</p>
-                <button
-                  type="button"
-                  onClick={onToggleContractMock}
-                  className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-medium hover:underline"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  开启契约预览体验一键采纳
-                </button>
-              </div>
+            {inboxSource?.source !== 'live' ? (
+              <LoadStatus label="自动沉淀队列" state={inboxSource} retry={loadInsights} />
             ) : pendingInbox.length === 0 ? (
               <div className="text-[11px] text-zinc-400 py-2">暂无待审核的自动沉淀建议</div>
             ) : (

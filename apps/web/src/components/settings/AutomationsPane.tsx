@@ -1,3 +1,5 @@
+import { LoadStatus } from '../LoadStatus';
+import { getDomain, type DomainResult } from '../../services/httpClient';
 import { useEffect, useState } from 'react';
 import {
   Clock,
@@ -26,7 +28,8 @@ export function AutomationsPane({
   onOpenSession: (sessionId: string) => void;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [jobs, setJobs] = useState<ScheduledJob[]>([]);
+  const [result, setResult] = useState<DomainResult<{ jobs: ScheduledJob[] } | null>>();
+  const jobs = result?.data?.jobs ?? [];
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
   const [cron, setCron] = useState('0 8 * * *');
@@ -34,12 +37,9 @@ export function AutomationsPane({
   const [busyId, setBusyId] = useState<string | null>(null);
 
   async function loadJobs() {
-    try {
-      const res = await apiFetch<{ jobs: ScheduledJob[] }>('/api/v2/automations');
-      setJobs(res.jobs);
-    } catch {
-      // ignore
-    }
+    const next = await getDomain<{ jobs: ScheduledJob[] }>('/api/v2/automations');
+    setResult(next);
+    return next.data?.jobs;
   }
 
   useEffect(() => {
@@ -50,7 +50,7 @@ export function AutomationsPane({
     if (!name.trim() || !prompt.trim()) return;
     setBusyId('create');
     try {
-      await apiFetch('/api/v2/automations', {
+      const { job } = await apiFetch<{ job: ScheduledJob }>('/api/v2/automations', {
         method: 'POST',
         body: JSON.stringify({
           name: name.trim(),
@@ -62,7 +62,8 @@ export function AutomationsPane({
       setCreating(false);
       setName('');
       setPrompt('');
-      await loadJobs();
+      const current = await loadJobs();
+      if (!current?.some(item => item.id === job.id && item.enabled)) throw new Error('未能确认定时任务已启用');
       onToast('已创建定时自动化任务');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
@@ -92,7 +93,10 @@ export function AutomationsPane({
       const res = await apiFetch<{ job: ScheduledJob }>(`/api/v2/automations/${job.id}/run-now`, {
         method: 'POST',
       });
-      await loadJobs();
+      const current = (await loadJobs())?.find(item => item.id === job.id);
+      if (!current || current.runCount <= job.runCount || current.lastStatus !== 'ok') {
+        throw new Error(`定时任务试跑未确认成功 (${current?.lastStatus ?? '无法读取状态'})`);
+      }
       onToast(`定时任务「${res.job.name}」已完成试跑`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
@@ -106,8 +110,11 @@ export function AutomationsPane({
     setBusyId(job.id);
     try {
       await apiFetch(`/api/v2/automations/${job.id}`, { method: 'DELETE' });
-      await loadJobs();
+      const current = await loadJobs();
+      if (!current || current.some(item => item.id === job.id)) throw new Error('未能确认定时任务已删除');
       onToast(`已删除定时任务「${job.name}」`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
       setBusyId(null);
     }
@@ -210,7 +217,9 @@ export function AutomationsPane({
         </div>
       )}
 
-      {jobs.length === 0 ? (
+      {result?.source !== 'live' ? (
+        <LoadStatus label="定时任务" state={result} retry={loadJobs} />
+      ) : jobs.length === 0 ? (
         <div className="text-xs text-zinc-400 text-center py-10 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800">
           暂无定时自动化任务。点右上角「新建定时任务」即可在云端或本机定期自动运行。
         </div>

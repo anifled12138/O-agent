@@ -1,3 +1,5 @@
+import { LoadStatus } from './LoadStatus';
+import { getDomain, type DomainState } from '../services/httpClient';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActiveBranchCard } from './ActiveBranchCard';
 import {
@@ -103,7 +105,9 @@ export function RuntimeBranchPane({
 
   const [newBranchTitle, setNewBranchTitle] = useState('');
   const [branchBusy, setBranchBusy] = useState(false);
-  const [branchError, setBranchError] = useState('');
+  const [sources, setSources] = useState<Partial<Record<
+    'branches' | 'runs' | 'immunity' | 'tasks' | 'presets' | 'candidates' | 'contract', DomainState
+  >>>({});
   const loadId = useRef(0);
 
   const loadAll = useCallback(async () => {
@@ -111,54 +115,48 @@ export function RuntimeBranchPane({
     setLoading(true);
     try {
       const [branchRes, runRes, immRes, asyncRes, presetRes, candRes, contractRes] = await Promise.all([
-        apiFetch<{ activeBranchId: string | null; branches: BranchDetailView[] }>(
+        getDomain<{ activeBranchId: string | null; branches: BranchDetailView[] }>(
           `/api/v2/sessions/${session.id}/branches`,
-        ).catch((err: unknown) => ({ error: err instanceof Error ? err.message : String(err) })),
-        apiFetch<{
+        ),
+        getDomain<{
           runs: RunRecordView[];
           recovery: RecoveryView | null;
           latestInvocations: ToolInvocationView[];
           latestVerifications: VerificationReportView[];
           artifacts: RunArtifactView[];
-        }>(`/api/v2/sessions/${session.id}/runs`).catch(() => ({
-          runs: [], recovery: null,
-          latestInvocations: [],
-          latestVerifications: [],
-          artifacts: [],
-        })),
-        apiFetch<{ cards: ImmunityCardView[] }>(
+        }>(`/api/v2/sessions/${session.id}/runs`),
+        getDomain<{ cards: ImmunityCardView[] }>(
           `/api/v2/immunity?workspaceDir=${encodeURIComponent(session.workspaceDir)}`,
-        ).catch(() => ({ cards: [] })),
-        apiFetch<{ tasks: AsyncTaskView[] }>(
+        ),
+        getDomain<{ tasks: AsyncTaskView[] }>(
           `/api/v2/sessions/${session.id}/async-tasks`,
-        ).catch(() => ({ tasks: [] })),
-        apiFetch<{ presets: WorkspacePresetView[] }>(
+        ),
+        getDomain<{ presets: WorkspacePresetView[] }>(
           `/api/v2/sessions/${session.id}/presets`,
-        ).catch(() => ({ presets: [] })),
-        apiFetch<{ candidates: CrystallizationCandidateView[] }>(
+        ),
+        getDomain<{ candidates: CrystallizationCandidateView[] }>(
           `/api/v2/crystallizer/candidates?workspaceDir=${encodeURIComponent(session.workspaceDir)}`,
-        ).catch(() => ({ candidates: [] })),
-        apiFetch<{ contract: AcceptanceContractView | null }>(
+        ),
+        getDomain<{ contract: AcceptanceContractView | null }>(
           `/api/v2/sessions/${session.id}/contract`,
-        ).catch(() => ({ contract: null })),
+        ),
       ]);
       if (loadId.current !== id) return;
-      if ('error' in branchRes) {
-        setBranchError(branchRes.error);
-      } else {
-        setBranchError('');
-        setBranches(branchRes.branches);
-      }
-      setRuns(runRes.runs);
-      setRecovery(runRes.recovery);
-      setLatestInvocations(runRes.latestInvocations);
-      setLatestVerifications(runRes.latestVerifications);
-      setArtifacts(runRes.artifacts);
-      setImmunityCards(immRes.cards);
-      setAsyncTasks(asyncRes.tasks);
-      setPresets(presetRes.presets);
-      setCandidates(candRes.candidates);
-      setContract(contractRes.contract);
+      setSources({
+        branches: branchRes, runs: runRes, immunity: immRes, tasks: asyncRes,
+        presets: presetRes, candidates: candRes, contract: contractRes,
+      });
+      setBranches(branchRes.data?.branches ?? []);
+      setRuns(runRes.data?.runs ?? []);
+      setRecovery(runRes.data?.recovery ?? null);
+      setLatestInvocations(runRes.data?.latestInvocations ?? []);
+      setLatestVerifications(runRes.data?.latestVerifications ?? []);
+      setArtifacts(runRes.data?.artifacts ?? []);
+      setImmunityCards(immRes.data?.cards ?? []);
+      setAsyncTasks(asyncRes.data?.tasks ?? []);
+      setPresets(presetRes.data?.presets ?? []);
+      setCandidates(candRes.data?.candidates ?? []);
+      setContract(contractRes.data?.contract ?? null);
     } finally {
       if (loadId.current === id) setLoading(false);
     }
@@ -375,127 +373,130 @@ export function RuntimeBranchPane({
         </button>
       </div>
 
-      {/* 0. P0 Task Acceptance Contract */}
-      <section className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2 text-xs">
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-100">
-            <ClipboardCheck className="w-3.5 h-3.5 text-emerald-500" />
-            任务验收契约
-          </span>
-          <div className="flex items-center gap-1">
-            {contract && !editingContract && (
-              <span
-                className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
-                  contract.status === 'satisfied'
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    : contract.status === 'violated'
-                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                      : 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                }`}
-              >
-                {contract.status === 'satisfied'
-                  ? '已达标'
-                  : contract.status === 'violated'
-                    ? '曾触发拦截'
-                    : '强制生效中'}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => (editingContract ? setEditingContract(false) : startEditContract())}
-              className="text-[10px] px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 transition"
-            >
-              {editingContract ? '取消' : contract ? '编辑' : '设定'}
-            </button>
-          </div>
-        </div>
-
-        {editingContract ? (
-          <div className="space-y-2 pt-1">
-            <input
-              value={contractGoal}
-              onChange={(e) => setContractGoal(e.target.value)}
-              placeholder="交付目标（如：修复登录鉴权并补全单测）"
-              className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
-            />
-            <input
-              value={contractForbidden}
-              onChange={(e) => setContractForbidden(e.target.value)}
-              placeholder="禁止修改路径（逗号分隔，如：migrations, .env）"
-              className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
-            />
-            <input
-              value={contractReqFiles}
-              onChange={(e) => setContractReqFiles(e.target.value)}
-              placeholder="必需交付文件（逗号分隔，如：src/auth.ts, tests/auth.test.ts）"
-              className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
-            />
-            <div className="space-y-1 text-[11px]">
-              <label htmlFor="check-url">浏览器验收（可选）</label>
-              <input id="check-url" value={browserUrl} type="url" placeholder="完整目标地址，含路径和参数"
-                className="w-full rounded-lg border dark:border-zinc-700 bg-transparent px-2 py-1.5"
-                onChange={e=>setBrowserUrl(e.target.value)}/>
-              <textarea aria-label="页面验收文字" value={browserText} rows={2} placeholder="页面必须显示的文字，每行一项"
-                className="w-full rounded-lg border dark:border-zinc-700 bg-transparent px-2 py-1.5"
-                onChange={e=>setBrowserText(e.target.value)}/>
-              <p className="text-zinc-500">交付前需在浏览器中打开目标页并交给 Agent。地址和文字会发给模型，请勿填入凭据。</p>
-            </div>
-            <textarea
-              value={contractCmds}
-              onChange={(e) => setContractCmds(e.target.value)}
-              rows={2}
-              placeholder="交付验证命令（每行一条，如：npm run typecheck）"
-              className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] font-mono focus:outline-none focus:border-indigo-500 resize-none"
-            />
-            <div className="flex items-center justify-between">
-              {contract ? (
-                <button
-                  type="button"
-                  onClick={() => void handleClearContract()}
-                  className="text-[11px] text-rose-600 hover:underline"
+      {sources.contract?.source !== 'live' ? (
+        <LoadStatus label="验收契约" state={sources.contract} retry={loadAll} />
+      ) : (
+        <section className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-100">
+              <ClipboardCheck className="w-3.5 h-3.5 text-emerald-500" />
+              任务验收契约
+            </span>
+            <div className="flex items-center gap-1">
+              {contract && !editingContract && (
+                <span
+                  className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                    contract.status === 'satisfied'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : contract.status === 'violated'
+                        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                        : 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                  }`}
                 >
-                  清除契约
-                </button>
-              ) : (
-                <span />
+                  {contract.status === 'satisfied'
+                    ? '已达标'
+                    : contract.status === 'violated'
+                      ? '曾触发拦截'
+                      : '强制生效中'}
+                </span>
               )}
               <button
                 type="button"
-                onClick={() => void handleSaveContract()}
-                className="px-3 py-1 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-[11px] font-medium"
+                onClick={() => (editingContract ? setEditingContract(false) : startEditContract())}
+                className="text-[10px] px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 transition"
               >
-                保存生效
+                {editingContract ? '取消' : contract ? '编辑' : '设定'}
               </button>
             </div>
           </div>
-        ) : contract ? (
-          <div className="space-y-1 text-[11px] text-zinc-600 dark:text-zinc-300">
-            <div className="font-medium text-zinc-800 dark:text-zinc-100">{contract.goal}</div>
-            {contract.forbiddenPaths.length > 0 && (
-              <div className="text-[10px] text-rose-600 dark:text-rose-400 font-mono">
-                禁改：{contract.forbiddenPaths.join(', ')}
+
+          {editingContract ? (
+            <div className="space-y-2 pt-1">
+              <input
+                value={contractGoal}
+                onChange={(e) => setContractGoal(e.target.value)}
+                placeholder="交付目标（如：修复登录鉴权并补全单测）"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+              />
+              <input
+                value={contractForbidden}
+                onChange={(e) => setContractForbidden(e.target.value)}
+                placeholder="禁止修改路径（逗号分隔，如：migrations, .env）"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+              />
+              <input
+                value={contractReqFiles}
+                onChange={(e) => setContractReqFiles(e.target.value)}
+                placeholder="必需交付文件（逗号分隔，如：src/auth.ts, tests/auth.test.ts）"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+              />
+              <div className="space-y-1 text-[11px]">
+                <label htmlFor="check-url">浏览器验收（可选）</label>
+                <input id="check-url" value={browserUrl} type="url" placeholder="完整目标地址，含路径和参数"
+                  className="w-full rounded-lg border dark:border-zinc-700 bg-transparent px-2 py-1.5"
+                  onChange={e=>setBrowserUrl(e.target.value)}/>
+                <textarea aria-label="页面验收文字" value={browserText} rows={2} placeholder="页面必须显示的文字，每行一项"
+                  className="w-full rounded-lg border dark:border-zinc-700 bg-transparent px-2 py-1.5"
+                  onChange={e=>setBrowserText(e.target.value)}/>
+                <p className="text-zinc-500">交付前需在浏览器中打开目标页并交给 Agent。地址和文字会发给模型，请勿填入凭据。</p>
               </div>
-            )}
-            {contract.requiredFiles.length > 0 && (
-              <div className="text-[10px] text-zinc-500 font-mono">
-                必需文件：{contract.requiredFiles.join(', ')}
+              <textarea
+                value={contractCmds}
+                onChange={(e) => setContractCmds(e.target.value)}
+                rows={2}
+                placeholder="交付验证命令（每行一条，如：npm run typecheck）"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] font-mono focus:outline-none focus:border-indigo-500 resize-none"
+              />
+              <div className="flex items-center justify-between">
+                {contract ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearContract()}
+                    className="text-[11px] text-rose-600 hover:underline"
+                  >
+                    清除契约
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleSaveContract()}
+                  className="px-3 py-1 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-[11px] font-medium"
+                >
+                  保存生效
+                </button>
               </div>
-            )}
-            {contract.browserCheck && <div className="text-[11px] break-all">
-              页面验收 · {contract.browserCheck.url} · {contract.browserCheck.expected.join('、')}
-            </div>}
-            {contract.verificationCommands.length > 0 && (
-              <div className="text-[10px] text-emerald-700 dark:text-emerald-400 font-mono">
-                验证命令：{contract.verificationCommands.join(' ; ')}
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="text-[11px] text-zinc-400 leading-relaxed">
-            可设定禁改目录、必需交付文件和验收命令，Runtime 写入前硬拦截、交付前强制校验，杜绝虚假完成。
-          </div>
-        )}
-      </section>
+            </div>
+          ) : contract ? (
+            <div className="space-y-1 text-[11px] text-zinc-600 dark:text-zinc-300">
+              <div className="font-medium text-zinc-800 dark:text-zinc-100">{contract.goal}</div>
+              {contract.forbiddenPaths.length > 0 && (
+                <div className="text-[10px] text-rose-600 dark:text-rose-400 font-mono">
+                  禁改：{contract.forbiddenPaths.join(', ')}
+                </div>
+              )}
+              {contract.requiredFiles.length > 0 && (
+                <div className="text-[10px] text-zinc-500 font-mono">
+                  必需文件：{contract.requiredFiles.join(', ')}
+                </div>
+              )}
+              {contract.browserCheck && <div className="text-[11px] break-all">
+                页面验收 / {contract.browserCheck.url} / {contract.browserCheck.expected.join('、')}
+              </div>}
+              {contract.verificationCommands.length > 0 && (
+                <div className="text-[10px] text-emerald-700 dark:text-emerald-400 font-mono">
+                  验证命令：{contract.verificationCommands.join(' ; ')}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="text-[11px] text-zinc-400 leading-relaxed">
+              可设定禁改目录、必需交付文件和验收命令，Runtime 写入前硬拦截、交付前强制校验，杜绝虚假完成。
+            </div>
+          )}
+        </section>
+      )}
 
       {/* 1. Exploration Branch MVCC Staging Section */}
       <section ref={branchRef} tabIndex={-1} aria-label="探索分支管理" className="scroll-mt-3 focus-visible:outline-indigo-500 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
@@ -515,10 +516,12 @@ export function RuntimeBranchPane({
           )}
         </div>
 
-        {branchError || (session.activeBranchId && !activeBranch) ? (
+        {sources.branches?.source !== 'live' ? (
+          <LoadStatus label="探索分支" state={sources.branches} retry={loadAll} />
+        ) : session.activeBranchId && !activeBranch ? (
           <div className="text-xs text-zinc-600 dark:text-zinc-300">
             {loading ? '正在读取分支…' : <>
-              {branchError || '分支状态已变化'}
+              分支状态已变化
               <button className="ml-2 underline" onClick={() => void onSessionMutated().then(loadAll)}>刷新分支</button>
             </>}
           </div>
@@ -623,15 +626,17 @@ export function RuntimeBranchPane({
         </div>
 
         {latestRun?.generation && <details className="text-[11px] text-zinc-500 mb-2">
-          <summary className="cursor-pointer">运行配置 · {latestRun.generation.id.slice(-10)} · 引用知识 {latestRun.generation.knowledge.length} 条</summary>
-          <p className="mt-1 break-words">{latestRun.generation.model} · {latestRun.generation.plugins.join(' · ')}</p>
-          {latestRun.generation.knowledge.map(k => <p key={k.id}>{k.id} · v{k.version}</p>)}
+          <summary className="cursor-pointer">运行配置 / {latestRun.generation.id.slice(-10)} / 引用知识 {latestRun.generation.knowledge.length} 条</summary>
+          <p className="mt-1 break-words">{latestRun.generation.model} / {latestRun.generation.plugins.join(' / ')}</p>
+          {latestRun.generation.knowledge.map(k => <p key={k.id}>{k.id} / v{k.version}</p>)}
         </details>}
         {recovery && recovery.runId === latestRun?.id && <p className="mb-2 text-xs text-amber-700 dark:text-amber-300">
-          恢复建议 · {({ repair: '局部修复', retry: '检查后重试', trim: '缩短失败日志', review: '人工复核' })[recovery.action]}
-          {' · '}影响 {recovery.impactedSteps} 步{recovery.action !== 'review' && recovery.costs.length ? ' · 预计 ' + recovery.costs[0].expectedTokens + ' tokens' : ''}
+          恢复建议 / {({ repair: '局部修复', retry: '检查后重试', trim: '缩短失败日志', review: '人工复核' })[recovery.action]}
+          {' / '}影响 {recovery.impactedSteps} 步{recovery.action !== 'review' && recovery.costs.length ? ' / 预计 ' + recovery.costs[0].expectedTokens + ' tokens' : ''}
         </p>}
-        {!latestRun ? (
+        {sources.runs?.source !== 'live' ? (
+          <LoadStatus label="运行记录" state={sources.runs} retry={loadAll} />
+        ) : !latestRun ? (
           <div className="text-[11px] text-zinc-400 py-2">暂无持久化运行记录</div>
         ) : (
           <div className="space-y-2">
@@ -665,7 +670,7 @@ export function RuntimeBranchPane({
             </div>
             {latestRun.usage?.reasoningDecision && (
               <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                最近自动思考 · {effortNames[latestRun.usage.reasoningDecision.effort] ?? latestRun.usage.reasoningDecision.effort} · {latestRun.usage.reasoningDecision.reason}
+                最近自动思考 / {effortNames[latestRun.usage.reasoningDecision.effort] ?? latestRun.usage.reasoningDecision.effort} / {latestRun.usage.reasoningDecision.reason}
               </div>
             )}
             {latestRun.stopReason && (
@@ -755,7 +760,9 @@ export function RuntimeBranchPane({
           </span>
         </div>
 
-        {asyncTasks.length === 0 ? (
+        {sources.tasks?.source !== 'live' ? (
+          <LoadStatus label="异步任务" state={sources.tasks} retry={loadAll} />
+        ) : asyncTasks.length === 0 ? (
           <div className="text-[11px] text-zinc-400 leading-relaxed py-1">
             长耗时命令自动转后台、并行异步子代理与定时唤醒任务会实时显示在此处，完成后自动唤醒主 Agent（无需轮询）。
           </div>
@@ -846,6 +853,8 @@ export function RuntimeBranchPane({
           </button>
         </div>
 
+        <LoadStatus label="预设脚本" state={sources.presets} retry={loadAll} />
+        <LoadStatus label="沉淀候选" state={sources.candidates} retry={loadAll} />
         {presets.length > 0 && (
           <div className="space-y-1.5">
             <div className="text-[10px] font-medium text-zinc-400">工作区快捷预设（0 推理 Token 直达）</div>
@@ -897,8 +906,8 @@ export function RuntimeBranchPane({
                   </div>
                   <div className="flex items-center justify-between text-[10px] text-zinc-500">
                     <span>
-                      {c.roi.observations?.preset ? '已校准 · ' + c.roi.observations.preset + ' 次预设调用 · ' : ''}
-                      重复 {c.occurrences} 次 · {c.recommendedForm === 'preset_script' ? '预设脚本' : 'Skill 工作流'}
+                      {c.roi.observations?.preset ? '已校准 / ' + c.roi.observations.preset + ' 次预设调用 / ' : ''}
+                      重复 {c.occurrences} 次 / {c.recommendedForm === 'preset_script' ? '预设脚本' : 'Skill 工作流'}
                     </span>
                     {c.status === 'materialized' ? (
                       <span className="text-emerald-600 dark:text-emerald-400 font-medium">已沉淀</span>
@@ -926,7 +935,7 @@ export function RuntimeBranchPane({
               ))}
           </div>
         ) : (
-          presets.length === 0 && (
+          sources.presets?.source === 'live' && sources.candidates?.source === 'live' && presets.length === 0 && (
             <div className="text-[11px] text-zinc-400 leading-relaxed py-1">
               可在工作区 `.o-agent/presets.json` 预设高频脚本，或点击「扫描轨迹」按 ROI 自动提炼重复操作。
             </div>
@@ -941,10 +950,12 @@ export function RuntimeBranchPane({
             <ShieldAlert className="w-3.5 h-3.5 text-amber-500" />
             踩坑免疫库
           </span>
-          <span className="text-[10px] text-zinc-400">0 常驻 Token · 命中触发</span>
+          <span className="text-[10px] text-zinc-400">0 常驻 Token / 命中触发</span>
         </div>
 
-        {immunityCards.length === 0 ? (
+        {sources.immunity?.source !== 'live' ? (
+          <LoadStatus label="免疫库" state={sources.immunity} retry={loadAll} />
+        ) : immunityCards.length === 0 ? (
           <div className="text-[11px] text-zinc-400 leading-relaxed py-1">
             当工具执行失败并成功自愈后，系统会自动蒸馏执行指纹卡片（重复确认 ≥ 2 次激活，误报自动衰减）。平时零 Token 占用。
           </div>
@@ -958,7 +969,7 @@ export function RuntimeBranchPane({
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-[11px] font-medium text-zinc-800 dark:text-zinc-200 truncate">
                     {card.toolName}
-                    {card.commandPrefix ? ` · ${card.commandPrefix}` : ''}
+                    {card.commandPrefix ? ` / ${card.commandPrefix}` : ''}
                   </span>
                   <div className="flex items-center gap-1 shrink-0">
                     <span

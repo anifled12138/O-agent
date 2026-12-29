@@ -603,7 +603,7 @@ export function ProviderDetailPane({
             </label>
             {!isCreatingNew && provider?.hasApiKey && (
               <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                已本地加密保存 · 留空则保持原密钥不变
+                已本地加密保存 / 留空则保持原密钥不变
               </span>
             )}
           </div>

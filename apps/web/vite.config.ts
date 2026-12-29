@@ -3,6 +3,8 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+const backend = { target: 'http://127.0.0.1:8787', changeOrigin: true };
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
@@ -24,10 +26,10 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': {
-        target: 'http://127.0.0.1:8787',
-        changeOrigin: true,
-      },
+      '/api': backend,
+      '/.well-known/agent-card.json': backend,
+      '/plugin-ui/': backend,
+      '/plugin-ui-sdk/': backend,
       '/ws': {
         target: 'ws://127.0.0.1:8787',
         ws: true,

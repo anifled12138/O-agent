@@ -10,7 +10,6 @@ import {
   Plus,
   Search,
   Settings,
-  Sparkles,
   Sun,
   Terminal,
   Wrench,
@@ -31,27 +30,23 @@ export function CommandPalette({
   open,
   sessions,
   dark,
-  contractMock,
   onClose,
   onNewChat,
   onSelectSession,
   onSelectPage,
   onOpenDrawerTab,
   onToggleDark,
-  onToggleContractMock,
   onOpenOnboarding,
 }: {
   open: boolean;
   sessions: ChatSession[];
   dark: boolean;
-  contractMock: boolean;
   onClose: () => void;
   onNewChat: () => void;
   onSelectSession: (sessionId: string) => void;
   onSelectPage: (page: PageKey) => void;
   onOpenDrawerTab: (tab: RightDrawerTab) => void;
   onToggleDark: () => void;
-  onToggleContractMock: () => void;
   onOpenOnboarding: () => void;
 }) {
   const [query, setQuery] = useState('');
@@ -74,14 +69,6 @@ export function CommandPalette({
       { id: 'nav-tools', group: '导航视图', label: '工具、插件、子代理与 A2A 生态', icon: Wrench, run: () => onSelectPage('tools') },
       { id: 'nav-notes', group: '导航视图', label: '记忆与领域知识库', icon: BookOpen, run: () => onSelectPage('notes') },
       { id: 'nav-settings', group: '导航视图', label: '模型供应商、设备与评测设置', icon: Settings, run: () => onSelectPage('settings') },
-      {
-        id: 'toggle-mock',
-        group: '研发辅助',
-        label: contractMock ? '关闭契约预览数据（仅实时后端）' : '开启契约预览数据（预览 Track 2-7 界面）',
-        hint: '/mock',
-        icon: Sparkles,
-        run: onToggleContractMock,
-      },
       { id: 'toggle-theme', group: '外观与引导', label: dark ? '切换为浅色主题' : '切换为深色主题', icon: dark ? Sun : Moon, run: onToggleDark },
       { id: 'onboarding', group: '外观与引导', label: '打开快速上手引导', icon: Compass, run: onOpenOnboarding },
     ];
@@ -108,13 +95,11 @@ export function CommandPalette({
     query,
     sessions,
     dark,
-    contractMock,
     onNewChat,
     onSelectSession,
     onSelectPage,
     onOpenDrawerTab,
     onToggleDark,
-    onToggleContractMock,
     onOpenOnboarding,
   ]);
 

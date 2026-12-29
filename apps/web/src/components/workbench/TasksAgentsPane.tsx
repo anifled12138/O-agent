@@ -1,3 +1,5 @@
+import { LoadStatus } from '../LoadStatus';
+import { getDomain, type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bot,
@@ -8,14 +10,13 @@ import {
   Network,
   Play,
   RefreshCw,
-  Sparkles,
   Square,
   Terminal,
   Wand2,
 } from 'lucide-react';
 import type { SubagentTaskView } from '@harness/api-contracts';
 import { apiFetch, type AsyncTaskView, type ChatSession, type PlanStep, type WorkspacePresetView } from '../../api';
-import { agentsApi, type DataSourceKind } from '../../services/workbenchApi';
+import { agentsApi } from '../../services/workbenchApi';
 
 const DAG_STATUS_BADGE: Record<PlanStep['status'], { label: string; cls: string }> = {
   pending: { label: '待执行', cls: 'bg-zinc-200/70 dark:bg-zinc-800 text-zinc-500' },
@@ -27,14 +28,10 @@ const DAG_STATUS_BADGE: Record<PlanStep['status'], { label: string; cls: string 
 
 export function TasksAgentsPane({
   session,
-  contractMock,
-  onToggleContractMock,
   onSessionMutated,
   onToast,
 }: {
   session: ChatSession;
-  contractMock: boolean;
-  onToggleContractMock: () => void;
   onSessionMutated: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
@@ -42,7 +39,9 @@ export function TasksAgentsPane({
   const [asyncTasks, setAsyncTasks] = useState<AsyncTaskView[]>([]);
   const [presets, setPresets] = useState<WorkspacePresetView[]>([]);
   const [subagents, setSubagents] = useState<SubagentTaskView[]>([]);
-  const [subagentSource, setSubagentSource] = useState<DataSourceKind>('unavailable');
+  const [taskState, setTaskState] = useState<DomainState>();
+  const [presetState, setPresetState] = useState<DomainState>();
+  const [subagentSource, setSubagentSource] = useState<DomainState>();
   const [runningPreset, setRunningPreset] = useState<string | null>(null);
   const [cancellingSubId, setCancellingSubId] = useState<string | null>(null);
   const [expandedSubIds, setExpandedSubIds] = useState<Record<string, boolean>>({});
@@ -53,23 +52,21 @@ export function TasksAgentsPane({
     if (!opts?.silent) setLoading(true);
     try {
       const [asyncRes, presetRes, subRes] = await Promise.all([
-        apiFetch<{ tasks: AsyncTaskView[] }>(`/api/v2/sessions/${session.id}/async-tasks`).catch(() => ({
-          tasks: [],
-        })),
-        apiFetch<{ presets: WorkspacePresetView[] }>(`/api/v2/sessions/${session.id}/presets`).catch(() => ({
-          presets: [],
-        })),
+        getDomain<{ tasks: AsyncTaskView[] }>(`/api/v2/sessions/${session.id}/async-tasks`),
+        getDomain<{ presets: WorkspacePresetView[] }>(`/api/v2/sessions/${session.id}/presets`),
         agentsApi.listSessionTasks(session.id),
       ]);
       if (seq !== loadSeqRef.current) return;
-      setAsyncTasks(asyncRes.tasks);
-      setPresets(presetRes.presets);
+      setTaskState(asyncRes);
+      setPresetState(presetRes);
+      setAsyncTasks(asyncRes.data?.tasks ?? []);
+      setPresets(presetRes.data?.presets ?? []);
       setSubagents(subRes.data);
-      setSubagentSource(subRes.source);
+      setSubagentSource(subRes);
     } finally {
-      if (seq === loadSeqRef.current && !opts?.silent) setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [session.id, contractMock]);
+  }, [session.id]);
 
   useEffect(() => {
     void loadAll();
@@ -92,7 +89,8 @@ export function TasksAgentsPane({
     if (cancellingSubId) return;
     setCancellingSubId(taskId);
     try {
-      await agentsApi.cancelTask(session.id, taskId);
+      const result = await agentsApi.cancelTask(session.id, taskId);
+      if (!result.ok || result.status !== 'cancelled') throw new Error('未能确认子代理任务已取消');
       onToast('已终止该子代理任务');
       await onSessionMutated();
       await loadAll({ silent: true });
@@ -105,7 +103,8 @@ export function TasksAgentsPane({
 
   async function handleKillTask(taskId: string) {
     try {
-      await apiFetch(`/api/v2/sessions/${session.id}/async-tasks/${taskId}/kill`, { method: 'POST' });
+      const result = await apiFetch<{ task: AsyncTaskView }>(`/api/v2/sessions/${session.id}/async-tasks/${taskId}/kill`, { method: 'POST' });
+      if (result.task.id !== taskId || result.task.status !== 'killed') throw new Error('未能确认后台任务已终止');
       onToast('已终止后台任务');
       await onSessionMutated();
       await loadAll();
@@ -121,6 +120,7 @@ export function TasksAgentsPane({
         `/api/v2/sessions/${session.id}/presets/${encodeURIComponent(name)}/run`,
         { method: 'POST', body: JSON.stringify({}) },
       );
+      if (!res.ok && !res.result.backgrounded) throw new Error(`预设执行失败 (${res.result.status})`);
       onToast(
         res.result.backgrounded
           ? `预设「${name}」已转入后台运行，完成后自动唤醒`
@@ -207,25 +207,10 @@ export function TasksAgentsPane({
             <Bot className="w-3.5 h-3.5 text-indigo-500" />
             <span>并发多代理 Subagents</span>
           </div>
-          {subagentSource === 'contract_preview' && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-              契约预览
-            </span>
-          )}
         </div>
 
-        {subagentSource === 'unavailable' ? (
-          <div className="rounded-lg bg-zinc-50 dark:bg-zinc-900/70 p-3 text-[11px] text-zinc-500 space-y-2">
-            <p>可写 Worktree 多代理接口待 Track 3 合并后自动实时显示（当前只读子代理会直接呈现在下方异步任务中）。</p>
-            <button
-              type="button"
-              onClick={onToggleContractMock}
-              className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-medium hover:underline"
-            >
-              <Sparkles className="w-3 h-3" />
-              开启契约预览查看多代理卡片
-            </button>
-          </div>
+        {subagentSource?.source !== 'live' ? (
+          <LoadStatus label="子代理任务" state={subagentSource} retry={loadAll} />
         ) : subagents.length === 0 ? (
           <div className="text-[11px] text-zinc-400 py-2">当前会话尚未派发并发子代理</div>
         ) : (
@@ -344,7 +329,9 @@ export function TasksAgentsPane({
           <span>后台命令与异步任务 ({asyncTasks.length})</span>
         </div>
 
-        {asyncTasks.length === 0 ? (
+        {taskState?.source !== 'live' ? (
+          <LoadStatus label="异步任务" state={taskState} retry={loadAll} />
+        ) : asyncTasks.length === 0 ? (
           <div className="text-[11px] text-zinc-400 py-2">暂无运行中或历史后台进程</div>
         ) : (
           <div className="space-y-2">
@@ -394,7 +381,9 @@ export function TasksAgentsPane({
           <span>工作区预设脚本 ({presets.length})</span>
         </div>
 
-        {presets.length === 0 ? (
+        {presetState?.source !== 'live' ? (
+          <LoadStatus label="预设脚本" state={presetState} retry={loadAll} />
+        ) : presets.length === 0 ? (
           <div className="text-[11px] text-zinc-400 py-2">
             未检测到 `.o-agent/presets.json` 预设，可在「洞察」面板从高频轨迹中一键结晶。
           </div>

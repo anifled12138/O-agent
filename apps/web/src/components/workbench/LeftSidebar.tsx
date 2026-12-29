@@ -13,7 +13,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { MountedUiPanelView } from '@harness/api-contracts';
-import { getAuthToken, setAuthToken, type ChatSession, type HealthInfo, type RuntimeNodeInfo } from '../../api';
+import { getAuthToken, clearAuthToken, type ChatSession, type HealthInfo, type RuntimeNodeInfo } from '../../api';
 import { RemoteNodeSessionsSection } from '../RemoteNodeSessionsSection';
 import { resolvePluginIcon } from '../plugins/pluginIconMap';
 import type { PageKey } from '../../state/useWorkbenchUI';
@@ -295,7 +295,7 @@ export function LeftSidebar({
             <button
               type="button"
               onClick={() => {
-                setAuthToken('');
+                clearAuthToken();
                 onLockAuth();
               }}
               className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-500 hover:bg-zinc-200/50 dark:hover:bg-zinc-800 transition"

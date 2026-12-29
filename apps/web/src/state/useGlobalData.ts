@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   apiFetch,
   getAuthToken,
-  setAuthToken,
   type ChatSession,
   type CloudLinkStatus,
   type ExperienceNote,
@@ -13,8 +12,10 @@ import {
   type SubstratePluginInfo,
   type ToolItem,
 } from '../api';
+import { domainFailure, getDomain, onAuthExpired, type DomainState } from '../services/httpClient';
 
 export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void) {
+  const [failure, setFailure] = useState<DomainState>();
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [authLocked, setAuthLocked] = useState(false);
@@ -28,9 +29,13 @@ export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void)
   const [tools, setTools] = useState<ToolItem[]>([]);
   const [notes, setNotes] = useState<ExperienceNote[]>([]);
 
+  useEffect(() => onAuthExpired(() => setAuthLocked(true)), []);
+
   const refreshGlobal = useCallback(async () => {
     try {
+      const token = getAuthToken();
       const h = await apiFetch<HealthInfo>('/api/v2/health');
+      if (getAuthToken() !== token) return;
       setHealth(h);
       if (h.authRequired && !getAuthToken()) {
         setAuthLocked(true);
@@ -40,33 +45,31 @@ export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void)
 
       const [n, cl, p, s, pl, mcps, t, no] = await Promise.all([
         apiFetch<{ nodes: RuntimeNodeInfo[] }>('/api/v2/nodes'),
-        apiFetch<{ status: CloudLinkStatus }>('/api/v2/cloud-link').catch(() => ({ status: null })),
+        getDomain<{ status: CloudLinkStatus }>('/api/v2/cloud-link'),
         apiFetch<{ providers: ProviderItem[]; modelOrder?: string[] }>('/api/v2/providers'),
         apiFetch<{ sessions: ChatSession[] }>('/api/v2/sessions'),
-        apiFetch<{ plugins: SubstratePluginInfo[] }>('/api/v2/plugins').catch(() => ({ plugins: [] })),
-        apiFetch<{ servers: McpServerStatusView[] }>('/api/v2/mcp/servers').catch(() => ({ servers: [] })),
+        getDomain<{ plugins: SubstratePluginInfo[] }>('/api/v2/plugins'),
+        getDomain<{ servers: McpServerStatusView[] }>('/api/v2/mcp/servers'),
         apiFetch<{ tools: ToolItem[] }>('/api/v2/tools'),
         apiFetch<{ notes: ExperienceNote[] }>('/api/v2/notes'),
       ]);
+      if (getAuthToken() !== token) return;
+      setFailure([cl, pl, mcps].find(result => result.source !== 'live'));
       setAuthLocked(false);
       setNodes(n.nodes);
-      setCloudLink(cl.status);
+      setCloudLink(cl.data?.status ?? null);
       setProviders(p.providers);
       setModelOrder(p.modelOrder ?? []);
       setSessions(s.sessions);
-      setPlugins(pl.plugins);
-      setMcpServers(mcps.servers);
+      setPlugins(pl.data?.plugins ?? []);
+      setMcpServers(mcps.data?.servers ?? []);
       setTools(t.tools);
       setNotes(no.notes);
       if (!initialLoaded) {
         onInitialLoaded?.(p.providers.length > 0);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('Unauthorized') || msg.includes('401')) {
-        setAuthToken('');
-        setAuthLocked(true);
-      }
+      setFailure(domainFailure(err));
     } finally {
       setInitialLoaded(true);
     }
@@ -78,6 +81,7 @@ export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void)
 
   return {
     initialLoaded,
+    failure,
     health,
     authLocked,
     setAuthLocked,
