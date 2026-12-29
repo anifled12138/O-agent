@@ -1,19 +1,53 @@
-import type { Hono } from 'hono';
+import { Hono } from 'hono';
 import type { ServerRouteContext } from './context.js';
 
-/**
- * Plugin Bundle Full Lifecycle, Version Governance & Settings routes (Phase 2 — Track 9B exclusive territory).
- * Pre-mounted before static web routes so Track 9B never touches `app.ts` or `routes/index.ts`.
- *
- * Planned endpoints:
- * - GET  /api/v2/plugin-bundles/:id/lifecycle
- * - POST /api/v2/plugin-bundles/preview-upgrade (SemVer compat + PermissionDiff preview)
- * - POST /api/v2/plugin-bundles/:id/approve-upgrade
- * - POST /api/v2/plugin-bundles/:id/reject-upgrade
- * - POST /api/v2/plugin-bundles/:id/rollback
- * - GET/PUT /api/v2/plugin-bundles/:id/settings (JSON Schema validated + SecretVault encrypted)
- * - DELETE /api/v2/plugin-bundles/:id/data (clean KV + settings purge)
- */
-export function registerPluginLifecycleRoutes(_app: Hono, _ctx: ServerRouteContext): void {
-  // Implemented by Track 9B (feat/t9-plugin-lifecycle)
+/** Mounted under the host's authenticated v2 API. Preview never materializes bundle files. */
+export function registerPluginLifecycleRoutes(app: Hono, ctx: ServerRouteContext): void {
+  const routes = new Hono();
+  const manager = ctx.pluginBundleManager;
+  routes.onError((err, c) => c.json({
+    error: err instanceof SyntaxError ? '无效的 JSON 请求或插件清单' : err.message,
+  }, err.message.includes('不存在') ? 404 : 400));
+
+  routes.get('/lifecycle', c => c.json({ items: manager.listLifecycle() }));
+  routes.get('/:id/lifecycle', c => c.json({ summary: manager.lifecycle(c.req.param('id')) }));
+  routes.post('/preview-upgrade', async c => {
+    const { bundle } = await c.req.json();
+    return c.json({ preview: manager.previewUpgrade(bundle) });
+  });
+  routes.post('/install-version', async c => {
+    const { bundle, approveEscalation } = await c.req.json();
+    if (approveEscalation !== undefined && typeof approveEscalation !== 'boolean')
+      return c.json({ error: 'approveEscalation 必须是布尔值' }, 400);
+    const result = await manager.installVersion(bundle, approveEscalation);
+    if (result.status === 'incompatible')
+      return c.json({ ...result, error: result.preview.incompatibleReason }, 409);
+    return c.json(result, result.status === 'pending_approval' ? 202 : 200);
+  });
+  routes.post('/:id/approve-upgrade', async c => {
+    const { version } = await c.req.json();
+    const result = await manager.approveUpgrade(c.req.param('id'), version);
+    return c.json({ ok: true, ...result });
+  });
+  routes.post('/:id/reject-upgrade', async c => {
+    const { version } = await c.req.json();
+    const summary = await manager.rejectUpgrade(c.req.param('id'), version);
+    return c.json({ ok: true, summary });
+  });
+  routes.post('/:id/rollback', async c => {
+    const { version } = await c.req.json();
+    const result = await manager.rollback(c.req.param('id'), version);
+    return c.json({ ok: true, ...result });
+  });
+  routes.get('/:id/settings', c => c.json({ settings: manager.getSettings(c.req.param('id')) }));
+  routes.put('/:id/settings', async c => {
+    const { values, secrets } = await c.req.json();
+    const settings = await manager.putSettings(c.req.param('id'), values, secrets);
+    return c.json({ ok: true, settings });
+  });
+  routes.delete('/:id/data', async c => {
+    await manager.purgeData(c.req.param('id'));
+    return c.json({ ok: true });
+  });
+  app.route('/api/v2/plugin-bundles', routes);
 }
