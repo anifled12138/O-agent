@@ -20,6 +20,7 @@ const TABS: Array<{ id: BuiltinDrawerTab; label: string; icon: typeof Globe }> =
 
 export function RightDrawer({
   session,
+  branchRef,
   activeTab,
   onSelectTab,
   streaming,
@@ -40,6 +41,7 @@ export function RightDrawer({
   onClose,
 }: {
   session: ChatSession;
+  branchRef?: (section: HTMLElement | null) => void;
   activeTab: RightDrawerTab;
   onSelectTab: (tab: RightDrawerTab) => void;
   streaming: boolean;
@@ -66,7 +68,7 @@ export function RightDrawer({
   const workspaceName = session.workspaceDir.split(/[\\/]/).filter(Boolean).pop() ?? session.workspaceDir;
 
   return (
-    <aside className="w-[380px] xl:w-[440px] shrink-0 border-l border-zinc-200/90 dark:border-zinc-800/90 bg-[#fafafa] dark:bg-[#0e0e11] flex flex-col min-h-0">
+    <aside className="w-[380px] xl:w-[440px] max-w-full shrink-0 border-l border-zinc-200/90 dark:border-zinc-800/90 bg-[#fafafa] dark:bg-[#0e0e11] flex flex-col min-h-0">
       {/* Compact Built-in Tab Header */}
       <div className="h-11 px-2.5 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-2 shrink-0 bg-white dark:bg-[#131317]">
         <div className="flex items-center gap-0.5 min-w-0">
@@ -163,6 +165,7 @@ export function RightDrawer({
 
       {activeTab === 'insights' && (
         <InsightsPane
+          branchRef={branchRef}
           session={session}
           streaming={streaming}
           lastRecoveryReport={lastRecoveryReport}

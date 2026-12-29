@@ -1,4 +1,5 @@
-import { manifestHash } from '@harness/dag';
+import { realpathSync } from 'node:fs';
+import { manifestHash, recordStep, restoreWorkspaceSnapshot, type WorkspaceManifest } from '@harness/dag';
 import {
   computeDigest,
   newId,
@@ -12,7 +13,7 @@ import {
   runBrokeredCapability,
   runPureFragment,
 } from '@harness/sandbox';
-import type { HarnessStore } from '../store.js';
+import type { ChatSession, HarnessStore } from '../store.js';
 import type {
   ExplorationBranch,
   StagedBranchAutomation,
@@ -21,6 +22,48 @@ import type {
 } from '../store-evolution.js';
 import { DEFAULT_L1_PERMS, DEFAULT_L3_PERMS, type ToolWorkshopManager } from '../tool-manager.js';
 import { parseCronExpression, type CronScheduler } from '../scheduler.js';
+
+type History = ReturnType<HarnessStore['workspace']['history']>;
+type Checkpoints = ReturnType<HarnessStore['evolution']['branchCheckpoints']>;
+
+function unavailable(reason: string) {
+  // A negative total means unknown. Only available snapshots have a count.
+  return { available: false, reason, added: [], modified: [], deleted: [], totalChanged: -1 };
+}
+
+function diff(before: WorkspaceManifest, after: WorkspaceManifest) {
+  const { writes } = recordStep('preview', before, after, []);
+  const added: string[] = [], modified: string[] = [], deleted: string[] = [];
+  for (const file of writes.sort()) {
+    if (!Object.hasOwn(before.files, file)) added.push(file);
+    else if (!Object.hasOwn(after.files, file)) deleted.push(file);
+    else modified.push(file);
+  }
+  return { available: true, added, modified, deleted, totalChanged: writes.length };
+}
+
+function branchHistory(history: History, branchId: string) {
+  const start = history.findIndex(row => row.invocation === `open:${branchId}`);
+  if (start < 0) throw new Error('Missing branch journal boundary');
+  return history.slice(start);
+}
+
+// Preview and execution must respect exactly the same external-edit protections.
+function abortTarget(current: WorkspaceManifest, rows: History) {
+  const files: Record<string, string> = Object.assign(Object.create(null), current.files);
+  const protectedPaths = new Set<string>();
+  for (const row of rows.slice(1).reverse()) {
+    if (!row.after || !row.evidence) throw new Error('Uncertain workspace operation');
+    for (const file of row.evidence.writes) {
+      if (row.stepId === 'user_external_sync') protectedPaths.add(file);
+      if (protectedPaths.has(file)) continue;
+      if (files[file] !== row.after.files[file]) throw new Error(`Workspace conflict: ${file}`);
+      if (row.before.files[file]) files[file] = row.before.files[file];
+      else delete files[file];
+    }
+  }
+  return { ...current, files, workspaceTreeHash: manifestHash(files) };
+}
 
 export interface BranchDetailView extends ExplorationBranch {
   recoveryIssue?: string;
@@ -131,6 +174,171 @@ export class BranchStagingManager {
       stagedAutomations: this.store.evolution.listStagedAutomations(b.id),
       stagedNotes: this.store.evolution.listStagedNotes(b.id),
     }));
+  }
+
+  private assertWorkspace(session: ChatSession, branch: ExplorationBranch) {
+    if (session.activeBranchId !== branch.id || branch.status !== 'active') {
+      throw new Error('分支已关闭或不再活跃，无法比较当前工作区');
+    }
+    if (session.executionNodeId !== this.kernel.runtimeId) throw new Error('工作区位于其他执行节点');
+    // capture() creates missing directories. Never recreate a missing root for a preview.
+    const real = realpathSync(session.workspaceDir);
+    if ((process.platform === 'win32' ? real.toLowerCase() : real) !== this.store.evolution.branchWorkspace(branch)) {
+      throw new Error('工作区已切换，请切回开启分支时的目录');
+    }
+  }
+
+  private branchState(branch: ExplorationBranch, live?: WorkspaceManifest) {
+    const db = this.store.evolution;
+    const rows = live ? branchHistory(this.store.workspace.history(branch.sessionId), branch.id) : [];
+    const tools = db.listStagedTools(branch.id);
+    const notes = db.listStagedNotes(branch.id);
+    const automations = db.listStagedAutomations(branch.id);
+    const checkpoints = db.branchCheckpoints(branch);
+    const intent = db.abortIntent(branch.id);
+    const head = rows.at(-1);
+    const revision = live && head && computeDigest({
+      branchId: branch.id, tree: live.workspaceTreeHash, invocation: head.invocation,
+      head: head.after?.workspaceTreeHash, tools, notes, automations, checkpoints, undo: intent?.undo,
+    });
+    return { tools, notes, automations, checkpoints, rows, intent, revision };
+  }
+
+  // A turn checkpoint can duplicate a completed step. Skip no-ops and never
+  // rewind over a user's intervening edit or a journal entry without evidence.
+  private previousCheckpoint(rows: History, checkpoints: Checkpoints, live: WorkspaceManifest) {
+    if (rows.at(-1)?.after?.workspaceTreeHash !== live.workspaceTreeHash) return;
+    const boundary = rows.findLastIndex(row => row.stepId === 'user_external_sync');
+    const safe = rows.slice(boundary);
+    const checkpoint = checkpoints.find(c => !c.rewound && c.treeHash !== live.workspaceTreeHash);
+    if (!checkpoint) return;
+    const target = safe.findLast(row => row.after?.workspaceTreeHash === checkpoint.treeHash)?.after;
+    if (target) return { checkpoint, target };
+  }
+
+  async previewBranch(sessionId: string, branchId: string) {
+    const session = this.store.getSession(sessionId);
+    let branch = this.store.evolution.getBranch(branchId);
+    if (!session || !branch || branch.sessionId !== sessionId) return;
+
+    let live: WorkspaceManifest | undefined;
+    let workspaceDiff: ReturnType<typeof diff | typeof unavailable>;
+    try {
+      this.assertWorkspace(session, branch);
+      if (!branch.baseManifest) throw new Error('缺少分支基线快照');
+      const captured = await this.store.workspace.cas.capture(session.workspaceDir, true);
+      if (captured.captureStatus !== 'complete') throw new Error('工作区快照不完整，请检查文件权限后刷新');
+      workspaceDiff = diff(branch.baseManifest, captured);
+      live = captured;
+    } catch (error) {
+      workspaceDiff = unavailable(error instanceof Error ? error.message : String(error));
+    }
+
+    // The session may have switched nodes, closed or disappeared during capture.
+    const current = this.store.getSession(sessionId);
+    branch = this.store.evolution.getBranch(branchId);
+    if (!current || !branch || branch.sessionId !== sessionId) return;
+    if (live && (current.activeBranchId !== branchId || branch.status !== 'active' ||
+        current.workspaceDir !== session.workspaceDir || current.executionNodeId !== session.executionNodeId)) {
+      live = undefined;
+      workspaceDiff = unavailable('分支或工作区已变化，请刷新');
+    }
+
+    const { checkpoints, tools, notes, automations, intent, rows, revision } = this.branchState(branch, live);
+    let abortDiff = workspaceDiff;
+    let previousCheckpointId: string | undefined;
+    let checkpointDiff: ReturnType<typeof diff> | undefined;
+    if (live) {
+      try {
+        if (intent && ![intent.before.workspaceTreeHash, intent.target.workspaceTreeHash].includes(live.workspaceTreeHash)) {
+          throw new Error('撤销期间文件已变更，需先核实');
+        }
+        abortDiff = diff(live, intent?.target ?? abortTarget(live, rows));
+        const previous = !intent && this.previousCheckpoint(rows, checkpoints, live);
+        if (previous) {
+          previousCheckpointId = previous.checkpoint.id;
+          checkpointDiff = diff(live, previous.target);
+        }
+      } catch (error) {
+        abortDiff = unavailable(error instanceof Error ? error.message : String(error));
+      }
+    }
+    return {
+      branchId, status: branch.status, revision, workspaceDiff, abortDiff,
+      previousCheckpointId, checkpointDiff,
+      stagedTools: tools.map(({ name, tier, status }) => ({ name, tier, status })),
+      stagedNotes: notes.map(({ title, status }) => ({ title, status })),
+      stagedAutomations: automations.map(({ name, cronExpression, status }) => ({ name, cronExpr: cronExpression, status })),
+      branchCheckpoints: checkpoints.map(({ id, createdAt, fileCount }) => ({ id, createdAt, fileCount })),
+    };
+  }
+
+  private checkedHistory(branch: ExplorationBranch, live: WorkspaceManifest, expected?: string) {
+    if (expected === undefined) return branchHistory(this.store.workspace.history(branch.sessionId), branch.id);
+    const state = this.branchState(branch, live);
+    if (state.revision !== expected) throw new Error('分支内容已变化，请刷新预览后重新确认');
+    return state.rows;
+  }
+
+  // Restore files only. The normal step rollback rejects active branches and
+  // message rewind would also truncate the transcript and bypass the journal.
+  async restoreBranchCheckpoint(sessionId: string, branchId: string, checkpointId: string, revision: string) {
+    const session = this.store.getSession(sessionId);
+    const branch = this.store.evolution.getBranch(branchId);
+    if (!session || branch?.sessionId !== sessionId) throw new Error('分支不存在');
+    this.assertWorkspace(session, branch);
+    this.store.runtime.assertReconciled(sessionId);
+    const ws = this.store.workspace;
+    ws.assertNoRewrite(sessionId);
+    const root = session.workspaceDir;
+    const before = await ws.cas.capture(root, true);
+    const state = this.branchState(branch, before);
+    if (before.captureStatus !== 'complete' || state.intent || this.store.runtime.getActiveLease(sessionId) ||
+        !revision || revision !== state.revision) throw new Error('分支状态已变化，请刷新预览后重试');
+    const previous = this.previousCheckpoint(state.rows, state.checkpoints, before);
+    const saved = this.store.getCheckpoint(checkpointId);
+    if (!previous || previous.checkpoint.id !== checkpointId || saved?.sessionId !== sessionId ||
+        saved.workspaceTreeHash !== previous.target.workspaceTreeHash) {
+      throw new Error('没有可安全回退的上一个分支检查点');
+    }
+
+    const op = newId('restore');
+    const runId = this.store.runtime.getLatestRun(sessionId)?.id;
+    ws.begin(sessionId, op, `branch-restore:${runId}`, before, root);
+    let applied = false;
+    try {
+      const result = await restoreWorkspaceSnapshot(root, saved.snapshot, saved.workspaceTreeHash, before);
+      applied = result.verified && result.actualTreeHash === previous.target.workspaceTreeHash;
+      if (!applied) throw new Error('检查点恢复验证失败');
+      return this.store.evolution.publishBranch(() => {
+        const current = this.store.getSession(sessionId);
+        if (!current || current.workspaceDir !== root) throw new Error('工作区已切换');
+        this.assertWorkspace(current, branch);
+        ws.finish(sessionId, op, previous.target, []);
+        const later = state.checkpoints.slice(0, state.checkpoints.indexOf(previous.checkpoint)).map(c => c.id);
+        this.store.evolution.markRewound(branchId, later);
+        current.planSteps = current.planSteps.map(step => step.checkpointId && later.includes(step.checkpointId)
+          ? { ...step, status: 'invalidated', checkpointId: undefined, summary: undefined } : step);
+        current.lastWorkspaceManifest = previous.target;
+        current.updatedAt = new Date().toISOString();
+        this.store.saveSession(current);
+        const readBack = this.store.getSession(sessionId);
+        if (readBack?.activeBranchId !== branchId || readBack.lastWorkspaceManifest?.workspaceTreeHash !== result.actualTreeHash ||
+            ws.history(sessionId).at(-1)?.after?.workspaceTreeHash !== result.actualTreeHash) {
+          throw new Error('检查点回读不一致');
+        }
+        return { verified: true, checkpointId, session: readBack };
+      });
+    } catch (error) {
+      // Compensate a failed DB publication. Leave an uncertain journal entry if
+      // a concurrent edit prevents proving the original state.
+      if (applied) await ws.cas.apply(root, previous.target, before);
+      const live = await ws.cas.capture(root, true);
+      if (live.captureStatus === 'complete' && live.workspaceTreeHash === before.workspaceTreeHash) {
+        ws.finish(sessionId, op, live, []);
+      }
+      throw error;
+    }
   }
 
   async openBranch(sessionId: string, title?: string): Promise<BranchDetailView> {
@@ -321,6 +529,7 @@ export class BranchStagingManager {
     sessionId: string,
     branchId: string,
     summary?: string,
+    revision?: string,
   ): Promise<{
     branch: ExplorationBranch;
     promotedTools: string[];
@@ -336,16 +545,21 @@ export class BranchStagingManager {
       throw new Error(`探索分支 ${branchId} 不存在或已关闭`);
     }
 
+    this.assertWorkspace(session, branch);
     if (this.store.evolution.abortIntent(branchId)) throw new Error('分支撤销未完成，请先处理工作区冲突');
     this.store.runtime.assertReconciled(sessionId);
     const postManifest = await this.store.workspace.cas.capture(session.workspaceDir, true);
+    const history = this.checkedHistory(branch, postManifest, revision);
     const latest = this.store.runtime.getLatestRun(sessionId);
+    if (latest && history.some(row => row.stepId === `branch-restore:${latest.id}` && row.evidence?.writes.length)) {
+      throw new Error('回退后需要重新运行并通过验证才能合并');
+    }
     if (!latest || latest.status !== 'completed' ||
         !this.store.runtime.listTurnsByRun(latest.id).some((t) => t.branchId === branchId) ||
         this.store.runtime.listVerificationsByRun(latest.id).at(-1)?.status !== 'passed') {
       throw new Error('Branch requires a completed run with passing verification');
     }
-    const head = this.store.workspace.history(sessionId).at(-1)?.after;
+    const head = history.at(-1)?.after;
     if (postManifest.captureStatus !== 'complete' || postManifest.workspaceTreeHash !== head?.workspaceTreeHash) {
       throw new Error('Workspace changed since verification');
     }
@@ -354,12 +568,8 @@ export class BranchStagingManager {
         throw new Error(`Tool already exists: ${staged.name}`);
       }
     }
-    const baseFiles = branch.baseManifest?.files ?? {};
-    const changedFiles = Array.from(
-      new Set([...Object.keys(baseFiles), ...Object.keys(postManifest.files)]),
-    )
-      .filter((p) => baseFiles[p] !== postManifest.files[p])
-      .sort();
+    if (!branch.baseManifest) throw new Error('缺少分支基线快照');
+    const changedFiles = recordStep('commit', branch.baseManifest, postManifest, []).writes.sort();
 
     const scopes: Scope[] = [];
     let published;
@@ -485,6 +695,8 @@ export class BranchStagingManager {
     sessionId: string,
     branchId: string,
     reason?: string,
+    revision?: string,
+    stopTasks?: () => void,
   ): Promise<{
     branch: ExplorationBranch;
     restoredWorkspace: boolean;
@@ -502,27 +714,14 @@ export class BranchStagingManager {
     if (session.activeBranchId !== branchId || this.store.runtime.getActiveLease(sessionId)) {
       throw new Error('Branch busy or no longer current');
     }
+    this.assertWorkspace(session, branch);
     const live = await this.store.workspace.cas.capture(session.workspaceDir, true);
     if (live.captureStatus !== 'complete') throw new Error('Incomplete workspace');
+    const history = this.checkedHistory(branch, live, revision);
     let intent = this.store.evolution.abortIntent(branchId);
     if (!intent) {
       const current = live;
-      const history = this.store.workspace.history(sessionId);
-      const start = history.findIndex((row) => row.invocation === `open:${branchId}`);
-      if (start < 0) throw new Error('Missing branch journal boundary');
-      const files: Record<string, string> = Object.assign(Object.create(null), current.files);
-      const protectedPaths = new Set<string>();
-      for (const row of history.slice(start + 1).reverse()) {
-        if (!row.after || !row.evidence) throw new Error('Uncertain workspace operation');
-        for (const file of row.evidence.writes) {
-          if (row.stepId === 'user_external_sync') protectedPaths.add(file);
-          if (protectedPaths.has(file)) continue;
-          if (files[file] !== row.after.files[file]) throw new Error(`Workspace conflict: ${file}`);
-          if (row.before.files[file]) files[file] = row.before.files[file];
-          else delete files[file];
-        }
-      }
-      const target = { ...current, files, workspaceTreeHash: manifestHash(files) };
+      const target = abortTarget(current, history);
       const prepared = { undo: newId('undo'), root: session.workspaceDir, before: current, target, reason };
       this.store.evolution.publishBranch(() => {
         const head = history.at(-1)!.after!;
@@ -542,6 +741,7 @@ export class BranchStagingManager {
     if (root !== session.workspaceDir || manifestHash(target.files) !== target.workspaceTreeHash ||
         manifestHash(before.files) !== before.workspaceTreeHash) throw new Error('Branch manifest mismatch');
     try {
+      stopTasks?.();
       if (live.workspaceTreeHash !== target.workspaceTreeHash) {
         if (live.workspaceTreeHash !== before.workspaceTreeHash) throw new Error('Workspace conflict: 撤销期间文件已变更，需先核实');
         await this.store.workspace.cas.apply(root, before, target);
@@ -605,12 +805,14 @@ export class BranchStagingManager {
       branch.closedAt = now;
       this.store.evolution.saveBranch(branch);
 
-      session.activeBranchId = null;
-      if (branch.baseManifest) {
-        session.lastWorkspaceManifest = target;
-      }
-      session.updatedAt = now;
-      this.store.saveSession(session);
+      // Stopping branch tasks can also update the session's waiting status.
+      const current = this.store.getSession(sessionId);
+      if (!current || current.activeBranchId !== branchId || current.workspaceDir !== root ||
+          current.executionNodeId !== this.kernel.runtimeId) throw new Error('撤销期间会话或工作区已变化');
+      current.activeBranchId = null;
+      current.lastWorkspaceManifest = target;
+      current.updatedAt = now;
+      this.store.saveSession(current);
 
       return {
         branch,

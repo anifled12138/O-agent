@@ -152,6 +152,9 @@ export class EvolutionStore {
         closed_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_branches_session ON branches(session_id, created_at);
+      CREATE TABLE IF NOT EXISTS branch_rewound_checkpoints (
+        branch_id TEXT NOT NULL, checkpoint_id TEXT NOT NULL, PRIMARY KEY(branch_id, checkpoint_id)
+      );
 
       CREATE TABLE IF NOT EXISTS branch_staged_tools (
         id TEXT PRIMARY KEY,
@@ -326,6 +329,31 @@ export class EvolutionStore {
       .prepare('SELECT * FROM branches WHERE session_id = ? ORDER BY rowid DESC')
       .all(sessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapBranch(r));
+  }
+
+  branchWorkspace(branch: ExplorationBranch) {
+    return this.db.prepare('SELECT workspace FROM workspace_effects WHERE session=? AND invocation=?')
+      .get(branch.sessionId, `open:${branch.id}`)?.workspace;
+  }
+
+  // Both pre-turn and completed-step snapshots live here, including checkpoints
+  // no longer referenced by the current plan. Never send snapshot contents to the UI.
+  branchCheckpoints(branch: ExplorationBranch) {
+    return this.db.prepare(`SELECT id, created_at, workspace_tree_hash,
+        EXISTS (SELECT 1 FROM branch_rewound_checkpoints WHERE branch_id=? AND checkpoint_id=checkpoints.id) AS rewound,
+        (SELECT count(*) FROM json_each(snapshot_json) WHERE key <> '') AS file_count
+      FROM checkpoints WHERE session_id=? AND created_at > ? AND (? IS NULL OR created_at <= ?)
+      ORDER BY created_at DESC, rowid DESC`)
+      .all(branch.id, branch.sessionId, branch.createdAt, branch.closedAt ?? null, branch.closedAt ?? null)
+      .map(row => ({
+        id: String(row.id), createdAt: String(row.created_at), fileCount: Number(row.file_count),
+        treeHash: String(row.workspace_tree_hash), rewound: Boolean(row.rewound),
+      }));
+  }
+
+  markRewound(branchId: string, ids: string[]) {
+    const insert = this.db.prepare('INSERT OR IGNORE INTO branch_rewound_checkpoints VALUES (?,?)');
+    for (const id of ids) insert.run(branchId, id);
   }
 
   saveStagedTool(tool: StagedBranchTool): void {
@@ -734,6 +762,7 @@ export class EvolutionStore {
   }
 
   deleteSessionData(sessionId: string): void {
+    this.db.prepare('DELETE FROM branch_rewound_checkpoints WHERE branch_id IN (SELECT id FROM branches WHERE session_id=?)').run(sessionId);
     this.db.prepare('DELETE FROM acceptance_contracts WHERE session_id = ?').run(sessionId);
     this.db.prepare('DELETE FROM branch_staged_tools WHERE session_id = ?').run(sessionId);
     this.db.prepare('DELETE FROM branch_staged_automations WHERE session_id = ?').run(sessionId);

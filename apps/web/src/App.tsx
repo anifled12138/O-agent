@@ -32,6 +32,7 @@ const LazyFallback = (
  * Global data, active session SSE lifecycle, and UI drawer state live in modular hooks under `src/state/*`.
  */
 export default function App() {
+  const [branchFocus, setBranchFocus] = useState<string | null>(null);
   const [draggingOver, setDraggingOver] = useState(false);
   const [openTopbarWidgetKey, setOpenTopbarWidgetKey] = useState<string | null>(null);
 
@@ -214,6 +215,10 @@ export default function App() {
             activePluginTitle={activeSidebarPlugin?.title ?? null}
             onToggleSidebar={() => ui.setSidebarOpen((v) => !v)}
             onOpenDrawerTab={ui.openDrawerTab}
+            onManageBranch={() => {
+              setBranchFocus(sess.activeSession?.activeBranchId ?? null);
+              ui.forceOpenDrawerTab('insights');
+            }}
             onOpenTimeline={() => ui.setTimelineOpen(true)}
             onSaveWorkspace={sess.handleSaveWorkspace}
             onSwitchNode={sess.handleSwitchNode}
@@ -374,6 +379,12 @@ export default function App() {
               <RightDrawer
                 session={sess.activeSession}
                 activeTab={ui.rightTab}
+                branchRef={branchFocus && branchFocus === sess.activeSession.activeBranchId ? (section) => {
+                  if (!section) return;
+                  section.focus({ preventScroll: true });
+                  section.scrollIntoView({ block: 'start' });
+                  setBranchFocus(null);
+                } : undefined}
                 onSelectTab={ui.setRightTab}
                 streaming={sess.streaming}
                 fileToOpen={ui.fileToOpen}

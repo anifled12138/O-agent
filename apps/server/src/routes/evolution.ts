@@ -19,12 +19,52 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
     });
   });
 
+  app.get('/api/v2/sessions/:id/branches/:branchId/preview', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const preview = await ctx.branchManager.previewBranch(c.req.param('id'), c.req.param('branchId'));
+    return preview ? c.json(preview) : c.json({ error: '探索分支不存在' }, 404);
+  });
+
+  app.post('/api/v2/sessions/:id/branches/:branchId/checkpoints/:checkpointId/restore', async (c) => {
+    const { id, branchId, checkpointId } = c.req.param();
+    const body = await c.req.json().catch(() => null);
+    if (!body?.revision) return c.json({ error: '请先预览分支' }, 400);
+    try {
+      const result = await ctx.runManager.withIdleSession(id, () =>
+        ctx.branchManager.restoreBranchCheckpoint(id, branchId, checkpointId, body.revision));
+      return c.json({ ok: true, ...result });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+    }
+  });
+
+  function readBranchState(id: string, branchId: string, status: 'active' | 'committed' | 'aborted') {
+    const session = ctx.store.getSession(id);
+    const branch = ctx.store.evolution.getBranch(branchId);
+    if (!session || branch?.sessionId !== id || branch.status !== status ||
+        (session.activeBranchId ?? null) !== (status === 'active' ? branchId : null)) {
+      throw new Error('分支状态回读不一致，请刷新');
+    }
+    return session;
+  }
+
+  // Older clients submit an empty body. A malformed confirmation must never
+  // silently discard a supplied revision and fall back to an unguarded write.
+  function confirmation(text: string): { summary?: string; reason?: string; revision?: string } {
+    const body = JSON.parse(text || '{}');
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        ['summary', 'reason', 'revision'].some(key => key in body && typeof body[key] !== 'string')) {
+      throw new Error('分支确认参数无效');
+    }
+    return body;
+  }
+
   app.post('/api/v2/sessions/:id/branches', async (c) => {
     const id = c.req.param('id');
     const body = (await c.req.json().catch(() => ({}))) as { title?: string };
     try {
       const branch = await ctx.runManager.withIdleSession(id, () => ctx.branchManager.openBranch(id, body.title));
-      return c.json({ ok: true, branch, session: ctx.store.getSession(id) });
+      return c.json({ ok: true, branch, session: readBranchState(id, branch.id, 'active') });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
@@ -33,12 +73,12 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
   app.post('/api/v2/sessions/:id/branches/:branchId/commit', async (c) => {
     const id = c.req.param('id');
     const branchId = c.req.param('branchId');
-    const body = (await c.req.json().catch(() => ({}))) as { summary?: string };
     try {
+      const body = confirmation(await c.req.text());
       const res = await ctx.runManager.withIdleSession(id, () =>
-        ctx.branchManager.commitBranch(id, branchId, body.summary),
+        ctx.branchManager.commitBranch(id, branchId, body.summary, body.revision),
       );
-      return c.json({ ok: true, ...res, session: ctx.store.getSession(id) });
+      return c.json({ ok: true, ...res, session: readBranchState(id, branchId, 'committed') });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
@@ -47,14 +87,12 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
   app.post('/api/v2/sessions/:id/branches/:branchId/abort', async (c) => {
     const id = c.req.param('id');
     const branchId = c.req.param('branchId');
-    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
     try {
-      const res = await ctx.runManager.withIdleSession(id, () => {
-        if (ctx.store.getSession(id)?.activeBranchId !== branchId) throw new Error('非当前探索分支');
-        ctx.asyncCoordinator.killBranchTasks(id, branchId);
-        return ctx.branchManager.abortBranch(id, branchId, body.reason);
-      });
-      return c.json({ ok: true, ...res, session: ctx.store.getSession(id) });
+      const body = confirmation(await c.req.text());
+      const res = await ctx.runManager.withIdleSession(id, () =>
+        ctx.branchManager.abortBranch(id, branchId, body.reason, body.revision,
+          () => ctx.asyncCoordinator.killBranchTasks(id, branchId)));
+      return c.json({ ok: true, ...res, session: readBranchState(id, branchId, 'aborted') });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
