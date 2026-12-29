@@ -1,12 +1,18 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { newId, type EvolutionInboxItem, type MemoryRecord, type MemoryCard, type MemoryLink,
   type MemoryDetail, type RecallMemoryRequest, type RecallMemoryResult } from '@harness/protocol';
-import { decayReason, memoryQueryTerms, memoryRelevance, parseRecallRequest, redactMemory, tokenizeForFts,
+import { decayReason, memoryQueryTerms, parseRecallRequest, redactMemory,
   MemoryInputError } from '@harness/wiki';
+import { decodeCard, effectiveAt, recallFilter, visibility } from './store-memory-scope.js';
+import { consolidateCards, flagChangedFacts } from './store-memory-consolidation.js';
+import { candidates, fuseRanks, indexMemory, migrateEmbeddings, providerScores,
+  type EmbeddingProvider } from './store-memory-hybrid.js';
 import type { ExperienceNote } from './store.js';
 
 export type StoredMemory = MemoryRecord & MemoryCard & {
   version: number;
+  needsReverification?: boolean;
+  evidenceFiles?: string[];
   lastHitAt?: string;
   staleReason?: 'counterexamples' | 'idle';
 };
@@ -28,10 +34,10 @@ function validatePrivacy(patch: PrivacyPatch) {
     throw new MemoryInputError('isolatedProjectIds 必须为非空字符串组成的数组');
 }
 
-type Draft = Pick<MemoryCard, 'scope' | 'title' | 'content'> & Partial<MemoryCard> &
+type Draft = { evidenceFiles?: string[] } & Pick<MemoryCard, 'scope' | 'title' | 'content'> & Partial<MemoryCard> &
   Pick<Partial<MemoryRecord>, 'workspaceHash' | 'enabled'>;
 type Changes = Partial<Pick<Draft, 'title' | 'content' | 'enabled' | 'tags' | 'pinned' | 'kind' |
-  'subject' | 'predicate' | 'summary' | 'status' | 'validFrom' | 'validTo' | 'recordedAt' | 'invalidatedAt'>>;
+  'evidenceFiles' | 'subject' | 'predicate' | 'summary' | 'status' | 'validFrom' | 'validTo' | 'recordedAt' | 'invalidatedAt'>>;
 type Proposal = Omit<EvolutionInboxItem, 'createdAt' | 'status'>;
 
 export const pitfallId = (cardId: string) => 'pitfall_' + cardId;
@@ -40,17 +46,24 @@ function decode<T>(row: { [key: string]: unknown }): T {
   return JSON.parse(String(row.data)) as T;
 }
 
+// The physical column is authoritative. Never persist a stale copy in revision JSON.
+function encodeCard(card: StoredMemory) {
+  const { needsReverification, ...data } = card;
+  return JSON.stringify(data);
+}
+
 function timestamp(value: string) {
   if (!Number.isFinite(Date.parse(value))) throw new MemoryInputError('记忆时间无效');
   return new Date(value).toISOString();
 }
 
-function normalize(m: MemoryRecord & { version: number }): StoredMemory {
+function normalize(m: MemoryRecord & { version: number; evidenceFiles?: string[] }): StoredMemory {
   const hash = m.workspaceHash ?? undefined;
   const title = redactMemory(m.title);
   const content = redactMemory(m.content);
   return {
-    ...m, title, content, tags: m.tags.map(redactMemory), pinned: m.pinned === true,
+    ...m, title, content, evidenceFiles: m.evidenceFiles?.map(redactMemory),
+    tags: m.tags.map(redactMemory), pinned: m.pinned === true,
     kind: m.kind ?? 'fact', status: m.status ?? 'active',
     projectId: m.projectId ?? (m.scope === 'project' ? hash : undefined),
     workspaceId: m.workspaceId ?? (m.scope === 'workspace' ? hash : undefined),
@@ -70,30 +83,8 @@ function safeItem(item: EvolutionInboxItem): EvolutionInboxItem {
 }
 
 function snapshotText(value: string) {
-  // A previously redacted auth scheme can still be followed by its credentials.
   return redactMemory(value)
-    .replace(/(\b(?:authorization|cookie|set-cookie)["']?\s*[:=：])[^\r\n]*/gi, '$1 [redacted]')
     .replace(/(["'])\[redacted\][^"'\r\n]*\1/g, '$1[redacted]$1');
-}
-
-// All access paths (including linked cards) use the same scope predicate.
-function visibility(ctx: MemoryContext) {
-  return {
-    sql: `(scope='user' OR (scope='project' AND project_id=?)
-      OR (scope='workspace' AND workspace_id=? AND (project_id IS NULL OR project_id=?))
-      OR (scope='session' AND session_id=? AND (workspace_id IS NULL OR workspace_id=?)))`,
-    args: [ctx.projectId ?? null, ctx.workspaceId ?? null, ctx.projectId ?? null,
-      ctx.sessionId ?? null, ctx.workspaceId ?? null],
-  };
-}
-
-// Shared by recall, conflict detection and export, including the exclusive end of validity.
-function effectiveAt(when: string) {
-  return {
-    sql: `status='active' AND json_extract(data,'$.enabled')=1 AND invalidated_at IS NULL
-      AND superseded_by IS NULL AND recorded_at<=? AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)`,
-    args: [when, when, when],
-  };
 }
 
 export class MemoryStore {
@@ -134,6 +125,8 @@ export class MemoryStore {
     `);
     // Generated columns keep the original JSON snapshots authoritative. table_info omits virtual columns.
     const columns = new Set(this.db.prepare('PRAGMA table_xinfo(memories)').all().map(r => r.name));
+    if (!columns.has('needs_reverification'))
+      this.db.exec('ALTER TABLE memories ADD COLUMN needs_reverification INTEGER NOT NULL DEFAULT 0');
     const ensureColumn = (key: keyof MemoryCard, type = 'TEXT') => {
       const name = key.replace(/[A-Z]/g, c => '_' + c.toLowerCase());
       if (!columns.has(name)) this.db.exec(
@@ -144,7 +137,8 @@ export class MemoryStore {
       'sourceRunId', 'sourceCommit'] as const) ensureColumn(key);
     for (const key of ['pinned', 'retrievedCount', 'usedCount', 'verifiedSuccessCount', 'counterexamples'] as const)
       ensureColumn(key, 'INTEGER');
-    const rebuild = !columns.has('recorded_at') ||
+    // Re-redact old V2 card text and history before deriving the first vectors.
+    const rebuild = !columns.has('needs_reverification') || !columns.has('recorded_at') ||
       !this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_fts'").get();
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS memory_scope ON memories(scope,project_id,workspace_id,session_id);
@@ -166,6 +160,11 @@ export class MemoryStore {
       CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
         memory_id UNINDEXED, tokens, tokenize='unicode61 tokenchars ''_-./:\\'''
       );
+      CREATE TRIGGER IF NOT EXISTS memory_session_conflict_cleanup AFTER DELETE ON memories
+      WHEN old.scope='session' BEGIN
+        DELETE FROM evolution_inbox WHERE json_extract(data,'$.payload.type')='conflict'
+          AND (json_extract(data,'$.payload.memoryId')=old.id OR json_extract(data,'$.payload.conflictsWith')=old.id);
+      END;
       CREATE TRIGGER IF NOT EXISTS memory_fts_cleanup AFTER DELETE ON memories BEGIN
         DELETE FROM memory_fts WHERE memory_id=old.id;
       END;
@@ -190,12 +189,13 @@ export class MemoryStore {
       `);
       if (initial) this.db.exec("INSERT INTO memory_immunity_changes SELECT id FROM immunity_cards WHERE status<>'deprecated'");
     }
+    migrateEmbeddings(this.db, rebuild);
     if (!rebuild) return;
     this.db.exec('DELETE FROM memory_fts');
     for (const row of this.db.prepare('SELECT id,data FROM memories').all()) {
       const m = normalize(decode<StoredMemory>(row));
       this.db.prepare('UPDATE memories SET data=? WHERE id=?').run(JSON.stringify(m), m.id);
-      this.index(m);
+      indexMemory(this.db, m);
     }
     for (const row of this.db.prepare('SELECT rowid,data FROM memory_versions').all()) {
       this.db.prepare('UPDATE memory_versions SET data=? WHERE rowid=?')
@@ -205,13 +205,6 @@ export class MemoryStore {
       this.db.prepare('UPDATE evolution_inbox SET data=? WHERE id=?')
         .run(JSON.stringify(safeItem(decode<EvolutionInboxItem>(row))), row.id);
     }
-  }
-
-  private index(m: StoredMemory) {
-    const tokens = tokenizeForFts([m.title, m.content, m.summary, m.subject, m.predicate, ...m.tags].join(' '));
-    this.db.prepare('INSERT INTO memory_fts(memory_id,tokens) VALUES(?,?)').run(m.id, tokens);
-    if (!this.db.prepare('SELECT 1 FROM memory_fts WHERE memory_id=? AND tokens=?').get(m.id, tokens))
-      throw new Error('记忆索引校验失败');
   }
 
   // Synchronous savepoints compose with the existing store and never span an await.
@@ -267,8 +260,8 @@ export class MemoryStore {
   }
 
   private lookup(id: string) {
-    const row = this.db.prepare('SELECT data FROM memories WHERE id=?').get(id);
-    return row && decode<StoredMemory>(row);
+    const row = this.db.prepare('SELECT data,needs_reverification FROM memories WHERE id=?').get(id);
+    return row && decodeCard(row);
   }
 
   get(id: string) {
@@ -299,7 +292,7 @@ export class MemoryStore {
           // Evidence and sliding expiry are like hit counts. Do not copy the full text into
           // history or rebuild the FTS index on every hint, or reset negative feedback.
           const updatedAt = new Date().toISOString();
-          this.db.prepare('UPDATE memories SET data=? WHERE id=?').run(JSON.stringify({
+          this.db.prepare('UPDATE memories SET data=? WHERE id=?').run(encodeCard({
             ...prior, updatedAt, confidence: fields.confidence, validTo: fields.validTo,
           }), id);
           const saved = this.lookup(id);
@@ -326,17 +319,17 @@ export class MemoryStore {
     const ctx = typeof workspaceHash === 'string'
       ? { projectId: workspaceHash, workspaceId: workspaceHash, sessionId } : workspaceHash;
     const filter = ctx ? visibility(ctx) : { sql: '1', args: [] };
-    const rows = this.db.prepare(`SELECT data FROM memories WHERE ${filter.sql}
+    const rows = this.db.prepare(`SELECT data,needs_reverification FROM memories WHERE ${filter.sql}
       ${pinnedOnly ? "AND pinned=1 AND status='active'" : ''} ORDER BY rowid DESC`).all(...filter.args);
-    return rows.map(row => this.govern(decode<StoredMemory>(row), now));
+    return rows.map(row => this.govern(decodeCard(row), now));
   }
 
   private effectiveCards(filter: { sql: string; args: (string | null)[] }, now: number) {
     this.syncImmunityCards();
     const active = effectiveAt(new Date(now).toISOString());
-    const rows = this.db.prepare(`SELECT data FROM memories WHERE ${filter.sql} AND ${active.sql}
+    const rows = this.db.prepare(`SELECT data,needs_reverification FROM memories WHERE ${filter.sql} AND ${active.sql}
       ORDER BY recorded_at DESC, id`).all(...filter.args, ...active.args);
-    return rows.map(decode<StoredMemory>).filter(card =>
+    return rows.map(decodeCard).filter(card =>
       !decayReason(card, card.lastHitAt, card.counterexamples, now));
   }
 
@@ -463,25 +456,36 @@ export class MemoryStore {
     return this.revise({ ...revised, version: record.version + 1, updatedAt: new Date().toISOString() });
   }
 
-  private revise(record: StoredMemory) {
+  consolidate(ctx: MemoryContext = {}) {
+    return this.transaction(() => {
+      this.syncImmunityCards();
+      return consolidateCards(this, ctx, card => this.revise(card, false));
+    });
+  }
+
+  flagGitDrift(projectId: string, changedFiles: string[]) {
+    return this.transaction(() => flagChangedFacts(this, projectId, changedFiles));
+  }
+
+  private revise(record: StoredMemory, reindex = true) {
     return this.transaction(() => {
       const clean = normalize(record);
       if (clean.validTo && (clean.validTo < clean.validFrom || (!clean.supersededBy && clean.validTo === clean.validFrom)))
         throw new MemoryInputError('无效的记忆有效期');
       if (clean.invalidatedAt && clean.invalidatedAt < clean.recordedAt)
         throw new MemoryInputError('失效时间不得早于记录时间');
-      const data = JSON.stringify(clean);
+      const data = encodeCard(clean);
       if (record.version === 1) this.db.prepare('INSERT INTO memories(id,data) VALUES(?,?)').run(record.id, data);
       else {
         const result = this.db.prepare("UPDATE memories SET data=? WHERE id=? AND json_extract(data,'$.version')=?")
           .run(data, record.id, record.version - 1);
         if (!result.changes) throw new Error('记忆版本冲突');
-        this.db.prepare('DELETE FROM memory_fts WHERE memory_id=?').run(record.id);
+        if (reindex) this.db.prepare('DELETE FROM memory_fts WHERE memory_id=?').run(record.id);
       }
-      this.index(clean);
+      if (reindex) indexMemory(this.db, clean);
       this.db.prepare('INSERT INTO memory_versions VALUES(?,?,?)').run(record.id, record.version, data);
       const saved = this.lookup(record.id);
-      if (!saved || JSON.stringify(saved) !== data ||
+      if (!saved || encodeCard(saved) !== data ||
           !this.db.prepare('SELECT 1 FROM memory_versions WHERE memory_id=? AND version=? AND data=?')
             .get(record.id, record.version, data)) throw new Error('记忆版本校验失败');
       return saved;
@@ -519,7 +523,7 @@ export class MemoryStore {
 
   history(id: string) {
     return this.db.prepare('SELECT data FROM memory_versions WHERE memory_id=? ORDER BY version DESC')
-      .all(id).map(decode<StoredMemory>);
+      .all(id).map(decodeCard);
   }
 
   delete(id: string) {
@@ -564,11 +568,13 @@ export class MemoryStore {
       }
     }
     const links = `from_id ${targets} OR to_id ${targets}`;
-    const inbox = `json_extract(data,'$.payload.memoryId') ${targets} OR json_extract(data,'$.sourceSessionId')=?`;
+    const inbox = `json_extract(data,'$.payload.memoryId') ${targets}
+      OR json_extract(data,'$.payload.conflictsWith') ${targets} OR json_extract(data,'$.sourceSessionId')=?`;
     this.db.prepare(`DELETE FROM memory_links WHERE ${links}`).run(json, json);
     this.db.prepare(`DELETE FROM memory_versions WHERE memory_id ${targets}`).run(json);
+    this.db.prepare(`DELETE FROM memory_embeddings WHERE memory_id ${targets}`).run(json);
+    const proposals = this.db.prepare(`DELETE FROM evolution_inbox WHERE ${inbox}`).run(json, json, sessionId ?? null);
     const memories = this.db.prepare(`DELETE FROM memories WHERE id ${targets}`).run(json);
-    const proposals = this.db.prepare(`DELETE FROM evolution_inbox WHERE ${inbox}`).run(json, sessionId ?? null);
     for (const table of ['memories', 'memory_versions']) {
       const reference = `json_extract(data,'$.supersededBy') ${targets}`;
       this.db.prepare(`UPDATE ${table} SET data=json_remove(data,'$.supersededBy') WHERE ${reference}`).run(json);
@@ -577,68 +583,59 @@ export class MemoryStore {
     }
     if (this.db.prepare(`SELECT 1 FROM memories WHERE id ${targets}`).get(json) ||
         this.db.prepare(`SELECT 1 FROM memory_versions WHERE memory_id ${targets}`).get(json) ||
+        this.db.prepare(`SELECT 1 FROM memory_embeddings WHERE memory_id ${targets}`).get(json) ||
         this.db.prepare(`SELECT 1 FROM memory_fts WHERE memory_id ${targets}`).get(json) ||
         this.db.prepare(`SELECT 1 FROM memory_links WHERE ${links}`).get(json, json) ||
-        this.db.prepare(`SELECT 1 FROM evolution_inbox WHERE ${inbox}`).get(json, sessionId ?? null))
+        this.db.prepare(`SELECT 1 FROM evolution_inbox WHERE ${inbox}`).get(json, json, sessionId ?? null))
       throw new Error('删除记忆失败');
     return { deletedMemories: Number(memories.changes), deletedInbox: Number(proposals.changes) };
   }
 
   recall(request: RecallMemoryRequest | Record<string, unknown>, ctx: MemoryContext = {}): RecallMemoryResult {
-    const { mode = 'search', query, scope, ids, limit = 5, asOf } = parseRecallRequest({ ...request });
+    return this.recallParsed(parseRecallRequest({ ...request }), ctx);
+  }
+
+  async recallWithProvider(request: RecallMemoryRequest & { hybrid?: boolean }, ctx: MemoryContext,
+    provider: EmbeddingProvider): Promise<RecallMemoryResult> {
+    const parsed = parseRecallRequest({ ...request });
+    const words = memoryQueryTerms(parsed.query);
+    if (parsed.mode !== 'search' || !parsed.hybrid || !words.length) return this.recallParsed(parsed, ctx);
+    this.syncImmunityCards();
+    const now = Date.now();
+    const pool = candidates(this.db, words, recallFilter(parsed, ctx, now))
+      .filter(({ card }) => !decayReason(card, card.lastHitAt, card.counterexamples, now));
+    const scores = pool.length ? await providerScores(parsed.query, pool, provider) : undefined;
+    return this.recallParsed(parsed, ctx, scores);
+  }
+
+  private recallParsed(request: ReturnType<typeof parseRecallRequest>, ctx: MemoryContext,
+    scores?: Map<string, number>): RecallMemoryResult {
+    const { mode = 'search', query, ids, limit = 5, hybrid } = request;
     const words = mode === 'read' ? [] : memoryQueryTerms(query);
     if (!words.length && (mode === 'search' || (mode === 'history' && query.trim())))
       return { mode, zeroRecall: true, items: [], totalMatched: 0 };
     this.syncImmunityCards();
     return this.transaction(() => {
       const visible = visibility(ctx);
-      const filters = [visible.sql];
-      const args = [...visible.args];
       const now = Date.now();
-      if (scope) { filters.push('scope=?'); args.push(scope); }
-      if (mode === 'history') {
-        filters.push(asOf ? "status IN ('active','archived')" : "status='archived'");
-        if (asOf) {
-          const when = timestamp(asOf);
-          filters.push('valid_from<=? AND (valid_to IS NULL OR valid_to>?)');
-          args.push(when, when);
-        }
-      } else {
-        const active = effectiveAt(new Date(now).toISOString());
-        filters.push(active.sql);
-        args.push(...active.args);
-      }
-      const where = filters.join(' AND ');
-      if (ids?.length && mode !== 'search') {
-        filters.push('id IN (SELECT value FROM json_each(?))');
-        args.push(JSON.stringify(ids));
-      }
-      const match = words.length > 0;
-      if (match) {
-        filters.push('memory_fts MATCH ?');
-        args.push(words.map(w => '"' + w + '"').join(' OR '));
-      }
-      const rows = this.db.prepare(`SELECT data ${match ? ',tokens' : ''} FROM memories
-        ${match ? 'JOIN memory_fts ON memory_id=id' : ''}
-        WHERE ${filters.join(' AND ')} ORDER BY recorded_at DESC, id`).all(...args);
-      const ranked = new Map<string, { card: StoredMemory; score: number }>();
-      for (const row of rows) {
-        const card = decode<StoredMemory>(row);
-        const score = match ? memoryRelevance(words, String(row.tokens), card.title, card.tags) : 1;
-        if (!score || (mode !== 'history' && !this.govern(card, now).enabled)) continue;
-        ranked.set(card.id, { card, score });
-      }
+      const filter = recallFilter(request, ctx, now);
+      const pool = words.length ? candidates(this.db, words, filter, mode === 'search' && hybrid) :
+        this.db.prepare(`SELECT data,needs_reverification FROM memories WHERE ${filter.sql}
+          ORDER BY recorded_at DESC, id`).all(...filter.args).map(row => ({ card: decodeCard(row), score: 1 }));
+      const eligible = pool.filter(({ card }) => mode === 'history' || this.govern(card, now).enabled);
+      if (mode === 'search' && hybrid && eligible.length) fuseRanks(this.db, query, eligible, scores);
+      const ranked = new Map(eligible.map(item => [item.card.id, item]));
       if (mode === 'search' && ranked.size) {
         // Freeze the seed set before expansion; never recurse or follow a supersession into history.
         const seeds = JSON.stringify([...ranked.keys()]);
         const linked = this.db.prepare(`WITH seeds AS (SELECT value FROM json_each(?)),
           neighbors AS (SELECT to_id AS partner FROM memory_links WHERE from_id IN seeds
             UNION SELECT from_id FROM memory_links WHERE to_id IN seeds)
-          SELECT data FROM memories WHERE id IN neighbors AND ${where} ORDER BY id`)
-          .all(seeds, ...args.slice(0, -1));
+          SELECT data,needs_reverification FROM memories WHERE id IN neighbors AND ${filter.sql} ORDER BY id`)
+          .all(seeds, ...filter.args);
         for (const row of linked) {
-          const card = decode<StoredMemory>(row);
-          if (!ranked.has(card.id) && this.govern(card, now).enabled) ranked.set(card.id, { card, score: 1 });
+          const card = decodeCard(row);
+          if (!ranked.has(card.id) && this.govern(card, now).enabled) ranked.set(card.id, { card, score: 0.001 });
         }
       }
       const selected = [...ranked.values()].sort((a, b) => mode === 'read' && ids
@@ -698,7 +695,7 @@ export class MemoryStore {
     const next = { ...record, counterexamples: record.counterexamples + 1,
       confidence: Math.max(0, record.confidence - 0.25) };
     return this.transaction(() => {
-      this.db.prepare('UPDATE memories SET data=? WHERE id=?').run(JSON.stringify(next), record.id);
+      this.db.prepare('UPDATE memories SET data=? WHERE id=?').run(encodeCard(next), record.id);
       return this.govern(this.get(record.id)!, Date.now());
     });
   }

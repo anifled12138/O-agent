@@ -30,6 +30,7 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
           type: 'object', additionalProperties: false, required: ['query'],
           properties: {
             query: { type: 'string', description: '检索关键词，最多 4096 字符，按 ID 或时间读取时可传空字符串' },
+            hybrid: { type: 'boolean', description: 'search 默认融合 BM25 与本地向量排序，false 使用关键词匹配' },
             mode: { type: 'string', enum: ['search', 'read', 'history'] },
             ids: { type: 'array', items: { type: 'string' }, description: 'read 必填，最多 20 个 ID，每个 1 至 200 字符' },
             asOf: { type: 'string', description: '仅 history，ISO 日期时间' },
@@ -44,7 +45,7 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
           for (const item of output.items) ids.add(item.id);
           reads.set(runId, ids);
         }
-        return { output, summary: `记忆 ${output.mode} · ${output.items.length} 条` };
+        return { output, summary: `记忆 ${output.mode} / ${output.items.length} 条` };
       });
       kernel.provideService<PromptContributor>(scope, 'prompt.contributor.memory', ({ session }) => {
         const records = memory.list(context(session), undefined, Date.now(), true);
@@ -60,6 +61,9 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
         const calls = store.runtime.listToolInvocationsByRun(runId).filter(c =>
           (!c.turnId || !excluded.has(c.turnId)) && (!c.branchId || c.branchId === 'main'));
         if (!calls.some(confirmedStep)) return;
+        const identity = resolveProjectIdentity(workspaceDir);
+        if (memory.getPrivacySettings().isolatedProjectIds.includes(identity.projectId)) return;
+        memory.consolidate({ ...identity, sessionId });
         const workspaceHash = computeWorkspaceHash(workspaceDir);
         const source = { workspaceHash, sourceSessionId: sessionId, sourceRunId: runId };
         const review = async () => {
