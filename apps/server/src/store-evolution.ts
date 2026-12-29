@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { PermissionManifest, RuntimeFailureClass } from '@harness/protocol';
+import type { BrowserCheckProposal, PermissionManifest, RuntimeFailureClass } from '@harness/protocol';
 import type { WorkspaceManifest } from '@harness/dag';
 
 export interface ExplorationBranch {
@@ -114,7 +114,7 @@ export interface AcceptanceContractRecord {
   criteria: string[];
   requiredFiles: string[];
   verificationCommands: string[];
-  browserCheck?: { url:string; expected:string[] };
+  browserCheck?: BrowserCheckProposal;
   status: 'active' | 'satisfied' | 'violated';
   lastViolation?: string;
   updatedAt: string;

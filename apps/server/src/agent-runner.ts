@@ -513,7 +513,9 @@ export async function runRealAgentTurn(params: {
           const service = browser();
           if (!service) return {passed:false,summary:'浏览器插件未启用，无法验收页面'};
           if (!kernel.getService('acceptance.contract')) return {passed:false,summary:'请启用任务验收契约插件'};
-          const result = await service.verify(session.id,check.url,check.expected,signal);
+          const result = await service.verify(session.id,check.url,check.expected,signal,{
+            noConsoleErrors:check.noConsoleErrors, noFailedRequests:check.noFailedRequests,
+          });
           const latest = store.evolution.getAcceptanceContract(session.id)?.browserCheck;
           if (!latest || browserCheckId(latest) !== browserCheckId(check))
             return {passed:false,summary:'验收条件已变更，需要重新检查'};

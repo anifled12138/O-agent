@@ -12,6 +12,8 @@ export function registerBrowserRoutes(app: Hono, ctx: ServerRouteContext): void 
   bindBrowserHost(ctx.kernel,ctx.runtimeHooks,{
     dataDir:ctx.config.dataDir,
     authenticated:Boolean(ctx.config.authToken),
+    activeVisionEndpoint: () => ctx.pluginCenter.isEnabled('core:vision-model')
+      ? ctx.pluginCenter.visionModels?.settings().selected?.endpoint : undefined,
     requireVisible(id) {
       const check:BrowserCheckProposal | undefined = ctx.acceptanceContract.getContract(id)?.browserCheck;
       return check?.requireVisible !== false;

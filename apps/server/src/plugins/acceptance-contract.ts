@@ -18,12 +18,17 @@ export function browserCheckId(check: NonNullable<AcceptanceContractRecord['brow
 export function normalizeBrowserCheck(check: BrowserCheckProposal | null | undefined, cloud = false) {
   if (check == null) return undefined;
   const url = allowedTarget(check.url,cloud);
-  if (check.requireVisible !== undefined && typeof check.requireVisible !== 'boolean') throw new Error('requireVisible 必须为布尔值');
+  for (const key of ['requireVisible','noConsoleErrors','noFailedRequests'] as const) {
+    if (check[key] !== undefined && typeof check[key] !== 'boolean') throw new Error(key+' 必须为布尔值');
+  }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > 2048 ||
       !Array.isArray(check.expected) || !check.expected.length || check.expected.length > 20 ||
       check.expected.some(t => typeof t !== 'string' || !t.trim() || t.length > 300))
     throw new Error('请设置有效的 HTTP(S) 地址和 1–20 条页面文字，每条最多 300 字');
-  return {url:url.href,expected:cleanStringList(check.expected),requireVisible:check.requireVisible ?? true};
+  return {
+    url:url.href, expected:cleanStringList(check.expected), requireVisible:check.requireVisible ?? true,
+    noConsoleErrors:check.noConsoleErrors, noFailedRequests:check.noFailedRequests,
+  };
 }
 
 const MUTATING_FILE_TOOLS = new Set(['write_file', 'edit_file', 'fs_write']);
@@ -70,9 +75,13 @@ export class AcceptanceContractManager {
     if (!next) throw new Error('Agent 不能清除页面验收条件');
     const previous:BrowserCheckProposal | undefined = this.getContract(sessionId)?.browserCheck;
     if (previous && (previous.url !== next.url || previous.expected.some(text=>!next.expected.includes(text)) ||
-        (previous.requireVisible !== false && !next.requireVisible))) {
+        (previous.requireVisible !== false && !next.requireVisible) ||
+        (previous.noConsoleErrors && next.noConsoleErrors === false) ||
+        (previous.noFailedRequests && next.noFailedRequests === false))) {
       throw new Error('Agent 不可替换或放宽已有页面验收条件');
     }
+    next.noConsoleErrors ??= previous?.noConsoleErrors;
+    next.noFailedRequests ??= previous?.noFailedRequests;
     return next;
   }
 
@@ -162,7 +171,11 @@ function buildContractToolSchema(): CapabilityContract {
   const properties: Record<string, JsonSchema> = {
     browserCheck: {
       type:'object',required:['url','expected'],additionalProperties:false,
-      properties:{url:{type:'string'},expected:{type:'array',items:{type:'string'}},requireVisible:{type:'boolean'}},
+      properties:{
+        url:{type:'string'},expected:{type:'array',items:{type:'string'}},requireVisible:{type:'boolean'},
+        noConsoleErrors:{type:'boolean',description:'要求页面无控制台错误或未捕获异常，默认不检查'},
+        noFailedRequests:{type:'boolean',description:'要求页面无失败的 HTTP 或 WebSocket 请求，默认不检查'},
+      },
       description:'允许来源的完整网址及 1–20 条预期文字，默认只检查可见文字。仅可补充已有条件，不能授权访问。',
     },
     goal: { type: 'string', description: '明确的任务交付目标' },

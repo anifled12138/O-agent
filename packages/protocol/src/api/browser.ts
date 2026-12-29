@@ -37,4 +37,6 @@ export interface BrowserCheckProposal {
   url: string;
   expected: string[];
   requireVisible?: boolean;
+  noConsoleErrors?: boolean;
+  noFailedRequests?: boolean;
 }
