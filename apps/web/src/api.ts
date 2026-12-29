@@ -717,6 +717,8 @@ export interface CloudLinkStatus {
   state: 'disconnected' | 'connecting' | 'connected' | 'error';
   cloudNodeName?: string;
   lastConnectedAt?: string;
+  lastDisconnectedAt?: string;
+  reconnectCount?: number;
   lastError?: string;
 }
 

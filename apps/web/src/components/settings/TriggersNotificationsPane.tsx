@@ -28,17 +28,17 @@ const CHANNEL_META: Record<NotificationChannelKind, { label: string; badge: stri
   feishu: {
     label: '飞书机器人',
     badge: 'bg-sky-500/12 text-sky-700 dark:text-sky-300',
-    hint: '支持飞书群自定义机器人 Webhook 与可选 HMAC-SHA256 加签密钥，推送远程审批卡片。',
+    hint: '支持飞书群自定义机器人 Webhook 与 HMAC-SHA256 加签密钥，推送带状态色与审批按钮的交互卡片；反向发任务可配置下方 Webhook 触发器（支持飞书 url_verification 与 event_id 防重放）。',
   },
   telegram: {
     label: 'Telegram Bot',
     badge: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
-    hint: '填写 @BotFather 签发的 Bot Token 与接收消息的 Chat ID，支持移动端即时提醒与审批链接。',
+    hint: '填写 @BotFather 签发的 Bot Token 与 Chat ID，支持移动端即时提醒与一次性审批链接；反向指令可在下方 Webhook 触发器配置 X-Telegram-Bot-Api-Secret-Token 验签。',
   },
   wecom: {
     label: '企业微信 / 微信推送',
     badge: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
-    hint: '支持企业微信群机器人 Webhook 或兼容微信推送网关（如 Server酱/WxPusher），稳定无风控。',
+    hint: '支持企业微信群机器人 Webhook 或兼容微信推送网关，稳定无风控；反向 Webhook 使用 X-OAgent-Signature 验签与防重放。',
   },
   webhook: {
     label: '通用 Webhook',

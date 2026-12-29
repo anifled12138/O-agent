@@ -185,7 +185,7 @@ export function CloudDevicesPane({
                 {state === 'connected' ? (
                   <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium">
                     <CheckCircle2 className="w-3 h-3" />
-                    已连接{cloudLink?.cloudNodeName ? ` · ${cloudLink.cloudNodeName}` : ''}
+                    已连接{cloudLink?.cloudNodeName ? ` (${cloudLink.cloudNodeName})` : ''}
                   </span>
                 ) : state === 'connecting' ? (
                   <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-medium">
@@ -204,8 +204,21 @@ export function CloudDevicesPane({
                 )}
               </div>
               <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 leading-relaxed">
-                开启后桌面端会自动与云端保持安全长连接：离开电脑时可通过云端网页远程操作本机工作区，或一键将本地会话与文件推送到云端继续执行。
+                开启后桌面端会自动与云端保持安全长连接（含心跳保活与断线自动重连）：离开电脑时可通过云端网页远程操作本机工作区，或一键将本地会话与文件推送到云端继续执行。
               </p>
+              {cloudLink && (cloudLink.lastConnectedAt || (cloudLink.reconnectCount ?? 0) > 0) && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] font-mono text-zinc-400 tabular-nums">
+                  {cloudLink.lastConnectedAt && (
+                    <span>最近连接: {new Date(cloudLink.lastConnectedAt).toLocaleString()}</span>
+                  )}
+                  {(cloudLink.reconnectCount ?? 0) > 0 && (
+                    <span>自动重连次数: {cloudLink.reconnectCount}</span>
+                  )}
+                  {cloudLink.lastDisconnectedAt && (
+                    <span>上次断开: {new Date(cloudLink.lastDisconnectedAt).toLocaleString()}</span>
+                  )}
+                </div>
+              )}
             </div>
 
             {cloudLink?.cloudUrl && (
