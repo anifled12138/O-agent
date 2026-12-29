@@ -11,7 +11,9 @@ export function wikiPlugin(store: HarnessStore, runtimeKind: 'local' | 'cloud'):
     setup(kernel, scope) {
       kernel.provideService<WikiLookup>(scope, 'wiki.lookup', async (query, caps, remote) => {
         const engine = new DomainWikiEngine(kernel);
-        const notes = new Map(store.listNotes().filter(n => n.enabled && n.title.length + n.content.length + 8 <= 3000).map(n => [n.id,n]));
+        // Preserve legacy environment constraints, but use the reviewed SOP text and lifecycle after import.
+        const notes = new Map(store.memory.wikiNotes(store.listNotes())
+          .filter(n => n.title.length + n.content.length + 8 <= 3000).map(n => [n.id, n]));
         for (const n of notes.values()) {
           if (remote && (n.envConstraints?.os?.length || n.envConstraints?.runtimeKind?.length)) continue;
           await engine.upsertEntry({

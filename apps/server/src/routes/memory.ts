@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import type { EvolutionInboxDecision, MemoryCardKind, MemoryLifecycleStatus, MemoryScope } from '@harness/protocol';
 import { MemoryInputError } from '@harness/wiki';
 import { computeWorkspaceHash, resolveProjectIdentity } from '../plugins/project-identity.js';
+import { pitfallId } from '../store-memory.js';
 import type { ServerRouteContext } from './context.js';
 
 class InputError extends Error {
@@ -98,6 +99,13 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
     return record;
   }
 
+  function editable(id: string) {
+    const record = current(id);
+    if (id.startsWith('pitfall_'))
+      throw new InputError('请在演化收件箱审核候选，或通过免疫卡接口修改避坑规则', 409);
+    return record;
+  }
+
   routes.get('/memory', c => {
     const query = c.req.query();
     const ctx = context(query);
@@ -106,10 +114,17 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
     if (query.pinned !== undefined && !['true', 'false', '1', '0'].includes(query.pinned))
       throw new InputError('pinned 筛选无效');
     const pinned = query.pinned === undefined ? undefined : ['true', '1'].includes(query.pinned);
+    if (query.includeLegacyNotes === '1' || (query.includeLegacyNotes === undefined && memory.hasNewLegacyNotes()))
+      memory.migrateLegacyNotes(store.listNotes());
     const memories = memory.list(ctx.workspaceId ? ctx : undefined).filter(m =>
       (!scope || m.scope === scope) && (!status || m.status === status) &&
       (pinned === undefined || m.pinned === pinned) && (query.projectId === undefined || m.projectId === ctx.projectId));
     return c.json({ memories });
+  });
+
+  routes.post('/memory/migrate-legacy-notes', c => {
+    const result = memory.migrateLegacyNotes(store.listNotes());
+    return c.json({ ok: true, ...result });
   });
 
   routes.post('/memory', async c => {
@@ -154,7 +169,7 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
   routes.get('/memory/:id', c => c.json({ memory: current(c.req.param('id')) }));
   routes.patch('/memory/:id', async c => {
     const input = await body(c);
-    const record = current(c.req.param('id'));
+    const record = editable(c.req.param('id'));
     if (input.supersede !== undefined) {
       const replacement = input.supersede === true ? input : input.supersede;
       if (!replacement || typeof replacement !== 'object' || Array.isArray(replacement))
@@ -175,7 +190,7 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
   });
   routes.get('/memory/:id/history', c => c.json({ history: memory.history(current(c.req.param('id')).id) }));
   routes.post('/memory/:id/restore/:version', c => {
-    const record = current(c.req.param('id'));
+    const record = editable(c.req.param('id'));
     const prior = memory.history(record.id).find(m => m.version === Number(c.req.param('version')));
     if (!prior) throw new InputError('版本不存在', 404);
     return c.json({ memory: memory.edit(record, { title: prior.title, content: prior.content,
@@ -244,7 +259,12 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
         card.expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
         if (accept) card.confidence = Math.max(card.confidence, 0.8);
         store.evolution.saveImmunityCard(card);
-        if (store.evolution.getImmunityCard(card.id)?.status !== card.status) throw new Error('免疫卡更新失败');
+        const saved = store.evolution.getImmunityCard(card.id);
+        if (saved?.status !== card.status || saved.recommendedFix !== content || saved.avoidAction !== title)
+          throw new Error('免疫卡更新失败');
+        const pitfall = memory.get(pitfallId(card.id));
+        if (pitfall?.status !== (accept ? 'active' : 'archived')) throw new Error('避坑记忆同步失败');
+        Object.assign(payload, { memoryId: pitfall.id });
       } else if (accept) {
         // Use the scope captured during review, even if HEAD or the source session has since changed.
         const tags = Array.isArray(item.payload.tags) ? item.payload.tags.map(String) : [];

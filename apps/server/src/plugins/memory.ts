@@ -21,7 +21,8 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
         ({ ...resolveProjectIdentity(session.workspaceDir), sessionId: session.id });
       registerRunTool(kernel, scope, makeCoreContract({
         pluginId: 'core:memory', id: 'core.recall_memory', name: 'recall_memory', effectClass: 'read_only',
-        description: '按需查询当前范围的记忆。search 默认返回最多 5 条索引，零召回时无需继续。' +
+        exposure: 'core',
+        description: '按需查询当前范围内的偏好、事实、决策、避坑和操作流程（SOP）。search 默认返回最多 5 条索引，零召回时无需继续。' +
           'read 按 ids 读取正文、来源和关联并计次。运行完成且验收未失败时，每条已读记忆另记一次成功。' +
           'history 按关键词查归档，或用 asOf 查看当时有效的记忆。' +
           MEMORY_REFERENCE_ONLY,

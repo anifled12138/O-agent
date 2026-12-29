@@ -3,6 +3,7 @@ import { newId, type EvolutionInboxItem, type MemoryRecord, type MemoryCard, typ
   type MemoryDetail, type RecallMemoryRequest, type RecallMemoryResult } from '@harness/protocol';
 import { decayReason, memoryQueryTerms, memoryRelevance, parseRecallRequest, redactMemory, tokenizeForFts,
   MemoryInputError } from '@harness/wiki';
+import type { ExperienceNote } from './store.js';
 
 export type StoredMemory = MemoryRecord & MemoryCard & {
   version: number;
@@ -32,6 +33,8 @@ type Draft = Pick<MemoryCard, 'scope' | 'title' | 'content'> & Partial<MemoryCar
 type Changes = Partial<Pick<Draft, 'title' | 'content' | 'enabled' | 'tags' | 'pinned' | 'kind' |
   'subject' | 'predicate' | 'summary' | 'status' | 'validFrom' | 'validTo' | 'recordedAt' | 'invalidatedAt'>>;
 type Proposal = Omit<EvolutionInboxItem, 'createdAt' | 'status'>;
+
+export const pitfallId = (cardId: string) => 'pitfall_' + cardId;
 
 function decode<T>(row: { [key: string]: unknown }): T {
   return JSON.parse(String(row.data)) as T;
@@ -94,11 +97,13 @@ function effectiveAt(when: string) {
 }
 
 export class MemoryStore {
+  private readonly hasImmunity: boolean;
   private readonly learningJobs = new Map<string, {
     sessionId: string; projectId: string; controller: AbortController;
   }>();
 
   constructor(public readonly db: DatabaseSync) {
+    this.hasImmunity = !!db.prepare("SELECT 1 FROM sqlite_master WHERE name='immunity_cards'").get();
     this.transaction(() => this.migrate());
   }
 
@@ -146,6 +151,10 @@ export class MemoryStore {
       CREATE INDEX IF NOT EXISTS memory_core ON memories(pinned,status);
       CREATE INDEX IF NOT EXISTS memory_conflicts ON memories(scope,subject,predicate) WHERE status='active';
       CREATE INDEX IF NOT EXISTS memory_source_session ON memories(source_session_id);
+      CREATE INDEX IF NOT EXISTS memory_source_run ON memories(source_run_id);
+      CREATE TABLE IF NOT EXISTS memory_legacy_notes (
+        note_id TEXT PRIMARY KEY, memory_id TEXT REFERENCES memories(id) ON DELETE SET NULL
+      );
       CREATE INDEX IF NOT EXISTS inbox_source_session ON evolution_inbox(json_extract(data,'$.sourceSessionId'));
       CREATE TABLE IF NOT EXISTS memory_links (
         from_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
@@ -161,6 +170,26 @@ export class MemoryStore {
         DELETE FROM memory_fts WHERE memory_id=old.id;
       END;
     `);
+    // The legacy immunity API writes directly to immunity_cards. Track only changed IDs,
+    // in the same transaction, so edits and deletions also reach the unified index after a restart.
+    if (this.hasImmunity) {
+      const initial = !this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_immunity_changes'").get();
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS memory_immunity_changes(id TEXT PRIMARY KEY);
+        CREATE TRIGGER IF NOT EXISTS memory_immunity_insert AFTER INSERT ON immunity_cards BEGIN
+          INSERT OR IGNORE INTO memory_immunity_changes VALUES(new.id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS memory_immunity_update AFTER UPDATE ON immunity_cards
+        WHEN new.status<>old.status OR new.confidence<>old.confidence OR new.recommended_fix<>old.recommended_fix
+          OR new.avoid_action<>old.avoid_action OR new.expires_at IS NOT old.expires_at BEGIN
+          INSERT OR IGNORE INTO memory_immunity_changes VALUES(new.id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS memory_immunity_delete AFTER DELETE ON immunity_cards BEGIN
+          INSERT OR IGNORE INTO memory_immunity_changes VALUES(old.id);
+        END;
+      `);
+      if (initial) this.db.exec("INSERT INTO memory_immunity_changes SELECT id FROM immunity_cards WHERE status<>'deprecated'");
+    }
     if (!rebuild) return;
     this.db.exec('DELETE FROM memory_fts');
     for (const row of this.db.prepare('SELECT id,data FROM memories').all()) {
@@ -237,12 +266,63 @@ export class MemoryStore {
     return { signal: controller.signal, release: () => this.learningJobs.delete(runId) };
   }
 
-  get(id: string) {
+  private lookup(id: string) {
     const row = this.db.prepare('SELECT data FROM memories WHERE id=?').get(id);
     return row && decode<StoredMemory>(row);
   }
 
+  get(id: string) {
+    if (id.startsWith('pitfall_')) this.syncImmunityCards();
+    return this.lookup(id);
+  }
+
+  private syncImmunityCards() {
+    if (!this.hasImmunity || !this.db.prepare('SELECT 1 FROM memory_immunity_changes LIMIT 1').get()) return;
+    this.transaction(() => {
+      const changes = this.db.prepare(`SELECT q.id, c.workspace_hash, c.tool_name, c.avoid_action,
+        c.recommended_fix, c.confidence, c.status, c.expires_at, c.created_at FROM memory_immunity_changes q
+        LEFT JOIN immunity_cards c ON c.id=q.id`).all();
+      for (const row of changes) {
+        const cardId = String(row.id);
+        const id = pitfallId(cardId);
+        const prior = this.lookup(id);
+        if (!row.status) {
+          if (prior) this.purge([id]);
+          continue;
+        }
+        const status = row.status === 'active' ? 'active' : row.status === 'candidate' ? 'candidate' : 'archived';
+        const title = redactMemory(String(row.avoid_action));
+        const content = redactMemory(String(row.recommended_fix));
+        const fields = { title, content, status, enabled: status === 'active', confidence: Number(row.confidence),
+          validTo: row.expires_at ? timestamp(String(row.expires_at)) : undefined } as const;
+        if (prior && prior.title === title && prior.content === content && prior.status === status) {
+          // Evidence and sliding expiry are like hit counts. Do not copy the full text into
+          // history or rebuild the FTS index on every hint, or reset negative feedback.
+          const updatedAt = new Date().toISOString();
+          this.db.prepare('UPDATE memories SET data=? WHERE id=?').run(JSON.stringify({
+            ...prior, updatedAt, confidence: fields.confidence, validTo: fields.validTo,
+          }), id);
+          const saved = this.lookup(id);
+          if (saved?.confidence !== fields.confidence || saved.validTo !== fields.validTo || saved.updatedAt !== updatedAt)
+            throw new Error('免疫卡有效期校验失败');
+        } else if (prior) {
+          this.revise({ ...prior, ...fields, subject: title, summary: content.slice(0, 160),
+            version: prior.version + 1, updatedAt: new Date().toISOString() });
+        } else {
+          const item = this.item(cardId);
+          this.create({ ...fields, id, kind: 'pitfall', scope: 'project', workspaceHash: String(row.workspace_hash),
+            validFrom: String(row.created_at),
+            tags: ['pitfall', String(row.tool_name)], sourceSessionId: item?.sourceSessionId,
+            sourceRunId: item?.sourceRunId }, item);
+        }
+      }
+      this.db.exec('DELETE FROM memory_immunity_changes');
+      if (this.db.prepare('SELECT 1 FROM memory_immunity_changes').get()) throw new Error('免疫卡同步失败');
+    });
+  }
+
   list(workspaceHash?: string | MemoryContext, sessionId?: string, now = Date.now(), pinnedOnly = false) {
+    if (!pinnedOnly) this.syncImmunityCards();
     const ctx = typeof workspaceHash === 'string'
       ? { projectId: workspaceHash, workspaceId: workspaceHash, sessionId } : workspaceHash;
     const filter = ctx ? visibility(ctx) : { sql: '1', args: [] };
@@ -252,6 +332,7 @@ export class MemoryStore {
   }
 
   private effectiveCards(filter: { sql: string; args: (string | null)[] }, now: number) {
+    this.syncImmunityCards();
     const active = effectiveAt(new Date(now).toISOString());
     const rows = this.db.prepare(`SELECT data FROM memories WHERE ${filter.sql} AND ${active.sql}
       ORDER BY recorded_at DESC, id`).all(...filter.args, ...active.args);
@@ -303,13 +384,63 @@ export class MemoryStore {
     return { markdown: lines.join('\n'), count: cards.length, exportedAt: new Date(now).toISOString() };
   }
 
+  // A null link remembers a deliberate deletion. Never recreate it on an ordinary list request.
+  hasNewLegacyNotes() {
+    return !!this.db.prepare(`SELECT 1 FROM notes WHERE id NOT IN (SELECT note_id FROM memory_legacy_notes)
+      LIMIT 1`).get();
+  }
+
+  wikiNotes(notes: ExperienceNote[]) {
+    const active = effectiveAt(new Date().toISOString());
+    const links = this.db.prepare(`SELECT note_id, data FROM memory_legacy_notes
+      LEFT JOIN memories ON id=memory_id AND kind='sop' AND scope='user' AND ${active.sql}`).all(...active.args);
+    const migrated = new Map(links.map(row => [String(row.note_id), row.data ? decode<StoredMemory>(row) : undefined]));
+    return notes.flatMap(note => {
+      if (!note.enabled) return [];
+      if (!migrated.has(note.id)) return [{ ...note, title: redactMemory(note.title),
+        content: redactMemory(note.content), tags: note.tags.map(redactMemory) }];
+      const card = migrated.get(note.id);
+      if (!card) return [];
+      return [{ ...note, id: card.id, title: card.title, content: card.content, tags: card.tags,
+        updatedAt: card.updatedAt, version: card.version }];
+    });
+  }
+
+  migrateLegacyNotes(notes: ExperienceNote[]): { migrated: number; skipped: number } {
+    return this.transaction(() => {
+      const exists = this.db.prepare('SELECT 1 FROM memory_legacy_notes WHERE note_id=?');
+      const bySource = this.db.prepare('SELECT id FROM memories WHERE source_run_id=?');
+      const link = this.db.prepare('INSERT INTO memory_legacy_notes(note_id,memory_id) VALUES(?,?)');
+      let migrated = 0;
+      for (const note of notes) {
+        if (exists.get(note.id)) continue;
+        const sourceRunId = 'legacy_note:' + note.id;
+        const existing = bySource.get(sourceRunId);
+        const card = existing ?? this.insert({
+          sourceRunId, scope: 'user', kind: 'sop', pinned: false, enabled: note.enabled,
+          status: note.enabled ? 'active' : 'archived', title: note.title, content: note.content, tags: note.tags,
+        }, undefined, note);
+        link.run(note.id, card.id);
+        if (!this.db.prepare('SELECT 1 FROM memory_legacy_notes WHERE note_id=? AND memory_id=?').get(note.id, card.id))
+          throw new Error('笔记迁移关联校验失败');
+        if (!existing) migrated++;
+      }
+      return { migrated, skipped: notes.length - migrated };
+    });
+  }
+
   create(draft: Draft, approved?: EvolutionInboxItem) {
+    return this.insert(draft, approved);
+  }
+
+  private insert(draft: Draft, approved?: EvolutionInboxItem, legacy?: ExperienceNote) {
     const now = new Date().toISOString();
     const record = normalize({
       ...draft, id: draft.id ?? newId('mem'), source: approved ? 'auto_distilled' : 'manual',
       tags: draft.tags ?? [], enabled: draft.enabled ?? true,
-      confidence: approved ? Math.max(0.8, approved.confidence) : draft.confidence ?? 1,
-      version: 1, hits: 0, createdAt: now, updatedAt: now,
+      confidence: draft.confidence ?? (approved ? Math.max(0.8, approved.confidence) : 1),
+      version: 1, hits: 0, createdAt: legacy ? timestamp(legacy.createdAt) : now,
+      updatedAt: legacy ? timestamp(legacy.updatedAt) : now,
     });
     if ((record.scope === 'project' && !record.projectId) || (record.scope === 'workspace' && !record.workspaceId) ||
         (record.scope === 'session' && !record.sessionId)) throw new MemoryInputError('缺少记忆作用域标识');
@@ -349,7 +480,7 @@ export class MemoryStore {
       }
       this.index(clean);
       this.db.prepare('INSERT INTO memory_versions VALUES(?,?,?)').run(record.id, record.version, data);
-      const saved = this.get(record.id);
+      const saved = this.lookup(record.id);
       if (!saved || JSON.stringify(saved) !== data ||
           !this.db.prepare('SELECT 1 FROM memory_versions WHERE memory_id=? AND version=? AND data=?')
             .get(record.id, record.version, data)) throw new Error('记忆版本校验失败');
@@ -402,6 +533,7 @@ export class MemoryStore {
   revokeSessionDerived(sessionId: string): { deletedMemories: number; deletedInbox: number } {
     if (!sessionId.trim()) throw new MemoryInputError('缺少来源会话');
     const counts = this.transaction(() => {
+      this.syncImmunityCards();
       const derived = "source_session_id=? AND json_extract(data,'$.source')='auto_distilled'";
       const ids = this.db.prepare(`SELECT id FROM memories WHERE ${derived}`).all(sessionId).map(r => String(r.id));
       const result = this.purge(ids, sessionId);
@@ -420,6 +552,17 @@ export class MemoryStore {
   private purge(ids: string[], sessionId?: string) {
     const targets = 'IN (SELECT value FROM json_each(?))';
     const json = JSON.stringify(ids);
+    // Revocation must also stop runtime hints, otherwise a later hit could recreate the card.
+    if (this.hasImmunity) {
+      for (const id of ids) {
+        if (!id.startsWith('pitfall_')) continue;
+        const cardId = id.slice('pitfall_'.length);
+        this.db.prepare('DELETE FROM immunity_cards WHERE id=?').run(cardId);
+        if (this.db.prepare('SELECT 1 FROM immunity_cards WHERE id=?').get(cardId))
+          throw new Error('免疫卡撤销失败');
+        this.db.prepare('DELETE FROM memory_immunity_changes WHERE id=?').run(cardId);
+      }
+    }
     const links = `from_id ${targets} OR to_id ${targets}`;
     const inbox = `json_extract(data,'$.payload.memoryId') ${targets} OR json_extract(data,'$.sourceSessionId')=?`;
     this.db.prepare(`DELETE FROM memory_links WHERE ${links}`).run(json, json);
@@ -446,6 +589,7 @@ export class MemoryStore {
     const words = mode === 'read' ? [] : memoryQueryTerms(query);
     if (!words.length && (mode === 'search' || (mode === 'history' && query.trim())))
       return { mode, zeroRecall: true, items: [], totalMatched: 0 };
+    this.syncImmunityCards();
     return this.transaction(() => {
       const visible = visibility(ctx);
       const filters = [visible.sql];

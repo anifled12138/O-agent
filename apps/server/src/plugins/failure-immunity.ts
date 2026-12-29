@@ -4,6 +4,7 @@ import type { KernelPlugin } from '@harness/kernel';
 import { withKnowledge, type RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
 import type { ImmunityCard } from '../store-evolution.js';
+import { pitfallId } from '../store-memory.js';
 
 export { computeWorkspaceHash } from './project-identity.js';
 
@@ -53,6 +54,19 @@ export function createFailureImmunityPlugin(params: {
   const pendingHintsBySession = new Map<string, Array<{ cardId: string; text: string }>>();
   const lastInjectedCardBySession = new Map<string, { cardId: string; toolName: string }>();
 
+  function saveCard(card: ImmunityCard) {
+    store.memory.transaction(() => {
+      store.evolution.saveImmunityCard(card);
+      const saved = store.evolution.getImmunityCard(card.id);
+      if (saved?.status !== card.status || saved.confirmations !== card.confirmations ||
+          saved.hits !== card.hits || saved.falsePositives !== card.falsePositives)
+        throw new Error('免疫卡写入校验失败');
+      const pitfall = store.memory.get(pitfallId(card.id));
+      if (pitfall?.status !== (card.status === 'deprecated' ? 'archived' : card.status))
+        throw new Error('避坑记忆未写入');
+    });
+  }
+
   return {
     id: 'core:failure-immunity',
     name: '零常驻 Token 踩坑免疫库',
@@ -85,7 +99,7 @@ export function createFailureImmunityPlugin(params: {
             matched.hits += 1;
             matched.expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
             matched.updatedAt = new Date().toISOString();
-            store.evolution.saveImmunityCard(matched);
+            saveCard(matched);
             lastInjectedCardBySession.set(ctx.sessionId, {
               cardId: matched.id,
               toolName: ctx.toolCall.name,
@@ -117,7 +131,7 @@ export function createFailureImmunityPlugin(params: {
                   card.status = 'deprecated';
                 }
                 card.updatedAt = now;
-                store.evolution.saveImmunityCard(card);
+                saveCard(card);
               }
             }
 
@@ -153,7 +167,7 @@ export function createFailureImmunityPlugin(params: {
               matched.hits += 1;
               matched.expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
               matched.updatedAt = now;
-              store.evolution.saveImmunityCard(matched);
+              saveCard(matched);
               lastInjectedCardBySession.set(ctx.sessionId, {
                 cardId: matched.id,
                 toolName: ctx.toolCall.name,
@@ -219,8 +233,11 @@ export function createFailureImmunityPlugin(params: {
           lastInjectedCardBySession.delete(sessionId);
           pendingHintsBySession.delete(sessionId);
           if (!pending.length || status !== 'completed' || (branchId && branchId !== 'main')) return;
+          const privacy = store.memory.getPrivacySettings();
+          if (privacy.autoLearnPaused) return;
           store.memory.transaction(() => {
             for (const card of pending) {
+              if (privacy.isolatedProjectIds.includes(card.workspaceHash)) continue;
               const existing = store.evolution.listImmunityCards({ workspaceHash: card.workspaceHash, toolName: card.toolName })
                 .find(c => c.errorPattern === card.errorPattern && c.commandPrefix === card.commandPrefix);
               if (existing) {
@@ -228,16 +245,17 @@ export function createFailureImmunityPlugin(params: {
                 existing.confirmations++;
                 existing.confidence = Math.min(0.95, existing.confidence + 0.2);
                 existing.updatedAt = card.updatedAt;
-                store.evolution.saveImmunityCard(existing);
+                saveCard(existing);
                 continue;
               }
-              store.evolution.saveImmunityCard(card);
               store.memory.propose({
                 id: card.id, kind: 'immunity_card', workspaceHash: card.workspaceHash,
                 sourceSessionId: sessionId, sourceRunId: runId, title: card.avoidAction,
                 summary: card.recommendedFix, confidence: card.confidence,
-                payload: { cardId: card.id, content: card.recommendedFix, errorPattern: card.errorPattern },
+                payload: { cardId: card.id, memoryId: pitfallId(card.id),
+                  content: card.recommendedFix, errorPattern: card.errorPattern },
               });
+              saveCard(card);
             }
           });
         },
