@@ -15,6 +15,7 @@ function register(kernel:Microkernel, scope:Scope, pluginId:string) {
   return (name:string, description:string, properties:Record<string,JsonSchema>, required:string[],
     run:(args:Args,ctx:CapabilityExecutionContext)=>Promise<object>, write=false)=>{
     const contract = makeCoreContract({id:'core.'+name,name,pluginId,description,
+      exposure:pluginId==='core:lsp' ? 'deferred' : undefined,
       effectClass:write?'irreversible':'read_only',inputSchema:{type:'object',properties,required,additionalProperties:false}});
     kernel.registerScopedCapability(scope,contract,async(args,ctx)=>{
       ctx.signal?.throwIfAborted();
@@ -71,16 +72,23 @@ export function createLspPlugin(setup?:(scope:Scope,service:LanguageService)=>vo
     scope.effect('stop language servers',()=>service.dispose());
     setup?.(scope,service);
     const tool = register(kernel,scope,'core:lsp');
-    tool('repo_map','生成 TS、JS、Python、Go 的轻量声明大纲，最多 200 个源文件，每个文件最多 40 个符号。',{},[],
+    tool('repo_map','按引用排名列出 TS/JS AST 和 Python、Go、Rust 符号。前 200 文件，每文件 ≤512000 字节、40 个符号。',{},[],
       (_,c)=>repoMap(c.workspaceDir,rel=>c.onAccess?.('read',rel)));
     tool('lsp_diagnostics','检查当前文件或 paths 列表的诊断，最多 4 个文件。未安装语言服务时返回不可用状态。',
       {path:text,paths},[],(a,c)=>{
         const list = a.path ? [a.path as string] : a.paths as string[]|undefined;
         return service.inspect(c.workspaceDir,list,c.signal);
       });
+    tool('lsp_workspace_symbols','按名称搜索工作区符号。前 200 个源文件用于识别语言，默认返回 50 条，上限 200。行列从 1 开始，unavailable 列出不可用的服务。',
+      {query:text,limit:{type:'integer'}},['query'],
+      (a,c)=>service.workspaceSymbols(c.workspaceDir,a.query as string,a.limit as number|undefined,c.signal));
+    const cursor = {path:text,line:{type:'integer'},column:{type:'integer'}} satisfies Record<string,JsonSchema>;
+    tool('lsp_hover','获取指定位置的签名和文档（Markdown 或纯文本）。行列从 1 开始，无内容时 text 为空，未安装服务时返回原因。',
+      cursor,['path','line','column'],
+      (a,c)=>service.hover(c.workspaceDir,a.path as string,Number(a.line),Number(a.column),c.signal));
     for (const kind of ['definition','references'] as const) {
       tool('lsp_'+kind,'查找工作区内'+(kind==='definition'?'定义':'引用')+'，行列从 1 开始，最多 200 个结果。',
-        {path:text,line:{type:'integer'},column:{type:'integer'}},['path','line','column'],
+        cursor,['path','line','column'],
         (a,c)=>service.query(c.workspaceDir,a.path as string,kind,Number(a.line),Number(a.column),c.signal));
     }
   }};

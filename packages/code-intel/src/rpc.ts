@@ -5,19 +5,40 @@ import path from 'node:path';
 export type Command = { command:string; args:string[] };
 export type Json = Record<string, any>;
 
-export async function detect(language: string, search = process.env.PATH ?? ''): Promise<Command | undefined> {
-  const [name, entry] = language === 'go' ? ['gopls',''] :
-    language === 'python' ? ['pyright-langserver','pyright/langserver.index.js'] :
-    ['typescript-language-server','typescript-language-server/lib/cli.mjs'];
-  const args = language === 'go' ? [] : ['--stdio'];
+type Binary = { name:string; entry?:string };
+function binaries(language:string): Binary[] {
+  switch (language) {
+    case 'rust': return [{name:'rust-analyzer'}];
+    case 'go': return [{name:'gopls'}];
+    case 'python': return [{name:'pyright-langserver',entry:'pyright/langserver.index.js'}, {name:'pylsp'}];
+    case 'typescript': case 'typescriptreact': case 'javascript': case 'javascriptreact':
+      return [{name:'typescript-language-server',entry:'typescript-language-server/lib/cli.mjs'}];
+    default: return [];
+  }
+}
+
+export function missingServer(language:string) {
+  return '未检测到 ' + language + ' 语言服务，请检查 PATH (' + binaries(language).map(b=>b.name).join(' / ') + ')';
+}
+
+export async function detect(language:string, search = process.env.PATH ?? ''): Promise<Command | undefined> {
+  for (const binary of binaries(language)) {
+    const command = await findBinary(binary,search);
+    if (command) return command;
+  }
+}
+
+async function findBinary({name,entry}:Binary, search:string): Promise<Command | undefined> {
+  const args = entry ? ['--stdio'] : [];
   for (const dir of search.split(path.delimiter)) {
     if (!path.isAbsolute(dir)) continue;
     const executable = path.join(dir,name + (process.platform==='win32'?'.exe':''));
-    if (await fs.access(executable,constants.X_OK).then(()=>true,()=>false)) return {command:executable,args};
+    if (await fs.access(executable,constants.X_OK).then(()=>fs.stat(executable)).then(s=>s.isFile(),()=>false))
+      return {command:executable,args};
     // Use the npm entry directly on Windows, avoiding cmd.exe and shell quoting.
     if (process.platform==='win32' && entry) {
       const script = path.resolve(dir,path.basename(dir)==='.bin'?'..':'node_modules',entry);
-      if (await fs.access(script).then(()=>true,()=>false)) return {command:process.execPath,args:[script,...args]};
+      if (await fs.stat(script).then(s=>s.isFile(),()=>false)) return {command:process.execPath,args:[script,...args]};
     }
   }
 }
