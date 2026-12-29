@@ -1,15 +1,27 @@
-import type { Hono } from 'hono';
-import type { BrowserSessions } from '../plugins/browser.js';
+import { OcrSettings, type PdfReader } from '../plugins/vision-bridge.js';
+import type { Context, Hono } from 'hono';
+import type { BrowserCheckProposal } from '@harness/protocol';
+import { bindBrowserHost, type BrowserSessions } from '../plugins/browser.js';
 import type { ServerRouteContext } from './context.js';
 
 /**
  * Browser control, vision model / OCR bridge settings, and acceptance contract routes (Track 4 territory).
  */
 export function registerBrowserRoutes(app: Hono, ctx: ServerRouteContext): void {
-  app.post('/api/v2/sessions/:id/browser', async (c) => {
-    c.header('Cache-Control', 'no-store');
-    const id = c.req.param('id');
-    if (!ctx.store.getSession(id)) return c.json({ error: '会话不存在' }, 404);
+  ctx.acceptanceContract.configureBrowserPolicy(ctx.config.runtimeKind === 'cloud');
+  bindBrowserHost(ctx.kernel,ctx.runtimeHooks,{
+    dataDir:ctx.config.dataDir,
+    authenticated:Boolean(ctx.config.authToken),
+    requireVisible(id) {
+      const check:BrowserCheckProposal | undefined = ctx.acceptanceContract.getContract(id)?.browserCheck;
+      return check?.requireVisible !== false;
+    },
+  });
+
+  const ocr = new OcrSettings(ctx.store);
+  ctx.kernel.provideService(ctx.kernel.rootScope,'vision.settings',ocr);
+  function checkOrigin(c:Context) {
+    c.header('Cache-Control','no-store');
     const origin = c.req.header('origin');
     if (
       origin &&
@@ -18,8 +30,40 @@ export function registerBrowserRoutes(app: Hono, ctx: ServerRouteContext): void 
       (!ctx.config.authToken ||
         !ctx.isValidAuthToken(c.req.header('authorization')?.replace(/^Bearer\s+/i, '')))
     ) {
-      return c.json({ error: '请通过 O-Agent 同源页面访问浏览器' }, 403);
+      return c.json({ error: '请通过 O-Agent 同源页面访问' }, 403);
     }
+  }
+
+  app.get('/api/v2/plugins/vision-bridge/settings', c=>checkOrigin(c) ?? c.json(ocr.settings()));
+  app.put('/api/v2/plugins/vision-bridge/settings',async c=>{
+    const blocked = checkOrigin(c);
+    if (blocked) return blocked;
+    if (!c.req.header('content-type')?.includes('application/json')) return c.json({error:'需要 JSON 请求'},415);
+    try { return c.json(ocr.save(await c.req.json())); }
+    catch (e) { return c.json({error:e instanceof Error?e.message:'无效 OCR 配置'},400); }
+  });
+  app.post('/api/v2/sessions/:id/vision/pdf',async c=>{
+    const blocked = checkOrigin(c);
+    if (blocked) return blocked;
+    if (!c.req.header('content-type')?.includes('application/json')) return c.json({error:'需要 JSON 请求'},415);
+    const session = ctx.store.getSession(c.req.param('id'));
+    if (!session) return c.json({error:'会话不存在'},404);
+    if (session.executionNodeId!==ctx.config.runtimeId) return c.json({error:'请在工作区所在节点读取 PDF'},409);
+    const read = ctx.kernel.getService<PdfReader>('vision.pdf');
+    if (!read) return c.json({error:'请先启用本地 OCR 视觉桥接'},409);
+    try {
+      const {path,page,render} = await c.req.json();
+      if (typeof path !== 'string') return c.json({error:'需要 PDF 工作区相对路径'},400);
+      const result = await read(session.workspaceDir,path,page,render,c.req.raw.signal);
+      return c.json({...result,mimeType:result.image?'image/png':undefined});
+    } catch (e) { return c.json({error:e instanceof Error?e.message:'PDF 处理失败'},400); }
+  });
+
+  app.post('/api/v2/sessions/:id/browser', async (c) => {
+    const blocked = checkOrigin(c);
+    if (blocked) return blocked;
+    const id = c.req.param('id');
+    if (!ctx.store.getSession(id)) return c.json({ error: '会话不存在' }, 404);
     if (!c.req.header('content-type')?.includes('application/json')) {
       return c.json({ error: '需要 JSON 请求' }, 415);
     }
@@ -79,7 +123,7 @@ export function registerBrowserRoutes(app: Hono, ctx: ServerRouteContext): void 
       criteria?: string[];
       requiredFiles?: string[];
       verificationCommands?: string[];
-      browserCheck?: { url: string; expected: string[] } | null;
+      browserCheck?: BrowserCheckProposal | null;
     };
     try {
       const contract = ctx.acceptanceContract.upsertContract(id, body);
