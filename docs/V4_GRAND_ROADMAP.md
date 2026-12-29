@@ -159,8 +159,8 @@
 | **Baseline (V3.6)** | Done | `v3.6-m6-regression-bundles` (`34d2b11`) | 490 passed / 0 failed, 0 TS errors, 16/16 build, Windows + Linux cloud `v3-regression` 5/5 PASS | Cloud `1.15.153.41` active (`index-7Qf_K0Zj.js`), Desktop `d9cc8ce` smoke-verified |
 | **V4-01** | Done | `v4.1-hygiene-demock` (`7b76971`) | Pruned 19 stale worktrees & 28 merged branches; deleted `RightPanel.tsx`, `ChatComposer.tsx`, `contractMock.ts`, `platformMock.ts`; unified `httpClient.ts` with honest live error/retry UI; net **-2,636 lines** removed; web main chunk shrunk 415 kB -> 378 kB; live browser E2E across all 4 primary views PASS (0 errors, 0 mock banners) | - |
 | **V4-02** | Done | `v4.2-runtime-pipeline` (`55a8027`) | `runner.ts` 1,384 -> 262 lines (9 pipeline modules), `agent-runner.ts` 776 -> 359 lines, `routes/sessions.ts` 917 -> 14 lines (5 route modules); 519 passed / 0 failed (+29 tests), 0 TS errors, 16/16 build; live `v3-regression` 5/5 PASS (`coreToolCount=11`, `schemaTokens=1493`, L1 prefix 100% identical) | - |
-| **V4-03** | Pending | - | - | - |
-| **V4-04** | Pending | - | - | Required (Act 1 Release) |
+| **V4-03** | Done | `v4.3-provider-adapters` (`0b2d985`) | `packages/provider/src/client.ts` 1,120 -> 65 lines (9 protocol adapter modules, largest 250 lines); Anthropic `cache_control` breakpoints, OpenAI Responses streaming, `Retry-After` backoff; **65 new real HTTP protocol tests PASS** | - |
+| **V4-04** | Done | `v4.4-act1-release` (`ab65c14`) | `store.ts` 1,168 -> 261 lines (versioned SQLite `schema_migrations` + 4 domain repos), `app.ts` 838 -> 100 lines, `plugin-bundle.ts` 1,049 -> 330 lines, `tool-manager.ts` 754 -> 377 lines, legacy compat markers cut 80.3%; **590 passed / 0 failed**, 0 TS errors, 16/16 build | Cloud `1.15.153.41` active (`index-BpDoqIvW.js`, backup `harness-2026-12-29T18-47-52.373Z.db`, live cloud `v3-regression` 5/5 PASS), Desktop `ab65c14` smoke-verified |
 | **V4-05** | Pending | - | - | - |
 | **V4-06** | Pending | - | - | - |
 | **V4-07** | Pending | - | - | - |
