@@ -1,7 +1,15 @@
-import { it, expect, afterEach } from 'vitest';
+import { it, expect, afterEach, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import {
+  buildBwrapArgs,
+  createCoreToolsPlugin,
+  createWorkspaceSearchPlugin,
+  Microkernel,
+  terminalIsolation,
+} from '../src/index.js';
+
 const dirs: string[] = [];
 async function tmp() {
   const dir = await fs.mkdtemp(path.join(tmpdir(), 'o-track-b-'));
@@ -11,7 +19,19 @@ async function tmp() {
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 });
-import { terminalIsolation, Microkernel, createCoreToolsPlugin, createWorkspaceSearchPlugin } from '../src/index.js';
+
+it.each([undefined, '1'])('keeps PID and network isolation with HARNESS_BWRAP_EMPTY_PROC=%s', (empty) => {
+  vi.stubEnv('HARNESS_BWRAP_EMPTY_PROC', empty);
+  try {
+    const args = buildBwrapArgs('echo ok', '/tmp/work', true);
+    expect(args).toEqual(expect.arrayContaining(['--unshare-pid', '--unshare-net', '--clearenv']));
+    expect(args.filter(arg => arg === '/proc')).toHaveLength(1);
+    expect(args[args.indexOf('/proc') - 1]).toBe(empty === '1' ? '--dir' : '--proc');
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 async function fixture() {
   const kernel = new Microkernel('test');
   await kernel.mountPlugin(createCoreToolsPlugin());
@@ -47,12 +67,17 @@ it.each([true, false])('keeps workspace aliases relative (allowOutsideWorkspace=
       ...ctx,
       workspaceDir: alias,
       allowOutsideWorkspace,
-      onAccess: (_kind: string, file: string) => { reads.push(file); },
+      onAccess: (_kind: string, file: string) => {
+        reads.push(file);
+      },
     };
     const item = { path: 'src/demo.ts' };
-    expect((await lease.invoke('list_files', { path: 'src' }, context)).output).toMatchObject({ items: [item] });
-    expect((await lease.invoke('glob_files', { pattern: '**/*.ts' }, context)).output).toMatchObject({ matches: [item] });
-    expect((await lease.invoke('grep_search', { query: 'needle' }, context)).output).toMatchObject({ matches: [item] });
+    const list = await lease.invoke('list_files', { path: 'src' }, context);
+    const glob = await lease.invoke('glob_files', { pattern: '**/*.ts' }, context);
+    const grep = await lease.invoke('grep_search', { query: 'needle' }, context);
+    expect(list.output).toMatchObject({ items: [item] });
+    expect(glob.output).toMatchObject({ matches: [item] });
+    expect(grep.output).toMatchObject({ matches: [item] });
     expect(reads).toEqual([item.path, item.path, item.path]);
   } finally {
     await cleanup();

@@ -74,11 +74,13 @@ jobs:
           path: benchmarks/data/
           if-no-files-found: error
 
-      - name: Package and smoke-test Linux runtime
+      - name: Package Linux runtime
+        timeout-minutes: 10
+        env:
+          SOURCE_REF: ${{ inputs.source_ref || github.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          trap 'echo "::error::Linux runtime verification failed at script line $LINENO"' ERR
           test "$(git rev-parse HEAD)" = "$SOURCE_REF"
           stage="$RUNNER_TEMP/linux-runtime"
           mkdir -p "$stage"
@@ -91,6 +93,12 @@ jobs:
             tar -czf "$GITHUB_WORKSPACE/o-agent-cloud-runtime.tar.gz" .
           )
           sha256sum o-agent-cloud-runtime.tar.gz > o-agent-cloud-runtime.tar.gz.sha256
+
+      - name: Start extracted Linux runtime and verify the served web bundle
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir "$RUNNER_TEMP/smoke"
           tar -xzf o-agent-cloud-runtime.tar.gz -C "$RUNNER_TEMP/smoke"
           cd "$RUNNER_TEMP/smoke"
@@ -103,15 +111,27 @@ jobs:
           kill "$pid"
           wait "$pid"
           trap - EXIT
-          bash deploy/ubuntu/deploy.sh --prebuilt
+
+      - name: Verify Ubuntu service, backup timer and authentication
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/smoke"
+          if ! bash deploy/ubuntu/deploy.sh --prebuilt; then
+            echo "::error::Ubuntu deployment failed"
+            sudo journalctl -u agent-harness-v2 -u agent-harness-v2-backup --no-pager -n 100 |
+              grep -Eo 'ERR_[A-Z_]+|EACCES|EROFS|ENOENT|EPERM|[A-Za-z]+Error|No usable sandbox|Operation not permitted|Permission denied|read-only file system|Cloud health probe timed out|Bubblewrap isolation failed' |
+              sort -u | sed 's/^/::error title=Service startup::/' || true
+            exit 1
+          fi
+          trap 'echo "::error::Ubuntu service check failed at line $LINENO"' ERR
           sudo systemd-analyze verify /etc/systemd/system/agent-harness-v2*.service /etc/systemd/system/agent-harness-v2-backup.timer
           sudo systemctl restart agent-harness-v2
           sudo systemctl is-active agent-harness-v2 agent-harness-v2-backup.timer
           sudo find /var/backups/o-agent -name 'harness-*.db' -size +0c | grep -q .
           curl -fsS http://127.0.0.1:8787/api/v2/health | jq -e '.ok and .authRequired'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/v2/eval/health)" = 401
-        env:
-          SOURCE_REF: ${{ inputs.source_ref || github.sha }}
       - uses: actions/upload-artifact@v4
         if: inputs.source_ref != ''
         with:
@@ -134,7 +154,7 @@ jobs:
           if ! bash deploy/compose.sh 2>&1 | tee "$RUNNER_TEMP/compose.log"; then
             bash deploy/compose.sh logs --tail 80 >> "$RUNNER_TEMP/compose.log" 2>&1 || true
             # Only surface recognized errors, never whole log lines with credentials.
-            grep -Eo 'ERR_[A-Z_]+|error TS[0-9]+|failed to solve|npm error code [A-Z0-9_]+|bwrap: [A-Za-z /:.-]+|No usable sandbox|unhealthy|Operation not permitted|Permission denied|EACCES|EROFS|ENOENT|AppArmor parser error|Failed to move to new namespace|TimeoutError|AssertionError|read-only file system' \
+            grep -Eo 'ERR_[A-Z_]+|error TS[0-9]+|failed to solve|npm error code [A-Z0-9_]+|bwrap: Can.t (mount|bind mount|remount|create|make|set|open|write|read) [A-Za-z /:.-]+|No usable sandbox|unhealthy|Operation not permitted|Permission denied|EACCES|EROFS|ENOENT|AppArmor parser error|Failed to move to new namespace|TimeoutError|AssertionError|read-only file system' \
               "$RUNNER_TEMP/compose.log" | sort -u | head -15 | sed 's/^/::error title=Container startup::/' || true
             exit 1
           fi

@@ -169,7 +169,9 @@ export function buildBwrapArgs(command: string, workspaceDir: string, networkIso
     '--setenv',
     'TERM',
     'xterm-256color',
-    '--proc',
+    // Docker masks parts of procfs. A nested proc mount can fail with EPERM.
+    // Keep the private PID namespace and never bind the parent process table.
+    process.env.HARNESS_BWRAP_EMPTY_PROC === '1' ? '--dir' : '--proc',
     '/proc',
     '--dev',
     '/dev',
