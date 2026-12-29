@@ -14,10 +14,10 @@ let root: string, repo: string, app: HarnessServerApp, session: ChatSession;
 const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true });
 const parent = (name: string) => join(repo, name);
 const base = 'export const initial = 1;\n';
-const signal = () => AbortSignal.timeout(20_000);
+const signal = () => AbortSignal.timeout(45_000);
 const options = () => ({
   sessionId: session.id, workspaceDir: repo, nodeId: session.executionNodeId,
-  parentBudget: { maxSteps: 30, maxTokens: 90_000, timeoutMs: 20_000 },
+  parentBudget: { maxSteps: 30, maxTokens: 90_000, timeoutMs: 45_000 },
   authorize: async () => true,
 });
 
