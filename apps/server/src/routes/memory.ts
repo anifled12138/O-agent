@@ -33,14 +33,17 @@ function kindOf(value: unknown): MemoryCardKind {
 }
 
 function fields(input: Record<string, unknown>) {
-  const { title, content, tags, enabled, pinned, status, kind, subject, predicate, summary,
+  const { title, content, tags, evidenceFiles, enabled, pinned, status, kind, subject, predicate, summary,
     validFrom, validTo, recordedAt, invalidatedAt } = input;
   if (enabled !== undefined && typeof enabled !== 'boolean') throw new InputError('enabled 必须是布尔值');
   if (pinned !== undefined && typeof pinned !== 'boolean') throw new InputError('pinned 必须是布尔值');
+  if (evidenceFiles !== undefined && (!Array.isArray(evidenceFiles) || evidenceFiles.length > 100))
+    throw new InputError('证据文件最多 100 个');
   if (tags !== undefined && (!Array.isArray(tags) || tags.length > 50)) throw new InputError('标签最多 50 个');
   return {
     ...(title !== undefined && { title: text(title, 200) }),
     ...(content !== undefined && { content: text(content, 16000) }),
+    ...(evidenceFiles !== undefined && { evidenceFiles: evidenceFiles.map(file => text(file, 4096)) }),
     ...(tags !== undefined && { tags: tags.map(tag => text(tag, 128)) }),
     ...(enabled !== undefined && { enabled }),
     ...(pinned !== undefined && { pinned }),
@@ -162,6 +165,17 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
     return c.json(memory.markdownSnapshot(ctx.workspaceId || ctx.projectId || ctx.sessionId ? ctx : undefined));
   });
 
+  routes.post('/memory/consolidate', async c => {
+    return c.json(memory.consolidate(context(await body(c))));
+  });
+  routes.post('/memory/git-drift', async c => {
+    const input = await body(c);
+    const { projectId } = context(input);
+    if (!projectId) throw new InputError('缺少项目');
+    if (!Array.isArray(input.changedFiles)) throw new InputError('changedFiles 必须是文件路径数组');
+    const flagged = memory.flagGitDrift(projectId, input.changedFiles.map(file => text(file, 4096)));
+    return c.json({ flagged });
+  });
   routes.post('/memory/recall', async c => {
     const input = await body(c);
     return c.json(memory.recall(input, context(input)));
@@ -209,13 +223,15 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
   });
 
   routes.get('/evolution/inbox', c => {
-    const { workspaceHash, projectId } = context(c.req.query());
+    const { workspaceHash, projectId, sessionId } = context(c.req.query());
     const status = c.req.query('status') ?? 'pending';
     if (!['pending', 'dismissed', 'accepted', 'all'].includes(status)) throw new InputError('审核状态无效');
     const filter = status === 'all' ? undefined : status;
-    const items = memory.inbox(workspaceHash, filter);
+    const items = memory.inbox(workspaceHash ?? projectId, filter).filter(item =>
+      item.payload.type !== 'conflict' || !sessionId || !item.payload.sessionId || item.payload.sessionId === sessionId);
     if (workspaceHash && projectId && workspaceHash !== projectId)
-      items.push(...memory.inbox(projectId, filter).filter(item => item.kind === 'immunity_card'));
+      items.push(...memory.inbox(projectId, filter).filter(item =>
+        item.kind === 'immunity_card' || (item.payload.type === 'conflict' && item.payload.scope === 'project')));
     return c.json({ items });
   });
 
@@ -231,6 +247,10 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
     if (!item) throw new InputError('候选不存在', 404);
     if (item.status !== 'pending') throw new InputError('候选已处理', 409);
     const accept = decision.action === 'accept';
+    if (item.kind === 'memory' && item.payload.type === 'conflict') {
+      // Acknowledgement is not permission to publish a SOP or change either card.
+      return memory.transaction(() => c.json({ item: memory.resolve(item, accept ? 'accepted' : 'dismissed') }));
+    }
     const title = accept ? decision.editedTitle ?? item.title : item.title;
     const content = accept ? decision.editedContent ?? String(item.payload.content) : String(item.payload.content);
     if (item.payload.candidateId === item.id) {

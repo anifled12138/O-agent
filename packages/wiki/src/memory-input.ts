@@ -2,8 +2,9 @@ import type { RecallMemoryRequest } from '@harness/protocol';
 
 export class MemoryInputError extends Error {}
 
-export function parseRecallRequest(input: Record<string, unknown>): RecallMemoryRequest {
-  const { query, mode = 'search', scope, asOf, ids, limit = 5 } = input;
+export function parseRecallRequest(input: Record<string, unknown>): RecallMemoryRequest & { hybrid: boolean } {
+  const { query, mode = 'search', scope, asOf, ids, limit = 5, hybrid = true } = input;
+  if (typeof hybrid !== 'boolean') throw new MemoryInputError('hybrid 必须是布尔值');
   if (mode !== 'search' && mode !== 'read' && mode !== 'history') throw new MemoryInputError('无效的召回模式');
   if (scope !== undefined && scope !== 'user' && scope !== 'workspace' && scope !== 'project' && scope !== 'session')
     throw new MemoryInputError('无效的记忆范围');
@@ -18,7 +19,7 @@ export function parseRecallRequest(input: Record<string, unknown>): RecallMemory
   if (mode === 'read' && !ids?.length) throw new MemoryInputError('读取记忆需要 ids');
   if (mode === 'history' && !asOf && !ids?.length && !query.trim())
     throw new MemoryInputError('历史查询需要关键词、ids 或 asOf');
-  return { query, mode, scope, asOf, ids, limit: mode === 'search' ? Math.min(5, limit) : limit };
+  return { query, mode, scope, asOf, ids, hybrid, limit: mode === 'search' ? Math.min(5, limit) : limit };
 }
 
 // Redact before deriving summaries, snapshots or search tokens. Keep ordinary Markdown URLs intact.
@@ -26,6 +27,7 @@ export function redactMemory(text: string) {
   return text
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted]')
     .replace(/([a-z][a-z\d+.-]*:\/\/)[^\s/"'<>@]+@/gi, '$1[redacted]@')
+    .replace(/(\b(?:authorization|cookie|set-cookie)["']?\s*[:=：])[^\r\n]*/gi, '$1 [redacted]')
     .replace(/\bBearer\s+[^\s,;"'<>]+/gi, 'Bearer [redacted]')
     .replace(/((?:api[ _-]?key|token|secret|password|passwd|authorization|signature|密钥|令牌|密码)["']?\s*[:=：]\s*["']?)(?:Bearer\s+)?[^\s,;"'&<>]+/gi, '$1[redacted]')
     .replace(/\b(api[ _-]?key|token|password|secret)\s+[^\s,;"'<>]+/gi, '$1 [redacted]')

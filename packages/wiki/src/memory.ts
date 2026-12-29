@@ -48,7 +48,7 @@ export async function reviewRun(engine: DomainWikiEngine, run: RunRecord, calls:
     const sameArgs = failure.argsDigest === call.argsDigest;
     recoveryHistory.push({
       failedNodeId: failure.id, failureClass: sameArgs ? 'transient_tool' : 'param_or_prompt',
-      reason: `${call.toolName} · ${failure.failureClass ?? 'execution_error'}`,
+      reason: `${call.toolName} / ${failure.failureClass ?? 'execution_error'}`,
       action: sameArgs ? 'retry' : 'node_rewrite',
     });
   }
@@ -67,8 +67,8 @@ export async function reviewRun(engine: DomainWikiEngine, run: RunRecord, calls:
     },
   });
   const content = [
-    ...entry.antiPatterns.map(a => `避坑 · ${a.trigger} → ${a.recoveryAction === 'retry' ? '重试后成功' : '调整参数后成功'}`),
-    ...entry.sopSteps.map(s => `${s.order}. ${s.title} · ${s.goal}`),
+    ...entry.antiPatterns.map(a => `避坑 / ${a.trigger} → ${a.recoveryAction === 'retry' ? '重试后成功' : '调整参数后成功'}`),
+    ...entry.sopSteps.map(s => `${s.order}. ${s.title} / ${s.goal}`),
   ].join('\n');
   return { entry, content };
 }
