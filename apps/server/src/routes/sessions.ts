@@ -11,15 +11,9 @@ import {
 } from '@harness/protocol';
 import { safeResolveReal } from '@harness/kernel';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
-<<<<<<< HEAD
-import { normalizeRunBudget } from '@harness/runtime';
-import type { ApprovalDecision } from '../approval.js';
-import { compactSessionContext, estimateSessionContextTokens } from '../compaction.js';
-=======
 import { normalizeRunBudget, resolveCompressAt, type ContextCompactorService } from '@harness/runtime';
-import type { ApprovalDecision, PermissionProfile } from '../approval.js';
+import type { ApprovalDecision } from '../approval.js';
 import { compactSessionContext, estimateSessionContextTokens, parseCompactionOptions } from '../compaction.js';
->>>>>>> feat/p3-compact-plugins
 import {
   computeStepInvalidationClosure,
   prepareSurgicalStepRewrite,

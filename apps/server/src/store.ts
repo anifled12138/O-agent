@@ -316,12 +316,8 @@ export class HarnessStore {
     `);
 
     this.ensureColumn('sessions', 'model', 'TEXT');
-<<<<<<< HEAD
     this.ensureColumn('sessions', 'permission_profile', `TEXT NOT NULL DEFAULT '${DEFAULT_PERMISSION_PROFILE}'`);
-=======
-    this.ensureColumn('sessions', 'permission_profile', "TEXT NOT NULL DEFAULT 'workspace_auto'");
     this.ensureColumn('sessions', 'compress_at', 'INTEGER');
->>>>>>> feat/p3-compact-plugins
     this.ensureColumn('sessions', 'compacted_summary', 'TEXT');
     this.ensureColumn('sessions', 'compacted_up_to_msg_id', 'TEXT');
     this.ensureColumn('sessions', 'active_branch_id', 'TEXT');
