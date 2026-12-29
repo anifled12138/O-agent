@@ -80,6 +80,7 @@ export interface WebFetchConfig {
 export const DEEPSEEK_FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CHARS = 16_000;
+const MAX_REDIRECTS = 5;
 
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map(Number);
@@ -159,7 +160,7 @@ export async function assertPublicUrl(rawUrl: string): Promise<URL> {
   if (parsed.username || parsed.password) {
     throw new Error('URL 中不允许包含认证凭据');
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
     throw new Error(`安全拦截：禁止访问本地/内网主机 ${host}`);
   }
@@ -219,6 +220,7 @@ async function fetchViaDeepSeek(
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
@@ -263,7 +265,7 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
   try {
     let currentUrl = parsed;
     let res: Response | null = null;
-    for (let hop = 0; hop < 6; hop++) {
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       res = await pinnedFetch(currentUrl, {
         method: 'GET',
         headers: {
@@ -274,9 +276,10 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
         signal: ctrl.signal,
       });
       if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel();
+        if (hop === MAX_REDIRECTS) throw new Error(`网页重定向次数超过 ${MAX_REDIRECTS} 次上限`);
         const loc = res.headers.get('location');
-        if (!loc) break;
-        await res.body?.cancel().catch(() => {});
+        if (!loc) throw new Error('网页重定向缺少 Location');
         const nextUrl = new URL(loc, currentUrl);
         currentUrl = await assertPublicUrl(nextUrl.toString());
         continue;
@@ -284,9 +287,6 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
       break;
     }
     if (!res) throw new Error('网页请求未能完成');
-    if (res.status >= 300 && res.status < 400) {
-      throw new Error('网页重定向次数超过 5 次上限');
-    }
     if (!res.ok) {
       throw new Error(`网页请求返回 HTTP ${res.status}`);
     }
@@ -333,7 +333,7 @@ export function createWebFetchPlugin(getConfig?: () => WebFetchConfig): KernelPl
           pluginId,
           effectClass: 'read_only',
           description:
-            '抓取公开网页或 JSON 接口正文内容并返回干净 Markdown / 文本（支持 DeepSeek Fetch 引擎与本地直连回退，内置内网 SSRF 防护）。',
+            `抓取公开网页或 JSON 接口正文并返回 Markdown / 文本。支持 DeepSeek Fetch 与本地直连回退，直连最多跟随 ${MAX_REDIRECTS} 次重定向，每跳验证公网地址。`,
           inputSchema: {
             type: 'object',
             properties: {
@@ -362,7 +362,7 @@ export function createWebFetchPlugin(getConfig?: () => WebFetchConfig): KernelPl
             );
             return {
               output: out,
-              summary: `抓取网页 ${parsed.hostname}（DeepSeek Markdown${out.title ? ` · ${out.title.slice(0, 32)}` : ''}）`,
+              summary: `抓取网页 ${parsed.hostname}（DeepSeek Markdown${out.title ? `，${out.title.slice(0, 32)}` : ''}）`,
             };
           }
 
@@ -377,7 +377,7 @@ export function createWebFetchPlugin(getConfig?: () => WebFetchConfig): KernelPl
               );
               return {
                 output: out,
-                summary: `抓取网页 ${parsed.hostname}（DeepSeek Markdown${out.title ? ` · ${out.title.slice(0, 32)}` : ''}）`,
+                summary: `抓取网页 ${parsed.hostname}（DeepSeek Markdown${out.title ? `，${out.title.slice(0, 32)}` : ''}）`,
               };
             } catch {
               // Automatically fall back to direct SSRF-safe fetch when DeepSeek returns 404/policy block

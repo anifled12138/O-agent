@@ -12,6 +12,10 @@ const messages = {
   'no-proto-pollution': 'Constructor access and prototype manipulation are prohibited.',
   'l1-no-fetch': 'L1 pure fragments cannot access the network.',
   'l1-no-nondeterminism': 'L1 pure fragments cannot use clocks or randomness.',
+  'l1-no-global': 'L1 pure fragments cannot access the global object.',
+  'l1-no-reflection': 'L1 pure fragments cannot use Proxy, Reflect.get or inspect global descriptors.',
+  'l1-no-with': 'L1 pure fragments cannot use with statements.',
+  'l1-no-wait': 'L1 pure fragments cannot block on Atomics.wait.',
 };
 type Rule = keyof typeof messages;
 const globals = new Set(['globalThis', 'global', 'self', 'window']);
@@ -89,7 +93,8 @@ function staticValues(checker: ts.TypeChecker) {
     if (names.has(node)) return names.get(node);
     names.set(node, undefined);
     let name: string | undefined;
-    if (ts.isParenthesizedExpression(node)) name = rootName(node.expression);
+    if (node.kind === ts.SyntaxKind.ThisKeyword) name = 'this';
+    else if (ts.isParenthesizedExpression(node)) name = rootName(node.expression);
     else if (ts.isIdentifier(node)) {
       const init = initializer(node);
       name = init ? rootName(init) : node.text;
@@ -134,6 +139,8 @@ function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset:
 
   function checkGlobal(node: ts.Node, name: string) {
     checkModule(node, name);
+    if (l1 && globals.has(name)) report(node, 'l1-no-global');
+    if (l1 && name === 'Proxy') report(node, 'l1-no-reflection');
     if (name === 'require') report(node, 'no-require');
     if (name === '__proto__') report(node, 'no-proto-pollution');
     if (name === 'process') report(node, 'no-process-env');
@@ -145,7 +152,9 @@ function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset:
 
   function checkMember(node: ts.Node, owner: string | undefined, name: string | undefined) {
     if (name === undefined) return;
-    if (globals.has(owner ?? '')) checkGlobal(node, name);
+    if (globals.has(owner ?? '') || (l1 && owner === 'this')) checkGlobal(node, name);
+    if (l1 && owner === 'Reflect' && name === 'get') report(node, 'l1-no-reflection');
+    if (l1 && owner === 'Atomics' && name === 'wait') report(node, 'l1-no-wait');
     if (owner === 'module' && name === 'require') report(node, 'no-require');
     if (l1 && owner === 'broker.http' && name === 'fetch') report(node, 'l1-no-fetch');
     if (name === 'constructor' || name === '__proto__'
@@ -168,14 +177,24 @@ function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset:
     if (l1 && name === 'Date' && (ts.isCallExpression(node) || !first)) {
       report(node, 'l1-no-nondeterminism');
     }
-    if (first && second && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
-      && rootName(callee.expression) === 'Reflect' && memberName(callee) === 'get') {
-      checkMember(node, rootName(first), evalStaticString(second));
+    if (first && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
+      const owner = rootName(callee.expression);
+      const method = memberName(callee);
+      const target = rootName(first);
+      if (owner === 'Reflect' && method === 'get' && second) {
+        checkMember(node, target, evalStaticString(second));
+      }
+      if (l1 && owner === 'Object' && method === 'getOwnPropertyDescriptor'
+        && (globals.has(target ?? '') || target === 'this')) {
+        report(node, 'l1-no-reflection');
+      }
     }
   }
 
   function visit(node: ts.Node): void {
-    if (ts.isImportDeclaration(node) || (ts.isExportDeclaration(node) && node.moduleSpecifier)) {
+    if (l1 && ts.isWithStatement(node)) {
+      report(node, 'l1-no-with');
+    } else if (ts.isImportDeclaration(node) || (ts.isExportDeclaration(node) && node.moduleSpecifier)) {
       checkLoad(node, 'no-import-meta', node.moduleSpecifier);
     } else if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
       report(node, 'no-import-meta');
