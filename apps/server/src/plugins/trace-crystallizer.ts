@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs';
+import { promises as fs, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   computeDigest,
@@ -194,16 +194,32 @@ export class TraceCrystallizerManager {
   async scanWorkspaceTraces(
     workspaceDir: string,
     minOccurrences = 3,
+    source?: { sourceSessionId: string; sourceRunId: string },
   ): Promise<CrystallizationCandidate[]> {
     const fresh = await this.collectCandidates(workspaceDir, minOccurrences);
-    const saved = this.store.evolution.listCrystallizationCandidates({workspaceHash:computeWorkspaceHash(workspaceDir)});
-    return saved.filter(c => c.status !== 'proposed' || fresh.some(f => f.id === c.id));
+    if (source) this.store.memory.transaction(() => {
+      for (const c of fresh) {
+        if (c.status !== 'proposed' || c.roi.netUtilityTokens <= 0) continue;
+        // The frozen wire union has no skill kind. Discriminate by payload.recommendedForm.
+        const content = c.sampleCommand ?? c.toolSequence.map((tool, i) => `${i + 1}. 调用 ${tool} 并核验结果。`).join('\n');
+        this.store.memory.propose({
+          id: c.id, kind: c.recommendedForm === 'skill' ? 'wiki_note' : 'preset_script',
+          ...source, workspaceHash: c.workspaceHash, title: c.title,
+          summary: `已成功执行 ${c.occurrences} 次，预计净省 ${c.roi.netUtilityTokens} tokens`,
+          payload: { candidateId: c.id, recommendedForm: c.recommendedForm, content,
+            cwd: c.sampleCwd, toolSequence: c.toolSequence, roi: c.roi },
+          confidence: Math.min(0.95, 0.5 + c.occurrences * 0.1), estimatedTokenSavings: c.roi.netUtilityTokens,
+        });
+      }
+    });
+    const saved = this.store.evolution.listCrystallizationCandidates({ workspaceHash: computeWorkspaceHash(workspaceDir) });
+    return [...fresh, ...saved.filter(c => c.status !== 'proposed')];
   }
 
   private async collectCandidates(workspaceDir: string, minOccurrences: number) {
     const wsHash = computeWorkspaceHash(workspaceDir);
-    const invocations = this.store.evolution.listRecentSuccessfulInvocationsForWorkspace(workspaceDir, 500);
     const presets = await loadWorkspacePresets(workspaceDir);
+    const invocations = this.store.memory.successfulTraces(workspaceDir);
     const commandKey = (command: string, cwd?: string) => JSON.stringify([command, cwd || '.']);
     const existingPresets = new Set(presets.map(p => commandKey(p.command, p.cwd)));
     const samples = (tool: string, field: string, value: string, cwd?: string) => invocations.flatMap(inv => {
@@ -246,7 +262,7 @@ export class TraceCrystallizerManager {
       } catch {
         continue;
       }
-      if (!cmd || cmd.length < 4) continue;
+      if (!cmd || cmd.trim().length < 4 || (cwd !== undefined && typeof cwd !== 'string')) continue;
       const norm = commandKey(cmd, cwd);
       if (TRIVIAL_COMMANDS.has(cmd.trim().toLowerCase()) || existingPresets.has(norm)) continue;
       const entry = cmdCounts.get(norm) ?? { count: 0, command: cmd, cwd };
@@ -258,8 +274,9 @@ export class TraceCrystallizerManager {
       const normCmd = info.command;
       if (info.count < minOccurrences) continue;
       const fp = `cmd:${sha256Hex(key).slice(0, 16)}`;
-      const prev = existingCandidates.get(fp);
-      if (prev && prev.status === 'dismissed') continue;
+      const knownId = this.store.memory.candidateId(wsHash, fp);
+      const prev = knownId ? this.store.evolution.getCrystallizationCandidate(knownId) : undefined;
+      if (prev && prev.status !== 'proposed') continue;
 
       const roi = computeCrystallizationRoi({
         form: 'preset_script',
@@ -317,8 +334,9 @@ export class TraceCrystallizerManager {
     for (const [key, info] of seqCounts.entries()) {
       if (info.count < minOccurrences) continue;
       const fp = `seq:${sha256Hex(key).slice(0, 16)}`;
-      const prev = existingCandidates.get(fp);
-      if (prev && prev.status === 'dismissed') continue;
+      const knownId = this.store.memory.candidateId(wsHash, fp);
+      const prev = knownId ? this.store.evolution.getCrystallizationCandidate(knownId) : undefined;
+      if (prev && prev.status !== 'proposed') continue;
 
       const roi = computeCrystallizationRoi({
         form: 'skill',
@@ -351,12 +369,13 @@ export class TraceCrystallizerManager {
   /**
    * Materializes a positive-ROI candidate into a real durable artifact:
    * - `preset_script` -> saved to `<workspace>/.o-agent/presets.json`
-   * - `skill` -> saved to `<workspace>/.o-agent/skills/<slug>.md` (auto-discovered by workspace context)
+   * - `skill` -> inbox decisions use the runtime-discovered .oagent/skills/<slug>/SKILL.md
    */
   async materializeCandidate(
     candidateId: string,
     workspaceDir: string,
     customName?: string,
+    editedContent?: string,
   ): Promise<{ candidate: CrystallizationCandidate; targetPath: string }> {
     const saved = this.store.evolution.getCrystallizationCandidate(candidateId);
     if (!saved || saved.workspaceHash !== computeWorkspaceHash(workspaceDir) || saved.status !== 'proposed')
@@ -365,59 +384,75 @@ export class TraceCrystallizerManager {
     const candidate = fresh.find(c => c.id === candidateId && c.status === 'proposed');
     if (!candidate) throw new Error('有效执行证据已变化，请重新扫描轨迹');
 
-    let targetPath: string;
-    if (candidate.recommendedForm === 'preset_script' && candidate.sampleCommand) {
-      const name = slugify(customName || candidate.sampleCommand.split(/\s+/).slice(0, 3).join('_'));
-      const saved = await saveWorkspacePreset(workspaceDir, {
-        name,
-        description: `从 ${candidate.occurrences} 次真实轨迹结晶的确定性脚本（预计净省 ${candidate.roi.netUtilityTokens} tokens）`,
-        command: candidate.sampleCommand,
-        cwd: candidate.sampleCwd,
-        category: 'custom',
-      });
-      targetPath = `${saved.path}#${name}`;
+    const memory = this.store.memory;
+    const item = memory.item(candidateId);
+    const preset = candidate.recommendedForm === 'preset_script';
+    const name = slugify(customName || candidate.sampleCommand?.split(/\s+/).slice(0, 3).join('_') || candidate.toolSequence.join('_'));
+    const rel = preset ? PRESETS_REL_PATH : item ? `.oagent/skills/${name}/SKILL.md` : `.o-agent/skills/${name}.md`;
+    const abs = await safeResolveReal(workspaceDir, rel);
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    const targetPath = preset ? `${rel}#${name}` : rel;
+    const title = customName || candidate.title;
+    const content = editedContent ?? candidate.sampleCommand ?? candidate.toolSequence
+      .map((tool, i) => `${i + 1}. 调用 ${tool} 并核验结果。`).join('\n');
+    // Keep publication and SQL decision in one event-loop turn. Never overwrite another skill or preset.
+    const previous = existsSync(abs) ? readFileSync(abs, 'utf8') : undefined;
+    let next: string;
+    if (preset) {
+      const doc = previous === undefined ? { presets: [] } : JSON.parse(previous);
+      if (!Array.isArray(doc.presets) || doc.presets.some((p: WorkspacePresetScript) => p.name === name)) {
+        throw new Error('预设文件格式错误或名称已存在');
+      }
+      doc.presets.push({ name, description: title, command: content, cwd: candidate.sampleCwd, category: 'custom' });
+      next = JSON.stringify(doc, null, 2) + '\n';
     } else {
-      const slug = slugify(customName || candidate.toolSequence.join('_'));
-      const relPath = `.o-agent/skills/${slug}.md`;
-      const absPath = await safeResolveReal(workspaceDir, relPath);
-      await fs.mkdir(path.dirname(absPath), { recursive: true });
-      const md = [
-        `---`,
-        `name: ${slug}`,
-        `description: 从 ${candidate.occurrences} 次历史执行轨迹结晶的标准作业流程 (${candidate.toolSequence.join(' -> ')})`,
-        `---`,
-        ``,
-        `# ${candidate.title}`,
-        ``,
-        `## 触发条件`,
-        `当任务需要按顺序执行 \`${candidate.toolSequence.join(' -> ')}\` 时优先遵循本流程。`,
-        ``,
-        `## 标准步骤`,
-        ...candidate.toolSequence.map((tool, i) => `${i + 1}. 调用 \`${tool}\` 完成对应阶段并核验结果。`),
-        ``,
-        `## ROI 依据`,
-        `- 历史重复次数：${candidate.occurrences}`,
-        `- 预计净收益：+${candidate.roi.netUtilityTokens} tokens`,
-        ``,
-      ].join('\n');
-      await fs.writeFile(absPath, md, 'utf8');
-      targetPath = relPath;
+      if (previous !== undefined) throw new Error('同名技能已存在');
+      next = `---\nname: ${name}\ndescription: ${title.replace(/[\r\n]/g, ' ')}\n---\n\n${content}\n`;
     }
-
-    candidate.status = 'materialized';
-    candidate.materializedTarget = targetPath;
-    candidate.updatedAt = new Date().toISOString();
-    this.store.evolution.saveCrystallizationCandidate(candidate);
-    return { candidate, targetPath };
+    const tmp = abs + '.' + newId('staged');
+    let published = false;
+    try {
+      return memory.transaction(() => {
+        if (this.store.evolution.getCrystallizationCandidate(candidateId)?.status !== 'proposed')
+          throw new Error('候选已处理');
+        writeFileSync(tmp, next, { flag: 'wx' });
+        renameSync(tmp, abs);
+        published = true;
+        if (readFileSync(abs, 'utf8') !== next) throw new Error('写入后校验失败');
+        candidate.title = title;
+        candidate.status = 'materialized';
+        candidate.materializedTarget = targetPath;
+        candidate.updatedAt = new Date().toISOString();
+        this.store.evolution.saveCrystallizationCandidate(candidate);
+        const verified = this.store.evolution.getCrystallizationCandidate(candidateId);
+        if (verified?.materializedTarget !== targetPath) throw new Error('候选未转正');
+        if (item) memory.resolve({ ...item, title, payload: { ...item.payload, content, targetPath } }, 'accepted');
+        return { candidate: verified, targetPath };
+      });
+    } catch (error) {
+      if (published) {
+        if (previous === undefined) unlinkSync(abs);
+        else writeFileSync(abs, previous);
+      }
+      throw error;
+    } finally {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    }
   }
 
   dismissCandidate(candidateId: string): CrystallizationCandidate {
-    const candidate = this.store.evolution.getCrystallizationCandidate(candidateId);
-    if (!candidate) throw new Error('结晶候选不存在');
-    candidate.status = 'dismissed';
-    candidate.updatedAt = new Date().toISOString();
-    this.store.evolution.saveCrystallizationCandidate(candidate);
-    return candidate;
+    return this.store.memory.transaction(() => {
+      const candidate = this.store.evolution.getCrystallizationCandidate(candidateId);
+      if (candidate?.status !== 'proposed') throw new Error('没有待处理的结晶候选');
+      candidate.status = 'dismissed';
+      candidate.updatedAt = new Date().toISOString();
+      this.store.evolution.saveCrystallizationCandidate(candidate);
+      const item = this.store.memory.item(candidateId);
+      if (item) this.store.memory.resolve(item, 'dismissed');
+      const saved = this.store.evolution.getCrystallizationCandidate(candidateId);
+      if (saved?.status !== 'dismissed') throw new Error('忽略失败');
+      return saved;
+    });
   }
 }
 
