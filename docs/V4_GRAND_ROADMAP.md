@@ -165,8 +165,8 @@
 | **V4-06** | Done | `v4.6-multi-agents` (`87e3a3f`) | Binary-safe `TaskWorktree.mergeBack()` with dirty-target protection, conflict detection, symlink rejection & transactional rollback; parallel `runFanOutSubagents()` with inherited budgets & narrowed permissions; 10 real-Git integration tests; **607 passed / 0 failed**, 0 TS errors, 16/16 build | - |
 | **V4-07** | Done | `v4.7-durable-dag` (`dd41aac`) | Durable SQLite `dag_node_runs` migration + lease-aware crash recovery (real crash test `A=1, B=1, C=2` skipping completed upstreams); `GET .../dag`, `POST .../retry`, `POST .../skip` endpoints + interactive `TasksAgentsPane` controls | - |
 | **V4-08** | Done | `v4.8-act2-release` (`f9054b6`) | Modular flagship CLI (`cli.ts` + 6 subcommand modules): `chat` REPL, `run` stdin piping & JSONL streaming, `resume`, `doctor`, `eval`, `plugins`, `mcp`, `memory`; 9 real child-process CLI E2E tests; **622 passed / 0 failed**, 0 TS errors, 16/16 build | Cloud `1.15.153.41` active (`index-Co6geURt.js`, backup `harness-2026-12-29T19-21-12.833Z.db`, live Linux `cli.js doctor` & `v3-regression` 5/5 PASS), Desktop `f9054b6` smoke-verified |
-| **V4-09** | Pending | - | - | - |
-| **V4-10** | Pending | - | - | - |
+| **V4-09** | Done | `v4.9-mcp-plugin-drain` (`c258fd5`) | `mcp-manager.ts` 675 -> 304 lines + `mcp-transports.ts`/`mcp-catalog.ts`/`mcp-config.ts`; stdio/HTTP/SSE auto-reconnect with backoff, `notifications/tools/list_changed` live hot-sync, resources/prompts routes; PluginBundle graceful in-flight draining (3 concurrent calls zero drop + atomic ticket revocation); 12 new tests PASS | - |
+| **V4-10** | Done | `v4.10-a2a-streaming` (`1c360da`) | Full bidirectional A2A JSON-RPC + SSE streaming (`status-update`, `artifact-update` text/data parts), multi-turn `input-required` continuation, cascading cancel, health probe & encrypted Bearer token rotation; two live peer HTTP E2E tests PASS; **643 passed / 0 failed**, 0 TS errors, 16/16 build | - |
 | **V4-11** | Pending | - | - | - |
 | **V4-12** | Pending | - | - | Required (Act 3 Release) |
 | **V4-13** | Pending | - | - | - |
