@@ -17,8 +17,6 @@ export interface ModelPolicy {
   effort?: string;
   compressAt?: number;
   taskTokens?: number;
-  // Optional rates in the user's currency per million tokens.
-  rates?: { input: number; cached: number; output: number; budget: number };
 }
 
 export function positive(n: unknown): number | undefined {
@@ -105,17 +103,15 @@ export function constrain(m: ModelOption, kind: ProviderKind, base: string, remo
   const maxTokens = Math.min(positive(m.maxTokens) ?? Math.min(8192, Math.floor(contextWindow / 4)),
     limits.output ?? Infinity, Math.max(1, contextWindow - 1));
   const supportsReasoning = limits.reasoning !== false && Boolean(m.supportsReasoning);
-  const rates = m.rates;
-  return { ...m, limits, contextWindow, maxTokens,
+  // Only forward supported fields from submitted or previously stored model options.
+  return {
+    id: m.id, displayName: m.displayName, enabled: m.enabled, origin: m.origin, missingUpstream: m.missingUpstream,
+    limits, contextWindow, maxTokens,
     supportsVision: limits.vision !== false && Boolean(m.supportsVision),
     supportsReasoning,
     effort: supportsReasoning && m.effort && allowsEffort(limits, m.effort) ? m.effort : undefined,
     compressAt: resolveCompressAt(null, m.compressAt),
     taskTokens: positive(m.taskTokens),
-    rates: rates && [rates.input,rates.cached,rates.output,rates.budget].every(n => Number.isFinite(n) && n >= 0)
-      && (rates.input || rates.output || rates.cached) ? {
-        input: rates.input, cached: rates.cached, output: rates.output, budget: rates.budget,
-      } : undefined,
   };
 }
 

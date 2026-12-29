@@ -60,7 +60,7 @@ it('meters HTTP tool calls and reports a regression when an upstream claims comp
       };
       const workspace = await mkdtemp(join(root, 'trial-'));
       try {
-        await exercise(workspace, trial, liveClient('deepseek', model, [2, 1, 4]));
+        await exercise(workspace, trial, liveClient('deepseek', model));
         trial.passed = true;
       } catch (error) {
         trial.failureReason = String(error);
@@ -68,15 +68,17 @@ it('meters HTTP tool calls and reports a regression when an upstream claims comp
       return trial;
     }
     const success = await run('fixture-pass');
-    expect(success).toMatchObject({ passed: true, totalTokens: 220, cachedPromptTokens: 60 });
-    expect(success.estimatedCost).toBeCloseTo(0.00042, 7);
+    expect(success).toMatchObject({
+      passed: true, promptTokens: 200, cachedPromptTokens: 60, completionTokens: 20, totalTokens: 220,
+    });
     expect(requests[0]).toMatchObject({ url: '/v1/chat/completions', auth: 'Bearer fixture-only' });
     expect(requests[1].messages.filter((m) => m.role === 'tool')).toHaveLength(2);
     const baseline = summarize('live_model', 'fixture-pass', [success]);
     const failure = await run('fixture-fail');
     expect(failure).toMatchObject({ passed: false, totalTokens: 330, cachedPromptTokens: 90 });
     const report = summarize('live_model', 'fixture-fail', [failure], baseline);
-    expect(report.cacheHitRate).toBeCloseTo(0.3);
+    expect(report).toMatchObject({ promptTokens: 300, cachedPromptTokens: 90, completionTokens: 30,
+      totalTokens: 330, cacheHitRate: 0.3, comparison: { tokenDelta: 110, cacheHitRateDelta: 0 } });
     expect(report.comparison?.regressions).toEqual(['paging']);
     const out = await saveReport(root, report);
     expect(await listReports(root)).toEqual([report]);

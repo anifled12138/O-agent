@@ -1,9 +1,6 @@
 import { afterEach, it, expect, vi } from 'vitest';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { HttpModelClient, applyGeneration, catalog, fetchProviderModels, requestBudget, estimatedCost,
-  referencePrices, refreshPrices, type ModelLimits, type ProviderConfig } from '../src/index.js';
+import { HttpModelClient, applyGeneration, catalog, fetchProviderModels, requestBudget,
+  type ModelLimits, type ProviderConfig } from '../src/index.js';
 import { BudgetTracker } from '@harness/runtime';
 
 function cfg(kind: ProviderConfig['kind'], model: string, effort = 'high'): ProviderConfig {
@@ -87,22 +84,19 @@ it('records stage, model and selection rationale and lets tight budgets override
   expect(decide('读取', true, 9200)).toMatchObject({stage:'verify', effort:'low', reason:'预算余量较少'});
 });
 
-it('atomically reloads operator prices and preserves explicit overrides', async () => {
-  const dir = await mkdtemp(join(tmpdir(),'o-prices-'));
-  const file = join(dir,'prices.json');
-  const config = cfg('openai','gpt-5-mini');
+it('lowers automatic effort at 20% remaining or below 1024 output tokens, even on retry', () => {
+  const config = cfg('openai','gpt-5-mini','auto');
   const usage = new BudgetTracker().usage;
-  usage.promptTokens = 1000000;
-  try {
-    await writeFile(file, JSON.stringify({'openai/gpt-5-mini':{input:7, cached:1, output:10}}));
-    refreshPrices(file);
-    expect(estimatedCost(config,usage)).toBe(7);
-    expect(estimatedCost({...config,rates:{input:2,cached:1,output:8,budget:0}},usage)).toBe(2);
-    const last = referencePrices();
-    await writeFile(file,'{"bad":false}');
-    expect(() => refreshPrices(file)).toThrow();
-    expect(referencePrices()).toEqual(last);
-  } finally { refreshPrices(''); await rm(dir,{recursive:true,force:true}); }
+  const task = { prompt: '重构', retry: true };
+  const effort = (input: number, maxTokens = 4096, limit?: number) =>
+    requestBudget({ ...config, maxTokens }, usage, input, limit, task).decision?.effort;
+  expect(effort(7999)).toBe('high');
+  expect(effort(8000)).toBe('low');
+  expect(effort(100, 1024)).toBe('high');
+  expect(effort(100, 1023)).toBe('low');
+  usage.totalTokens = 7000;
+  expect(effort(999, 4096, 10000)).toBe('high');
+  expect(effort(1000, 4096, 10000)).toBe('low');
 });
 
 it('discovers native Gemini and legacy Claude thinking controls from server metadata', async () => {

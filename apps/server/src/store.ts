@@ -691,7 +691,6 @@ export class HarnessStore {
           maxTokens: m.maxTokens,
           effort: m.effort,
           compressAt: m.compressAt,
-          rates: m.rates,
           taskTokens: m.taskTokens,
           supportsVision: Boolean(m.supportsVision),
           supportsReasoning: Boolean(m.supportsReasoning),

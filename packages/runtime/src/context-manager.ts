@@ -15,8 +15,8 @@ import type { CompactionRequest, CompactionResult, ContextCompactorService } fro
 export { resolveCompressAt } from '@harness/provider';
 
 export function needsLocalCompaction(config: ModelClient['config'], maxTotalTokens?: number): boolean {
-  // Never issue an unmetered auxiliary request against a metered run.
-  return Boolean(config.rates || config.taskTokens || maxTotalTokens);
+  // Never issue an unmetered auxiliary request against a token-budgeted run.
+  return Boolean(config.taskTokens || maxTotalTokens);
 }
 
 export const defaultContextCompactor: ContextCompactorService = {

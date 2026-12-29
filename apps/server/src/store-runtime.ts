@@ -1,12 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { BUDGET_EXHAUSTION_REASONS } from '@harness/protocol';
 import type {
-  BudgetExhaustionReason,
   EffectClass,
   RuntimeFailureClass,
   ModelUsage,
   RunArtifactRecord,
   RunBudget,
-  RunBudgetUsage,
   RunLeaseRecord,
   RunRecord,
   RunStatus,
@@ -17,7 +16,7 @@ import type {
   VerificationCheckResult,
   VerificationReport,
 } from '@harness/protocol';
-import type { RuntimePersistencePort } from '@harness/runtime';
+import { createInitialBudgetUsage, type RuntimePersistencePort } from '@harness/runtime';
 
 function isLocalPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -701,11 +700,9 @@ export class RuntimeStore implements RuntimePersistencePort {
       parentRunId: r.parent_run_id ? String(r.parent_run_id) : null,
       status: String(r.status) as RunStatus,
       stopReason: r.stop_reason ? String(r.stop_reason) : undefined,
-      budgetExhaustionReason: r.budget_exhaustion_reason
-        ? (String(r.budget_exhaustion_reason) as BudgetExhaustionReason)
-        : undefined,
+      budgetExhaustionReason: BUDGET_EXHAUSTION_REASONS.find(reason => reason === r.budget_exhaustion_reason),
       budget: JSON.parse(String(r.budget_json)) as RunBudget,
-      usage: JSON.parse(String(r.usage_json)) as RunBudgetUsage,
+      usage: createInitialBudgetUsage(JSON.parse(String(r.usage_json))),
       ownerRuntimeId: String(r.owner_runtime_id),
       ownerPid: Number(r.owner_pid),
       workspaceDir: String(r.workspace_dir),

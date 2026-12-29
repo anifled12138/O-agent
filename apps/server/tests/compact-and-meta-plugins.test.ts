@@ -120,7 +120,7 @@ describe('compact and run-bound plugins', () => {
     expect(await (await server.app.request(url)).json()).toMatchObject({ contextStats: { compressAt: 85 } });
   });
 
-  it.each(['rates', 'taskTokens', 'maxTotalTokens'])('uses the session threshold and local summary under %s', async kind => {
+  it.each(['taskTokens', 'maxTotalTokens'])('uses the session threshold and local summary under %s', async kind => {
     history(8, 'schema ' + 'x'.repeat(80_000));
     await request(url, { compressAt: 50 }, 'PATCH');
     const prompts: string[] = [];
@@ -130,7 +130,6 @@ describe('compact and run-bound plugins', () => {
     });
     model.config.contextWindow = 40000;
     model.config.compressAt = 90;
-    if (kind === 'rates') model.config.rates = { input: 1, cached: 1, output: 2, budget: 1 };
     if (kind === 'taskTokens') model.config.taskTokens = 30000;
     const service = server.kernel.services.require<ContextCompactorService>('context.compactor');
     const compact = vi.spyOn(service, 'compact');

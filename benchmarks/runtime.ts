@@ -13,14 +13,13 @@ const endpoints = {
   ollama: 'http://127.0.0.1:11434/v1',
 };
 
-export function liveClient(provider: string, model: string, prices?: number[]) {
+export function liveClient(provider: string, model: string) {
   if (!Object.hasOwn(endpoints, provider) || !model) throw Error('Set --provider and --model for live evaluation');
   const kind = provider as keyof typeof endpoints;
   const keyName = kind.toUpperCase() + '_API_KEY';
   const apiKey = process.env[keyName];
   if (kind !== 'ollama' && !apiKey) throw Error('Missing ' + keyName);
   const baseUrl = process.env[kind.toUpperCase() + '_BASE_URL'] || endpoints[kind];
-  const rates = prices && { input: prices[0], cached: prices[1], output: prices[2], budget: 0 };
   return createModelClient({
     id: kind,
     name: kind,
@@ -30,7 +29,6 @@ export function liveClient(provider: string, model: string, prices?: number[]) {
     baseUrl,
     ...inferModelDefaults(model),
     maxTokens: 4096,
-    rates,
   });
 }
 
@@ -126,8 +124,6 @@ export function session(workspaceDir: string, trial: Trial, live?: ModelClient) 
         ],
       });
       const usage = result.run.usage;
-      if (usage.estimatedCost !== undefined)
-        trial.estimatedCost = (trial.estimatedCost ?? 0) + usage.estimatedCost;
       trial.totalTokens += usage.totalTokens;
       trial.promptTokens += usage.promptTokens;
       trial.completionTokens += usage.completionTokens;

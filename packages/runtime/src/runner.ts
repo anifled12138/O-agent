@@ -20,7 +20,7 @@ import {
 } from '@harness/protocol';
 import type { Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
-import { estimatedCost, requestBudget } from './request-budget.js';
+import { requestBudget } from './request-budget.js';
 import { BudgetTracker, RunStateMachine } from './state-machine.js';
 import {
   defaultContextCompactor, needsLocalCompaction, resolveCompressAt, estimateTextTokens, estimateChatMessagesTokens,
@@ -515,14 +515,13 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           }
         }
 
-        if ((policy.rates || budgetTracker.budget.maxTotalTokens) && !response.usage.totalTokens) {
+        if (budgetTracker.budget.maxTotalTokens && !response.usage.totalTokens) {
           const completion = estimateTextTokens(response.content + (response.reasoning ?? '') + JSON.stringify(response.toolCalls));
           response.usage = { promptTokens: inputEstimate, completionTokens: completion,
             totalTokens: inputEstimate + completion, cachedPromptTokens: 0 };
         }
         budgetTracker.recordModelRequest(response.usage);
         budgetTracker.usage.reasoningDecision = allowance.decision;
-        budgetTracker.usage.estimatedCost = estimatedCost(policy, budgetTracker.usage);
         params.kernel.events.append({
           taskId: params.sessionId, kind: 'turn.model.response',
           payload: { runId, branchId, stepIndex, stepId: currentStepId,
@@ -568,11 +567,6 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         if (budgetTracker.budget.maxTotalTokens && budgetTracker.usage.totalTokens > budgetTracker.budget.maxTotalTokens) {
           runRecord.budgetExhaustionReason = 'max_total_tokens';
           transitionTo('budget_exhausted', '已超出任务 Token 预算，停止后续操作');
-          break;
-        }
-        if (policy.rates?.budget && (budgetTracker.usage.estimatedCost ?? 0) > policy.rates.budget) {
-          runRecord.budgetExhaustionReason = 'cost_limit';
-          transitionTo('budget_exhausted', '已超出预估费用预算，停止后续操作');
           break;
         }
         // A truncated tool batch is unsafe to execute, even if some calls parsed.

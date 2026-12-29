@@ -30,18 +30,35 @@ it('retains Ollama deployment limits across restart and ignores submitted ceilin
     expect(models[0].contextWindow).toBe(4096);
     expect(models[0].limits).toMatchObject({ native:32768, deployed:4096, tools:true, vision:false });
   } finally { spy.mockRestore(); }
-  app.store.saveProvider({...cfg, models:[{...models[0], enabled:true, contextWindow:1000000,
-    limits:{deployed:1000000, vision:true}, supportsVision:true, maxTokens:1024, taskTokens:40000, compressAt:65}]}, null);
+  const model = { ...models[0], enabled:true, contextWindow:1000000,
+    limits:{deployed:1000000, vision:true}, supportsVision:true, maxTokens:1024, taskTokens:40000, compressAt:65,
+    rates: { input: 2, cached: 1, output: 4, budget: 1 } };
+  const saved = await app.app.request('/api/v2/providers', {
+    method:'POST', body:JSON.stringify({ ...cfg, models:[model] }), headers:{'Content-Type':'application/json'},
+  });
+  expect((await saved.json() as { provider: { models: ModelOption[] } }).provider.models[0]).not.toHaveProperty('rates');
+  const stored = app.store.ops.db.prepare('SELECT models_json FROM providers WHERE id=?').get(cfg.id);
+  expect(JSON.parse(String(stored?.models_json))[0]).not.toHaveProperty('rates');
+  // Simulate an existing installation with a legacy model option.
+  app.store.ops.db.prepare("UPDATE providers SET models_json=json_set(models_json,'$[0].rates',json(?)) WHERE id=?")
+    .run(JSON.stringify(model.rates), cfg.id);
+  expect((await app.app.request('/api/v2/providers/prices')).status).toBe(404);
+  expect((await app.app.request('/api/v2/providers/prices/refresh', { method:'POST' })).status).toBe(404);
   expect(app.kernel.getService('vision.ocr')).toBeUndefined();
   await app.pluginCenter.togglePlugin('core:vision-bridge', true);
+  await app.shutdown();
   const second = make();
   await second.init();
-  expect(second.resolveModelClientForCli('local').config).toMatchObject({
+  expect(second.store.getProvider(cfg.id)?.models[0]).not.toHaveProperty('rates');
+  const config = second.resolveModelClientForCli('local').config;
+  expect(config).not.toHaveProperty('rates');
+  expect(config).toMatchObject({
     supportsVision:false, contextWindow:4096, maxTokens:1024, taskTokens:40000, compressAt:65,
   });
   expect(second.kernel.getService('vision.ocr')).toBeTypeOf('function');
   await second.pluginCenter.togglePlugin('core:vision-bridge',false);
   expect(second.kernel.getService('vision.ocr')).toBeUndefined();
+  await second.shutdown();
 });
 
 it('applies only supported effort parameters and clamps per-request output', () => {
@@ -58,17 +75,22 @@ it('applies only supported effort parameters and clamps per-request output', () 
   expect(constrain({...m,id:'unknown'},'openai-compatible','').effort).toBeUndefined();
 });
 
-it('stops before a billed request and accounts for cache hits', async () => {
+it('enforces task tokens before and after requests and counts cache hits within the input', async () => {
+  const usage = {promptTokens:100, cachedPromptTokens:80, completionTokens:10, totalTokens:110};
   const model = new MockModelClient(() => ({ content:'done', model:'test', latencyMs:1, finishReason:'stop',
-    toolCalls:[],usage:{promptTokens:100, cachedPromptTokens:80, completionTokens:10,totalTokens:110} }));
-  model.config.rates = {input:2,cached:1,output:4,budget:0.000001};
+    toolCalls:[], usage }));
   const run = () => runAgentRuntime({ modelClient:model,kernel:new Microkernel('test'),sessionId:'test',
     userPrompt:'hello',systemPrompt:'test',workspaceDir:tmpdir() });
-  const blocked = await run();
-  expect(blocked.run.budgetExhaustionReason).toBe('cost_limit');
-  expect(blocked.run.usage.modelRequests).toBe(0);
-  model.config.rates.budget = 1;
-  expect((await run()).run.usage.estimatedCost).toBeCloseTo(0.00016,7);
+  model.config.taskTokens = 1;
+  expect((await run()).run).toMatchObject({status:'budget_exhausted', budgetExhaustionReason:'max_total_tokens',
+    usage:{modelRequests:0, totalTokens:0}});
+  model.config.taskTokens = 109;
+  expect((await run()).run).toMatchObject({status:'budget_exhausted', budgetExhaustionReason:'max_total_tokens',
+    usage:{...usage, modelRequests:1}});
+  model.config.taskTokens = 110;
+  const result = await run();
+  expect(result.run).toMatchObject({status:'completed', usage:{...usage, modelRequests:1}});
+  expect(result.usage).toEqual(usage);
 });
 
 it('uses cached OCR only for text models and retains paths on failure', async () => {

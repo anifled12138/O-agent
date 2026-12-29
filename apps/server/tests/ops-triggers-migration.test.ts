@@ -188,21 +188,59 @@ it('debounces matching files, ignores dependency trees, restores watchers and cl
   expect(server.store.runtime.listRunsBySession(session.id)).toHaveLength(1);
 });
 
+it('keeps legacy runs suspended and exposes only current usage fields after restart', async () => {
+  const at = new Date().toISOString();
+  const usage = {
+    promptTokens: 100, cachedPromptTokens: 40, completionTokens: 20, totalTokens: 120,
+    reasoningDecision: { effort: 'low', reason: 'simple' },
+    reasoningSteps: [{ step: 1, stage: 'trivial', effort: 'low', reason: 'simple', modelId: 'mock', autoSelected: true }],
+  };
+  server.store.ops.db.prepare(`INSERT INTO runs (id,session_id,status,budget_exhaustion_reason,budget_json,usage_json,
+    owner_runtime_id,owner_pid,workspace_dir,user_prompt,created_at,updated_at)
+    VALUES('legacy',?,'budget_exhausted','cost_limit','{}',?,'test',1,'.','',?,?)`)
+    .run(session.id, JSON.stringify({ ...usage, estimatedCost: 1 }), at, at);
+  await server.shutdown();
+  await start();
+  const { runs } = await api<{ runs: { usage: object }[] }>('/sessions/' + session.id + '/runs');
+  expect(runs[0]).toMatchObject({ status: 'budget_exhausted', usage });
+  expect(runs[0]).not.toHaveProperty('budgetExhaustionReason');
+  expect(runs[0].usage).not.toHaveProperty('estimatedCost');
+  expect(await api<RuntimeOpsMetrics>('/ops/metrics')).toMatchObject({ totalTokens7d: 120, cacheHitRate7d: 0.4 });
+});
+
 it('accounts for cached input separately, excludes old runs and recycles only managed jobs', async () => {
   const db = server.store.ops.db;
-  for (const days of [0, 3, 9]) {
+  expect(await api<RuntimeOpsMetrics>('/ops/metrics')).toMatchObject({
+    totalTokens24h: 0, cacheHitRate24h: 0, totalTokens7d: 0, cacheHitRate7d: 0, usageByModel: [],
+  });
+  const insert = db.prepare(`INSERT INTO runs (id,session_id,status,budget_json,usage_json,owner_runtime_id,owner_pid,workspace_dir,
+    user_prompt,created_at,updated_at,generation_json) VALUES(?,?,'completed','{}',?,'test',1,'.','',?,?,?)`);
+  for (const [days, provider, promptTokens, cachedPromptTokens, completionTokens] of [
+    [0, 'openai', 1000, 500, 100],
+    [3, 'openai', 3000, 300, 200],
+    [0, 'proxy', 1000, 800, 50],
+    [9, 'old', 1000, 500, 100],
+    [-1, 'future', 1000, 500, 100],
+  ] as const) {
     const at = new Date(Date.now()-days*86400000).toISOString();
-    db.prepare(`INSERT INTO runs (id,session_id,status,budget_json,usage_json,owner_runtime_id,owner_pid,workspace_dir,
-      user_prompt,created_at,updated_at,generation_json) VALUES(?,?,'completed','{}',?,'test',1,'.','',?,?,?)`)
-      .run('cost'+days, session.id, JSON.stringify({ promptTokens: 1000,cachedPromptTokens: 500,completionTokens: 100,totalTokens: 1100 }),
-        at, at, JSON.stringify({ provider: 'openai', model: 'gpt-5-mini' }));
+    const usage = { promptTokens, cachedPromptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
+    insert.run(provider + days, session.id, JSON.stringify(usage), at, at,
+      JSON.stringify({ provider, model: 'gpt-5-mini' }));
   }
   const timer = server.asyncCoordinator.scheduleTimer({ sessionId: session.id, durationSeconds: 120, prompt: 'never' });
-  const metrics = await api<RuntimeOpsMetrics & { totalTokens7d: number }>('/ops/metrics');
-  expect(metrics).toMatchObject({ totalTokens24h: 1100, totalTokens7d: 2200, cacheHitRate24h: 0.5 });
-  expect(metrics.estimatedCostUsd24h).toBeCloseTo(0.0003375, 10);
-  expect(metrics.estimatedCostUsd7d).toBeCloseTo(0.000675, 10);
-  expect(metrics.costByModel[0].runs).toBe(2);
+  const metrics = await api<RuntimeOpsMetrics>('/ops/metrics');
+  expect(metrics).toMatchObject({
+    promptTokens24h: 2000, cachedPromptTokens24h: 1300, completionTokens24h: 150,
+    totalTokens24h: 2150, cacheHitRate24h: 0.65,
+    promptTokens7d: 5000, cachedPromptTokens7d: 1600, completionTokens7d: 350,
+    totalTokens7d: 5350, cacheHitRate7d: 0.32,
+  });
+  expect(metrics.usageByModel).toEqual([
+    { providerId: 'openai', model: 'gpt-5-mini', runs: 2, promptTokens: 4000, cachedPromptTokens: 800,
+      completionTokens: 300, totalTokens: 4300, cacheHitRate: 0.2 },
+    { providerId: 'proxy', model: 'gpt-5-mini', runs: 1, promptTokens: 1000, cachedPromptTokens: 800,
+      completionTokens: 50, totalTokens: 1050, cacheHitRate: 0.8 },
+  ]);
   expect(metrics.subprocesses.some(s => s.id === timer.id && s.recyclable)).toBe(true);
   await api('/ops/subprocesses/async_task/'+timer.id+'/recycle','POST');
   expect(server.store.async.getTask(timer.id)?.status).toBe('killed');

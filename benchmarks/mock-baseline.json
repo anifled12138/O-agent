@@ -10,6 +10,9 @@
   "avgDurationMs": 494.1,
   "totalTokens": 24929,
   "cacheHitRate": 0,
+  "promptTokens": 23902,
+  "cachedPromptTokens": 0,
+  "completionTokens": 1027,
   "cases": [
     {
       "caseId": "invoice",
@@ -20,8 +23,7 @@
       "promptTokens": 2501,
       "completionTokens": 91,
       "cachedPromptTokens": 0,
-      "totalTokens": 2592,
-      "estimatedCost": 0
+      "totalTokens": 2592
     },
     {
       "caseId": "paging",
@@ -32,8 +34,7 @@
       "promptTokens": 2476,
       "completionTokens": 94,
       "cachedPromptTokens": 0,
-      "totalTokens": 2570,
-      "estimatedCost": 0
+      "totalTokens": 2570
     },
     {
       "caseId": "stock",
@@ -44,8 +45,7 @@
       "promptTokens": 4016,
       "completionTokens": 219,
       "cachedPromptTokens": 0,
-      "totalTokens": 4235,
-      "estimatedCost": 0
+      "totalTokens": 4235
     },
     {
       "caseId": "alerts",
@@ -56,8 +56,7 @@
       "promptTokens": 4044,
       "completionTokens": 219,
       "cachedPromptTokens": 0,
-      "totalTokens": 4263,
-      "estimatedCost": 0
+      "totalTokens": 4263
     },
     {
       "caseId": "resume",
@@ -68,8 +67,7 @@
       "promptTokens": 3171,
       "completionTokens": 118,
       "cachedPromptTokens": 0,
-      "totalTokens": 3289,
-      "estimatedCost": 0
+      "totalTokens": 3289
     },
     {
       "caseId": "rollback",
@@ -80,8 +78,7 @@
       "promptTokens": 1752,
       "completionTokens": 61,
       "cachedPromptTokens": 0,
-      "totalTokens": 1813,
-      "estimatedCost": 0
+      "totalTokens": 1813
     },
     {
       "caseId": "review",
@@ -92,8 +89,7 @@
       "promptTokens": 1615,
       "completionTokens": 46,
       "cachedPromptTokens": 0,
-      "totalTokens": 1661,
-      "estimatedCost": 0
+      "totalTokens": 1661
     },
     {
       "caseId": "slug",
@@ -104,8 +100,7 @@
       "promptTokens": 946,
       "completionTokens": 45,
       "cachedPromptTokens": 0,
-      "totalTokens": 991,
-      "estimatedCost": 0
+      "totalTokens": 991
     },
     {
       "caseId": "redact",
@@ -116,8 +111,7 @@
       "promptTokens": 930,
       "completionTokens": 40,
       "cachedPromptTokens": 0,
-      "totalTokens": 970,
-      "estimatedCost": 0
+      "totalTokens": 970
     },
     {
       "caseId": "handoff",
@@ -128,8 +122,7 @@
       "promptTokens": 2451,
       "completionTokens": 94,
       "cachedPromptTokens": 0,
-      "totalTokens": 2545,
-      "estimatedCost": 0
+      "totalTokens": 2545
     }
   ]
 }

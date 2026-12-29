@@ -3,7 +3,7 @@ import {
   Activity,
   Copy,
   Cpu,
-  DollarSign,
+  ChartColumn,
   RefreshCw,
   RotateCcw,
   ScrollText,
@@ -68,10 +68,10 @@ export function RuntimeOpsPane({
       <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
         <Activity className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
         <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-          实时运行监控与子进程巡检尚未挂载
+          暂时无法获取运行数据
         </div>
         <p className="text-xs text-zinc-500 max-w-md mx-auto leading-relaxed">
-          等待 Track 10B 后端合入后将展示 24h/7d 费用账本、缓存命中率、活跃 Chromium/LSP/MCP 进程回收及脱敏诊断日志。
+          请检查服务连接，或使用预览数据查看模型用量、缓存命中率、子进程状态和诊断日志。
         </p>
         <button
           type="button"
@@ -90,7 +90,7 @@ export function RuntimeOpsPane({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            运行可观测性、费用账本与子进程健康
+            模型用量与运行监控
           </h2>
           {source === 'contract_preview' && (
             <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
@@ -122,29 +122,37 @@ export function RuntimeOpsPane({
         </div>
       </div>
 
-      {/* 4 KPI Strip */}
       {metrics && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-3.5 space-y-1">
-            <div className="text-[11px] text-zinc-400">近 24h Token / 缓存命中</div>
-            <div className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-              {(metrics.totalTokens24h / 1000).toFixed(1)}K
-            </div>
-            <div className="text-[11px] text-emerald-600 dark:text-emerald-400 tabular-nums">
-              缓存命中 {Math.round(metrics.cacheHitRate24h * 100)}%
-            </div>
-          </div>
+        <section className="grid sm:grid-cols-2 gap-3" aria-label="Token 用量">
+          {(['24h', '7d'] as const).map((period) => {
+            const rate = metrics[`cacheHitRate${period}`];
+            return (
+              <div key={period} className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-4 space-y-3 tabular-nums">
+                <div className="flex flex-wrap items-baseline justify-between gap-1">
+                  <h3 className="text-zinc-600 dark:text-zinc-300">近 {period} 总 Token</h3>
+                  <strong className="text-lg font-semibold">{metrics[`totalTokens${period}`].toLocaleString()}</strong>
+                </div>
+                <div className="flex flex-wrap justify-between gap-1">
+                  <span>输入 {metrics[`promptTokens${period}`].toLocaleString()}</span>
+                  <span>输出 {metrics[`completionTokens${period}`].toLocaleString()}</span>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap justify-between gap-1 text-emerald-700 dark:text-emerald-400">
+                    <span>Prompt Cache 命中 {metrics[`cachedPromptTokens${period}`].toLocaleString()}</span>
+                    <span className="font-semibold">{(rate * 100).toFixed(1)}%</span>
+                  </div>
+                  <div aria-hidden="true" className="h-1.5 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+                    <div className="h-full bg-emerald-500" style={{ width: `${rate * 100}%` }} />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      )}
 
-          <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-3.5 space-y-1">
-            <div className="text-[11px] text-zinc-400">估算费用 (24h / 7d)</div>
-            <div className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-              {metrics.estimatedCostUsd24h !== undefined ? `$${metrics.estimatedCostUsd24h.toFixed(4)}` : 'N/A'}
-            </div>
-            <div className="text-[11px] text-zinc-500 tabular-nums">
-              7 日累计 {metrics.estimatedCostUsd7d !== undefined ? `$${metrics.estimatedCostUsd7d.toFixed(3)}` : 'N/A'}
-            </div>
-          </div>
-
+      {metrics && (
+        <div className="grid grid-cols-2 gap-3">
           <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-3.5 space-y-1">
             <div className="text-[11px] text-zinc-400">运行中任务 / 待审批</div>
             <div className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
@@ -167,43 +175,47 @@ export function RuntimeOpsPane({
         </div>
       )}
 
-      {/* Per-Model Cost Breakdown */}
-      {metrics && metrics.costByModel.length > 0 && (
+      {metrics && (
         <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden">
-          <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 flex items-center gap-2 font-semibold">
-            <DollarSign className="w-4 h-4 text-emerald-500" />
-            <span>按模型费用与缓存明细</span>
+          <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center gap-2">
+            <ChartColumn className="w-4 h-4 text-emerald-500" />
+            <h3 className="font-semibold">近 7 天模型用量</h3>
+            <span className="text-zinc-500 dark:text-zinc-400">命中率 = 缓存命中 Token ÷ 输入 Token</span>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-zinc-100 dark:border-zinc-800 text-[11px] text-zinc-400">
-                  <th className="px-4 py-2 font-medium">模型</th>
-                  <th className="px-4 py-2 font-medium text-right">执行轮次</th>
-                  <th className="px-4 py-2 font-medium text-right">输入 / 缓存</th>
-                  <th className="px-4 py-2 font-medium text-right">输出</th>
-                  <th className="px-4 py-2 font-medium text-right">估算 USD</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 font-mono text-[11px] tabular-nums">
-                {metrics.costByModel.map((row) => (
-                  <tr key={`${row.providerId}:${row.model}`}>
-                    <td className="px-4 py-2.5 text-zinc-900 dark:text-zinc-100 font-medium">{row.model}</td>
-                    <td className="px-4 py-2.5 text-right text-zinc-500">{row.runs}</td>
-                    <td className="px-4 py-2.5 text-right text-zinc-600 dark:text-zinc-300">
-                      {(row.promptTokens / 1000).toFixed(1)}K / {(row.cachedPromptTokens / 1000).toFixed(1)}K
-                    </td>
-                    <td className="px-4 py-2.5 text-right text-zinc-600 dark:text-zinc-300">
-                      {(row.completionTokens / 1000).toFixed(1)}K
-                    </td>
-                    <td className="px-4 py-2.5 text-right text-emerald-600 dark:text-emerald-400 font-semibold">
-                      {row.estimatedUsd !== undefined ? `$${row.estimatedUsd.toFixed(4)}` : 'N/A'}
-                    </td>
+          {metrics.usageByModel.length === 0 ? (
+            <p className="p-5 text-center text-zinc-500">近 7 天没有运行记录</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full whitespace-nowrap text-right tabular-nums" aria-label="近 7 天模型 Token 用量">
+                <thead className="text-zinc-500 dark:text-zinc-400">
+                  <tr className="border-b border-zinc-100 dark:border-zinc-800">
+                    <th scope="col" className="px-3 py-2 text-left font-medium">模型 / 供应商</th>
+                    {['运行次数', '输入', '缓存命中', '输出', '总 Token', '命中率'].map(label => (
+                      <th key={label} scope="col" className="px-3 py-2 font-medium">{label}</th>
+                    ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                  {metrics.usageByModel.map(row => (
+                    <tr key={JSON.stringify([row.providerId, row.model])}>
+                      <th scope="row" className="px-3 py-2.5 text-left font-medium">
+                        {row.model}
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">{row.providerId}</div>
+                      </th>
+                      <td className="px-3">{row.runs.toLocaleString()}</td>
+                      <td className="px-3">{row.promptTokens.toLocaleString()}</td>
+                      <td className="px-3">{row.cachedPromptTokens.toLocaleString()}</td>
+                      <td className="px-3">{row.completionTokens.toLocaleString()}</td>
+                      <td className="px-3 font-semibold">{row.totalTokens.toLocaleString()}</td>
+                      <td className="px-3 font-semibold text-emerald-700 dark:text-emerald-400">
+                        {(row.cacheHitRate * 100).toFixed(1)}%
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       )}
 

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, mkdir, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
@@ -31,16 +31,17 @@ afterEach(async () => {
 });
 
 describe('golden suite', () => {
-  it('compares matching tasks, weights cache by prompt tokens and prices each token once', async () => {
+  it('compares matching tasks, weights cache by prompt tokens and counts each token once', async () => {
     const other = { ...row, caseId: 'paging', cachedPromptTokens: 0, promptTokens: 200, totalTokens: 220 };
     const baseline = summarize('live_model', 'a', [row, other]);
     const report = summarize('live_model', 'b', [other, { ...row, passed: false }], baseline);
     expect(report.comparison?.regressions).toEqual(['invoice']);
     expect(report.comparison?.passRateDelta).toBe(-0.5);
     expect(report.cacheHitRate).toBe(0.2);
-    expect(report.totalTokens).toBe(340);
+    expect(report).toMatchObject({ promptTokens: 300, cachedPromptTokens: 60, completionTokens: 40,
+      totalTokens: 340, avgDurationMs: 30, passRate: 0.5 });
     const trial = { ...row, promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, totalTokens: 0 };
-    const adapter = liveClient('ollama', 'fixture', [2, 1, 4]);
+    const adapter = liveClient('ollama', 'fixture');
     await session(dir, trial, {
       config: adapter.config,
       async complete() {
@@ -54,7 +55,7 @@ describe('golden suite', () => {
         };
       },
     })({ goal: 'Check', writable: [], replay: [], verify: async () => {} });
-    expect(trial.estimatedCost).toBe(0.00022);
+    expect(trial).toEqual(row);
     expect(() => summarize('mock', 'a', [row], baseline)).toThrow(/Baseline/);
   });
 
@@ -64,7 +65,26 @@ describe('golden suite', () => {
     await expect(saveReport(dir, { ...report, modelId: 'changed' })).rejects.toThrow();
     expect(await listReports(dir)).toEqual([report]);
     expect(await readdir(dir)).toEqual([report.runId]);
-    expect(await readFile(path.join(dest, 'report.md'), 'utf8')).toContain('1/1');
+    const markdown = await readFile(path.join(dest, 'report.md'), 'utf8');
+    expect(markdown).toContain('1/1');
+    expect(markdown).toContain('Prompt cache 60.00%');
+    expect(markdown).toContain('| Invoice | PASS | 30 | 100 | 60 | 20 | 120 |');
+    expect(markdown).not.toContain('USD');
+  });
+
+  it('reads historical reports with current token totals without rewriting the original', async () => {
+    const baseline = summarize('live_model', 'a', [row]);
+    const report = summarize('live_model', 'b', [row], baseline);
+    const folder = path.join(dir, report.runId);
+    await mkdir(folder);
+    const file = path.join(folder, 'report.json');
+    const original = JSON.stringify({
+      ...report, promptTokens: undefined, cachedPromptTokens: undefined, completionTokens: undefined,
+      estimatedCost: 1, cases: [{ ...row, estimatedCost: 1 }], comparison: { ...report.comparison, costDelta: 1 },
+    });
+    await writeFile(file, original);
+    expect(await listReports(dir)).toEqual([report]);
+    expect(await readFile(file, 'utf8')).toBe(original);
   });
 
   it('serves authenticated reports after server restart and verifies a live WAL backup', async () => {

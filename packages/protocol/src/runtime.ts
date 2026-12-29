@@ -1,5 +1,6 @@
 import type { EffectClass } from './capability.js';
 import type { ModelUsage, ToolCallRequest } from './events.js';
+import type { ReasoningStageDecision } from './api/agents.js';
 
 export type RunStatus =
   | 'created'
@@ -37,16 +38,17 @@ export function isTerminalRunStatus(status: RunStatus): status is TerminalRunSta
   return TERMINAL_RUN_STATUSES.has(status);
 }
 
-export type BudgetExhaustionReason =
-  | 'max_steps'
-  | 'max_model_requests'
-  | 'max_total_tokens'
-  | 'model_output_limit'
-  | 'context_limit'
-  | 'cost_limit'
-  | 'max_wall_clock'
-  | 'max_consecutive_failures'
-  | 'max_no_progress';
+export const BUDGET_EXHAUSTION_REASONS = [
+  'max_steps',
+  'max_model_requests',
+  'max_total_tokens',
+  'model_output_limit',
+  'context_limit',
+  'max_wall_clock',
+  'max_consecutive_failures',
+  'max_no_progress',
+] as const;
+export type BudgetExhaustionReason = typeof BUDGET_EXHAUSTION_REASONS[number];
 
 export interface RunBudget {
   maxSteps?: number;
@@ -57,15 +59,11 @@ export interface RunBudget {
   maxNoProgressSteps: number;
 }
 
-export interface RunBudgetUsage {
-  estimatedCost?: number;
+export interface RunBudgetUsage extends ModelUsage {
   reasoningDecision?: { effort: string; reason: string };
+  reasoningSteps?: Array<ReasoningStageDecision & { step: number }>;
   steps: number;
   modelRequests: number;
-  promptTokens: number;
-  completionTokens: number;
-  cachedPromptTokens: number;
-  totalTokens: number;
   elapsedMs: number;
   consecutiveFailures: number;
   noProgressSteps: number;

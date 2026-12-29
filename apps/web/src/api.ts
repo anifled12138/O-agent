@@ -50,7 +50,6 @@ export interface ModelOption {
   compressAt?: number;
   taskTokens?: number;
   limits?: { native?: number; deployed?: number; output?: number; vision?: boolean; reasoning?: boolean; efforts?: string[]; tools?: boolean };
-  rates?: { input: number; cached: number; output: number; budget: number };
   origin?: 'remote' | 'custom';
   missingUpstream?: boolean;
 }
@@ -303,7 +302,6 @@ export interface RunRecordView {
   usage: {
     steps: number;
     modelRequests: number;
-    estimatedCost?: number;
     reasoningDecision?: { effort: string; reason: string };
     promptTokens: number;
     completionTokens: number;

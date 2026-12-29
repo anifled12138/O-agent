@@ -7,18 +7,18 @@ npm ci
 npm -w @harness/eval run golden -- --concurrency 2 --baseline benchmarks/mock-baseline.json
 ```
 
-不传 provider 时使用离线回放。CI 的基线来自首次完整本地 Mock 执行。单项失败会保留报告并以非零状态退出。Mock 复现工具调用，运行时执行真实文件操作、验证器、沙箱与浏览器。Mock Token 为运行时估算，费用为零。该结果不衡量真实模型能力。
+不传 provider 时使用离线回放。CI 的基线来自首次完整本地 Mock 执行。单项失败会保留报告并以非零状态退出。Mock 复现工具调用，运行时执行真实文件操作、验证器、沙箱与浏览器。Mock Token 为运行时估算。该结果不衡量真实模型能力。
 
 ## 真实模型
 
-用环境变量提供 API Key 和本次模型的费率，模型 ID 以实际账户或本地服务为准。以下命令按需选用，每条都会运行完整套件并可能产生费用。测试用的临时工程不含用户项目文件。建议在隔离测试主机上执行模型生成的代码。
+用环境变量提供 API Key，模型 ID 以实际账户或本地服务为准。以下命令按需选用，每条都会运行完整套件并可能产生费用。测试用的临时工程不含用户项目文件。建议在隔离测试主机上执行模型生成的代码。
 
 ```sh
 npm -w @harness/eval run golden -- --provider deepseek --model "$MODEL_ID" --concurrency 2
 npm -w @harness/eval run golden -- --provider openai --model "$MODEL_ID"
 npm -w @harness/eval run golden -- --provider anthropic --model "$MODEL_ID"
 npm -w @harness/eval run golden -- --provider gemini --model "$MODEL_ID"
-npm -w @harness/eval run golden -- --provider ollama --model "$MODEL_ID" --rates 0,0,0
+npm -w @harness/eval run golden -- --provider ollama --model "$MODEL_ID"
 ```
 
 | provider | 凭据 | 接口 |
@@ -29,9 +29,9 @@ npm -w @harness/eval run golden -- --provider ollama --model "$MODEL_ID" --rates
 | gemini | GEMINI_API_KEY | v1beta/openai 兼容接口 |
 | ollama | 本地可免密 | 127.0.0.1 端口 11434 的 /v1 接口 |
 
-可以通过同名前缀的 *_BASE_URL 指定受信任的端点。所选模型需支持工具调用。用 `--rates 输入,缓存输入,输出` 或 HARNESS_EVAL_RATES 指定每百万 Token 的美元单价，按模型的实际结算方案填写。未配置价格显示 N/A。由 Runtime 计算单任务费用，非缓存输入包含缓存写入，特殊阶梯计价需与账单复核。总命中率为所有缓存输入 Token 除以所有输入 Token。供应商未返回用量时 Runtime 会估算，不提供缓存数据时按零统计。
+可以通过同名前缀的 *_BASE_URL 指定受信任的端点。所选模型需支持工具调用。报告汇总输入、缓存命中、输出和总 Token。总命中率为所有缓存输入 Token 除以所有输入 Token。供应商未返回用量时 Runtime 会估算，不提供缓存数据时按零统计。
 
-并发数为 1 到 10，默认 1。每个阶段最多 12 次请求、6 万 Token、180 秒和 3 次验收机会。多阶段场景累加用量。传入 `--baseline path/to/report.json` 对比相同套件、模式和场景的历史报告，输出成功率、Token、命中率、费用变化及由通过转为失败的任务 ID。环境、模型参数或费率改变时应独立记录。
+并发数为 1 到 10，默认 1。每个阶段最多 12 次请求、6 万 Token、180 秒和 3 次验收机会。多阶段场景累加用量。传入 `--baseline path/to/report.json` 对比相同套件、模式和场景的历史报告，输出成功率、Token 和命中率变化及由通过转为失败的任务 ID。环境或模型参数改变时应独立记录。
 
 ## 通过条件
 

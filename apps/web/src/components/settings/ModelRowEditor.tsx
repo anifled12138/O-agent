@@ -76,9 +76,7 @@ export function ModelRowEditor({
   const invalid = !Number.isSafeInteger(Number(draftCtx)) || Number(draftCtx) > ceiling ||
     !Number.isSafeInteger(output) || output < 1 || output > outputCeiling ||
     !Number.isInteger(ratio) || ratio < 50 || ratio > 90 ||
-    (policy.taskTokens != null && (!Number.isSafeInteger(policy.taskTokens) || policy.taskTokens < 1)) ||
-    (policy.rates && (Object.values(policy.rates).some(n => n < 0 || !Number.isFinite(n)) ||
-      !(policy.rates.input || policy.rates.output || policy.rates.cached)));
+    (policy.taskTokens != null && (!Number.isSafeInteger(policy.taskTokens) || policy.taskTokens < 1));
   const field = 'w-full rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-xs';
   function openEditor() {
     setPolicy(model);
@@ -334,16 +332,8 @@ export function ModelRowEditor({
                 {effortChoices(limits?.efforts)?.map(e => <option key={e} value={e}>{effortNames[e] ?? e}</option>)}
               </select></label>
             </div>
-            {draftReasoning && policy.effort === 'auto' && <p>自动模式按任务复杂度、重试情况和剩余预算逐步选档，仍受输出和费用上限约束。</p>}
-            {!invalid && <p>实际压缩可能因预留输出空间、工具和小窗口提前触发。预设不会调整费率或任务预算。</p>}
-            <label className="flex items-center gap-2"><input type="checkbox" checked={!!policy.rates} onChange={e=>setPolicy({...policy,rates:e.target.checked ? {input:0,cached:0,output:0,budget:0} : undefined})}/>按每百万 Token 单价估算费用（统一币种）</label>
-            {policy.rates && <>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">{(['input','cached','output','budget'] as const).map(key =>
-                <label key={key}>{{input:'输入',cached:'缓存命中',output:'输出',budget:'任务预算 (0 不限)'}[key]}
-                  <input type="number" min={0} step="any" className={field} value={policy.rates![key]} onChange={e=>setPolicy({...policy,rates:{...policy.rates!,[key]:Number(e.target.value)}})}/>
-                </label>)}</div>
-              <p>按本次运行估算，未计入阶梯价格和额外服务收费。达到预算后停止后续请求。</p>
-            </>}
+            {draftReasoning && policy.effort === 'auto' && <p>自动模式按任务和重试情况选档。上下文或任务预算剩余不超过 20%，或可用输出不足 1024 Token 时，优先低档。</p>}
+            {!invalid && <p>预留输出空间、工具和小窗口可能让压缩提前触发。预设不会改变任务 Token 预算。</p>}
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="rounded-md border px-2 py-1 text-indigo-600 dark:text-indigo-300 disabled:opacity-40"
                 disabled={testState?.status === 'testing' || draftId !== model.id} onClick={onProbe}>
@@ -351,7 +341,7 @@ export function ModelRowEditor({
               </button>
               <span>发送测试请求，最多输出 256 Token，可能收费。不会执行工具或改写模型配置。</span>
             </div>
-            {invalid && <p role="alert" className="text-amber-600">请检查上下文和输出上限、50–90% 压缩阈值、预算及非零费率。</p>}
+            {invalid && <p role="alert" className="text-amber-600">请检查上下文和输出上限、50–90% 压缩阈值和任务 Token 预算。</p>}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex items-center gap-4 text-xs text-zinc-600 dark:text-zinc-300">

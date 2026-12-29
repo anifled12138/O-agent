@@ -9,7 +9,7 @@ const config: ProviderConfig = {
 };
 const task = { prompt:'修复此问题', retry:false };
 
-it('chooses effort per request, prioritizing remaining context, task and money over retries', () => {
+it('chooses effort per request, prioritizing remaining context and task tokens over retries', () => {
   const usage = new BudgetTracker().usage;
   expect(requestBudget(config, usage, 1000, 100000, task).decision?.effort).toBe('medium');
   usage.consecutiveFailures = 1;
@@ -17,9 +17,10 @@ it('chooses effort per request, prioritizing remaining context, task and money o
   expect(requestBudget(config, usage, 8500, 100000, task)).toMatchObject({maxTokens:1500,decision:{effort:'low'}});
   usage.totalTokens = 7500;
   expect(requestBudget(config, usage, 1200, 10000, task)).toMatchObject({maxTokens:1300,decision:{effort:'low'}});
-  const priced = {...config, rates:{input:10,cached:0,output:10,budget:0.08}};
-  expect(requestBudget(priced, usage, 6800, undefined, task)).toMatchObject({maxTokens:1200,decision:{effort:'low'}});
-  expect(requestBudget(priced, usage, 8100, undefined, task).reason).toBe('cost_limit');
+  expect(requestBudget(config, usage, 2499, 10000, task).maxTokens).toBe(1);
+  expect(requestBudget(config, usage, 2500, 10000, task).reason).toBe('max_total_tokens');
+  expect(requestBudget(config, usage, 9999, undefined, task).maxTokens).toBe(1);
+  expect(requestBudget(config, usage, 10000, undefined, task).reason).toBe('context_limit');
   expect(requestBudget({...config,effort:'high'}, usage, 8500, 100000, task).decision).toBeUndefined();
 });
 
