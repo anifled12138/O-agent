@@ -11,10 +11,11 @@ async function tmp() {
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 });
-import { terminalIsolation, Microkernel, createCoreToolsPlugin } from '../src/index.js';
+import { terminalIsolation, Microkernel, createCoreToolsPlugin, createWorkspaceSearchPlugin } from '../src/index.js';
 async function fixture() {
   const kernel = new Microkernel('test');
   await kernel.mountPlugin(createCoreToolsPlugin());
+  await kernel.mountPlugin(createWorkspaceSearchPlugin());
   const lease = kernel.acquireLease();
   const ctx = {
     runtimeId: 'rt',
@@ -33,6 +34,31 @@ async function fixture() {
     },
   };
 }
+it.each([true, false])('keeps workspace aliases relative (allowOutsideWorkspace=%s)', async (allowOutsideWorkspace) => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const root = path.join(ctx.workspaceDir, 'real');
+    const alias = path.join(ctx.workspaceDir, 'alias');
+    await fs.mkdir(path.join(root, 'src'), { recursive: true });
+    await fs.symlink(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await fs.writeFile(path.join(root, 'src', 'demo.ts'), 'needle');
+    const reads: string[] = [];
+    const context = {
+      ...ctx,
+      workspaceDir: alias,
+      allowOutsideWorkspace,
+      onAccess: (_kind: string, file: string) => { reads.push(file); },
+    };
+    const item = { path: 'src/demo.ts' };
+    expect((await lease.invoke('list_files', { path: 'src' }, context)).output).toMatchObject({ items: [item] });
+    expect((await lease.invoke('glob_files', { pattern: '**/*.ts' }, context)).output).toMatchObject({ matches: [item] });
+    expect((await lease.invoke('grep_search', { query: 'needle' }, context)).output).toMatchObject({ matches: [item] });
+    expect(reads).toEqual([item.path, item.path, item.path]);
+  } finally {
+    await cleanup();
+  }
+});
+
 it('H08 rejects malformed, ambiguous and stale edits', async () => {
   const { ctx, lease, cleanup } = await fixture();
   try {

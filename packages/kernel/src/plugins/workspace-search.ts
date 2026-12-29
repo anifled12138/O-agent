@@ -84,9 +84,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           if (!pattern) throw new Error('pattern 不能为空');
           const relRoot = String(args.path ?? '.');
           const maxResults = Math.min(Math.max(Number(args.maxResults ?? 80), 1), 200);
-          const wsRoot = await fs
-            .realpath(path.resolve(ctx.workspaceDir))
-            .catch(() => path.resolve(ctx.workspaceDir));
+          const wsRoot = await resolveSearchPath(ctx.workspaceDir, '.', ctx.allowOutsideWorkspace);
           const startDir = await resolveSearchPath(ctx.workspaceDir, relRoot, ctx.allowOutsideWorkspace);
           const displayRoot = ctx.allowOutsideWorkspace && path.isAbsolute(relRoot) ? startDir : wsRoot;
           const regex = globToRegExp(pattern.includes('/') ? pattern : `**/${pattern}`);
@@ -161,9 +159,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
             throw new Error(`无效的正则表达式: ${err instanceof Error ? err.message : String(err)}`);
           }
 
-          const wsRoot = await fs
-            .realpath(path.resolve(ctx.workspaceDir))
-            .catch(() => path.resolve(ctx.workspaceDir));
+          const wsRoot = await resolveSearchPath(ctx.workspaceDir, '.', ctx.allowOutsideWorkspace);
           const target = await resolveSearchPath(ctx.workspaceDir, relStart, ctx.allowOutsideWorkspace);
           const displayRoot = ctx.allowOutsideWorkspace && path.isAbsolute(relStart) ? path.dirname(target) : wsRoot;
           const matches: Array<{ path: string; line: number; text: string }> = [];
