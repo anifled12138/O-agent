@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bot, Plus, RefreshCw, Sparkles, X } from 'lucide-react';
+import { Bot, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import type { SubagentMode, SubagentRoleProfile } from '@harness/api-contracts';
 import { agentsApi, type DataSourceKind } from '../../services/workbenchApi';
 
@@ -39,9 +39,15 @@ export function SubagentRolesPane({
 
   async function handleSave() {
     if (!name.trim()) return;
+    const slug = name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    const id = `role_${slug || Date.now().toString(36)}`.slice(0, 64);
     try {
       await agentsApi.saveRole({
-        id: `role_${name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
+        id,
         name: name.trim(),
         description: description.trim() || name.trim(),
         mode,
@@ -58,6 +64,16 @@ export function SubagentRolesPane({
       setDescription('');
       setSystemPrompt('');
       onToast('已保存子代理角色配置');
+      await loadRoles();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function handleDelete(id: string) {
+    try {
+      await agentsApi.deleteRole(id);
+      onToast('已删除自定义角色');
       await loadRoles();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
@@ -185,15 +201,27 @@ export function SubagentRolesPane({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">{role.name}</span>
-                <span
-                  className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
-                    role.mode === 'writable_worktree'
-                      ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300'
-                      : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-500'
-                  }`}
-                >
-                  {role.mode === 'writable_worktree' ? '可写 Worktree' : '只读调研'}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
+                      role.mode === 'writable_worktree'
+                        ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300'
+                        : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-500'
+                    }`}
+                  >
+                    {role.mode === 'writable_worktree' ? '可写 Worktree' : '只读调研'}
+                  </span>
+                  {!role.builtIn && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete(role.id)}
+                      className="p-1 rounded-md text-zinc-400 hover:text-rose-500"
+                      title="删除自定义角色"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
               <p className="text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">{role.description}</p>
               <div className="flex flex-wrap gap-1">

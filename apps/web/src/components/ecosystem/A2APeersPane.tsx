@@ -40,10 +40,10 @@ export function A2APeersPane({
   }, [loadOverview]);
 
   async function handleAdd() {
-    if (!name.trim() || !url.trim()) return;
+    if (!url.trim()) return;
     try {
       await a2aApi.addPeer({
-        name: name.trim(),
+        name: name.trim() || undefined,
         agentCardUrl: url.trim(),
         token: token.trim() || undefined,
       });
@@ -51,7 +51,7 @@ export function A2APeersPane({
       setName('');
       setUrl('');
       setToken('');
-      onToast('已添加外部 A2A 代理节点');
+      onToast('已发现并连接外部 A2A 代理节点');
       await loadOverview();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
@@ -93,7 +93,7 @@ export function A2APeersPane({
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
-          {source !== 'unavailable' && (
+          {source !== 'unavailable' && source !== 'auth_required' && (
             <button
               type="button"
               onClick={() => setAdding(true)}
@@ -138,7 +138,7 @@ export function A2APeersPane({
           <div className="flex justify-end">
             <button
               type="button"
-              disabled={!name.trim() || !url.trim()}
+              disabled={!url.trim()}
               onClick={() => void handleAdd()}
               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
             >
@@ -148,7 +148,25 @@ export function A2APeersPane({
         </div>
       )}
 
-      {source === 'unavailable' ? (
+      {source === 'auth_required' ? (
+        <div className="rounded-2xl border border-dashed border-amber-300/80 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/15 p-10 text-center space-y-3">
+          <Network className="w-8 h-8 text-amber-500 mx-auto" />
+          <div className="text-sm font-medium text-zinc-800 dark:text-zinc-100">
+            A2A 协议需要启用服务端鉴权令牌
+          </div>
+          <p className="text-xs text-zinc-600 dark:text-zinc-400 max-w-md mx-auto leading-relaxed">
+            为防止未授权的跨网络代理调用，A2A 端点要求后端配置 `HARNESS_AUTH_TOKEN`（Electron 桌面端与 Linux 云端部署会自动启用）。本地无鉴权开发模式下可先开启契约预览查看交互。
+          </p>
+          <button
+            type="button"
+            onClick={onToggleContractMock}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            开启契约预览
+          </button>
+        </div>
+      ) : source === 'unavailable' ? (
         <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
           <Network className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
           <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">

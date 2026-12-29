@@ -137,22 +137,35 @@ describe('golden suite', () => {
                 content: [{ type: 'text', text: 'test' }],
                 usage: { input_tokens: 8, cache_read_input_tokens: 2, output_tokens: 3 },
               }
-            : {
-                choices: [{ message: { role: 'assistant', content: 'test' }, finish_reason: 'stop' }],
-                usage: {
-                  prompt_tokens: 10,
-                  prompt_tokens_details: { cached_tokens: 2 },
-                  completion_tokens: 3,
-                  total_tokens: 13,
+            : name === 'ollama'
+              ? {
+                  message: { role: 'assistant', content: 'test' },
+                  done: true,
+                  done_reason: 'stop',
+                  prompt_eval_count: 10,
+                  eval_count: 3,
+                }
+              : {
+                  choices: [{ message: { role: 'assistant', content: 'test' }, finish_reason: 'stop' }],
+                  usage: {
+                    prompt_tokens: 10,
+                    prompt_tokens_details: { cached_tokens: 2 },
+                    completion_tokens: 3,
+                    total_tokens: 13,
+                  },
                 },
-              },
         ),
       );
       vi.stubGlobal('fetch', request);
       const client = liveClient(name, 'test');
       const response = await client.complete({ messages: [{ role: 'user', content: 'hello' }] });
-      expect(request.mock.calls[0][0]).toMatch(name === 'anthropic' ? /v1\/messages$/ : /chat\/completions$/);
-      expect(response.usage).toMatchObject({ totalTokens: 13, cachedPromptTokens: 2 });
+      expect(request.mock.calls[0][0]).toMatch(
+        name === 'anthropic' ? /v1\/messages$/ : name === 'ollama' ? /\/api\/chat$/ : /chat\/completions$/,
+      );
+      expect(response.usage).toMatchObject({
+        totalTokens: 13,
+        cachedPromptTokens: name === 'ollama' ? 0 : 2,
+      });
     },
   );
 });

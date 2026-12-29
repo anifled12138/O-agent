@@ -241,7 +241,9 @@ export function DiffReviewPane({
             <div className="px-3 py-2 bg-zinc-50/70 dark:bg-zinc-900/50 border-b border-zinc-200/70 dark:border-zinc-800/80 flex items-center justify-between gap-2 text-[11px]">
               <span className="inline-flex items-center gap-1.5 font-mono text-zinc-700 dark:text-zinc-300 truncate">
                 <GitBranch className="w-3 h-3 text-indigo-500 shrink-0" />
-                <span className="truncate">{status?.branch || 'HEAD'}</span>
+                <span className="truncate">
+                  {status && !status.isGitRepo ? '非 Git 仓库' : status?.branch || 'HEAD'}
+                </span>
               </span>
               {(errorCount > 0 || warnCount > 0) && (
                 <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 tabular-nums shrink-0">
@@ -253,7 +255,18 @@ export function DiffReviewPane({
 
             {/* Changed Files List */}
             <div className="max-h-40 overflow-y-auto border-b border-zinc-200/70 dark:border-zinc-800/80 p-1.5 space-y-0.5 shrink-0">
-              {status?.files.length === 0 ? (
+              {status && !status.isGitRepo ? (
+                <div className="py-5 px-3 text-center text-xs text-zinc-400 space-y-1.5">
+                  <div>当前工作区不是 Git 仓库根目录</div>
+                  <button
+                    type="button"
+                    onClick={() => setSubMode('files')}
+                    className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline"
+                  >
+                    切换到「工作区文件」查看文件
+                  </button>
+                </div>
+              ) : status?.files.length === 0 ? (
                 <div className="py-5 text-center text-xs text-zinc-400">工作区干净，暂无未提交变更</div>
               ) : (
                 status?.files.map((f) => {

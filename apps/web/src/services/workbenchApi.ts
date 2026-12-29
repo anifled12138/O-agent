@@ -18,7 +18,7 @@ import type {
 import { apiFetch } from '../api';
 import { contractPreviewStore, isContractMockEnabled } from './contractMock';
 
-export type DataSourceKind = 'live' | 'contract_preview' | 'unavailable';
+export type DataSourceKind = 'live' | 'contract_preview' | 'unavailable' | 'auth_required';
 
 export interface DomainResult<T> {
   data: T;
@@ -38,8 +38,15 @@ async function fetchWithContractFallback<T>(
     return { data, source: 'live' };
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
-    // Track 2-7 routes return 404 before their backend tracks merge into v2/harness
-    if (msg.includes('404') || msg.includes('Not Found')) {
+    if (msg.includes('Bearer required') || msg.includes('401') || msg.includes('Unauthorized')) {
+      return { data: emptyFallback, source: 'auth_required' };
+    }
+    if (
+      msg.includes('404') ||
+      msg.includes('Not Found') ||
+      msg.includes('插件未启用') ||
+      msg.includes('请在工作区所在节点执行')
+    ) {
       return { data: emptyFallback, source: 'unavailable' };
     }
     throw err;
@@ -155,7 +162,10 @@ export const agentsApi = {
     );
   },
 
-  async saveRole(role: Omit<SubagentRoleProfile, 'updatedAt'>): Promise<DomainResult<SubagentRoleProfile>> {
+  async saveRole(
+    role: Omit<SubagentRoleProfile, 'updatedAt'>,
+    isUpdate = false,
+  ): Promise<DomainResult<SubagentRoleProfile>> {
     if (isContractMockEnabled()) {
       const next: SubagentRoleProfile = { ...role, updatedAt: new Date().toISOString() };
       const idx = contractPreviewStore.roles.findIndex((r) => r.id === next.id);
@@ -163,11 +173,20 @@ export const agentsApi = {
       else contractPreviewStore.roles.unshift(next);
       return { data: next, source: 'contract_preview' };
     }
-    const res = await apiFetch<{ role: SubagentRoleProfile }>('/api/v2/agents/roles', {
-      method: 'POST',
+    const url = isUpdate ? `/api/v2/agents/roles/${encodeURIComponent(role.id)}` : '/api/v2/agents/roles';
+    const res = await apiFetch<{ role: SubagentRoleProfile }>(url, {
+      method: isUpdate ? 'PUT' : 'POST',
       body: JSON.stringify(role),
     });
     return { data: res.role, source: 'live' };
+  },
+
+  async deleteRole(id: string): Promise<void> {
+    if (isContractMockEnabled()) {
+      contractPreviewStore.roles = contractPreviewStore.roles.filter((r) => r.id !== id);
+      return;
+    }
+    await apiFetch(`/api/v2/agents/roles/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 
   async listSessionTasks(sessionId: string): Promise<DomainResult<SubagentTaskView[]>> {
@@ -230,6 +249,18 @@ export const memoryApi = {
       else contractPreviewStore.memories.unshift(record);
       return { data: record, source: 'contract_preview' };
     }
+    if (input.id) {
+      const res = await apiFetch<{ memory: MemoryRecord }>(`/api/v2/memory/${encodeURIComponent(input.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          title: input.title,
+          content: input.content,
+          tags: input.tags,
+          enabled: input.enabled,
+        }),
+      });
+      return { data: res.memory, source: 'live' };
+    }
     const res = await apiFetch<{ memory: MemoryRecord }>('/api/v2/memory', {
       method: 'POST',
       body: JSON.stringify(input),
@@ -270,11 +301,14 @@ export const memoryApi = {
       );
       return { data: { ok: true }, source: 'contract_preview' };
     }
-    const res = await apiFetch<{ ok: boolean }>(`/api/v2/evolution/inbox/${encodeURIComponent(id)}`, {
-      method: 'POST',
-      body: JSON.stringify(decision),
-    });
-    return { data: res, source: 'live' };
+    const res = await apiFetch<{ item?: EvolutionInboxItem; ok?: boolean }>(
+      `/api/v2/evolution/inbox/${encodeURIComponent(id)}/decision`,
+      {
+        method: 'POST',
+        body: JSON.stringify(decision),
+      },
+    );
+    return { data: { ok: Boolean(res.item ?? res.ok) }, source: 'live' };
   },
 };
 
@@ -300,11 +334,11 @@ export const a2aApi = {
     );
   },
 
-  async addPeer(input: { name: string; agentCardUrl: string; token?: string }): Promise<DomainResult<A2APeerRecord>> {
+  async addPeer(input: { name?: string; agentCardUrl: string; token?: string }): Promise<DomainResult<A2APeerRecord>> {
     if (isContractMockEnabled()) {
       const peer: A2APeerRecord = {
         id: `peer_${Date.now().toString(36)}`,
-        name: input.name,
+        name: input.name || 'Remote Agent',
         agentCardUrl: input.agentCardUrl,
         enabled: true,
         hasAuthToken: Boolean(input.token),
@@ -316,7 +350,11 @@ export const a2aApi = {
     }
     const res = await apiFetch<{ peer: A2APeerRecord }>('/api/v2/a2a/peers', {
       method: 'POST',
-      body: JSON.stringify(input),
+      body: JSON.stringify({
+        agentCardUrl: input.agentCardUrl,
+        authToken: input.token,
+        enabled: true,
+      }),
     });
     return { data: res.peer, source: 'live' };
   },
@@ -336,13 +374,11 @@ export const evalApi = {
   ): Promise<DomainResult<{ suites: EvalSuiteSummary[]; health: DeploymentHealthSummary | null }>> {
     return fetchWithContractFallback(
       async () => {
-        const [suitesRes, healthRes] = await Promise.all([
+        const [suitesRes, health] = await Promise.all([
           apiFetch<{ suites: EvalSuiteSummary[] }>('/api/v2/eval/suites'),
-          apiFetch<{ health: DeploymentHealthSummary }>('/api/v2/eval/deployment-health').catch(() => ({
-            health: null,
-          })),
+          apiFetch<DeploymentHealthSummary>('/api/v2/eval/health').catch(() => null),
         ]);
-        return { suites: suitesRes.suites ?? [], health: healthRes.health };
+        return { suites: suitesRes.suites ?? [], health };
       },
       () => ({
         suites: [...contractPreviewStore.evalSuites],

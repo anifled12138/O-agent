@@ -39,7 +39,7 @@ export function NotesPage({
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
   const [memSource, setMemSource] = useState<DataSourceKind>('unavailable');
   const [creatingMem, setCreatingMem] = useState(false);
-  const [newMemScope, setNewMemScope] = useState<MemoryScope>('project');
+  const [newMemScope, setNewMemScope] = useState<MemoryScope>(activeWorkspaceDir ? 'project' : 'user');
   const [newMemTitle, setNewMemTitle] = useState('');
   const [newMemContent, setNewMemContent] = useState('');
   const [newMemTags, setNewMemTags] = useState('');
@@ -443,8 +443,7 @@ export function NotesPage({
                   className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2"
                 >
                   <option value="user">用户全局偏好</option>
-                  <option value="project">项目长期规范</option>
-                  <option value="session">会话工作记忆</option>
+                  {activeWorkspaceDir && <option value="project">项目长期规范</option>}
                 </select>
                 <input
                   value={newMemTitle}
