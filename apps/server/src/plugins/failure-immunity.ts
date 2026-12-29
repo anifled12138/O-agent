@@ -1,14 +1,11 @@
-import path from 'node:path';
+import { resolveProjectIdentity } from './project-identity.js';
 import { newId, sha256Hex, type RuntimeFailureClass } from '@harness/protocol';
 import type { KernelPlugin } from '@harness/kernel';
 import { withKnowledge, type RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
 import type { ImmunityCard } from '../store-evolution.js';
 
-export function computeWorkspaceHash(workspaceDir: string): string {
-  const normalized = process.platform === 'win32' ? path.resolve(workspaceDir).toLowerCase() : path.resolve(workspaceDir);
-  return sha256Hex(normalized).slice(0, 16);
-}
+export { computeWorkspaceHash } from './project-identity.js';
 
 function extractCommandPrefix(toolName: string, args: Record<string, unknown>): string | undefined {
   if (toolName !== 'run_command' && toolName !== 'start_background_command') return undefined;
@@ -71,7 +68,7 @@ export function createFailureImmunityPlugin(params: {
         priority: 45,
         failClosed: false,
         beforeToolCall: (ctx) => {
-          const wsHash = computeWorkspaceHash(ctx.workspaceDir);
+          const wsHash = resolveProjectIdentity(ctx.workspaceDir).projectId;
           const cmdPrefix = extractCommandPrefix(ctx.toolCall.name, ctx.toolCall.arguments);
           const activeCards = store.evolution.listImmunityCards({
             workspaceHash: wsHash,
@@ -103,7 +100,7 @@ export function createFailureImmunityPlugin(params: {
           return { action: 'allow' };
         },
         afterToolCall: (ctx) => {
-          const wsHash = computeWorkspaceHash(ctx.workspaceDir);
+          const wsHash = resolveProjectIdentity(ctx.workspaceDir).projectId;
           const cmdPrefix = extractCommandPrefix(ctx.toolCall.name, ctx.toolCall.arguments);
           const now = new Date().toISOString();
 

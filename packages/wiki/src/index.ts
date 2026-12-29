@@ -1,2 +1,4 @@
 export * from './engine.js';
 export * from './memory.js';
+export * from './fts.js';
+export * from './memory-input.js';

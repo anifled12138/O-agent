@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import { newId } from '@harness/protocol';
 import type { ExperienceNote } from '../store.js';
-import { computeWorkspaceHash } from '../plugins/failure-immunity.js';
+import { computeWorkspaceHash, resolveProjectIdentity } from '../plugins/project-identity.js';
 import type { ServerRouteContext } from './context.js';
 
 /**
@@ -190,7 +190,7 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
   app.get('/api/v2/immunity', (c) => {
     const wsDir = c.req.query('workspaceDir');
     const status = c.req.query('status') as 'candidate' | 'active' | 'deprecated' | undefined;
-    const workspaceHash = wsDir ? computeWorkspaceHash(wsDir) : undefined;
+    const workspaceHash = wsDir ? resolveProjectIdentity(wsDir).projectId : undefined;
     return c.json({
       cards: ctx.store.evolution.listImmunityCards({ workspaceHash, status }),
     });
