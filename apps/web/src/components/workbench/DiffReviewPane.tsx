@@ -2,32 +2,16 @@ import { LoadStatus } from '../LoadStatus';
 import { domainFailure, getDomain, type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  Check,
-  ChevronLeft,
-  ChevronRight,
-  Copy,
-  ExternalLink,
-  FileText,
-  FolderOpen,
-  GitBranch,
-  GitCommitHorizontal,
+  AlertTriangle, Check, ChevronLeft, ChevronRight, Copy, FileText, GitBranch, GitCommitHorizontal,
   RefreshCw,
-  RotateCcw,
 } from 'lucide-react';
 import type { GitFileDiff, GitStatusSummary, LspDiagnosticItem } from '@harness/api-contracts';
 import { type ChatSession, type WorkspaceFile } from '../../api';
 import { gitApi } from '../../services/workbenchApi';
 import { copyTextToClipboard } from '../../utils/clipboard';
-
-const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
-  added: { label: 'A', cls: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10' },
-  modified: { label: 'M', cls: 'text-amber-600 dark:text-amber-400 bg-amber-500/10' },
-  deleted: { label: 'D', cls: 'text-rose-600 dark:text-rose-400 bg-rose-500/10' },
-  renamed: { label: 'R', cls: 'text-sky-600 dark:text-sky-400 bg-sky-500/10' },
-  untracked: { label: 'U', cls: 'text-zinc-500 bg-zinc-500/10' },
-  conflicted: { label: '!', cls: 'text-rose-700 bg-rose-500/20' },
-};
+import { ChangedFiles } from './ChangedFiles';
+import { WorkspaceFiles } from './WorkspaceFiles';
+import { DiffHunks } from './DiffHunks';
 
 export function DiffReviewPane({
   session,
@@ -136,8 +120,13 @@ export function DiffReviewPane({
     }
   }, [fileToOpen, openFile]);
 
+  // Keep the current page mounted across background refreshes of the same file.
   useEffect(() => {
     setDiffState(undefined);
+    setActiveDiff(null);
+  }, [session.id, selectedDiffPath]);
+
+  useEffect(() => {
     if (!selectedDiffPath || gitSource?.source !== 'live') {
       setActiveDiff(null);
       return;
@@ -147,6 +136,8 @@ export function DiffReviewPane({
       if (cancelled) return;
       setDiffState(res);
       setActiveDiff(res.data[0] ?? null);
+    }).catch(error => {
+      if (!cancelled) setDiffState(domainFailure(error));
     });
     return () => {
       cancelled = true;
@@ -263,88 +254,16 @@ export function DiffReviewPane({
               )}
             </div>
 
-            {/* Changed Files List */}
-            <div className="max-h-40 overflow-y-auto border-b border-zinc-200/70 dark:border-zinc-800/80 p-1.5 space-y-0.5 shrink-0">
-              {status && !status.isGitRepo ? (
-                <div className="py-5 px-3 text-center text-xs text-zinc-400 space-y-1.5">
-                  <div>当前工作区不是 Git 仓库根目录</div>
-                  <button
-                    type="button"
-                    onClick={() => setSubMode('files')}
-                    className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline"
-                  >
-                    切换到「工作区文件」查看文件
-                  </button>
-                </div>
-              ) : status?.files.length === 0 ? (
-                <div className="py-5 text-center text-xs text-zinc-400">工作区干净，暂无未提交变更</div>
-              ) : (
-                status?.files.map((f) => {
-                  const badge = STATUS_BADGE[f.status] ?? STATUS_BADGE.modified;
-                  const active = selectedDiffPath === f.relPath;
-                  return (
-                    <div
-                      key={f.relPath}
-                      onClick={() => setSelectedDiffPath(f.relPath)}
-                      className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition ${
-                        active
-                          ? 'bg-zinc-200/75 dark:bg-zinc-800 text-zinc-950 dark:text-white'
-                          : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/50'
-                      }`}
-                    >
-                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                        <span className={`text-[10px] font-mono font-semibold px-1 rounded ${badge.cls}`}>
-                          {badge.label}
-                        </span>
-                        <span className="font-mono text-[11px] truncate">{f.relPath}</span>
-                      </span>
-                      <span className="inline-flex items-center gap-1.5 shrink-0">
-                        <span className="text-[10px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                          +{f.additions}
-                        </span>
-                        <span className="text-[10px] font-mono tabular-nums text-rose-600 dark:text-rose-400">
-                          -{f.deletions}
-                        </span>
-                        {confirmRevertPath === f.relPath ? (
-                          <span
-                            className="inline-flex items-center gap-1"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              disabled={revertingPath === f.relPath}
-                              onClick={() => void handleRevert(f.relPath)}
-                              className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-medium disabled:opacity-40"
-                            >
-                              确认撤销
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmRevertPath(null)}
-                              className="px-1 py-0.5 rounded text-zinc-500 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-[10px]"
-                            >
-                              取消
-                            </button>
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setConfirmRevertPath(f.relPath);
-                            }}
-                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-zinc-400 hover:text-rose-500 transition"
-                            title="撤销该文件修改"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                          </button>
-                        )}
-                      </span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
+            <ChangedFiles
+              status={status}
+              selectedDiffPath={selectedDiffPath}
+              setSelectedDiffPath={setSelectedDiffPath}
+              setSubMode={setSubMode}
+              handleRevert={handleRevert}
+              revertingPath={revertingPath}
+              confirmRevertPath={confirmRevertPath}
+              setConfirmRevertPath={setConfirmRevertPath}
+            />
 
             {/* Active Diff File Toolbar */}
             {selectedDiffPath && changedCount > 0 && (
@@ -419,48 +338,7 @@ export function DiffReviewPane({
                     {activeDiff.truncated ? '文件差异过大，已被安全截断' : '该文件暂无可显示的文本差异区块'}
                   </div>
                 ) : (
-                  <>
-                    {activeDiff.hunks.map((hunk) => (
-                      <div
-                        key={hunk.id}
-                        className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 overflow-hidden bg-white dark:bg-[#141418]"
-                      >
-                        <div className="px-2.5 py-1 bg-zinc-100/80 dark:bg-zinc-900 font-mono text-[10px] text-zinc-500 border-b border-zinc-200/70 dark:border-zinc-800">
-                          {hunk.header}
-                        </div>
-                        <div className="font-mono text-[11px] leading-5 overflow-x-auto">
-                          {hunk.lines.map((line, i) => (
-                            <div
-                              key={i}
-                              className={`flex px-1.5 whitespace-pre ${
-                                line.kind === 'add'
-                                  ? 'bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
-                                  : line.kind === 'delete'
-                                    ? 'bg-rose-500/12 text-rose-800 dark:text-rose-300'
-                                    : 'text-zinc-600 dark:text-zinc-400'
-                              }`}
-                            >
-                              <span className="w-8 shrink-0 text-right pr-1.5 select-none text-[10px] text-zinc-400/75 tabular-nums">
-                                {line.oldLine ?? ''}
-                              </span>
-                              <span className="w-8 shrink-0 text-right pr-2 select-none text-[10px] text-zinc-400/75 tabular-nums border-r border-zinc-200/50 dark:border-zinc-800/70 mr-1.5">
-                                {line.newLine ?? ''}
-                              </span>
-                              <span className="w-3.5 shrink-0 select-none opacity-70 font-semibold">
-                                {line.kind === 'add' ? '+' : line.kind === 'delete' ? '-' : ' '}
-                              </span>
-                              <span className="flex-1">{line.content}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                    {activeDiff.truncated && (
-                      <div className="text-center text-[11px] text-zinc-400 py-1">
-                        差异内容较长，仅展示前面部分区块
-                      </div>
-                    )}
-                  </>
+                  <DiffHunks key={JSON.stringify([session.id, selectedDiffPath])} diff={activeDiff} />
                 )
               ) : (
                 <div className="py-8 text-center text-xs text-zinc-400">
@@ -508,69 +386,16 @@ export function DiffReviewPane({
           </div>
         )
       ) : (
-        /* Live Workspace File Browser */
-        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-          <div className="px-3 py-2 border-b border-zinc-200/70 dark:border-zinc-800/80 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
-            <span className="inline-flex items-center gap-1.5 font-mono truncate" title={session.workspaceDir}>
-              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{session.workspaceDir}</span>
-            </span>
-            {window.oDesktop?.isDesktop && (
-              <button
-                type="button"
-                onClick={() => void window.oDesktop?.openPath(session.workspaceDir)}
-                className="p-1 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0"
-                title="在系统文件管理器中打开"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-
-          <div className="max-h-48 overflow-y-auto p-1.5 space-y-0.5 border-b border-zinc-200/70 dark:border-zinc-800/80 shrink-0">
-            {fileListState?.source !== 'live' ? (
-              <LoadStatus label="文件列表" state={fileListState} retry={loadWorkspaceFiles} />
-            ) : files.length === 0 ? (
-              <div className="py-6 text-center text-xs text-zinc-400">当前工作区暂无文件</div>
-            ) : (
-              files.map((f) => (
-                <button
-                  key={f.path}
-                  type="button"
-                  onClick={() => void openFile(f.path)}
-                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs transition ${
-                    selectedFile === f.path
-                      ? 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-950 dark:text-white font-medium'
-                      : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/50'
-                  }`}
-                >
-                  <span className="inline-flex items-center gap-1.5 min-w-0 truncate font-mono text-[11px]">
-                    <FileText className="w-3 h-3 opacity-60 shrink-0" />
-                    <span className="truncate">{f.path}</span>
-                  </span>
-                  <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
-                    {f.size < 1024 ? `${f.size}B` : `${(f.size / 1024).toFixed(1)}K`}
-                  </span>
-                </button>
-              ))
-            )}
-          </div>
-
-          <div className="flex-1 overflow-auto p-3 bg-zinc-50/40 dark:bg-[#0d0d10]">
-            {selectedFile && fileState?.source !== 'live' ? (
-              <LoadStatus label="文件内容" state={fileState} retry={() => openFile(selectedFile)} />
-            ) : selectedFile ? (
-              <div className="space-y-2">
-                <div className="text-[11px] font-mono font-medium text-zinc-500">{selectedFile}</div>
-                <pre className="text-[11px] font-mono leading-relaxed text-zinc-800 dark:text-zinc-200 whitespace-pre-wrap break-all">
-                  {fileContent}
-                </pre>
-              </div>
-            ) : (
-              <div className="py-8 text-center text-xs text-zinc-400">点击上方文件预览内容</div>
-            )}
-          </div>
-        </div>
+        <WorkspaceFiles
+          session={session}
+          fileListState={fileListState}
+          loadWorkspaceFiles={loadWorkspaceFiles}
+          files={files}
+          selectedFile={selectedFile}
+          openFile={openFile}
+          fileState={fileState}
+          fileContent={fileContent}
+        />
       )}
     </div>
   );

@@ -7,20 +7,49 @@ const { createWriteStream, createReadStream } = require('node:fs');
 
 const releases = 'https://github.com/anifled12138/O-agent/releases/latest/download/';
 function newer(candidate, current) {
-  if (![candidate, current].every((v) => typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v)))
+  if (![candidate, current].every((v) => typeof v === 'string' && /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(v)))
     throw Error('版本号无效');
-  const a = candidate.split('.').map(Number);
-  const b = current.split('.').map(Number);
+  const a = candidate.split('.').map(BigInt);
+  const b = current.split('.').map(BigInt);
   const i = a.findIndex((n, i) => n !== b[i]);
   return i >= 0 && a[i] > b[i];
+}
+
+
+async function verifyDigest(file, expected) {
+  if (typeof expected !== 'string' || !/^[a-f0-9]{64}$/i.test(expected)) throw Error('SHA-256 格式无效');
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  if (hash.digest('hex') !== expected.toLowerCase()) throw Error('安装包 SHA-256 校验失败');
+}
+
+async function verifyUpdateBundle(file, manifest, currentVersion) {
+  const { version, sha256 } = manifest ?? {};
+  if (!newer(version, currentVersion)) throw Error('更新版本必须高于当前版本');
+  await verifyDigest(file, sha256);
+  return version;
+}
+
+async function checkOfflineUpdate(app, dialog) {
+  const { canceled, filePaths } = await dialog.showOpenDialog({
+    title: '选择与 windows-update.json 放在同一目录的安装包',
+    properties: ['openFile'],
+    filters: [{ name: 'O-Agent 安装包', extensions: ['exe'] }],
+  });
+  if (canceled || !filePaths.length) return;
+  const file = filePaths[0];
+  const manifest = JSON.parse(await fs.readFile(path.join(path.dirname(file), 'windows-update.json'), 'utf8'));
+  const version = await verifyUpdateBundle(file, manifest, app.getVersion());
+  await dialog.showMessageBox({
+    message: '版本 ' + version + ' 的安装包与清单 SHA-256 一致',
+    detail: '仅校验版本和文件完整性，未验证发布者身份，未执行安装。',
+  });
 }
 
 async function download(response, file, expected) {
   if (!response.ok || !response.body || !/^[a-f0-9]{64}$/.test(expected)) throw Error('安装包信息无效');
   await pipeline(response.body, createWriteStream(file, { flags: 'wx' }));
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  if (hash.digest('hex') !== expected) throw Error('安装包校验失败，已取消升级');
+  await verifyDigest(file, expected);
 }
 
 async function checkForUpdate(app, dialog, idle) {
@@ -56,4 +85,4 @@ async function checkForUpdate(app, dialog, idle) {
     throw err;
   }
 }
-module.exports = { checkForUpdate, newer, download };
+module.exports = { checkForUpdate, checkOfflineUpdate, verifyUpdateBundle, newer, download };

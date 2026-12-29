@@ -1,3 +1,5 @@
+import { MemoryHistoryDrawer } from './MemoryHistoryDrawer';
+import { splitTags } from './memoryViews';
 import { useState } from 'react';
 import {
   AlertTriangle,
@@ -6,7 +8,6 @@ import {
   Pencil,
   Pin,
   PinOff,
-  RotateCcw,
   Trash2,
 } from 'lucide-react';
 import type { MemoryCardKind, MemoryRecord } from '@harness/api-contracts';
@@ -52,7 +53,6 @@ export function MemoryCardItem({
 
   const status = memory.status ?? 'active';
   const kindMeta = KIND_BADGES[memory.kind ?? 'fact'] ?? KIND_BADGES.fact;
-  const splitTags = (v: string) => v.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
 
   async function handleTogglePin() {
     setBusy(true);
@@ -122,10 +122,14 @@ export function MemoryCardItem({
   async function handleRestoreVersion(version: number) {
     setBusy(true);
     try {
-      await memoryApi.restoreVersion(memory.id, version);
+      const snapshot = historyRows?.find(row => row.version === version);
+      const restored = await memoryApi.restoreVersion(memory.id, version);
+      if (!snapshot || restored.id !== memory.id || restored.content !== snapshot.content) {
+        throw Error('未能确认记忆版本内容');
+      }
+      await onMutated();
       setHistoryRows(null);
       onToast(`已恢复到 v${version}`);
-      await onMutated();
     } catch (err) {
       onToast(err instanceof Error ? err.message : '恢复版本失败', true);
     } finally {
@@ -398,33 +402,13 @@ export function MemoryCardItem({
       </div>
 
       {historyRows && (
-        <div className="border-t border-zinc-100 dark:border-zinc-800 pt-2 space-y-1.5">
-          {historyRows.length === 0 ? (
-            <div className="text-zinc-400">暂无历史版本快照</div>
-          ) : (
-            historyRows.map((row) => (
-              <div
-                key={row.version}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-50 dark:bg-zinc-900/60 px-2.5 py-1.5"
-              >
-                <div className="min-w-0">
-                  <span className="font-mono text-zinc-500 mr-2">v{row.version}</span>
-                  <span className="font-medium text-zinc-800 dark:text-zinc-200">{row.title}</span>
-                  <span className="text-zinc-400 ml-2">{new Date(row.updatedAt).toLocaleString()}</span>
-                </div>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleRestoreVersion(row.version)}
-                  className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  恢复此版
-                </button>
-              </div>
-            ))
-          )}
-        </div>
+        <MemoryHistoryDrawer
+          title={memory.title}
+          historyRows={historyRows}
+          busy={busy}
+          onClose={() => setHistoryRows(null)}
+          onRestore={handleRestoreVersion}
+        />
       )}
     </div>
   );

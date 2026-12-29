@@ -8,3 +8,8 @@ contextBridge.exposeInMainWorld('oDesktop', {
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', url),
   getInfo: () => ipcRenderer.invoke('desktop:info'),
 });
+
+// Forward only the command. The existing trusted picker supplies the path.
+ipcRenderer.on('desktop:choose-workspace', () => {
+  window.dispatchEvent(new Event('desktop:choose-workspace'));
+});

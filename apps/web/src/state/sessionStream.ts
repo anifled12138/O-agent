@@ -1,0 +1,292 @@
+import { useCallback, useEffect, useRef } from 'react';
+import {
+  apiFetch, subscribeSessionStream, type ChatMessageItem, type ChatSession, type ChatStreamEvent, type ContextStats, type PendingApproval, type PendingQuestion, type SteeringMessageView, type WorkspaceFile,
+} from '../api';
+import { domainFailure, getDomain } from '../services/httpClient';
+import { workspaceContextApi } from '../services/workbenchApi';
+import { type PendingEffect, type SessionState, type SessionParams } from './sessionState';
+import { mapRunStatusToSessionStatus, appendMessage } from './sessionTimeline';
+
+export type SessionStream = ReturnType<typeof useSessionStream>;
+
+export function useSessionStream(params: SessionParams, state: SessionState) {
+  const {
+    setSessions, refreshGlobal, showToast,
+  } = params;
+  const {
+    activeSessionId, setMessages, setContextStats,
+    setPendingApprovals, setPendingQuestions, setEffects, setAttachments,
+    setSelectedProviderId, setSelectedModel, streaming, setStreaming, setStreamingMsg,
+    setPendingSteerCount, setLastRecoveryReport, setLastCompactSavings, setSessionFailure,
+    setWorkspaceFiles, setWorkspaceContext, abortRef, reconnectAbortRef, activeSessionIdRef,
+    loadSeqRef, activeSession,
+  } = state;
+
+  const loadSessionDetailRef = useRef<(id: string) => Promise<void>>(async () => {});
+
+  const createStreamDispatcher = useCallback(
+    (sessionId: string, options?: { isReconnect?: boolean }) => {
+      let draft: ChatMessageItem = {
+        id: 'streaming_draft',
+        sessionId,
+        role: 'assistant',
+        content: '',
+        reasoning: '',
+        toolCalls: [],
+        createdAt: new Date().toISOString(),
+      };
+      if (activeSessionIdRef.current === sessionId) {
+        setStreamingMsg(draft);
+      }
+
+      return (ev: ChatStreamEvent) => {
+        if (activeSessionIdRef.current !== sessionId) return;
+        if (ev.type === 'user_message') {
+          if (!options?.isReconnect) {
+            setMessages((prev) =>
+              appendMessage(prev, ev.message),
+            );
+          }
+        } else if (ev.type === 'context_compacted') {
+          const savedTokens = Math.max(0, ev.beforeTokens - ev.afterTokens);
+          const savedPercent = ev.beforeTokens > 0 ? Math.round((savedTokens / ev.beforeTokens) * 100) : 0;
+          setLastCompactSavings({
+            beforeTokens: ev.beforeTokens,
+            afterTokens: ev.afterTokens,
+            savedTokens,
+            savedPercent,
+          });
+          showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} -> ${ev.afterTokens} tokens，节省 ${savedPercent}%）`);
+        } else if (ev.type === 'run_status') {
+          const nextStatus = mapRunStatusToSessionStatus(ev.status);
+          const pauseReason =
+            ev.status === 'budget_exhausted' || ev.status === 'interrupted'
+              ? ev.reason ?? null
+              : null;
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId ? { ...s, status: nextStatus, lastPauseReason: pauseReason } : s,
+            ),
+          );
+          if (ev.status === 'budget_exhausted' || ev.status === 'interrupted') {
+            showToast(ev.reason || '任务已按预算或中断边界暂停，可随时一键恢复');
+          }
+        } else if (ev.type === 'steering_injected') {
+          setPendingSteerCount((c) => Math.max(0, c - ev.messages.length));
+          showToast(`已实时注入 ${ev.messages.length} 条插话引导约束`);
+        } else if (ev.type === 'verification_completed') {
+          if (ev.report.status === 'passed') {
+            showToast(`交付验证通过：${ev.report.summary}`);
+          } else if (ev.report.status === 'failed') {
+            showToast(`交付验证未通过：${ev.report.summary}`, true);
+          } else {
+            showToast(`验证状态：${ev.report.summary}`);
+          }
+        } else if (ev.type === 'recovery_applied') {
+          setLastRecoveryReport(ev.report);
+          showToast(
+            `局部联合恢复完成：保留 ${ev.report.preservedFiles.length} 个独立文件，节省 ${ev.report.savedTokens} tokens`,
+          );
+        } else if (ev.type === 'artifact_created') {
+          // Silent internal spill to .o-artifacts/ — AI already receives the pointer in tool output
+        } else if (ev.type === 'async_task_started') {
+          showToast(`后台异步任务已启动：${ev.task.title}`);
+        } else if (ev.type === 'async_task_completed') {
+          showToast(
+            `后台任务「${ev.task.title}」已${ev.task.status === 'completed' ? '完成' : ev.task.status}`,
+            ev.task.status === 'failed',
+          );
+        } else if (ev.type === 'wakeup_triggered') {
+          showToast('后台任务完成，已自动唤醒主 Agent 接续执行');
+        } else if (ev.type === 'reasoning_delta') {
+          draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
+          setStreamingMsg(draft);
+        } else if (ev.type === 'text_delta') {
+          draft = { ...draft, content: draft.content + ev.delta };
+          setStreamingMsg(draft);
+        } else if (ev.type === 'approval_required') {
+          setPendingApprovals((prev) =>
+            prev.some((a) => a.id === ev.approval.id) ? prev : [...prev, ev.approval],
+          );
+        } else if (ev.type === 'approval_resolved') {
+          setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
+          if (ev.decision === 'allow_auto' && ev.permissionProfile) {
+            const permissionProfile = ev.permissionProfile;
+            setSessions((prev) =>
+              prev.map((s) => (s.id === sessionId ? { ...s, permissionProfile } : s)),
+            );
+          }
+        } else if (ev.type === 'question_required') {
+          setPendingQuestions((prev) =>
+            prev.some((q) => q.id === ev.question.id) ? prev : [...prev, ev.question],
+          );
+        } else if (ev.type === 'question_resolved') {
+          setPendingQuestions((prev) => prev.filter((q) => q.id !== ev.questionId));
+        } else if (ev.type === 'tool_start') {
+          draft = {
+            ...draft,
+            toolCalls: draft.toolCalls.some((t) => t.id === ev.tool.id)
+              ? draft.toolCalls
+              : [...draft.toolCalls, ev.tool],
+          };
+          setStreamingMsg(draft);
+        } else if (ev.type === 'tool_output_delta') {
+          const MAX_LIVE_STREAM_CHARS = 12_000;
+          draft = {
+            ...draft,
+            toolCalls: draft.toolCalls.map((t) => {
+              if (t.id !== ev.toolCallId) return t;
+              const combined = `${t.streamOutput ?? ''}${ev.chunk}`;
+              const trimmed =
+                combined.length > MAX_LIVE_STREAM_CHARS
+                  ? combined.slice(-MAX_LIVE_STREAM_CHARS)
+                  : combined;
+              return { ...t, streamOutput: trimmed };
+            }),
+          };
+          setStreamingMsg(draft);
+        } else if (ev.type === 'tool_result') {
+          draft = {
+            ...draft,
+            toolCalls: draft.toolCalls.map((t) => (t.id === ev.tool.id ? ev.tool : t)),
+          };
+          setStreamingMsg(draft);
+        } else if (ev.type === 'plan_update') {
+          setSessions((prev) =>
+            prev.map((s) => (s.id === sessionId ? { ...s, planSteps: ev.steps } : s)),
+          );
+        } else if (ev.type === 'capability_created') {
+          showToast(`助手现场创建并挂载了新工具：${ev.capability.name}`);
+          void refreshGlobal();
+        } else if (ev.type === 'done') {
+          setStreamingMsg(null);
+          if (ev.runStatus) {
+            const nextStatus = mapRunStatusToSessionStatus(ev.runStatus);
+            setSessions((prev) =>
+              prev.map((s) => (s.id === sessionId ? { ...s, status: nextStatus } : s)),
+            );
+          }
+          setMessages((prev) =>
+            appendMessage(prev, ev.message),
+          );
+          void refreshGlobal();
+          void loadSessionDetailRef.current(sessionId);
+          // Re-check shortly in case a queued follow-up turn auto-started right after this run closed
+          setTimeout(() => {
+            if (activeSessionIdRef.current === sessionId && !abortRef.current && !reconnectAbortRef.current) {
+              void loadSessionDetailRef.current(sessionId);
+            }
+          }, 350);
+        } else if (ev.type === 'error') {
+          showToast(ev.error, true);
+        }
+      };
+    },
+    [refreshGlobal, setSessions, showToast],
+  );
+
+  const loadSessionDetail = useCallback(
+    async (id: string) => {
+      const seq = ++loadSeqRef.current;
+      try {
+        const [res, filesRes, wsCtx] = await Promise.all([
+          apiFetch<{
+            session: ChatSession;
+            messages: ChatMessageItem[];
+            isRunning?: boolean;
+            lastPauseReason?: string;
+            pendingApprovals?: PendingApproval[];
+            pendingEffects?: PendingEffect[];
+            pendingQuestions?: PendingQuestion[];
+            pendingSteering?: SteeringMessageView[];
+            contextStats?: ContextStats;
+          }>(`/api/v2/sessions/${id}`),
+          getDomain<{ files: WorkspaceFile[] }>(`/api/v2/sessions/${id}/files`),
+          workspaceContextApi.getContext(id),
+        ]);
+        if (seq !== loadSeqRef.current || activeSessionIdRef.current !== id) return;
+        setMessages(res.messages);
+        setPendingApprovals(res.pendingApprovals ?? []);
+        setEffects({ session: id, rows: res.pendingEffects ?? [] });
+        setPendingQuestions(res.pendingQuestions ?? []);
+        if (Array.isArray(res.pendingSteering)) {
+          setPendingSteerCount(res.pendingSteering.length);
+        } else if (!res.isRunning) {
+          setPendingSteerCount(0);
+        }
+        setContextStats(res.contextStats ?? null);
+        setSessionFailure([filesRes, wsCtx].find(result => result.source !== 'live'));
+        setWorkspaceFiles(filesRes.data?.files ?? []);
+        setWorkspaceContext(wsCtx.data ?? { rulesFile: null, skills: [] });
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === id ? { ...res.session, lastPauseReason: res.lastPauseReason ?? null } : s,
+          ),
+        );
+        if (res.session.providerId) setSelectedProviderId(res.session.providerId);
+        if (res.session.model) setSelectedModel(res.session.model);
+
+        if (res.isRunning && !abortRef.current && !reconnectAbortRef.current) {
+          const ctrl = new AbortController();
+          reconnectAbortRef.current = ctrl;
+          setStreaming(true);
+          const onEvent = createStreamDispatcher(id, { isReconnect: true });
+          void subscribeSessionStream(id, onEvent, ctrl.signal, 0)
+            .catch((err) => {
+              if (!ctrl.signal.aborted && activeSessionIdRef.current === id) setSessionFailure(domainFailure(err));
+            })
+            .finally(() => {
+              if (reconnectAbortRef.current === ctrl) {
+                reconnectAbortRef.current = null;
+                if (activeSessionIdRef.current === id) {
+                  setStreaming(false);
+                  setStreamingMsg(null);
+                }
+              }
+            });
+        }
+      } catch (err) {
+        if (seq === loadSeqRef.current && activeSessionIdRef.current === id) setSessionFailure(domainFailure(err));
+      }
+    },
+    [createStreamDispatcher, setSessions],
+  );
+  loadSessionDetailRef.current = loadSessionDetail;
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    reconnectAbortRef.current?.abort();
+    reconnectAbortRef.current = null;
+    setStreaming(false);
+    setStreamingMsg(null);
+    setPendingSteerCount(0);
+    setLastRecoveryReport(null);
+    setLastCompactSavings(null);
+    setAttachments([]);
+    setSessionFailure(undefined);
+    setMessages([]);
+    if (activeSessionId) {
+      void loadSessionDetail(activeSessionId);
+    } else {
+      setPendingApprovals([]);
+      setPendingQuestions([]);
+      setContextStats(null);
+      setWorkspaceFiles([]);
+      setWorkspaceContext({ rulesFile: null, skills: [] });
+    }
+  }, [activeSessionId, loadSessionDetail]);
+
+  useEffect(() => {
+    if (!activeSession || streaming || activeSession.status !== 'waiting_async') return;
+    const timer = setInterval(() => {
+      void loadSessionDetail(activeSession.id);
+    }, 3500);
+    return () => clearInterval(timer);
+  }, [activeSession?.id, activeSession?.status, streaming, loadSessionDetail]);
+
+
+  return {
+    loadSessionDetail, createStreamDispatcher,
+  };
+}

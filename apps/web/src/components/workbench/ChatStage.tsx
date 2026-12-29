@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { MessageHistory } from './MessageHistory';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, Compass, KeyRound, Play, Sparkles } from 'lucide-react';
 import type {
   ChatMessageItem,
@@ -140,15 +141,16 @@ export function ChatStage({
   const stickToBottomRef = useRef(true);
   const [showCompactedSummary, setShowCompactedSummary] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     stickToBottomRef.current = true;
     setShowCompactedSummary(false);
   }, [activeSession?.id]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!stickToBottomRef.current) return;
-    bottomRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
+    bottomRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [
+    activeSession?.id,
     messages.length,
     streamingMsg?.content,
     streamingMsg?.reasoning,
@@ -261,17 +263,16 @@ export function ChatStage({
             </div>
           ) : (
             <>
-              {messages.map((m) => (
-                <ChatMessageCard
-                  key={m.id}
-                  message={m}
-                  pluginCtx={pluginCtx}
-                  onEditResend={onEditResend}
-                  onRewind={onRewind}
-                  onFork={onFork}
-                  onSaveNote={onSaveNote}
-                />
-              ))}
+              <MessageHistory
+                key={activeSession?.id}
+                scrollRef={scrollRef}
+                messages={messages}
+                pluginCtx={pluginCtx}
+                onEditResend={onEditResend}
+                onRewind={onRewind}
+                onFork={onFork}
+                onSaveNote={onSaveNote}
+              />
               {streamingMsg && <ChatMessageCard message={streamingMsg} isStreaming pluginCtx={pluginCtx} />}
               {pendingApprovals.map((appr) => (
                 <ApprovalCard allowSwitch={permissionProfile === 'ask_every_time'} key={appr.id} approval={appr} onResolve={onResolveApproval} />

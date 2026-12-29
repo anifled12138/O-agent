@@ -1,5 +1,6 @@
+import { useWorkbenchCommands } from './state/useWorkbenchCommands';
 import { LoadStatus } from './components/LoadStatus';
-import { lazy, Suspense, useState, type DragEvent } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { AuthGate } from './components/AuthGate';
 import { WorkbenchShell } from './layouts/WorkbenchShell';
 import { LeftSidebar } from './components/workbench/LeftSidebar';
@@ -8,7 +9,7 @@ import { ChatStage } from './components/workbench/ChatStage';
 import { CommandPalette } from './components/workbench/CommandPalette';
 import { OnboardingModal } from './components/workbench/OnboardingModal';
 import { PluginSlotHost } from './components/plugins/PluginSlotHost';
-import { useWorkbenchUI, type RightDrawerTab } from './state/useWorkbenchUI';
+import { useWorkbenchUI } from './state/useWorkbenchUI';
 import { useGlobalData } from './state/useGlobalData';
 import { useActiveSession } from './state/useActiveSession';
 import { useMountedUiPanels } from './state/useMountedUiPanels';
@@ -34,7 +35,6 @@ const LazyFallback = (
  */
 export default function App() {
   const [branchFocus, setBranchFocus] = useState<string | null>(null);
-  const [draggingOver, setDraggingOver] = useState(false);
   const [openTopbarWidgetKey, setOpenTopbarWidgetKey] = useState<string | null>(null);
 
   const ui = useWorkbenchUI();
@@ -54,6 +54,10 @@ export default function App() {
     forceOpenDrawerTab: ui.forceOpenDrawerTab,
     showToast: ui.showToast,
   });
+  const {
+    ensureSessionAndOpenDrawer, handleRunSlashCommand, handlePluginRequestChatPrompt, pluginCtx,
+    activeWorkspaceName, draggingOver, setDraggingOver, handleDragOver, handleDrop,
+  } = useWorkbenchCommands(ui, sess, uiPanels);
 
   if (data.authLocked) {
     return (
@@ -65,58 +69,6 @@ export default function App() {
         }}
       />
     );
-  }
-
-  async function ensureSessionAndOpenDrawer(tab: RightDrawerTab) {
-    if (!sess.activeSession) {
-      try {
-        await sess.createNewSession();
-      } catch (err) {
-        ui.showToast(err instanceof Error ? err.message : '创建会话失败', true);
-        return;
-      }
-    }
-    ui.forceOpenDrawerTab(tab);
-  }
-
-  function handleRunSlashCommand(commandId: string) {
-    switch (commandId) {
-      case 'diff':
-        void ensureSessionAndOpenDrawer('changes');
-        break;
-      case 'browser':
-        void ensureSessionAndOpenDrawer('browser');
-        break;
-      case 'tasks':
-        void ensureSessionAndOpenDrawer('tasks');
-        break;
-      case 'insights':
-        void ensureSessionAndOpenDrawer('insights');
-        break;
-      case 'compact':
-        void sess.handleCompact();
-        break;
-      case 'new':
-        sess.handleNewChat();
-        break;
-      case 'onboarding':
-        ui.setOnboardingOpen(true);
-        break;
-    }
-  }
-
-  function handleDragOver(e: DragEvent<HTMLDivElement>) {
-    if (ui.page !== 'chat') return;
-    e.preventDefault();
-    if (!draggingOver) setDraggingOver(true);
-  }
-
-  function handleDrop(e: DragEvent<HTMLDivElement>) {
-    if (ui.page !== 'chat') return;
-    e.preventDefault();
-    setDraggingOver(false);
-    const dropped = Array.from(e.dataTransfer?.files ?? []);
-    if (dropped.length > 0) void sess.handleAddFiles(dropped);
   }
 
   const runtimeKind = data.health?.runtime.kind ?? 'local';
@@ -138,16 +90,6 @@ export default function App() {
             p.panelId === ui.activePluginPage!.panelId,
         ) ?? null
       : null;
-
-  const activeWorkspaceName = sess.activeSession?.workspaceDir
-    ? sess.activeSession.workspaceDir.split(/[\\/]/).filter(Boolean).pop() ?? sess.activeSession.workspaceDir
-    : null;
-
-  function handlePluginRequestChatPrompt(prompt: string) {
-    ui.setPage('chat');
-    sess.setInput(prompt);
-    ui.showToast('插件已为你预填对话指令，请确认后发送');
-  }
 
   function handleClickTopbarWidget(widget: MountedUiPanelView) {
     const key = `${widget.pluginId}:${widget.panelId}`;
@@ -340,10 +282,10 @@ export default function App() {
                 onStop={() => void sess.handleStop()}
                 onSteer={sess.handleSteer}
                 pendingSteerCount={sess.pendingSteerCount}
-                onEditResend={(mid, txt) => void sess.handleEditResend(mid, txt)}
-                onRewind={(mid) => void sess.handleRewind(mid)}
-                onFork={(mid) => void sess.handleFork(mid)}
-                onSaveNote={() => void sess.handleSummarizeNote()}
+                onEditResend={sess.handleEditResend}
+                onRewind={sess.handleRewind}
+                onFork={sess.handleFork}
+                onSaveNote={sess.handleSummarizeNote}
                 onResolveApproval={(id, d) => sess.handleResolveApproval(id, d)}
                 onAnswerQuestion={(id, ans) => sess.handleAnswerQuestion(id, ans)}
                 onResolveEffect={sess.resolveEffect}
@@ -351,18 +293,7 @@ export default function App() {
                 workspaceContext={sess.workspaceContext}
                 notes={data.notes}
                 runtimeKind={runtimeKind}
-                pluginCtx={{
-                  matchToolCards: uiPanels.matchToolCards,
-                  dark: ui.dark,
-                  sessionId: sess.activeSession?.id ?? null,
-                  sessionTitle: sess.activeSession?.title ?? null,
-                  workspaceName: activeWorkspaceName,
-                  onToast: ui.showToast,
-                  onOpenWorkspaceFile: ui.openWorkspaceFile,
-                  onRequestChatPrompt: handlePluginRequestChatPrompt,
-                  onReportPanelCrash: uiPanels.reportPanelCrash,
-                  onResetPanelQuarantine: uiPanels.resetPanelQuarantine,
-                }}
+                pluginCtx={pluginCtx}
                 onGoSettings={() => ui.setPage('settings')}
                 onOpenOnboarding={() => ui.setOnboardingOpen(true)}
                 onRunSlashCommand={handleRunSlashCommand}
