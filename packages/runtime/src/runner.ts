@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   computeDigest,
   newId,
@@ -39,6 +40,7 @@ import { HookTimeoutError, RuntimeHookRegistry } from './hooks.js';
 import type { SteeringQueue } from './steering.js';
 import type {
   AgentRuntimeStrategy, CompactionOptions, CompactionResult, ContextCompactorService, RuntimePersistencePort,
+  RuntimeStrategyRegistryPort,
 } from './ports.js';
 
 export type RuntimeEvent =
@@ -154,6 +156,39 @@ export function withKnowledge(message: ChatMessage, knowledge: KnowledgeUse[]): 
 
 class ReconciliationRequired extends Error {}
 
+const CORE_DEFAULT_TOOLS = [
+  'read_file', 'write_file', 'edit_file', 'glob_files', 'grep_search', 'run_command',
+  'manage_process', 'web_fetch', 'ask_user', 'recall_memory', 'tool_search',
+];
+const coreOrder = new Map(CORE_DEFAULT_TOOLS.map((name, index) => [name, index]));
+
+export function isCoreTool(contract: CapabilityContract): boolean {
+  return contract.exposure === 'core' || coreOrder.has(contract.name);
+}
+
+// Bind discovery to the calling lease, including branch overlays and host exclusions.
+// Neither the model nor another concurrent run can supply this context.
+const discovery = new AsyncLocalStorage<{
+  tools: readonly CapabilityContract[];
+  activated: ReadonlySet<string>;
+}>();
+
+export function currentToolDiscovery() {
+  return discovery.getStore();
+}
+
+function selectTools(available: ReadonlyMap<string, CapabilityContract>, extras: CapabilityContract[], activated: ReadonlySet<string>) {
+  const core = [...available.values()].filter(isCoreTool);
+  const rank = (name: string) => coreOrder.get(name) ?? coreOrder.size;
+  core.sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
+  const exposed = new Map([...core, ...extras].map(tool => [tool.name, tool]));
+  for (const name of activated) {
+    const tool = available.get(name);
+    if (tool && !exposed.has(name)) exposed.set(name, tool);
+  }
+  return [...exposed.values()];
+}
+
 const COMMAND_TOOLS = new Set(['run_command','run_async_command','run_preset']);
 const MUTATING_TOOL_NAMES = new Set(['write_file', 'edit_file', 'fs_write', 'run_command']);
 
@@ -174,6 +209,10 @@ function inferMutatedPath(toolName: string, args: Record<string, unknown>): stri
 export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentResult> {
   const runId = params.runId ?? newId('run');
   const runtimeStrategyId = params.runtimeStrategyId ?? linearRuntimeStrategy.descriptor.id;
+  // External workers use complete() as a local dispatcher that checks its own mounted
+  // entry point. There is no model to request activation in this strategy.
+  const externalWorker = params.kernel.getService<RuntimeStrategyRegistryPort>('runtime.registry')
+    ?.get(runtimeStrategyId)?.descriptor.capabilities.externalWorker;
   const branchId = params.branchId ?? 'main';
   const getActiveStepId = () => params.resolveStepId?.() || `turn_${runId}`;
   const now = new Date().toISOString();
@@ -187,6 +226,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   const batchHooks = params.hooks ?? new RuntimeHookRegistry();
   if (!params.hooks) batchHooks.register(createProgressAdvisor());
   const taskState = createInitialTaskState(params.userPrompt, params.initialTaskState);
+  let activatedTools = new Set(taskState.activatedTools);
   const invocations: ToolInvocationRecord[] = [];
   const artifacts: RunArtifactRecord[] = [];
   const mutatedPaths: string[] = [];
@@ -282,6 +322,18 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   const maxInlineChars = Math.min(contextWindow, toolInlineChars(contextWindow));
 
   try {
+    // A new goal in the same session does not inherit the previous task's other state.
+    if (!params.initialTaskState && params.persistence && params.kernel.listActiveCapabilities(params.branchId)
+      .some(tool => tool.name === 'tool_search')) {
+      const lastTurn = params.persistence.listTurnsBySession(params.sessionId, 1).at(-1);
+      if (lastTurn && (lastTurn.branchId ?? 'main') === branchId) {
+        const prior = params.persistence.getRun(lastTurn.runId)?.taskState?.activatedTools;
+        if (prior) {
+          for (const name of prior) activatedTools.add(name);
+          taskState.activatedTools = [...activatedTools];
+        }
+      }
+    }
     params.kernel.events.append({
       taskId: params.sessionId, kind: 'task.created',
       payload: { runId, branchId, runtimeStrategyId, model: params.modelClient.config.model, budget: budgetTracker.budget },
@@ -451,7 +503,31 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         const kernelTools = lease
           .listContracts()
           .filter((c) => !params.excludeKernelTools?.has(c.name));
-        const exposedTools: CapabilityContract[] = policy.limits?.tools === false ? [] : [...kernelTools, ...(params.extraTools ?? [])];
+        const extras = params.extraTools ?? [];
+        const available = new Map(kernelTools.map(tool => [tool.name, tool]));
+        const deferred = !externalWorker && available.has('tool_search');
+        const exposedTools = policy.limits?.tools === false ? []
+          : deferred ? selectTools(available, extras, activatedTools) : [...kernelTools, ...extras];
+        const activate = (names: unknown[]) => {
+          const next = new Set(activatedTools);
+          for (const name of names) {
+            const tool = typeof name === 'string' && available.get(name);
+            if (tool && !isCoreTool(tool)) next.add(tool.name);
+          }
+          if (next.size === activatedTools.size) return;
+          const updatedAt = new Date().toISOString();
+          const change = { activatedTools: [...next], updatedAt };
+          // Do not publish a new schema to the next step if the durable write failed.
+          if (params.persistence) {
+            params.persistence.saveRun({ ...runRecord, taskState: { ...taskState, ...change }, updatedAt });
+            const saved = params.persistence.getRun(runId)?.taskState?.activatedTools;
+            if (JSON.stringify(saved) !== JSON.stringify(change.activatedTools))
+              throw new Error('工具激活状态写入校验失败');
+          }
+          activatedTools = next;
+          Object.assign(taskState, change);
+          runRecord.updatedAt = updatedAt;
+        };
 
         await params.hooks?.emit('beforeContextBuild', {
           runId,
@@ -737,6 +813,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         const fingerprints = new Map<ToolCallRequest, string>();
 
         const executeSingleTool = async (tc: ToolCallRequest) => {
+          // Exposure only controls the model schema. Direct calls still pass all normal gates.
+          if (deferred && !exposedTools.some(tool => tool.name === tc.name)) activate([tc.name]);
           const startedMs = performance.now();
           const startedIso = new Date().toISOString();
           const toolStepId = getActiveStepId();
@@ -928,7 +1006,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               typeof params.allowOutsideWorkspace === 'function'
                 ? params.allowOutsideWorkspace()
                 : params.allowOutsideWorkspace;
-            const res = await lease.invoke(name, args, {
+            const invoke = () => lease.invoke(name, args, {
               onAccess: access.onAccess,
               maxInlineChars,
               allowOutsideWorkspace,
@@ -941,6 +1019,9 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               runtimeId: params.kernel.runtimeId,
               signal: params.signal,
             });
+            const res = name === 'tool_search'
+              ? await discovery.run({ tools: kernelTools, activated: activatedTools }, invoke)
+              : await invoke();
             return { output: res.output, summary: res.summary, llmOverrideOutput: res.llmOverrideOutput, artifactOutput: res.artifactOutput };
           };
 
@@ -986,6 +1067,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                 )
               : await baseExec();
 
+            if (deferred && tc.name === 'tool_search') {
+              const names = (execRes.output as { activated?: unknown } | null)?.activated;
+              if (Array.isArray(names)) activate(names);
+            }
             const rawForModel = JSON.stringify(
               execRes.llmOverrideOutput !== undefined ? execRes.llmOverrideOutput : execRes.output,
             );
@@ -1127,7 +1212,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           params.parallelReadOnlyTools &&
           response.toolCalls.every(
             (tc) =>
-              params.parallelReadOnlyTools!.has(tc.name) &&
+              tc.name !== 'tool_search' && params.parallelReadOnlyTools!.has(tc.name) &&
               (lease.getCapability(tc.name)?.contract ?? params.extraTools?.find(t => t.name === tc.name))?.effectClass === 'read_only' &&
               (params.canRunToolWithoutApproval ? params.canRunToolWithoutApproval(tc) : true),
           );

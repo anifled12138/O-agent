@@ -43,6 +43,8 @@ import {
   type AcceptanceContractManager,
 } from './plugins/acceptance-contract.js';
 import { TRACK_PLUGIN_REGISTRARS } from './plugins/extensions/index.js';
+import { withDeferredTools } from './plugins/extensions/track2-code-intel.js';
+import { createToolSearchPlugin } from './plugins/tool-search.js';
 
 export interface WebSearchPublicSettings {
   provider: WebSearchProviderKind;
@@ -153,7 +155,17 @@ export class PluginCenter {
       category: 'workspace',
       defaultEnabled: true,
       tools: ['list_files', 'read_file', 'write_file', 'edit_file'],
-      factory: () => createWorkspaceFsPlugin({ includeLegacyAlias: true }),
+      factory: () => createWorkspaceFsPlugin({ includeLegacyAlias: false }),
+    });
+
+    this.registerSpec({
+      id: 'core:tool-search',
+      name: '按需发现工具',
+      description: '默认只展示核心工具，用 tool_search 查找并激活会话内的其他工具。',
+      category: 'runtime',
+      defaultEnabled: true,
+      tools: ['tool_search'],
+      factory: createToolSearchPlugin,
     });
 
     this.registerSpec({
@@ -174,7 +186,7 @@ export class PluginCenter {
       category: 'terminal',
       defaultEnabled: true,
       configurable: true,
-      tools: ['run_command', 'start_background_command', 'read_background_output', 'stop_background_command'],
+      tools: ['run_command', 'manage_process', 'start_background_command', 'read_background_output', 'stop_background_command'],
       factory: () => createTerminalPlugin(() => this.resolveTerminalConfig()),
     });
 
@@ -424,6 +436,12 @@ export class PluginCenter {
   }
 
   registerSpec(spec: RegisteredPluginSpec): void {
+    // Keep preset dependencies and acceptance gates mounted for existing sessions.
+    // Only their tool schemas, like code intelligence, are opt-in.
+    if (['core:patch', 'core:git', 'core:lsp', 'core:trace-crystallizer', 'core:acceptance-contract'].includes(spec.id)) {
+      const { factory } = spec;
+      spec = { ...spec, factory: () => withDeferredTools(factory()) };
+    }
     this.specs.set(spec.id, spec);
   }
 

@@ -36,15 +36,16 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         makeCoreContract({
           id: 'core.list_files',
           name: 'list_files',
+          exposure: 'deferred',
           pluginId,
           effectClass: 'read_only',
-          description: '列出工作区目录下的文件和子目录，达到深度或条数限制且有遗漏时返回 truncated=true。',
+          description: '列出文件和子目录，因限制遗漏时 truncated=true。',
           inputSchema: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: '相对路径，默认为当前工作区根目录 "."' },
-              depth: { type: 'integer', description: '递归深度，默认 3，最大 8' },
-              maxItems: { type: 'integer', description: '返回数量，默认 300，最大 1000' },
+              path: { type: 'string', description: '目录，默认 .' },
+              depth: { type: 'integer', description: '默认 3，最大 8' },
+              maxItems: { type: 'integer', description: '默认 300，最多 1000' },
             },
           },
         }),
@@ -95,16 +96,17 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         makeCoreContract({
           id: 'core.read_file',
           name: 'read_file',
+          exposure: 'core',
           pluginId,
           effectClass: 'read_only',
-          description: '读取工作区内的文本文件内容，默认 800 行，单次最多 64000 字符。truncated 为真时按 nextStartLine 和可选 nextStartColumn 继续。',
+          description: '读文本（≤10 MiB），行列从 1 起，含结束行。默认 800 行，最多 64000 字符，按 nextStartLine/nextStartColumn 续读。',
           inputSchema: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: '相对工作区的文件路径' },
-              startLine: { type: 'integer', description: '起始行号（从 1 开始）' },
-              endLine: { type: 'integer', description: '结束行号（含）' },
-              startColumn: { type: 'integer', description: '起始行内的列号（UTF-16，从 1 开始），用于续读超长行' },
+              path: { type: 'string' },
+              startLine: { type: 'integer' },
+              endLine: { type: 'integer' },
+              startColumn: { type: 'integer', description: 'UTF-16 列号' },
             },
             required: ['path'],
           },
@@ -119,7 +121,6 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           }
           const content = await fs.readFile(target, 'utf8');
           const digest = 'sha256:' + sha256Hex(content);
-          versions.set(versionKey(ctx, target), { digest, mtimeMs: st.mtimeMs });
           ctx.onAccess?.('read', rel);
           const lines = content.split(/\r?\n/);
           const start = Math.max(1, Number(args.startLine ?? 1));
@@ -144,6 +145,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
             page += (end === start ? '' : '\n') + line;
           }
           const truncated = nextStartColumn !== undefined || end < lines.length;
+          versions.set(versionKey(ctx, target), { digest, mtimeMs: st.mtimeMs });
           return {
             output: {
               path: rel,
@@ -215,9 +217,10 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         makeCoreContract({
           id: 'core.write_file',
           name: 'write_file',
+          exposure: 'core',
           pluginId,
           effectClass: 'compensatable',
-          description: '在工作区中创建或覆盖写入文件，自动保存撤回快照并生成行级 Diff。',
+          description: '创建或覆盖文件，保留撤回快照和 Diff。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -236,6 +239,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           makeCoreContract({
             id: 'core.fs_write',
             name: 'fs_write',
+            exposure: 'deferred',
             pluginId,
             effectClass: 'compensatable',
             description: 'Write UTF-8 content to a workspace file with automatic rollback snapshot.',
@@ -255,10 +259,10 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         makeCoreContract({
           id: 'core.edit_file',
           name: 'edit_file',
+          exposure: 'core',
           pluginId,
           effectClass: 'compensatable',
-          description:
-            '替换唯一匹配的 UTF-8 片段。建议先 read_file 并提供 expectedDigest 和 expectedMtimeMs，版本冲突时重新读取。',
+          description: '替换唯一匹配的 UTF-8 片段（文件 ≤10 MiB）。可指定版本，内容冲突时重新读取。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -284,6 +288,15 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
             throw new Error(`文件 "${rel}" 体积超过 10 MiB 编辑上限`);
           }
           const existingBuf = await fs.readFile(fullPath);
+          const digest = 'sha256:' + sha256Hex(existingBuf);
+          const key = versionKey(ctx, fullPath);
+          // A timestamp-only change is harmless unless the caller requested an mtime check.
+          const expectedDigest = args.expectedDigest ?? versions.get(key)?.digest;
+          if (
+            (expectedDigest !== undefined && expectedDigest !== digest) ||
+            (args.expectedMtimeMs !== undefined && args.expectedMtimeMs !== st.mtimeMs)
+          )
+            throw new Error('File conflict: re-read ' + rel);
           const existingStr = existingBuf.toString('utf8');
           if (!Buffer.from(existingStr).equals(existingBuf)) throw new Error('Cannot edit non-UTF8 file');
           if (!existingStr.includes(targetText)) {
@@ -293,15 +306,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           const updated = existingStr.replace(targetText, () => replacement);
           if (existingStr.indexOf(targetText, existingStr.indexOf(targetText) + 1) >= 0)
             throw new Error('Ambiguous edit: target must be unique');
-          const digest = 'sha256:' + sha256Hex(existingBuf);
-          const key = versionKey(ctx, fullPath);
-          const observed = versions.get(key);
-          if (
-            (args.expectedDigest ?? observed?.digest ?? digest) !== digest ||
-            (args.expectedMtimeMs ?? observed?.mtimeMs ?? st.mtimeMs) !== st.mtimeMs
-          )
-            throw new Error('File conflict: re-read ' + rel);
-          await replaceWorkspaceFile(fullPath, Buffer.from(updated), digest.slice(7), st.mtimeMs);
+          await replaceWorkspaceFile(fullPath, Buffer.from(updated), digest.slice(7), args.expectedMtimeMs);
           versions.set(key, {
             digest: 'sha256:' + sha256Hex(updated),
             mtimeMs: (await fs.stat(fullPath)).mtimeMs,
