@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { KeyRound, Server, Clock } from 'lucide-react';
+import { Activity, KeyRound, Server, Clock } from 'lucide-react';
 import {
   buildOrderedEnabledModels,
   type CloudLinkStatus,
@@ -11,6 +11,7 @@ import { ProviderDetailPane } from '../components/settings/ProviderDetailPane';
 import { GlobalModelsOverview } from '../components/settings/GlobalModelsOverview';
 import { CloudDevicesPane } from '../components/settings/CloudDevicesPane';
 import { AutomationsPane } from '../components/settings/AutomationsPane';
+import { EvalHealthPane } from '../components/settings/EvalHealthPane';
 
 export function SettingsPage({
   providers,
@@ -18,6 +19,8 @@ export function SettingsPage({
   nodes,
   runtimeKind,
   cloudLink,
+  contractMock = false,
+  onToggleContractMock = () => {},
   onOrderChanged,
   onPulledSession,
   onRefresh,
@@ -28,12 +31,14 @@ export function SettingsPage({
   nodes: RuntimeNodeInfo[];
   runtimeKind: 'cloud' | 'local';
   cloudLink: CloudLinkStatus | null;
+  contractMock?: boolean;
+  onToggleContractMock?: () => void;
   onOrderChanged: (nextOrder: string[]) => void;
   onPulledSession: (sessionId: string) => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [section, setSection] = useState<'models' | 'devices' | 'automations'>('models');
+  const [section, setSection] = useState<'models' | 'devices' | 'automations' | 'eval'>('models');
   const [mode, setMode] = useState<ProviderSidebarMode>(providers.length > 0 ? 'overview' : 'create');
   const [selectedId, setSelectedId] = useState<string | null>(providers[0]?.id ?? null);
 
@@ -103,6 +108,18 @@ export function SettingsPage({
             <Clock className="w-3.5 h-3.5" />
             定时自动化
           </button>
+          <button
+            type="button"
+            onClick={() => setSection('eval')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
+              section === 'eval'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            评测与健康
+          </button>
         </div>
       </div>
 
@@ -169,6 +186,15 @@ export function SettingsPage({
       {/* Scheduled Automations Panel */}
       {section === 'automations' && (
         <AutomationsPane onOpenSession={onPulledSession} onToast={onToast} />
+      )}
+
+      {/* E2E Benchmarks & Deployment Health (Track 7 Contract) */}
+      {section === 'eval' && (
+        <EvalHealthPane
+          runtimeKind={runtimeKind}
+          contractMock={contractMock}
+          onToggleContractMock={onToggleContractMock}
+        />
       )}
     </div>
   );

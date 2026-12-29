@@ -1,0 +1,600 @@
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
+import {
+  BookOpen,
+  CornerDownRight,
+  FileCode2,
+  FileText,
+  Image as ImageIcon,
+  ListPlus,
+  Loader2,
+  Minimize2,
+  Paperclip,
+  Send,
+  Shield,
+  Sparkles,
+  Square,
+  Terminal,
+  X,
+} from 'lucide-react';
+import {
+  buildOrderedEnabledModels,
+  effortChoices,
+  effortNames,
+  type ContextStats,
+  type ExperienceNote,
+  type MessageAttachment,
+  type PermissionProfile,
+  type ProviderItem,
+  type WorkspaceFile,
+} from '../../api';
+import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
+
+interface MentionOption {
+  kind: 'file' | 'skill' | 'note';
+  label: string;
+  detail: string;
+  insertText: string;
+}
+
+export interface SlashCommandItem {
+  id: string;
+  command: string;
+  label: string;
+  description: string;
+}
+
+const SLASH_COMMANDS: SlashCommandItem[] = [
+  { id: 'diff', command: '/diff', label: '变更审阅', description: '打开右侧 Git 变更审阅与文件面板' },
+  { id: 'browser', command: '/browser', label: '浏览器预览', description: '打开右侧实时浏览器与接管控制面板' },
+  { id: 'tasks', command: '/tasks', label: '进程与代理', description: '查看后台异步命令、子代理与工作区预设' },
+  { id: 'insights', command: '/insights', label: '契约与洞察', description: '查看任务验收契约、分支隔离与待审沉淀队列' },
+  { id: 'compact', command: '/compact', label: '压缩上下文', description: '立即摘要压缩早期对话释放上下文窗口' },
+  { id: 'new', command: '/new', label: '新建任务', description: '开启一个干净的新对话工作台' },
+  { id: 'mock', command: '/mock', label: '切换契约预览', description: '开启或关闭未合入后端模块的契约预览数据' },
+  { id: 'onboarding', command: '/onboarding', label: '新手引导', description: '重新打开 3 步工作台快速上手向导' },
+];
+
+function formatK(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+export function MinimalComposer({
+  input,
+  onInputChange,
+  attachments,
+  uploading,
+  onAddFiles,
+  onRemoveAttachment,
+  providers,
+  modelOrder,
+  selectedProviderId,
+  selectedModel,
+  effort,
+  onEffort,
+  onSelectModel,
+  permissionProfile,
+  onChangePermission,
+  contextStats,
+  canCompact,
+  compacting,
+  onCompact,
+  streaming,
+  onSend,
+  onStop,
+  onSteer,
+  pendingSteerCount = 0,
+  workspaceFiles,
+  workspaceContext,
+  notes,
+  runtimeKind,
+  contractMock,
+  onRunSlashCommand,
+}: {
+  input: string;
+  onInputChange: (val: string) => void;
+  attachments: MessageAttachment[];
+  uploading: boolean;
+  onAddFiles: (files: File[]) => void;
+  onRemoveAttachment: (id: string) => void;
+  providers: ProviderItem[];
+  modelOrder: string[];
+  selectedProviderId: string;
+  selectedModel: string;
+  effort: string;
+  onEffort: (value: string) => void;
+  onSelectModel: (providerId: string, modelId: string) => void;
+  permissionProfile: PermissionProfile;
+  onChangePermission: (profile: PermissionProfile) => void;
+  contextStats: ContextStats | null;
+  canCompact: boolean;
+  compacting: boolean;
+  onCompact: () => void;
+  streaming: boolean;
+  onSend: () => void;
+  onStop: () => void;
+  onSteer?: (content: string, mode: 'steer' | 'follow_up') => Promise<void>;
+  pendingSteerCount?: number;
+  workspaceFiles: WorkspaceFile[];
+  workspaceContext: WorkspaceProjectContextView;
+  notes: ExperienceNote[];
+  runtimeKind: 'cloud' | 'local';
+  contractMock: boolean;
+  onRunSlashCommand: (commandId: string) => void;
+}) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [highlightIdx, setHighlightIdx] = useState(0);
+
+  const orderedModels = useMemo(
+    () => buildOrderedEnabledModels(providers, modelOrder),
+    [providers, modelOrder],
+  );
+  const currentModel = orderedModels.find((e) => e.key === `${selectedProviderId}::${selectedModel}`)?.model;
+  const efforts = currentModel?.supportsReasoning ? effortChoices(currentModel.limits?.efforts) : undefined;
+
+  useEffect(() => {
+    if (effort && !efforts?.includes(effort)) onEffort('');
+  }, [effort, efforts, onEffort]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 44), 180)}px`;
+  }, [input]);
+
+  // Detect "/" slash command mode when input starts with "/" and has no whitespace
+  const slashMatches = useMemo(() => {
+    if (!input.startsWith('/') || /\s/.test(input)) return [];
+    const q = input.slice(1).toLowerCase();
+    return SLASH_COMMANDS.filter(
+      (c) =>
+        c.id.includes(q) ||
+        c.command.toLowerCase().includes(q) ||
+        c.label.toLowerCase().includes(q),
+    );
+  }, [input]);
+
+  // Detect "@" mention token at the end of input
+  const mentionQuery = useMemo(() => {
+    if (slashMatches.length > 0) return null;
+    const m = input.match(/(?:^|\s)@([^\s@]*)$/);
+    return m ? m[1] : null;
+  }, [input, slashMatches.length]);
+
+  const mentionMatches = useMemo<MentionOption[]>(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    const out: MentionOption[] = [];
+
+    for (const f of workspaceFiles) {
+      if (!q || f.path.toLowerCase().includes(q)) {
+        out.push({
+          kind: 'file',
+          label: f.path,
+          detail: '工作区文件',
+          insertText: `@${f.path} `,
+        });
+      }
+      if (out.length >= 6) break;
+    }
+
+    for (const sk of workspaceContext.skills) {
+      if (!q || sk.name.toLowerCase().includes(q) || sk.description.toLowerCase().includes(q)) {
+        out.push({
+          kind: 'skill',
+          label: `skill:${sk.name}`,
+          detail: sk.description.slice(0, 40),
+          insertText: `@skill:${sk.name} `,
+        });
+      }
+      if (out.length >= 9) break;
+    }
+
+    for (const n of notes.filter((item) => item.enabled)) {
+      if (!q || n.title.toLowerCase().includes(q) || n.tags.some((t) => t.toLowerCase().includes(q))) {
+        out.push({
+          kind: 'note',
+          label: `note:${n.title}`,
+          detail: '已启用经验知识',
+          insertText: `@note:${n.title} `,
+        });
+      }
+      if (out.length >= 12) break;
+    }
+
+    return out;
+  }, [mentionQuery, workspaceFiles, workspaceContext.skills, notes]);
+
+  const popupMode = slashMatches.length > 0 ? 'slash' : mentionMatches.length > 0 ? 'mention' : null;
+  const popupCount = popupMode === 'slash' ? slashMatches.length : mentionMatches.length;
+
+  useEffect(() => {
+    setHighlightIdx(0);
+  }, [popupMode, mentionQuery, input]);
+
+  function applyMention(option: MentionOption) {
+    const replaced = input.replace(/(^|\s)@[^\s@]*$/, `$1${option.insertText}`);
+    onInputChange(replaced);
+    textareaRef.current?.focus();
+  }
+
+  function applySlash(cmd: SlashCommandItem) {
+    onInputChange('');
+    onRunSlashCommand(cmd.id);
+    textareaRef.current?.focus();
+  }
+
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const pastedFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      onAddFiles(pastedFiles);
+    }
+  }
+
+  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (popupMode && popupCount > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setHighlightIdx((i) => (i + 1) % popupCount);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setHighlightIdx((i) => (i - 1 + popupCount) % popupCount);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        if (popupMode === 'slash') applySlash(slashMatches[highlightIdx] ?? slashMatches[0]);
+        else applyMention(mentionMatches[highlightIdx] ?? mentionMatches[0]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onInputChange(input.replace(/(?:^|\s)[@/][^\s]*$/, ''));
+        return;
+      }
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (streaming) {
+        const text = input.trim();
+        if (text && onSteer) {
+          onInputChange('');
+          void onSteer(text, 'steer');
+        }
+      } else {
+        onSend();
+      }
+    }
+  }
+
+  const ratio =
+    contextStats && contextStats.contextWindow > 0
+      ? Math.min(1, contextStats.estimatedTokens / contextStats.contextWindow)
+      : 0;
+  const pct = Math.round(ratio * 100);
+
+  return (
+    <div className="px-4 pb-4 pt-1.5 shrink-0">
+      <div className="relative max-w-3xl mx-auto">
+        {/* Floating @ Mention / Slash Command Menu */}
+        {popupMode && (
+          <div className="absolute bottom-full left-0 right-0 mb-2 z-30 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-lg overflow-hidden py-1">
+            <div className="px-3 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400 border-b border-zinc-100 dark:border-zinc-800">
+              {popupMode === 'slash' ? '工作台快捷指令' : '引用工作区文件、技能或知识'}
+            </div>
+            <div className="max-h-56 overflow-y-auto py-1">
+              {popupMode === 'slash'
+                ? slashMatches.map((cmd, idx) => (
+                    <button
+                      key={cmd.id}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applySlash(cmd);
+                      }}
+                      className={`w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left text-xs transition ${
+                        idx === highlightIdx
+                          ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-200'
+                          : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/60'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2 font-medium">
+                        <Terminal className="w-3.5 h-3.5 opacity-60" />
+                        <span className="font-mono">{cmd.command}</span>
+                        <span>{cmd.label}</span>
+                      </span>
+                      <span className="text-[11px] text-zinc-400 truncate">{cmd.description}</span>
+                    </button>
+                  ))
+                : mentionMatches.map((opt, idx) => (
+                    <button
+                      key={`${opt.kind}-${opt.label}`}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMention(opt);
+                      }}
+                      className={`w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left text-xs transition ${
+                        idx === highlightIdx
+                          ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-200'
+                          : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/60'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                        {opt.kind === 'file' ? (
+                          <FileCode2 className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                        ) : opt.kind === 'skill' ? (
+                          <Sparkles className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        ) : (
+                          <BookOpen className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                        )}
+                        <span className="font-mono truncate">{opt.label}</span>
+                      </span>
+                      <span className="text-[11px] text-zinc-400 shrink-0 max-w-[180px] truncate">
+                        {opt.detail}
+                      </span>
+                    </button>
+                  ))}
+            </div>
+          </div>
+        )}
+
+        {/* Composer Card */}
+        <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#17171b] shadow-sm focus-within:border-zinc-400 dark:focus-within:border-zinc-600 transition p-3">
+          {(attachments.length > 0 || uploading) && (
+            <div className="flex flex-wrap items-center gap-2 pb-2.5 mb-2 border-b border-zinc-100 dark:border-zinc-800/80">
+              {attachments.map((att) => (
+                <div
+                  key={att.id}
+                  className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-xs"
+                >
+                  {att.kind === 'image' && att.dataUrl ? (
+                    <img src={att.dataUrl} alt={att.name} className="w-6 h-6 rounded-md object-cover" />
+                  ) : att.kind === 'image' ? (
+                    <ImageIcon className="w-4 h-4 text-sky-500 shrink-0" />
+                  ) : (
+                    <FileText className="w-4 h-4 text-indigo-500 shrink-0" />
+                  )}
+                  <div className="min-w-0 max-w-[150px]">
+                    <div className="truncate text-zinc-800 dark:text-zinc-200 font-medium">{att.name}</div>
+                    <div className="text-[10px] text-zinc-400 font-mono tabular-nums">
+                      {att.size < 1024 ? `${att.size}B` : `${(att.size / 1024).toFixed(1)}KB`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveAttachment(att.id)}
+                    className="p-0.5 rounded-full text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+              {uploading && (
+                <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400 px-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  上传中...
+                </span>
+              )}
+            </div>
+          )}
+
+          <textarea
+            ref={textareaRef}
+            value={input}
+            onChange={(e) => onInputChange(e.target.value)}
+            onPaste={handlePaste}
+            onKeyDown={handleKeyDown}
+            rows={2}
+            placeholder={
+              streaming
+                ? '运行中：输入补充约束按 Enter 插话引导，或点击排队稍后续跑...'
+                : '描述你的工程任务（支持 @ 引用文件/技能，/ 快捷指令，粘贴截图）...'
+            }
+            className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none px-1 overflow-y-auto leading-relaxed"
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-1 border-t border-zinc-100 dark:border-zinc-800/80">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const picked = Array.from(e.target.files ?? []);
+                  if (picked.length > 0) onAddFiles(picked);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+                title="附加文件或图片"
+              >
+                <Paperclip className="w-4 h-4" />
+              </button>
+
+              <select
+                aria-label="选择模型"
+                value={selectedProviderId && selectedModel ? `${selectedProviderId}::${selectedModel}` : ''}
+                onChange={(e) => {
+                  const [provId, ...modelParts] = e.target.value.split('::');
+                  const modelId = modelParts.join('::');
+                  if (provId && modelId) onSelectModel(provId, modelId);
+                }}
+                className="text-xs bg-zinc-100 dark:bg-zinc-800/90 text-zinc-700 dark:text-zinc-200 rounded-lg px-2.5 py-1.5 focus:outline-none max-w-[220px] truncate"
+              >
+                {orderedModels.length === 0 ? (
+                  <option value="">未配置模型</option>
+                ) : (
+                  orderedModels.map((entry) => (
+                    <option key={entry.key} value={entry.key}>
+                      {entry.model.displayName || entry.model.id} ({entry.providerName})
+                    </option>
+                  ))
+                )}
+              </select>
+
+              {!!efforts?.length && (
+                <select
+                  aria-label="本次思考强度"
+                  title="仅本次发送有效，发送后恢复模型设置"
+                  className="text-xs bg-zinc-100 dark:bg-zinc-800/90 text-zinc-700 dark:text-zinc-200 rounded-lg px-2 py-1.5 max-w-36"
+                  disabled={streaming}
+                  value={effort}
+                  onChange={(e) => onEffort(e.target.value)}
+                >
+                  <option value="">
+                    思考: {currentModel?.effort ? effortNames[currentModel.effort] ?? currentModel.effort : '默认'}
+                  </option>
+                  {efforts.map((e) => (
+                    <option key={e} value={e}>
+                      本次: {effortNames[e] ?? e}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <div className="inline-flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800/90 rounded-lg px-2 py-1 text-xs text-zinc-600 dark:text-zinc-300">
+                <Shield className="w-3 h-3 text-zinc-400 shrink-0" />
+                <select
+                  aria-label="权限策略"
+                  value={permissionProfile}
+                  onChange={(e) => onChangePermission(e.target.value as PermissionProfile)}
+                  className="bg-transparent focus:outline-none text-xs cursor-pointer"
+                >
+                  <option value="workspace_auto" className="bg-white dark:bg-zinc-900">
+                    工作区自动
+                  </option>
+                  <option value="readonly" className="bg-white dark:bg-zinc-900">
+                    只读安全
+                  </option>
+                  <option value="ask_every_time" className="bg-white dark:bg-zinc-900">
+                    每次确认
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {streaming ? (
+                <>
+                  {input.trim() && onSteer && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const t = input.trim();
+                          if (!t) return;
+                          onInputChange('');
+                          void onSteer(t, 'steer');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition"
+                      >
+                        <CornerDownRight className="w-3.5 h-3.5" />
+                        插话
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const t = input.trim();
+                          if (!t) return;
+                          onInputChange('');
+                          void onSteer(t, 'follow_up');
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 text-xs font-medium transition"
+                      >
+                        <ListPlus className="w-3.5 h-3.5" />
+                        排队
+                      </button>
+                    </>
+                  )}
+                  {pendingSteerCount > 0 && (
+                    <span className="text-[11px] tabular-nums text-indigo-500 font-medium px-1">
+                      待注入 {pendingSteerCount}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium transition"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    停止
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onSend}
+                  disabled={!input.trim() && attachments.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 disabled:opacity-35 transition"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  发送
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Clean Micro Telemetry Strip (zero middle dots) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 pt-1.5 text-[11px] text-zinc-400">
+          <div className="flex items-center gap-3 tabular-nums">
+            <span>{runtimeKind === 'cloud' ? '云端服务模式' : '桌面本机模式'}</span>
+            {workspaceContext.rulesFile && (
+              <span className="text-zinc-500 dark:text-zinc-400">规范: {workspaceContext.rulesFile}</span>
+            )}
+            {contractMock && (
+              <span className="text-amber-600 dark:text-amber-400 font-medium">契约预览已开启</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5 tabular-nums">
+            {contextStats && (
+              <button
+                type="button"
+                disabled={!canCompact || compacting || streaming}
+                onClick={onCompact}
+                className="inline-flex items-center gap-1.5 hover:text-zinc-700 dark:hover:text-zinc-200 disabled:hover:text-zinc-400 transition"
+                title={canCompact ? '点击立即压缩早期对话上下文' : '上下文占用统计'}
+              >
+                <span className="w-12 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                  <span
+                    className={`block h-full rounded-full transition-all ${
+                      pct >= 80 ? 'bg-amber-500' : 'bg-indigo-500'
+                    }`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </span>
+                <span>
+                  上下文 {formatK(contextStats.estimatedTokens)} / {formatK(contextStats.contextWindow)} ({pct}%)
+                </span>
+                {canCompact && (
+                  <Minimize2 className={`w-3 h-3 ${compacting ? 'animate-spin' : ''}`} />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

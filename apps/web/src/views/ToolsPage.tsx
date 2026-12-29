@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Blocks, Plug, Plus, Search, Sparkles, ShieldCheck, X } from 'lucide-react';
+import { Blocks, Bot, Network, Plug, Plus, Search, Sparkles, ShieldCheck, Wrench, X } from 'lucide-react';
 import { apiFetch, type McpServerStatusView, type SubstratePluginInfo, type ToolItem } from '../api';
 import { ToolDetailPane, tierMeta } from '../components/ToolDetailPane';
 import { SubstratePluginPane } from '../components/SubstratePluginPane';
 import { McpServerPane } from '../components/McpServerPane';
+import { SubagentRolesPane } from '../components/ecosystem/SubagentRolesPane';
+import { A2APeersPane } from '../components/ecosystem/A2APeersPane';
 
 const L1_TEMPLATE_CODE = `(input) => {
   const nums = Array.isArray(input.values) ? input.values.map(Number).filter(Number.isFinite) : [];
@@ -35,15 +37,20 @@ export function ToolsPage({
   tools,
   plugins,
   mcpServers,
+  contractMock = false,
+  onToggleContractMock = () => {},
   onRefresh,
   onToast,
 }: {
   tools: ToolItem[];
   plugins: SubstratePluginInfo[];
   mcpServers: McpServerStatusView[];
+  contractMock?: boolean;
+  onToggleContractMock?: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
+  const [section, setSection] = useState<'workshop' | 'agents' | 'a2a'>('workshop');
   const [search, setSearch] = useState('');
   const [selectedKind, setSelectedKind] = useState<'plugin' | 'tool' | 'mcp'>('plugin');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -165,7 +172,67 @@ export function ToolsPage({
   }
 
   return (
-    <div className="flex-1 flex min-h-0 h-full">
+    <div className="flex-1 flex flex-col min-h-0 h-full">
+      {/* Ecosystem Top Switcher */}
+      <div className="h-11 px-4 border-b border-zinc-200/80 dark:border-zinc-800/90 bg-white dark:bg-[#131317] flex items-center justify-between shrink-0">
+        <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-900 text-xs">
+          <button
+            type="button"
+            onClick={() => setSection('workshop')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition ${
+              section === 'workshop'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Wrench className="w-3.5 h-3.5" />
+            工具、插件与 MCP
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('agents')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition ${
+              section === 'agents'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Bot className="w-3.5 h-3.5" />
+            子代理角色库
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('a2a')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition ${
+              section === 'a2a'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Network className="w-3.5 h-3.5" />
+            A2A 外部代理
+          </button>
+        </div>
+      </div>
+
+      {section === 'agents' ? (
+        <div className="flex-1 overflow-y-auto">
+          <SubagentRolesPane
+            contractMock={contractMock}
+            onToggleContractMock={onToggleContractMock}
+            onToast={onToast}
+          />
+        </div>
+      ) : section === 'a2a' ? (
+        <div className="flex-1 overflow-y-auto">
+          <A2APeersPane
+            contractMock={contractMock}
+            onToggleContractMock={onToggleContractMock}
+            onToast={onToast}
+          />
+        </div>
+      ) : (
+    <div className="flex-1 flex min-h-0">
       {/* Left Master Sidebar */}
       <aside className="w-72 shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/40 flex flex-col min-h-0">
         <div className="p-3.5 border-b border-zinc-200 dark:border-zinc-800 space-y-2.5">
@@ -550,6 +617,8 @@ export function ToolsPage({
           </div>
         )}
       </div>
+    </div>
+      )}
     </div>
   );
 }

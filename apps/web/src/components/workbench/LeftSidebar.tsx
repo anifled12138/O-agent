@@ -1,0 +1,270 @@
+import {
+  BookOpen,
+  Compass,
+  GitBranch,
+  LogOut,
+  MessageSquare,
+  Moon,
+  Plus,
+  Search,
+  Settings,
+  Sun,
+  Trash2,
+  Wrench,
+} from 'lucide-react';
+import { getAuthToken, setAuthToken, type ChatSession, type HealthInfo, type RuntimeNodeInfo } from '../../api';
+import { RemoteNodeSessionsSection } from '../RemoteNodeSessionsSection';
+import type { PageKey } from '../../state/useWorkbenchUI';
+
+function sessionDotClass(status: ChatSession['status']): string {
+  switch (status) {
+    case 'running':
+    case 'verifying':
+      return 'bg-indigo-500 animate-pulse';
+    case 'waiting_approval':
+    case 'budget_exhausted':
+    case 'needs_reconciliation':
+    case 'interrupted':
+      return 'bg-amber-500';
+    case 'waiting_user':
+    case 'waiting_async':
+      return 'bg-sky-500 animate-pulse';
+    case 'error':
+      return 'bg-rose-500';
+    default:
+      return 'bg-zinc-300 dark:bg-zinc-700';
+  }
+}
+
+export function LeftSidebar({
+  page,
+  sessions,
+  activeSessionId,
+  nodes,
+  health,
+  toolsCount,
+  notesCount,
+  dark,
+  onSelectPage,
+  onSelectSession,
+  onNewChat,
+  onDeleteSession,
+  onOpenCommandPalette,
+  onOpenOnboarding,
+  onToggleDark,
+  onLockAuth,
+  onImportedRemoteSession,
+  onToast,
+}: {
+  page: PageKey;
+  sessions: ChatSession[];
+  activeSessionId: string | null;
+  nodes: RuntimeNodeInfo[];
+  health: HealthInfo | null;
+  toolsCount: number;
+  notesCount: number;
+  dark: boolean;
+  onSelectPage: (page: PageKey) => void;
+  onSelectSession: (sessionId: string) => void;
+  onNewChat: () => void;
+  onDeleteSession: (sessionId: string) => void;
+  onOpenCommandPalette: () => void;
+  onOpenOnboarding: () => void;
+  onToggleDark: () => void;
+  onLockAuth: () => void;
+  onImportedRemoteSession: (sessionId: string) => void;
+  onToast: (msg: string, err?: boolean) => void;
+}) {
+  return (
+    <aside className="fixed md:static inset-y-0 left-0 z-40 w-[260px] shrink-0 border-r border-zinc-200/90 dark:border-zinc-800/90 bg-[#f7f7f8] dark:bg-[#0b0b0e] flex flex-col">
+      {/* Brand + New Task */}
+      <div className="h-12 px-3 flex items-center justify-between shrink-0">
+        <button
+          type="button"
+          onClick={() => onSelectPage('chat')}
+          className="flex items-center gap-2 px-1.5 py-1 rounded-lg font-semibold text-[13px] tracking-tight text-zinc-900 dark:text-zinc-100 hover:bg-zinc-200/50 dark:hover:bg-zinc-800/50 transition"
+        >
+          <span className="w-5 h-5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center text-[11px] font-bold">
+            O
+          </span>
+          <span>O-Agent</span>
+        </button>
+        <button
+          type="button"
+          onClick={onNewChat}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition shadow-2xs"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          新任务
+        </button>
+      </div>
+
+      {/* Command Palette Trigger */}
+      <div className="px-2.5 pb-2 shrink-0">
+        <button
+          type="button"
+          onClick={onOpenCommandPalette}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-zinc-900/80 border border-zinc-200/80 dark:border-zinc-800/90 text-xs text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:border-zinc-300 dark:hover:border-zinc-700 transition"
+        >
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <Search className="w-3.5 h-3.5 shrink-0" />
+            <span>搜索会话或命令</span>
+          </span>
+          <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 shrink-0">
+            Ctrl K
+          </kbd>
+        </button>
+      </div>
+
+      {/* Session List */}
+      <div className="flex-1 overflow-y-auto px-2 py-1 space-y-0.5">
+        <div className="px-2.5 pt-1 pb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+          任务会话
+        </div>
+        {sessions.length === 0 ? (
+          <div className="px-3 py-6 text-xs text-zinc-400">暂无历史任务</div>
+        ) : (
+          sessions.map((s) => {
+            const isSelected = page === 'chat' && activeSessionId === s.id;
+            return (
+              <div
+                key={s.id}
+                onClick={() => onSelectSession(s.id)}
+                className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs cursor-pointer transition ${
+                  isSelected
+                    ? 'bg-zinc-200/80 dark:bg-zinc-800/90 text-zinc-950 dark:text-white font-medium'
+                    : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/45 dark:hover:bg-zinc-800/45'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${sessionDotClass(s.status)}`} />
+                  <span className="truncate">{s.title}</span>
+                  {s.activeBranchId && (
+                    <GitBranch className="w-3 h-3 text-indigo-500 shrink-0" />
+                  )}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`删除会话 ${s.title}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteSession(s.id);
+                  }}
+                  className="sm:opacity-0 sm:group-hover:opacity-100 p-1 rounded text-zinc-400 hover:text-rose-500 transition shrink-0"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          })
+        )}
+
+        {nodes
+          .filter((n) => n.sessionTransfer && n.nodeId !== health?.runtime.nodeId && n.status !== 'offline')
+          .map((rn) => (
+            <RemoteNodeSessionsSection
+              key={rn.nodeId}
+              remoteNode={rn}
+              onImported={onImportedRemoteSession}
+              onToast={onToast}
+            />
+          ))}
+      </div>
+
+      {/* Bottom Minimal Navigation */}
+      <div className="p-2 border-t border-zinc-200/80 dark:border-zinc-800/90 space-y-0.5 text-xs shrink-0">
+        <button
+          type="button"
+          onClick={() => onSelectPage('chat')}
+          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition ${
+            page === 'chat'
+              ? 'bg-zinc-200/75 dark:bg-zinc-800 font-medium text-zinc-950 dark:text-white'
+              : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/40 dark:hover:bg-zinc-800/40'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            <MessageSquare className="w-3.5 h-3.5" />
+            任务工作台
+          </span>
+          <span className="text-[11px] tabular-nums text-zinc-400">{sessions.length}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onSelectPage('tools')}
+          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition ${
+            page === 'tools'
+              ? 'bg-zinc-200/75 dark:bg-zinc-800 font-medium text-zinc-950 dark:text-white'
+              : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/40 dark:hover:bg-zinc-800/40'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            <Wrench className="w-3.5 h-3.5" />
+            工具与生态
+          </span>
+          <span className="text-[11px] tabular-nums text-zinc-400">{toolsCount}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onSelectPage('notes')}
+          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition ${
+            page === 'notes'
+              ? 'bg-zinc-200/75 dark:bg-zinc-800 font-medium text-zinc-950 dark:text-white'
+              : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/40 dark:hover:bg-zinc-800/40'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            <BookOpen className="w-3.5 h-3.5" />
+            记忆与知识
+          </span>
+          <span className="text-[11px] tabular-nums text-zinc-400">{notesCount}</span>
+        </button>
+
+        <div className="flex items-center gap-1 pt-0.5">
+          <button
+            type="button"
+            onClick={() => onSelectPage('settings')}
+            className={`flex-1 flex items-center gap-2 px-2.5 py-1.5 rounded-lg transition ${
+              page === 'settings'
+                ? 'bg-zinc-200/75 dark:bg-zinc-800 font-medium text-zinc-950 dark:text-white'
+                : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/40 dark:hover:bg-zinc-800/40'
+            }`}
+          >
+            <Settings className="w-3.5 h-3.5" />
+            设置与设备
+          </button>
+          <button
+            type="button"
+            onClick={onOpenOnboarding}
+            className="p-1.5 rounded-lg text-zinc-500 hover:bg-zinc-200/50 dark:hover:bg-zinc-800 transition"
+            title="快速上手引导"
+          >
+            <Compass className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleDark}
+            className="p-1.5 rounded-lg text-zinc-500 hover:bg-zinc-200/50 dark:hover:bg-zinc-800 transition"
+            title="切换浅色或深色主题"
+          >
+            {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          </button>
+          {Boolean(getAuthToken()) && (
+            <button
+              type="button"
+              onClick={() => {
+                setAuthToken('');
+                onLockAuth();
+              }}
+              className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-500 hover:bg-zinc-200/50 dark:hover:bg-zinc-800 transition"
+              title="锁定并退出访问口令"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+}

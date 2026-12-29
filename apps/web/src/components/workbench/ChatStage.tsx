@@ -1,0 +1,382 @@
+import { useEffect, useRef } from 'react';
+import { AlertTriangle, Compass, KeyRound, Play, Sparkles } from 'lucide-react';
+import type {
+  ChatMessageItem,
+  ChatSession,
+  ContextStats,
+  ExperienceNote,
+  MessageAttachment,
+  PendingApproval,
+  PendingQuestion,
+  PermissionProfile,
+  ProviderItem,
+  WorkspaceFile,
+} from '../../api';
+import type { PendingEffect } from '../../state/useActiveSession';
+import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
+import { ChatMessageCard } from '../ChatMessageCard';
+import { ApprovalCard } from '../ApprovalCard';
+import { AskUserCard } from '../AskUserCard';
+import { MinimalComposer } from './MinimalComposer';
+
+const STARTER_PROMPTS = [
+  {
+    title: '理解代码并立契约',
+    prompt: '查看当前工作区结构，帮我梳理架构并制定下一步改造验收契约',
+  },
+  {
+    title: '开发与浏览器自测',
+    prompt: '帮我在工作区实现一个带测试的页面功能，启动服务并用浏览器自查修复',
+  },
+  {
+    title: '自举可复用工具',
+    prompt: '写一个分析 CSV 异常值与均值的工具并挂载到工具工坊，然后测试验证',
+  },
+];
+
+export function ChatStage({
+  initialLoaded,
+  providers,
+  modelOrder,
+  activeSession,
+  messages,
+  streaming,
+  streamingMsg,
+  pendingApprovals,
+  pendingQuestions,
+  effects,
+  resolvingEffect,
+  input,
+  onInputChange,
+  attachments,
+  uploadingFiles,
+  onAddFiles,
+  onRemoveAttachment,
+  selectedProviderId,
+  selectedModel,
+  turnEffort,
+  onTurnEffort,
+  onSelectModel,
+  permissionProfile,
+  onChangePermission,
+  contextStats,
+  compacting,
+  onCompact,
+  onSend,
+  onStop,
+  onSteer,
+  pendingSteerCount,
+  onEditResend,
+  onRewind,
+  onFork,
+  onSaveNote,
+  onResolveApproval,
+  onAnswerQuestion,
+  onResolveEffect,
+  workspaceFiles,
+  workspaceContext,
+  notes,
+  runtimeKind,
+  contractMock,
+  onGoSettings,
+  onOpenOnboarding,
+  onRunSlashCommand,
+}: {
+  initialLoaded: boolean;
+  providers: ProviderItem[];
+  modelOrder: string[];
+  activeSession: ChatSession | null;
+  messages: ChatMessageItem[];
+  streaming: boolean;
+  streamingMsg: ChatMessageItem | null;
+  pendingApprovals: PendingApproval[];
+  pendingQuestions: PendingQuestion[];
+  effects?: { session: string; rows: PendingEffect[] };
+  resolvingEffect: boolean;
+  input: string;
+  onInputChange: (val: string) => void;
+  attachments: MessageAttachment[];
+  uploadingFiles: boolean;
+  onAddFiles: (files: File[]) => void;
+  onRemoveAttachment: (id: string) => void;
+  selectedProviderId: string;
+  selectedModel: string;
+  turnEffort: string;
+  onTurnEffort: (val: string) => void;
+  onSelectModel: (providerId: string, modelId: string) => void;
+  permissionProfile: PermissionProfile;
+  onChangePermission: (profile: PermissionProfile) => void;
+  contextStats: ContextStats | null;
+  compacting: boolean;
+  onCompact: () => void;
+  onSend: (overrideText?: string) => void;
+  onStop: () => void;
+  onSteer: (content: string, mode: 'steer' | 'follow_up') => Promise<void>;
+  pendingSteerCount: number;
+  onEditResend: (messageId: string, newContent: string) => void;
+  onRewind: (messageId: string) => void;
+  onFork: (messageId: string) => void;
+  onSaveNote: () => void;
+  onResolveApproval: (id: string, decision: 'allow' | 'allow_auto' | 'deny') => Promise<void>;
+  onAnswerQuestion: (id: string, answer: string) => Promise<void>;
+  onResolveEffect: (sessionId: string, invocation: string, outcome: string, note: string) => Promise<void>;
+  workspaceFiles: WorkspaceFile[];
+  workspaceContext: WorkspaceProjectContextView;
+  notes: ExperienceNote[];
+  runtimeKind: 'cloud' | 'local';
+  contractMock: boolean;
+  onGoSettings: () => void;
+  onOpenOnboarding: () => void;
+  onRunSlashCommand: (commandId: string) => void;
+}) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+
+  useEffect(() => {
+    stickToBottomRef.current = true;
+  }, [activeSession?.id]);
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    bottomRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
+  }, [
+    messages.length,
+    streamingMsg?.content,
+    streamingMsg?.reasoning,
+    streamingMsg?.toolCalls.length,
+    pendingApprovals.length,
+    pendingQuestions.length,
+    streaming,
+  ]);
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0">
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+        className="flex-1 overflow-y-auto px-4 py-6"
+      >
+        <div className="max-w-3xl mx-auto space-y-6">
+          {activeSession?.compactedSummary && (
+            <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 px-3.5 py-2.5 text-xs text-zinc-500 dark:text-zinc-400">
+              <span className="font-medium text-zinc-700 dark:text-zinc-300">早期上下文已摘要压缩：</span>
+              <span className="ml-1">{activeSession.compactedSummary.slice(0, 140)}…</span>
+            </div>
+          )}
+
+          {messages.length === 0 && !streamingMsg ? (
+            <div className="pt-14 pb-6 space-y-8 text-center">
+              <div className="space-y-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center mx-auto shadow-xs">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <h1 className="text-2xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+                  今天想交付什么任务？
+                </h1>
+                <p className="text-sm text-zinc-500 dark:text-zinc-400 max-w-lg mx-auto leading-relaxed">
+                  输入 <code className="font-mono text-xs px-1 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800">@</code> 引用文件与技能，输入 <code className="font-mono text-xs px-1 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800">/</code> 唤起工作台面板，按 <code className="font-mono text-xs px-1 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800">Ctrl+K</code> 全局跳转。
+                </p>
+              </div>
+
+              {initialLoaded && providers.length === 0 ? (
+                <div className="max-w-md mx-auto rounded-2xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/20 p-5 text-left space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-medium text-amber-900 dark:text-amber-200">
+                    <KeyRound className="w-4 h-4" />
+                    连接第一个大模型即可开始
+                  </div>
+                  <p className="text-xs text-amber-800/80 dark:text-amber-300/80 leading-relaxed">
+                    尚未检测到已配置的模型 API Key 或本机 Ollama / LM Studio 实例。
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onGoSettings}
+                      className="px-3.5 py-1.5 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
+                    >
+                      配置模型供应商
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onOpenOnboarding}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-amber-300 dark:border-amber-700 text-xs text-amber-900 dark:text-amber-200"
+                    >
+                      <Compass className="w-3.5 h-3.5" />
+                      3 步引导
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-left">
+                  {STARTER_PROMPTS.map((item) => (
+                    <button
+                      key={item.title}
+                      type="button"
+                      onClick={() => onSend(item.prompt)}
+                      className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50/60 dark:bg-[#16161a] hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 p-3.5 space-y-1.5 transition"
+                    >
+                      <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{item.title}</div>
+                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                        {item.prompt}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {messages.map((m) => (
+                <ChatMessageCard
+                  key={m.id}
+                  message={m}
+                  onEditResend={onEditResend}
+                  onRewind={onRewind}
+                  onFork={onFork}
+                  onSaveNote={onSaveNote}
+                />
+              ))}
+              {streamingMsg && <ChatMessageCard message={streamingMsg} isStreaming />}
+              {pendingApprovals.map((appr) => (
+                <ApprovalCard key={appr.id} approval={appr} onResolve={onResolveApproval} />
+              ))}
+              {pendingQuestions.map((q) => (
+                <AskUserCard key={q.id} question={q} onAnswer={onAnswerQuestion} />
+              ))}
+            </>
+          )}
+          <div ref={bottomRef} />
+        </div>
+      </div>
+
+      {/* Budget / Interrupted Resume Strip */}
+      {activeSession &&
+        !streaming &&
+        (activeSession.status === 'budget_exhausted' || activeSession.status === 'interrupted') && (
+          <div className="px-4 pt-2 shrink-0">
+            <div className="max-w-3xl mx-auto rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/30 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {activeSession.status === 'budget_exhausted'
+                    ? '本轮执行已触达预算上限并安全暂停（检查点已保留），可继续恢复。'
+                    : '检测到上次执行意外中断，已保留全部轨迹与检查点，可一键续跑。'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onSend('请基于已有执行轨迹、工作区现状和检查点，从中断处继续完成剩余任务。')
+                }
+                className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium transition"
+              >
+                <Play className="w-3 h-3 fill-current" />
+                继续恢复
+              </button>
+            </div>
+          </div>
+        )}
+
+      {/* Irreversible External Effect Reconciliation Gate */}
+      {activeSession?.status === 'needs_reconciliation' &&
+        effects?.session === activeSession.id &&
+        effects.rows.slice(0, 1).map((item) => (
+          <form
+            key={item.id}
+            className="mx-auto w-full max-w-3xl px-4 pb-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const data = new FormData(e.currentTarget);
+              void onResolveEffect(
+                activeSession.id,
+                item.id,
+                String(data.get('outcome')),
+                String(data.get('note')),
+              );
+            }}
+          >
+            <div className="rounded-2xl border border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/30 p-4 text-xs space-y-2.5">
+              <div className="font-semibold text-sm text-amber-900 dark:text-amber-200">
+                请先核实不可逆外部操作 ({item.toolName})
+              </div>
+              <p className="text-amber-800/90 dark:text-amber-300/90">
+                请在目标系统查询执行结果。未核实前请勿重试；确认已生效后本会话将阻止同参数重复调用。
+              </p>
+              <p className="text-[11px] font-mono text-amber-700/80 dark:text-amber-400/80 break-all">
+                {new Date(item.startedAt).toLocaleString()} | {item.id} | {item.argsDigest}
+              </p>
+              <input
+                name="note"
+                aria-label="核实依据"
+                className="w-full rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-zinc-900 px-3 py-2"
+                required
+                maxLength={1000}
+                pattern=".*\S.*"
+                placeholder="填写核实依据，例如外部系统流水号或目标页状态"
+              />
+              <div className="flex items-center gap-2.5">
+                <select
+                  required
+                  name="outcome"
+                  aria-label="操作结果"
+                  defaultValue=""
+                  className="rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-zinc-900 px-3 py-2"
+                >
+                  <option value="" disabled>
+                    选择核实结果
+                  </option>
+                  <option value="confirmed_success">已生效，禁止重复</option>
+                  <option value="confirmed_failure">未生效，允许重试</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={resolvingEffect}
+                  className="rounded-xl bg-amber-700 hover:bg-amber-600 text-white px-4 py-2 font-medium disabled:opacity-40"
+                >
+                  保存核实结果
+                </button>
+              </div>
+            </div>
+          </form>
+        ))}
+
+      {activeSession?.status !== 'needs_reconciliation' && (
+        <MinimalComposer
+          input={input}
+          onInputChange={onInputChange}
+          attachments={attachments}
+          uploading={uploadingFiles}
+          onAddFiles={onAddFiles}
+          onRemoveAttachment={onRemoveAttachment}
+          providers={providers}
+          modelOrder={modelOrder}
+          selectedProviderId={selectedProviderId}
+          selectedModel={selectedModel}
+          effort={turnEffort}
+          onEffort={onTurnEffort}
+          onSelectModel={onSelectModel}
+          permissionProfile={permissionProfile}
+          onChangePermission={onChangePermission}
+          contextStats={contextStats}
+          canCompact={messages.length >= 6}
+          compacting={compacting}
+          onCompact={onCompact}
+          streaming={streaming}
+          onSend={() => onSend()}
+          onStop={onStop}
+          onSteer={onSteer}
+          pendingSteerCount={pendingSteerCount}
+          workspaceFiles={workspaceFiles}
+          workspaceContext={workspaceContext}
+          notes={notes}
+          runtimeKind={runtimeKind}
+          contractMock={contractMock}
+          onRunSlashCommand={onRunSlashCommand}
+        />
+      )}
+    </div>
+  );
+}
