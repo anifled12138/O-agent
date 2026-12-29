@@ -9,7 +9,10 @@
     "noEmit": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "isolatedModules": true
+    "isolatedModules": true,
+    "paths": {
+      "@harness/api-contracts": ["../../packages/protocol/src/api/index.ts"]
+    }
   },
   "include": ["src"]
 }

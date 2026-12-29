@@ -331,11 +331,43 @@ export async function runIsolatedSubagentTurn(params: {
   };
 }
 
+export type PromptContributor = (ctx: {
+  session: ChatSession;
+  userContent: string;
+  isRemote: boolean;
+}) => Promise<string | undefined> | string | undefined;
+
+export type CustomSubagentDispatcher = (ctx: {
+  session: ChatSession;
+  args: Record<string, unknown>;
+  branchId?: string;
+  modelClient: ModelClient;
+  kernel: Microkernel;
+  remoteToolExecutor?: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ output: unknown; summary?: string }>;
+  signal: AbortSignal;
+}) => Promise<{
+  output: unknown;
+  summary: string;
+  effectClass?: 'read_only' | 'compensatable' | 'irreversible';
+  usage?: Partial<ModelUsage>;
+}>;
+
+const PROMPT_CONTRIBUTOR_SERVICES = [
+  'prompt.contributor.memory',
+  'prompt.contributor.code_intel',
+  'prompt.contributor.agents',
+  'prompt.contributor.a2a',
+] as const;
+
 function buildSystemPrompt(
   session: ChatSession,
   activeNotes: ExperienceNote[],
   projectContextBlock = '',
   priorTaskStateBlock = '',
+  extensionBlocks: string[] = [],
 ): string {
   const notesBlock =
     activeNotes.length > 0
@@ -345,6 +377,8 @@ function buildSystemPrompt(
     ? `\n\n## 较早对话压缩摘要\n${session.compactedSummary}`
     : '';
   const stateBlock = priorTaskStateBlock ? `\n\n${priorTaskStateBlock}` : '';
+  const extraBlocks =
+    extensionBlocks.length > 0 ? `\n\n${extensionBlocks.join('\n\n')}` : '';
 
   return `你是一个高效、务实、可直接操作工作区和终端的智能助手（O-Agent）。
 当前工作区目录：${session.workspaceDir}
@@ -353,7 +387,7 @@ function buildSystemPrompt(
 1. 尽量直接用工具验证事实和完成任务，不要凭空猜测文件内容或命令结果。
 2. 简单问题直接回答；涉及 3 步以上的复杂任务，先调用 update_plan 列出清晰步骤（支持 dependsOn 依赖关系）并随进度更新状态。
 3. **能力自举优先**：遇到重复性数据处理、特定领域解析、外部 API 适配或项目自动化需求时，可先用 inspect_tool 查看已有自定义工具；没有则用 create_tool 现场编写（纯计算用 L1；需要工作区文件/HTTPS 时申请 L3 受控插件并由用户批准）；若已有工具遇边界错误，用 update_tool 自主修复并热更新；总结出的稳定方法论可用 save_skill 沉淀为可复用技能。
-4. 回答使用简洁清晰的中文和 Markdown 格式。${projectContextBlock}${summaryBlock}${stateBlock}${notesBlock}`;
+4. 回答使用简洁清晰的中文和 Markdown 格式。${projectContextBlock}${summaryBlock}${stateBlock}${notesBlock}${extraBlocks}`;
 }
 
 function buildUpdatePlanContract(): CapabilityContract {
@@ -875,7 +909,16 @@ export async function runRealAgentTurn(params: {
     const lookup = kernel.getService<import('./plugins/domain-wiki.js').WikiLookup>('wiki.lookup');
     const notes = lookup ? await lookup(userContent, [...kernel.listActiveCapabilities(effectiveBranchId).filter(c => !EXCLUDED_KERNEL_TOOLS.has(c.name)), ...extraTools],
       !!remoteToolExecutor) : [];
-    const systemPrompt = buildSystemPrompt(session, notes, projectCtxBlock, combinedStateBlock);
+    const extensionBlocks: string[] = [];
+    for (const serviceName of PROMPT_CONTRIBUTOR_SERVICES) {
+      const contributor = kernel.getService<PromptContributor>(serviceName);
+      if (!contributor) continue;
+      const block = await Promise.resolve(
+        contributor({ session, userContent, isRemote: Boolean(remoteToolExecutor) }),
+      ).catch(() => undefined);
+      if (block?.trim()) extensionBlocks.push(block.trim());
+    }
+    const systemPrompt = buildSystemPrompt(session, notes, projectCtxBlock, combinedStateBlock, extensionBlocks);
     const result = await runAgentRuntime({
       parentRunId: parentRunId ?? latestRun?.id ?? null,
       branchId: effectiveBranchId,
@@ -1061,6 +1104,29 @@ export async function runRealAgentTurn(params: {
         }
 
         if (tc.name === 'spawn_subagent') {
+          const customRunner = kernel.getService<CustomSubagentDispatcher>('agents.runner');
+          if (customRunner) {
+            const customRes = await customRunner({
+              session,
+              args: tc.arguments,
+              branchId: effectiveBranchId,
+              modelClient,
+              kernel,
+              remoteToolExecutor,
+              signal,
+            });
+            if (customRes.usage) {
+              subagentExtraUsage.promptTokens += customRes.usage.promptTokens ?? 0;
+              subagentExtraUsage.completionTokens += customRes.usage.completionTokens ?? 0;
+              subagentExtraUsage.cachedPromptTokens += customRes.usage.cachedPromptTokens ?? 0;
+              subagentExtraUsage.totalTokens += customRes.usage.totalTokens ?? 0;
+            }
+            return {
+              output: customRes.output,
+              summary: customRes.summary,
+              effectClass: customRes.effectClass ?? 'read_only',
+            };
+          }
           const role = String(tc.arguments.role ?? '代码调研子代理').trim() || '调研子代理';
           const task = String(tc.arguments.task ?? '').trim();
           if (!task) throw new Error('spawn_subagent 需要提供 task 参数');

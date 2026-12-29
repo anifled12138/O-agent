@@ -1,0 +1,281 @@
+import type { Hono } from 'hono';
+import { newId } from '@harness/protocol';
+import type { ExperienceNote } from '../store.js';
+import { computeWorkspaceHash } from '../plugins/failure-immunity.js';
+import type { ServerRouteContext } from './context.js';
+
+/**
+ * Evolution, MVCC branch staging, presets, crystallizer, immunity cards, and wiki notes routes (Track 5 territory).
+ */
+export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): void {
+  // Exploration Branches (MVCC Branch Staging + Squash Merge / Atomic Abort)
+  app.get('/api/v2/sessions/:id/branches', (c) => {
+    const id = c.req.param('id');
+    const session = ctx.store.getSession(id);
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    return c.json({
+      activeBranchId: session.activeBranchId ?? null,
+      branches: ctx.branchManager.listBranches(id),
+    });
+  });
+
+  app.post('/api/v2/sessions/:id/branches', async (c) => {
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as { title?: string };
+    try {
+      const branch = await ctx.runManager.withIdleSession(id, () => ctx.branchManager.openBranch(id, body.title));
+      return c.json({ ok: true, branch, session: ctx.store.getSession(id) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post('/api/v2/sessions/:id/branches/:branchId/commit', async (c) => {
+    const id = c.req.param('id');
+    const branchId = c.req.param('branchId');
+    const body = (await c.req.json().catch(() => ({}))) as { summary?: string };
+    try {
+      const res = await ctx.runManager.withIdleSession(id, () =>
+        ctx.branchManager.commitBranch(id, branchId, body.summary),
+      );
+      return c.json({ ok: true, ...res, session: ctx.store.getSession(id) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post('/api/v2/sessions/:id/branches/:branchId/abort', async (c) => {
+    const id = c.req.param('id');
+    const branchId = c.req.param('branchId');
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+    try {
+      const res = await ctx.runManager.withIdleSession(id, () => {
+        if (ctx.store.getSession(id)?.activeBranchId !== branchId) throw new Error('非当前探索分支');
+        ctx.asyncCoordinator.killBranchTasks(id, branchId);
+        return ctx.branchManager.abortBranch(id, branchId, body.reason);
+      });
+      return c.json({ ok: true, ...res, session: ctx.store.getSession(id) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  // Deterministic Workspace Preset Scripts & Trace-Driven ROI Crystallizer
+  app.get('/api/v2/sessions/:id/presets', async (c) => {
+    const session = ctx.store.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const wsPresets = await ctx.crystallizer.listPresets(session.workspaceDir);
+    const bundlePresets = ctx.pluginBundleManager.listActiveBundlePresets();
+    const merged = [...wsPresets];
+    for (const bp of bundlePresets) {
+      if (!merged.some((p) => p.name === bp.name)) merged.push(bp);
+    }
+    return c.json({ presets: merged });
+  });
+
+  app.post('/api/v2/sessions/:id/presets/:name/run', async (c) => {
+    const id = c.req.param('id');
+    const name = decodeURIComponent(c.req.param('name'));
+    const session = ctx.store.getSession(id);
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { async?: boolean };
+    try {
+      ctx.store.runtime.assertReconciled(id);
+      ctx.store.workspace.assertNoRewrite(id);
+      const out = await ctx.crystallizer.runPreset({
+        sessionId: id,
+        workspaceDir: session.workspaceDir,
+        name,
+        asyncOverride: body.async,
+      });
+      if (out.result.status === 'failed') {
+        return c.json({ error: '预设执行失败', ...out, session: ctx.store.getSession(id) }, 422);
+      }
+      return c.json({ ok: !out.result.backgrounded, ...out, session: ctx.store.getSession(id) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.get('/api/v2/crystallizer/candidates', (c) => {
+    const wsDir = c.req.query('workspaceDir');
+    const status = c.req.query('status') as 'proposed' | 'materialized' | 'dismissed' | undefined;
+    const workspaceHash = wsDir ? computeWorkspaceHash(wsDir) : undefined;
+    return c.json({
+      candidates: ctx.store.evolution.listCrystallizationCandidates({ workspaceHash, status }),
+    });
+  });
+
+  app.post('/api/v2/crystallizer/scan', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      workspaceDir?: string;
+      sessionId?: string;
+      minOccurrences?: number;
+    };
+    const wsDir =
+      body.workspaceDir ||
+      (body.sessionId ? ctx.store.getSession(body.sessionId)?.workspaceDir : undefined);
+    if (!wsDir) return c.json({ error: '缺少 workspaceDir 或 sessionId' }, 400);
+    const candidates = await ctx.crystallizer.scanWorkspaceTraces(wsDir, body.minOccurrences ?? 3);
+    return c.json({ ok: true, candidates });
+  });
+
+  app.post('/api/v2/crystallizer/candidates/:id/materialize', async (c) => {
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      workspaceDir?: string;
+      sessionId?: string;
+      name?: string;
+    };
+    const wsDir =
+      body.workspaceDir ||
+      (body.sessionId ? ctx.store.getSession(body.sessionId)?.workspaceDir : undefined);
+    if (!wsDir) return c.json({ error: '缺少 workspaceDir 或 sessionId' }, 400);
+    try {
+      const res = await ctx.crystallizer.materializeCandidate(id, wsDir, body.name);
+      return c.json({ ok: true, ...res });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post('/api/v2/crystallizer/candidates/:id/dismiss', (c) => {
+    try {
+      const candidate = ctx.crystallizer.dismissCandidate(c.req.param('id'));
+      return c.json({ ok: true, candidate });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  // Zero-Resident-Token Failure Immunity Cards Management
+  app.get('/api/v2/immunity', (c) => {
+    const wsDir = c.req.query('workspaceDir');
+    const status = c.req.query('status') as 'candidate' | 'active' | 'deprecated' | undefined;
+    const workspaceHash = wsDir ? computeWorkspaceHash(wsDir) : undefined;
+    return c.json({
+      cards: ctx.store.evolution.listImmunityCards({ workspaceHash, status }),
+    });
+  });
+
+  app.patch('/api/v2/immunity/:id', async (c) => {
+    const card = ctx.store.evolution.getImmunityCard(c.req.param('id'));
+    if (!card) return c.json({ error: '免疫卡片不存在' }, 404);
+    const body = (await c.req.json()) as {
+      status?: 'candidate' | 'active' | 'deprecated';
+      recommendedFix?: string;
+      avoidAction?: string;
+    };
+    if (body.status && ['candidate', 'active', 'deprecated'].includes(body.status)) {
+      card.status = body.status;
+      if (body.status === 'active' && card.confidence < 0.75) card.confidence = 0.8;
+    }
+    if (body.recommendedFix !== undefined) card.recommendedFix = body.recommendedFix.trim();
+    if (body.avoidAction !== undefined) card.avoidAction = body.avoidAction.trim();
+    card.updatedAt = new Date().toISOString();
+    ctx.store.evolution.saveImmunityCard(card);
+    return c.json({ ok: true, card });
+  });
+
+  app.delete('/api/v2/immunity/:id', (c) => {
+    ctx.store.evolution.deleteImmunityCard(c.req.param('id'));
+    return c.json({ ok: true });
+  });
+
+  // 10. Experience Notes (Human-readable Memory / Wiki)
+  app.get('/api/v2/notes', (c) => {
+    return c.json({ notes: ctx.store.listNotes() });
+  });
+
+  app.post('/api/v2/notes', async (c) => {
+    const body = (await c.req.json()) as Partial<ExperienceNote>;
+    if (!body.title?.trim() || !body.content?.trim()) {
+      return c.json({ error: '标题和内容不能为空' }, 400);
+    }
+    const now = new Date().toISOString();
+    const constraints = body.envConstraints ?? {};
+    const validList = (v: unknown) =>
+      v === undefined ||
+      (Array.isArray(v) && v.length <= 50 && v.every((x) => typeof x === 'string' && x.trim() && x.length < 128));
+    if (
+      !validList(body.tags) ||
+      !validList(constraints.os) ||
+      !validList(constraints.requiredCapabilities) ||
+      !validList(constraints.runtimeKind) ||
+      constraints.runtimeKind?.some((k) => !['local', 'cloud'].includes(k))
+    ) {
+      return c.json({ error: '标签和环境条件无效' }, 400);
+    }
+    const note: ExperienceNote = {
+      envConstraints: constraints,
+      id: body.id ?? newId('note'),
+      title: body.title.trim(),
+      tags: body.tags ?? [],
+      content: body.content.trim(),
+      sourceSessionId: body.sourceSessionId,
+      enabled: body.enabled ?? true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    ctx.store.saveNote(note);
+    return c.json({ note: ctx.store.listNotes().find((n) => n.id === note.id) });
+  });
+
+  app.post('/api/v2/sessions/:id/summarize-note', async (c) => {
+    const session = ctx.store.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const msgs = ctx.store.listMessages(session.id);
+    if (msgs.length === 0) return c.json({ error: '会话暂无消息可总结' }, 400);
+
+    let modelClient;
+    try {
+      modelClient = ctx.resolveModelClient(session.providerId);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+
+    const transcript = msgs
+      .slice(-16)
+      .map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${m.content.slice(0, 800)}`)
+      .join('\n\n');
+
+    const completion = await modelClient.complete({
+      messages: [
+        {
+          role: 'system',
+          content: '请从以下对话中提炼一条可复用的操作经验笔记（Markdown格式，包含关键步骤与避坑点，200字以内）。',
+        },
+        { role: 'user', content: transcript },
+      ],
+    });
+
+    const now = new Date().toISOString();
+    const note: ExperienceNote = {
+      id: newId('note'),
+      title: `${session.title} · 经验总结`,
+      tags: ['自动总结'],
+      content: completion.content.trim(),
+      sourceSessionId: session.id,
+      enabled: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    ctx.store.saveNote(note);
+    return c.json({ note: ctx.store.listNotes().find((n) => n.id === note.id) });
+  });
+
+  app.get('/api/v2/notes/:id/history', (c) => c.json({ history: ctx.store.noteHistory(c.req.param('id')) }));
+
+  app.post('/api/v2/notes/:id/restore/:version', (c) => {
+    const id = c.req.param('id');
+    const prior = ctx.store.noteHistory(id).find((n) => n.version === Number(c.req.param('version')));
+    if (!prior) return c.json({ error: '找不到历史版本' }, 404);
+    ctx.store.saveNote({ ...prior, updatedAt: new Date().toISOString() });
+    return c.json({ note: ctx.store.listNotes().find((n) => n.id === id) });
+  });
+
+  app.delete('/api/v2/notes/:id', (c) => {
+    ctx.store.deleteNote(c.req.param('id'));
+    return c.json({ ok: true });
+  });
+}

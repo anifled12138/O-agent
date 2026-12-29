@@ -9,7 +9,10 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
+    "@harness/a2a": "2.0.0",
+    "@harness/agents": "2.0.0",
     "@harness/bootstrap": "2.0.0",
+    "@harness/code-intel": "2.0.0",
     "@harness/dag": "2.0.0",
     "@harness/eval": "2.0.0",
     "@harness/kernel": "2.0.0",

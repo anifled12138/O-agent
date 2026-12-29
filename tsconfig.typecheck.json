@@ -12,7 +12,10 @@
       "@harness/wiki": ["./packages/wiki/src/index.ts"],
       "@harness/eval": ["./packages/eval/src/index.ts"],
       "@harness/sync": ["./packages/sync/src/index.ts"],
-      "@harness/runtime": ["./packages/runtime/src/index.ts"]
+      "@harness/runtime": ["./packages/runtime/src/index.ts"],
+      "@harness/code-intel": ["./packages/code-intel/src/index.ts"],
+      "@harness/agents": ["./packages/agents/src/index.ts"],
+      "@harness/a2a": ["./packages/a2a/src/index.ts"]
     }
   },
   "include": [

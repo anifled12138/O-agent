@@ -1,0 +1,30 @@
+import type {
+  SubagentMode,
+  SubagentRoleProfile,
+  SubagentTaskView,
+} from '@harness/protocol';
+
+export const AGENTS_PACKAGE_VERSION = '2.0.0';
+
+/**
+ * Subagent orchestration contract owned by Track 3.
+ * Registered into kernel ServiceRegistry as `agents.runner`.
+ */
+export interface SubagentLaunchInput {
+  sessionId: string;
+  workspaceDir: string;
+  roleId?: string;
+  roleName?: string;
+  mode: SubagentMode;
+  prompt: string;
+  providerId?: string;
+  modelId?: string;
+  maxSteps?: number;
+  timeoutMs?: number;
+}
+
+export interface SubagentOrchestratorService {
+  listRoles(): SubagentRoleProfile[];
+  listTasks(sessionId: string): SubagentTaskView[];
+  launch(input: SubagentLaunchInput): Promise<SubagentTaskView>;
+}

@@ -36,6 +36,7 @@ import {
   createAcceptanceContractPlugin,
   type AcceptanceContractManager,
 } from './plugins/acceptance-contract.js';
+import { TRACK_PLUGIN_REGISTRARS } from './plugins/extensions/index.js';
 
 export interface WebSearchPublicSettings {
   provider: WebSearchProviderKind;
@@ -89,7 +90,7 @@ export interface SubstratePluginInfo {
   terminalSettings?: TerminalPublicSettings;
 }
 
-interface RegisteredPluginSpec {
+export interface RegisteredPluginSpec {
   id: string;
   name: string;
   description: string;
@@ -392,6 +393,17 @@ export class PluginCenter {
         defaultEnabled: true,
         tools: ['set_acceptance_contract'],
         factory: () => createAcceptanceContractPlugin({ manager, hooks }),
+      });
+    }
+
+    for (const registerExtension of TRACK_PLUGIN_REGISTRARS) {
+      registerExtension({
+        pluginCenter: this,
+        kernel: this.kernel,
+        store: this.store,
+        vault: this.vault,
+        runtimeHooks: this.runtimeHooks,
+        runtimeKind: this.runtimeKind,
       });
     }
   }

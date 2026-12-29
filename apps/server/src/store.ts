@@ -19,6 +19,10 @@ import { RuntimeStore } from './store-runtime.js';
 import { WorkspaceStore } from './store-workspace.js';
 import { EvolutionStore } from './store-evolution.js';
 import { AsyncTaskStore } from './store-async.js';
+import { GitStore } from './store-git.js';
+import { AgentsStore } from './store-agents.js';
+import { MemoryStore } from './store-memory.js';
+import { A2AStore } from './store-a2a.js';
 
 export interface PlanStep {
   id: string;
@@ -174,6 +178,10 @@ export class HarnessStore {
   public readonly workspace: WorkspaceStore;
   public readonly evolution: EvolutionStore;
   public readonly async: AsyncTaskStore;
+  public readonly git: GitStore;
+  public readonly agents: AgentsStore;
+  public readonly memory: MemoryStore;
+  public readonly a2a: A2AStore;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -338,6 +346,14 @@ export class HarnessStore {
     });
     this.evolution = new EvolutionStore(this.db);
     this.async = new AsyncTaskStore(this.db);
+    this.git = new GitStore(this.db);
+    this.agents = new AgentsStore(this.db);
+    this.memory = new MemoryStore(this.db);
+    this.a2a = new A2AStore(this.db);
+  }
+
+  getRawDb(): DatabaseSync {
+    return this.db;
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {

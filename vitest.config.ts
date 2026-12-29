@@ -16,6 +16,9 @@ export default defineConfig({
       '@harness/eval': r('packages/eval/src/index.ts'),
       '@harness/sync': r('packages/sync/src/index.ts'),
       '@harness/runtime': r('packages/runtime/src/index.ts'),
+      '@harness/code-intel': r('packages/code-intel/src/index.ts'),
+      '@harness/agents': r('packages/agents/src/index.ts'),
+      '@harness/a2a': r('packages/a2a/src/index.ts'),
     },
   },
   test: {

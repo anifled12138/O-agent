@@ -825,3 +825,6 @@ export async function subscribeSessionStream(
 
   await readSseStream(res, onEvent);
 }
+
+// Re-export browser-safe frozen API contracts for Track 1 frontend consumers
+export type * from '@harness/api-contracts';
