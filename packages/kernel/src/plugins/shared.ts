@@ -116,6 +116,7 @@ export function makeCoreContract(params: {
   name: string;
   pluginId: string;
   effectClass: CapabilityContract['effectClass'];
+  exposure?: CapabilityContract['exposure'];
   description: string;
   inputSchema: CapabilityContract['inputSchema'];
   tags?: string[];
@@ -127,6 +128,7 @@ export function makeCoreContract(params: {
     name: params.name,
     version: '2.1.0',
     tier: 'BUILTIN' as const,
+    ...(params.exposure ? { exposure: params.exposure } : {}),
     runtimeScope: 'portable' as const,
     effectClass: params.effectClass,
     description: params.description,

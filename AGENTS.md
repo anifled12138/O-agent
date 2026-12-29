@@ -42,16 +42,17 @@ These instructions apply to the whole repository (branch `v2/harness` and derive
 Both **Windows Desktop** and **Linux Cloud unattended server** are co-equal P0 deployment targets.
 All parallel work runs in isolated `git worktree` checkouts branched from `v2/harness` (never share a single dirty checkout).
 
-### Phase 2 Active Parallel Tracks (4-Track Ownership Matrix)
+### Phase 7 Active Parallel Tracks (V3 Thin-Harness 5-Track Ownership Matrix)
 
 | Track | Owner | Branch / Worktree | Exclusive Writable Paths |
 |---|---|---|---|
-| **Track P2-UI** | **Antigravity** | `feat/p2-frontend-platform` (`D:\o-agent-wt\p2-frontend`) | `apps/web/**` |
-| **Track 8B** | **Codex #1** | `feat/t8-ui-plugins-backend` (`D:\o-agent-wt\t8-ui-backend`) | `apps/server/src/routes/ui-plugins.ts`, `apps/server/src/plugins/extensions/track8-ui-plugins.ts`, `apps/server/src/plugins/ui-plugin-*.ts`, `apps/server/tests/ui-plugins*.test.ts` |
-| **Track 9B** | **Codex #2** | `feat/t9-plugin-lifecycle` (`D:\o-agent-wt\t9-plugin-lifecycle`) | `apps/server/src/plugin-bundle.ts`, `apps/server/src/store-plugins.ts`, `apps/server/src/routes/plugin-lifecycle.ts`, `apps/server/src/plugins/extensions/track9-plugin-lifecycle.ts`, `apps/server/tests/plugin-lifecycle*.test.ts` |
-| **Track 10B** | **Codex #3** | `feat/t10-cloud-ops` (`D:\o-agent-wt\t10-cloud-ops`) | `apps/server/src/store-ops.ts`, `apps/server/src/routes/ops.ts`, `apps/server/src/plugins/extensions/track10-ops.ts`, `apps/server/src/ops/**`, `apps/server/tests/ops-*.test.ts` |
+| **Track R1 (Tool Diet)** | **Codex #1** | `feat/v3-tool-diet` (`D:\o-agent-wt\v3-tool-diet`) | `packages/kernel/src/plugins/{terminal,workspace-fs,workspace-search}.ts`, `apps/server/src/plugins/tool-search.ts`, `apps/server/src/plugins/extensions/track2-code-intel.ts`, `apps/server/src/plugin-center.ts`, `packages/runtime/src/runner.ts`, `apps/server/tests/v3-tool-diet.test.ts` |
+| **Track R2 (Permissions)** | **Codex #2** | `feat/v3-permissions-sandbox` (`D:\o-agent-wt\v3-permissions`) | `apps/server/src/approval.ts`, `packages/runtime/src/state-machine.ts`, `apps/server/src/routes/sessions.ts`, `apps/server/tests/{permission-profiles,harness-workspace-security,unshackle-limits}.test.ts` |
+| **Track R3 (Unified Plugins)** | **Codex #3** | `feat/v3-unified-plugins` (`D:\o-agent-wt\v3-unified-plugins`) | `apps/server/src/plugin-bundle.ts`, `apps/server/src/tool-manager.ts`, `apps/server/src/plugins/meta-tools.ts`, `apps/server/src/routes/{tools,plugin-lifecycle}.ts`, `apps/server/tests/v3-unified-plugins.test.ts` |
+| **Track R4 (Unified Memory)** | **Codex #4** | `feat/v3-unified-memory` (`D:\o-agent-wt\v3-unified-memory`) | `apps/server/src/store-memory.ts`, `apps/server/src/plugins/{memory,domain-wiki,failure-immunity,context-compactor}.ts`, `apps/server/src/routes/memory.ts`, `apps/server/tests/v3-unified-memory.test.ts` |
+| **Track R5 (Unified UI)** | **Antigravity** | `v2/harness` (frontend exclusive) | `apps/web/**` |
 
-> **Phase 1 (Merged into `v2/harness` @ `v2.2-phase1-merged`)**: Track 1 (`apps/web`), Track 2 (`packages/code-intel`), Track 3 (`packages/agents`, `packages/provider`), Track 4 (`browser`, `vision-bridge`, `acceptance-contract`), Track 5 (`packages/wiki`, `memory`, `evolution`), Track 6 (`packages/a2a`, `mcp`), Track 7 (`packages/eval`, `apps/desktop`, `deploy`, `benchmarks`).
+> **Previous Phases (Merged into `v2/harness` @ `v2.7-p6-product-ready`)**: Phase 1–6 (Tracks 1–10B, O-Memory V2 M1–M6, Pluggable Runtime, AST Sandbox, Codex CLI Worker, Unshackle).
 
 ### Strict Parallel Rules
 1. **Frozen Shared Files** (do NOT edit inside parallel track branches; if a contract change is needed, merge a tiny dedicated PR on `v2/harness` first and rebase):

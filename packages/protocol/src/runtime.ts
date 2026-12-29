@@ -97,6 +97,8 @@ export interface TaskState {
   artifacts: string[];
   failedApproaches: string[];
   openQuestions: string[];
+  activatedTools?: string[];
+  activeFiles?: string[];
   nextAction?: string;
   updatedAt: string;
 }

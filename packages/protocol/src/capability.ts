@@ -2,6 +2,8 @@ export * from './permissions.js';
 
 export type CapabilityTier = 'BUILTIN' | 'L1_FRAGMENT' | 'L2_CAPSULE' | 'L3_RELEASE';
 
+export type CapabilityExposure = 'core' | 'deferred';
+
 export type CapabilityRuntimeScope = 'portable' | 'local-only' | 'cloud-only';
 
 export type EffectClass =
@@ -44,6 +46,7 @@ export interface CapabilityContract {
   name: string;
   version: string;
   tier: CapabilityTier;
+  exposure?: CapabilityExposure;
   digest: string;
   runtimeScope: CapabilityRuntimeScope;
   effectClass: EffectClass;
