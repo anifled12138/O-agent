@@ -18,6 +18,7 @@ const execFileAsync = promisify(execFile);
  */
 export function classifyToolFailure(errorMsg: string, _toolName?: string): RuntimeFailureClass {
   const lower = errorMsg.toLowerCase();
+  if (lower.includes('ambiguous edit')) return 'conflict';
   if (
     /json 解析失败|invalid json|schema validation|expected object|is required|不能为空|无效的/.test(lower)
   ) {

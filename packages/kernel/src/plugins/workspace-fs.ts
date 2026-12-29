@@ -8,6 +8,85 @@ import { computeStructuredDiff, IGNORED_DIRS, makeCoreContract, safeResolveReal 
 const MAX_READ_CHARS = 64_000;
 const MAX_READ_BYTES = 10 * 1024 * 1024;
 
+function editHint(text: string, target: string): string {
+  const lines = text.split(/\r?\n/);
+  const snippet = (at: number) => lines.slice(Math.max(0, at - 1), at + 2)
+    .map(line => line.slice(0, 79)).join('\n');
+  const compact = (line: string) => line.replace(/\s+/g, '');
+  const wanted = target.trim().split(/\r?\n/);
+  const normalized = lines.map(compact);
+  const offset = ('\n' + normalized.join('\n') + '\n').indexOf('\n' + wanted.map(compact).join('\n') + '\n');
+  if (offset >= 0) {
+    let at = 0, pos = 0;
+    while (pos < offset) pos += normalized[at++].length + 1;
+    return `indentation/whitespace mismatch near line ${at + 1}:\n${snippet(at)}`;
+  }
+
+  // Rank by shared character pairs so a typo in the middle still gives a useful location.
+  const longest = wanted.map(line => line.trim()).reduce((a, b) => a.length >= b.length ? a : b);
+  const anchor = compact(longest).toLowerCase();
+  const pairs = new Set<string>();
+  for (let i = 1; i < anchor.length; i++) pairs.add(anchor.slice(i - 1, i + 1));
+  let best = -1;
+  const candidates: number[] = [];
+  for (let n = 0; n < normalized.length; n++) {
+    const line = normalized[n].toLowerCase();
+    const shared = new Set<string>();
+    for (let i = 1; i < line.length; i++) {
+      const pair = line.slice(i - 1, i + 1);
+      if (pairs.has(pair)) shared.add(pair);
+    }
+    const score = line === anchor ? 2 : line.includes(anchor) ? 1 : shared.size / (line.length + anchor.length);
+    if (score > best) {
+      best = score;
+      candidates.length = 0;
+    }
+    if (score === best && candidates.length < 3) candidates.push(n + 1);
+  }
+  return `nearest candidate line${candidates.length > 1 ? 's' : ''} ${candidates.join(', ')}:\n` +
+    snippet(candidates[0] - 1);
+}
+
+function editText(rel: string, existingStr: string, targetText: string, replacement: string) {
+  const crlf = existingStr.includes('\r\n');
+  let text = existingStr, target = targetText;
+  if (!existingStr.includes(targetText) && (crlf || targetText.includes('\r\n'))) {
+    text = existingStr.replaceAll('\r\n', '\n');
+    target = targetText.replaceAll('\r\n', '\n');
+  }
+  const first = text.indexOf(target);
+  if (first < 0) throw new Error(`Target not found in ${rel}: ${editHint(text, target)}`);
+  let count = 1;
+  const positions = [first];
+  for (let pos = text.indexOf(target, first + 1); pos >= 0; pos = text.indexOf(target, pos + 1)) {
+    count++;
+    if (count <= 10) positions.push(pos);
+  }
+  if (count > 1) {
+    let line = 1, cursor = 0;
+    const lines = positions.map(pos => {
+      while (cursor < pos) if (text[cursor++] === '\n') line++;
+      return line;
+    });
+    throw new Error(`Ambiguous edit in ${rel}: found ${count} occurrences at lines ${lines.join(', ')}` +
+      (count > 10 ? ', ...' : '') + '. Include more surrounding context. The target must be unique.');
+  }
+
+  // Map the normalized range back to the original so unrelated mixed endings stay intact.
+  let start = first, end = first + target.length;
+  if (text !== existingStr) {
+    for (let i = existingStr.indexOf('\r\n'); i >= 0 && i < end; i = existingStr.indexOf('\r\n', i + 2)) {
+      if (i < start) start++;
+      end++;
+    }
+  } else if (target.startsWith('\n') && existingStr[start - 1] === '\r') {
+    // An exact leading LF can still be the second half of a CRLF.
+    start--;
+  }
+  const insert = replacement.replace(/\r?\n/g, crlf ? '\r\n' : '\n');
+  return existingStr.slice(0, start) + insert + existingStr.slice(end);
+}
+
 async function resolveFsPath(workspaceDir: string, targetPath: string, allowOutside?: boolean): Promise<string> {
   if (allowOutside) {
     if (!targetPath || targetPath.includes('\0')) throw new Error('无效路径');
@@ -262,7 +341,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           exposure: 'core',
           pluginId,
           effectClass: 'compensatable',
-          description: '替换唯一匹配的 UTF-8 片段（文件 ≤10 MiB）。可指定版本，内容冲突时重新读取。',
+          description: '替换唯一匹配的 UTF-8 片段（文件 ≤10 MiB）。兼容 LF/CRLF，保留文件换行风格。可指定版本，冲突时按提示行号重读。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -299,14 +378,10 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
             throw new Error('File conflict: re-read ' + rel);
           const existingStr = existingBuf.toString('utf8');
           if (!Buffer.from(existingStr).equals(existingBuf)) throw new Error('Cannot edit non-UTF8 file');
-          if (!existingStr.includes(targetText)) {
-            throw new Error(`在 ${rel} 中未找到待替换的目标文本`);
-          }
-          // Use callback replacement so `$&`, `$$`, `$'` sequences in code are preserved literally
-          const updated = existingStr.replace(targetText, () => replacement);
-          if (existingStr.indexOf(targetText, existingStr.indexOf(targetText) + 1) >= 0)
-            throw new Error('Ambiguous edit: target must be unique');
-          await replaceWorkspaceFile(fullPath, Buffer.from(updated), digest.slice(7), args.expectedMtimeMs);
+          const updated = editText(rel, existingStr, targetText, replacement);
+          const bytes = Buffer.from(updated);
+          await replaceWorkspaceFile(fullPath, bytes, digest.slice(7), args.expectedMtimeMs);
+          if (!(await fs.readFile(fullPath)).equals(bytes)) throw new Error('File conflict: re-read ' + rel);
           versions.set(key, {
             digest: 'sha256:' + sha256Hex(updated),
             mtimeMs: (await fs.stat(fullPath)).mtimeMs,

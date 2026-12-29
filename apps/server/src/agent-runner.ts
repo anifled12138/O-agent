@@ -27,6 +27,7 @@ import {
   hydrateTurnsToMessages,
   linearRuntimeStrategy,
   type RuntimeHookRegistry,
+  type RuntimeEvent,
   type RuntimeStrategyRegistryPort,
   type SteeringQueue,
   type VerificationSpec,
@@ -63,6 +64,7 @@ import type {
 } from './store.js';
 
 export type StreamEvent =
+  | Extract<RuntimeEvent, { type: 'tool_output_delta' }>
   | { type: 'user_message'; message: StoredMessage }
   | { type: 'checkpoint'; checkpointId: string }
   | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
@@ -347,6 +349,7 @@ export async function runRealAgentTurn(params: {
   const priorMessages = store.listMessages(session.id);
   const traceByCallId = new Map<string, ToolCallTrace>();
   const allToolTraces: ToolCallTrace[] = [];
+  let partialText = '', partialReasoning = '';
   const subagentExtraUsage: ModelUsage = {
     promptTokens: 0,
     completionTokens: 0,
@@ -651,8 +654,10 @@ export async function runRealAgentTurn(params: {
             summary: ev.summary,
           });
         } else if (ev.type === 'reasoning_delta' || ev.type === 'text_delta') {
+          if (ev.type === 'text_delta') partialText += ev.delta;
+          else partialReasoning += ev.delta;
           emit(ev);
-        } else if (ev.type === 'artifact_created') {
+        } else if (ev.type === 'artifact_created' || ev.type === 'tool_output_delta') {
           emit(ev);
         } else if (ev.type === 'verification_completed') {
           emit(ev);
@@ -763,23 +768,34 @@ export async function runRealAgentTurn(params: {
     return assistantMsg;
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    if (signal.aborted && allToolTraces.length > 0) {
+    session.status = signal.aborted ? 'idle' : 'error';
+    session.updatedAt = new Date().toISOString();
+    store.saveRunSession(session);
+    if (signal.aborted && (allToolTraces.length || partialText.trim() || partialReasoning.trim())) {
       const partialMsg: StoredMessage = {
         id: newId('msg'),
         sessionId: session.id,
         role: 'assistant',
-        content: '_（已由用户手动停止生成）_',
+        content: (partialText.trim() ? partialText + '\n\n' : '') + '_（已由用户手动停止生成）_',
+        reasoning: partialReasoning || undefined,
         toolCalls: allToolTraces,
         checkpointId,
         createdAt: new Date().toISOString(),
       };
       store.saveMessage(partialMsg);
-      emit({ type: 'done', message: partialMsg, runStatus: 'cancelled' });
+      const saved = store.listMessages(session.id).find(m => m.id === partialMsg.id);
+      if (!saved || saved.content !== partialMsg.content || saved.reasoning !== partialMsg.reasoning ||
+          saved.toolCalls.length !== allToolTraces.length) throw new Error('Partial message persistence failed');
+      const cancelled = store.runtime.getRun(runId);
+      if (cancelled?.status === 'cancelled') {
+        cancelled.finalMessageId = saved.id;
+        store.runtime.saveRun(cancelled);
+        if (store.runtime.getRun(runId)?.finalMessageId !== saved.id) throw new Error('Cancelled run persistence failed');
+      }
+      emit({ type: 'done', message: saved, runStatus: 'cancelled', runId, runtimeStrategyId });
+    } else {
+      emit({ type: 'error', error: errMsg });
     }
-    session.status = signal.aborted ? 'idle' : 'error';
-    session.updatedAt = new Date().toISOString();
-    store.saveRunSession(session);
-    emit({ type: 'error', error: errMsg });
     throw err;
   } finally {
     unbind();

@@ -19,7 +19,7 @@ import {
   type TurnRecord,
   type VerificationReport,
 } from '@harness/protocol';
-import type { Microkernel } from '@harness/kernel';
+import { formatCommandLogStatus, type Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
 import { requestBudget } from './request-budget.js';
 import { BudgetTracker, RunStateMachine } from './state-machine.js';
@@ -50,11 +50,36 @@ export type RuntimeEvent =
   | { type: 'context_compacted'; runId: string; beforeTokens: number; afterTokens: number; summary: string }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
+  | { type: 'tool_output_delta'; toolCallId: string; toolName: string; stream: 'stdout' | 'stderr'; chunk: string }
   | { type: 'tool_start'; invocation: ToolInvocationRecord }
   | { type: 'tool_result'; invocation: ToolInvocationRecord; output?: unknown }
   | { type: 'artifact_created'; artifact: RunArtifactRecord }
   | { type: 'verification_completed'; report: VerificationReport }
   | { type: 'run_finished'; run: RunRecord; finalText: string; verification?: VerificationReport };
+
+const STREAM_BYTES = 32 * 1024;
+const CHUNK_BYTES = 4 * 1024;
+
+function toolOutputStream(tc: ToolCallRequest, emit: RunAgentParams['emit']) {
+  if (!emit) return undefined;
+  let remaining = STREAM_BYTES;
+  let buffer: Buffer | undefined;
+  return (stream: 'stdout' | 'stderr', text: string) => {
+    for (let offset = 0; remaining > 0 && offset < text.length;) {
+      // Buffer.write stops at a UTF-8 boundary. Copy out only the bytes retained for SSE.
+      buffer ??= Buffer.allocUnsafe(CHUNK_BYTES);
+      const written = buffer.write(text.slice(offset, offset + CHUNK_BYTES), 0, Math.min(remaining, CHUNK_BYTES));
+      if (!written) {
+        remaining = 0;
+        break;
+      }
+      remaining -= written;
+      const chunk = buffer.toString('utf8', 0, written);
+      emit({ type: 'tool_output_delta', toolCallId: tc.id, toolName: tc.name, stream, chunk });
+      offset += chunk.length;
+    }
+  };
+}
 
 export interface RuntimeToolExecResult {
   output: unknown;
@@ -998,6 +1023,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
 
           const access: { onAccess?: (kind: 'read' | 'write', path: string) => void } = {};
           const commandKey = JSON.stringify([tc.name, effectiveArgs.command ?? effectiveArgs.name, effectiveArgs.cwd]);
+          const onOutput = toolOutputStream(tc, params.emit);
           const invokeKernel = async (
             name: string,
             args: Record<string, unknown>,
@@ -1008,6 +1034,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                 : params.allowOutsideWorkspace;
             const invoke = () => lease.invoke(name, args, {
               onAccess: access.onAccess,
+              onOutput,
               maxInlineChars,
               allowOutsideWorkspace,
               runId,
@@ -1026,6 +1053,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           };
 
           let failedCommandOutput: string | undefined;
+          let failedCommandResult: unknown;
           let dispatched = false;
           const baseExec = () => {
             dispatched = true;
@@ -1093,18 +1121,28 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               invocation.evidence!.producedArtifactId = spilled.artifact.id;
             }
 
+            if (tc.name === 'run_command' && execRes.artifactOutput) {
+              const output = execRes.output as { stdout?: string; stderr?: string; captureError?: string };
+              const finalize = (s: string) => formatCommandLogStatus(s, !!spilled.artifact, !!output.captureError);
+              spilled.inlineContent = finalize(spilled.inlineContent);
+              if (typeof output.stdout === 'string' && typeof output.stderr === 'string') {
+                execRes.output = { ...output, stdout: finalize(output.stdout), stderr: finalize(output.stderr) };
+              }
+            }
             let acceptedInBackground = false;
             if (COMMAND_TOOLS.has(tc.name)) {
-              const result = execRes.output as { exitCode?: number; backgrounded?: boolean; status?: string;
+              const result = execRes.output as { exitCode?: number; backgrounded?: boolean; status?: string; timedOut?: boolean;
                 taskId?: string; stderr?: string; stdout?: string; output?: string; captureError?: string } | null;
               acceptedInBackground = tc.name !== 'run_command' && result?.backgrounded === true &&
                 !!result.taskId && result.status !== 'failed';
               if (!acceptedInBackground && (result?.exitCode !== 0 || result?.status === 'failed')) {
                 if (typeof result?.exitCode === 'number') invocation.evidence!.outcome = 'confirmed_failure';
                 failedCommandOutput = spilled.inlineContent;
+                failedCommandResult = execRes.output;
                 // Artifact names vary per attempt. Compare captured output, including hidden middle sections.
                 fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'error', execRes.artifactOutput ?? rawForModel]));
                 const detail = [result?.stdout, result?.output, result?.stderr, result?.captureError].filter(Boolean).join('\n').slice(-4000);
+                if (result?.timedOut) throw new Error(execRes.summary ?? 'Command timed out');
                 throw new Error(`Command failed (exitCode=${result?.exitCode ?? 'unknown'}): ${detail}`);
               }
               if (!acceptedInBackground) commandFailures.delete(commandKey);
@@ -1175,7 +1213,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             invocation.finishedAt = new Date().toISOString();
             params.persistence?.saveToolInvocation(invocation);
             recordToolEvent(invocation);
-            params.emit?.({ type: 'tool_result', invocation });
+            params.emit?.({ type: 'tool_result', invocation, output: failedCommandResult });
 
             if (effectClass === 'irreversible' && invocation.evidence!.outcome === 'unknown') {
               throw new ReconciliationRequired('工具 ' + tc.name + ' 的外部操作结果未知，请核实后再继续。');

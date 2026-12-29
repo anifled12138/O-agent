@@ -28,15 +28,45 @@ interface ManagedBgProcess {
   status: 'running' | 'exited';
   exitCode: number | null;
   startedAt: string;
+  endedAt?: number;
 }
 
+const DEFAULT_WAIT_MS = 400;
+const MAX_WAIT_MS = 10_000;
+const waitMsSchema = {
+  type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, default: DEFAULT_WAIT_MS,
+  description: 'start 最多等待的毫秒数，进程关闭时提前返回',
+} as const;
 const MAX_BUFFER_CHARS = 32_768;
 const DEFAULT_TIMEOUT_MS = 120_000;
 
+function processStats(entry: ManagedBgProcess) {
+  return {
+    bufferedBytes: Buffer.byteLength(entry.outputBuffer),
+    elapsedMs: Math.max(0, (entry.endedAt ?? Date.now()) - Date.parse(entry.startedAt)),
+  };
+}
+
+// Only the host that writes and reads back the artifact can confirm the final log status.
+export function formatCommandLogStatus(text: string, saved: boolean, partial: boolean) {
+  const status = !saved ? '日志未保存' : partial ? '已保存捕获部分' : '完整日志已保存';
+  return text.replace(/(…\[已省略中段 \d+ 字符 \/ 约 \d+ 行，)完整日志待保存\]…/g, `$1${status}]…`);
+}
+
 function preview(text: string, limit: number) {
   if (text.length <= limit) return text;
-  const head = Math.floor(limit * 0.6);
-  return text.slice(0, head) + '\n…[省略中段]…\n' + text.slice(head - limit);
+  const marker = (chars: number, lines: number) =>
+    `\n…[已省略中段 ${chars} 字符 / 约 ${lines} 行，完整日志待保存]…\n`;
+  const available = Math.max(0, limit - marker(text.length, text.length).length);
+  let head = Math.floor(available * 0.6);
+  let end = text.length - (available - head);
+  if (/[\uD800-\uDBFF]/.test(text.charAt(head - 1))) head--;
+  if (/[\uDC00-\uDFFF]/.test(text.charAt(end))) end++;
+  let lines = 0;
+  for (let i = head; i < end; i++) if (text[i] === '\n') lines++;
+  const omission = marker(end - head, Math.max(1, lines));
+  if (omission.length > limit) return '…'.slice(0, limit);
+  return text.slice(0, head) + omission + text.slice(end);
 }
 
 const SENSITIVE_ENV_RE =
@@ -253,7 +283,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           pluginId,
           effectClass: 'irreversible',
           description:
-            '在工作区执行命令。长输出返回首尾、字节数及 truncated，本地另存捕获日志。',
+            '在工作区执行命令。实时输出最多 32 KiB，长日志返回首尾、省略量及 truncated，另存捕获日志。超时返回 timedOut 和 timeoutMs。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -275,10 +305,10 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           const cfg = readCfg();
           const maximum = cfg.maxTimeoutMs ?? 600000;
           const timeout = Number(args.timeoutMs ?? Math.min(DEFAULT_TIMEOUT_MS, maximum));
-          if (timeout < 1000 || timeout > maximum || timeout > 2147483647)
+          if (!Number.isInteger(timeout) || timeout < 1000 || timeout > maximum || timeout > 2147483647)
             throw new Error('Timeout outside configured bounds');
           const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, cfg);
-          const result = (exitCode: number | null, stdout: string, stderr: string, captureError?: string) => {
+          const result = (exitCode: number | null, stdout: string, stderr: string, captureError?: string, timedOut = false) => {
             const stdoutBytes = Buffer.byteLength(stdout);
             const stderrBytes = Buffer.byteLength(stderr);
             const limit = Math.floor((ctx.maxInlineChars ?? 16_384) * 0.85);
@@ -289,15 +319,17 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             const meta = {
               command, sandboxBackend: execSpec.backend, platform: process.platform, exitCode,
               stdoutBytes, stderrBytes, totalBytes: stdoutBytes + stderrBytes, captureError,
+              ...(timedOut ? { timedOut, timeoutMs: timeout } : {}),
             };
             return {
               output: { ...meta, truncated, stdout: out, stderr: err },
               artifactOutput: truncated ? JSON.stringify({ ...meta, stdout, stderr }) : undefined,
-              summary: (exitCode === 0 ? '执行命令成功' : '命令退出码 ' + (exitCode ?? '未知')) +
+              summary: (timedOut ? `命令超时 (${timeout}ms)` : exitCode === 0 ? '执行命令成功' : '命令退出码 ' + (exitCode ?? '未知')) +
                 ' [' + execSpec.backend + ']：' + command.slice(0, 56),
             };
           };
 
+          const started = performance.now();
           try {
             const pending = execFileAsync(execSpec.file, execSpec.args, {
               cwd: ctx.workspaceDir,
@@ -314,14 +346,21 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             return result(0, stdout, stderr);
           } catch (err) {
             ctx.signal?.throwIfAborted();
-            const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-            return result(typeof e.code === 'number' ? e.code : null, e.stdout ?? '', e.stderr ?? '',
-              typeof e.code === 'number' ? undefined : e.message);
+            const e = err as { code?: number | string; killed?: boolean; signal?: string;
+              stdout?: string; stderr?: string; message?: string };
+            const timedOut = e.code === 'ETIMEDOUT' || (e.killed && (e.signal === 'SIGTERM' || e.signal === 'SIGKILL')) ||
+              (typeof e.code !== 'number' && e.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' &&
+                performance.now() - started >= timeout);
+            const exitCode = typeof e.code === 'number' ? e.code : null;
+            return result(exitCode, e.stdout ?? '', e.stderr ?? '', exitCode === null ? e.message : undefined, timedOut);
           }
         },
       );
 
       const start: CapabilityHandler = async (args, ctx) => {
+        const waitMs = args.waitMs === undefined ? DEFAULT_WAIT_MS : args.waitMs;
+        if (typeof waitMs !== 'number' || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS)
+          throw new Error(`waitMs must be an integer from 0 to ${MAX_WAIT_MS}`);
         const command = String(args.command ?? '').trim();
         if (!command) throw new Error('command 不能为空');
         const owner = ctx.sessionId ?? ctx.taskId;
@@ -354,20 +393,22 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           exitCode: null,
           startedAt: new Date().toISOString(),
         };
-        const appendChunk = (chunk: Buffer) => {
-          entry.outputBuffer += chunk.toString('utf8');
+        const appendChunk = (chunk: string) => {
+          entry.outputBuffer += chunk;
           if (entry.outputBuffer.length > MAX_BUFFER_CHARS) {
             entry.outputBuffer = entry.outputBuffer.slice(-MAX_BUFFER_CHARS);
           }
         };
-        child.stdout?.on('data', appendChunk);
-        child.stderr?.on('data', appendChunk);
+        child.stdout?.setEncoding('utf8').on('data', appendChunk);
+        child.stderr?.setEncoding('utf8').on('data', appendChunk);
         child.on('error', (err) => {
+          entry.endedAt = Date.now();
           entry.status = 'exited';
           entry.exitCode = 1;
           entry.outputBuffer += `\n[spawn error] ${err.message}`;
         });
         child.on('exit', (code) => {
+          entry.endedAt = Date.now();
           entry.status = 'exited';
           entry.exitCode = code;
         });
@@ -379,7 +420,15 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           processes.delete(id);
           throw error;
         }
-        await new Promise((r) => setTimeout(r, 400));
+        if (waitMs) await new Promise<void>(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            child.off('close', finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, waitMs);
+          child.once('close', finish);
+        });
 
         return {
           output: {
@@ -389,6 +438,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             status: entry.status,
             exitCode: entry.exitCode,
             initialOutput: entry.outputBuffer.slice(-4096),
+            ...processStats(entry),
           },
           summary: `已启动后台进程 ${id} [${execSpec.backend}]：${command.slice(0, 48)}`,
         };
@@ -408,6 +458,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             status: entry.status,
             exitCode: entry.exitCode,
             output: entry.outputBuffer.slice(-tail),
+            ...processStats(entry),
           },
           summary: `读取进程 ${id} 日志（状态：${entry.status}）`,
         };
@@ -436,11 +487,12 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           exposure: 'core',
           pluginId,
           effectClass: 'irreversible',
-          description: '管理当前会话后台进程（最多 8 个）。start 需 command，output/stop 需 processId，list 列出状态。',
+          description: '管理当前会话后台进程（最多 8 个）。start 需 command，output/stop 需 processId。start/output/list 返回 bufferedBytes 和 elapsedMs。',
           inputSchema: {
             type: 'object',
             properties: {
               action: { type: 'string', enum: ['start', 'output', 'stop', 'list'] },
+              waitMs: waitMsSchema,
               command: { type: 'string' },
               processId: { type: 'string' },
               tailChars: { type: 'integer', description: '日志末尾字符数，默认 6000，范围 200–32768' },
@@ -458,8 +510,10 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               const owner = ctx.sessionId ?? ctx.taskId;
               const items = [...processes.values()]
                 .filter(p => p.owner === owner)
-                .map(({ id, command, status, exitCode, startedAt, sandboxBackend }) =>
-                  ({ processId: id, command, status, exitCode, startedAt, sandboxBackend }));
+                .map(p => ({
+                  processId: p.id, command: p.command, status: p.status, exitCode: p.exitCode,
+                  startedAt: p.startedAt, sandboxBackend: p.sandboxBackend, ...processStats(p),
+                }));
               return { output: { processes: items }, summary: `当前会话有 ${items.length} 个后台进程记录` };
             }
             default: throw new Error('Unknown process action');
@@ -482,6 +536,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             type: 'object',
             properties: {
               command: { type: 'string', description: '要后台启动的命令' },
+              waitMs: waitMsSchema,
             },
             required: ['command'],
           },

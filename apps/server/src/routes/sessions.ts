@@ -122,6 +122,7 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
       messages,
       isRunning: ctx.runManager.isRunning(session.id),
       lastPauseReason,
+      pendingSteering: ctx.runManager.listPendingSteering(session.id),
       pendingApprovals: ctx.approvalBroker.listBySession(session.id),
       pendingEffects: ctx.store.runtime
         .pendingEffects(session.id)

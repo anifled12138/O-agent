@@ -62,19 +62,26 @@ function transform(change: Change, text: string) {
   const source: string[] = text.replaceAll('\r\n','\n').match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const out: string[] = [];
   let cursor = 0, drift = 0;
-  for (const { start, before, after } of change.hunks) {
+  for (const [number, { start, before, after }] of change.hunks.entries()) {
     let index = start + drift;
     const matches = (n: number) => n >= cursor && n + before.length <= source.length &&
       before.every((s,k) => s === source[n+k]);
     if (!matches(index)) {
-      if (!before.length) throw Error('插入行号越界 ' + change.rel);
+      const location = `${change.rel} hunk ${number + 1} (expected start line ${start + 1})`;
+      const mismatch = (reason: string) => {
+        const expected = before[0]?.replace(/\n$/, '').slice(0, 72) ?? '<insertion>';
+        const nearby = source.slice(Math.max(0, start - 1), start + 2);
+        const actual = nearby.length ? nearby.map(line => line.replace(/\n$/, '').slice(0, 46)).join('\n') : '<EOF>';
+        return Error(`${reason} ${location}: expected: ${expected}\nactual: ${actual}`);
+      };
+      if (!before.length) throw mismatch('插入行号越界');
       let found = -1;
       for (let n = cursor; n <= source.length - before.length; n++) {
         if (!matches(n)) continue;
-        if (found >= 0) throw Error('区块匹配不唯一 ' + change.rel);
+        if (found >= 0) throw Error(`区块匹配不唯一 ${location}: matches at lines ${found + 1}, ${n + 1}`);
         found = n;
       }
-      if (found < 0) throw Error('找不到匹配区块 ' + change.rel);
+      if (found < 0) throw mismatch('找不到匹配区块');
       index = found;
       drift = index - start;
     }

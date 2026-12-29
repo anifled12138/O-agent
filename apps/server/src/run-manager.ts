@@ -3,11 +3,14 @@ import { SteeringQueue } from '@harness/runtime';
 import type { StreamEvent } from './agent-runner.js';
 
 type EventListener = (event: StreamEvent, index: number) => void;
+const REPLAY_BYTES = 16 * 1024;
 
 interface ActiveRun {
   sessionId: string;
   abortController: AbortController;
   events: StreamEvent[];
+  // SSE IDs count live frames. Offsets allow resuming inside a merged output event.
+  cursors: { lastId: number; offsets?: number[] }[];
   subscribers: Set<EventListener>;
   finished: boolean;
   stoppedByUser: boolean;
@@ -101,6 +104,7 @@ export class ActiveRunManager {
       sessionId,
       abortController,
       events: [],
+      cursors: [],
       subscribers: new Set(),
       finished: false,
       stoppedByUser: false,
@@ -108,9 +112,39 @@ export class ActiveRunManager {
       promise: Promise.resolve(),
     };
 
+    let nextId = 0;
+    const remaining = new Map<string, number>();
+    const remember = (ev: StreamEvent, idx: number) => {
+      if (ev.type !== 'tool_output_delta') {
+        run.events.push(ev);
+        run.cursors.push({ lastId: idx });
+        return;
+      }
+      const budget = remaining.get(ev.toolCallId) ?? REPLAY_BYTES;
+      if (!budget || !ev.chunk) return;
+      const bytes = Buffer.byteLength(ev.chunk);
+      let chunk = ev.chunk;
+      if (bytes > budget) {
+        const buffer = Buffer.allocUnsafe(budget);
+        chunk = buffer.toString('utf8', 0, buffer.write(chunk));
+      }
+      remaining.set(ev.toolCallId, Math.max(0, budget - bytes));
+      if (!chunk) return;
+      const previous = run.events.at(-1);
+      const cursor = run.cursors.at(-1);
+      if (previous?.type === 'tool_output_delta' && previous.toolCallId === ev.toolCallId &&
+          previous.stream === ev.stream && cursor?.lastId === idx - 1) {
+        (cursor.offsets ??= [0]).push(previous.chunk.length);
+        cursor.lastId = idx;
+        run.events[run.events.length - 1] = { ...previous, chunk: previous.chunk + chunk };
+      } else {
+        run.events.push({ ...ev, chunk });
+        run.cursors.push({ lastId: idx });
+      }
+    };
     const emit = (ev: StreamEvent) => {
-      const idx = run.events.length;
-      run.events.push(ev);
+      const idx = nextId++;
+      remember(ev, idx);
       for (const listener of run.subscribers) {
         try {
           listener(ev, idx);
@@ -164,9 +198,16 @@ export class ActiveRunManager {
     if (!run) {
       return { unsubscribe: () => {}, promise: Promise.resolve(), active: false };
     }
-    const start = Math.max(0, fromIndex);
-    for (let i = start; i < run.events.length; i++) {
-      listener(run.events[i], i);
+    const start = Math.max(0, Math.trunc(fromIndex));
+    for (const [i, event] of run.events.entries()) {
+      const { lastId, offsets } = run.cursors[i];
+      if (lastId < start) continue;
+      if (event.type === 'tool_output_delta' && offsets) {
+        const firstId = lastId - offsets.length + 1;
+        listener({ ...event, chunk: event.chunk.slice(offsets[Math.max(0, start - firstId)]) }, lastId);
+      } else {
+        listener(event, lastId);
+      }
     }
     if (run.finished) {
       return { unsubscribe: () => {}, promise: run.promise, active: false };
