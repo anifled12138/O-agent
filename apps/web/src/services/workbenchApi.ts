@@ -223,6 +223,19 @@ export const agentsApi = {
       [],
     );
   },
+
+  async cancelTask(sessionId: string, taskId: string): Promise<{ ok: boolean; status: string }> {
+    if (isContractMockEnabled()) {
+      contractPreviewStore.subagentTasks = contractPreviewStore.subagentTasks.map((t) =>
+        t.id === taskId ? { ...t, status: 'cancelled' } : t,
+      );
+      return { ok: true, status: 'cancelled' };
+    }
+    return apiFetch<{ ok: boolean; status: string }>(
+      `/api/v2/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(taskId)}/cancel`,
+      { method: 'POST' },
+    );
+  },
 };
 
 export const memoryApi = {
