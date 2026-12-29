@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  CheckCircle2,
   Copy,
   Cpu,
   ChartColumn,
+  Layers,
   RefreshCw,
   RotateCcw,
   ScrollText,
@@ -11,7 +13,12 @@ import {
   Terminal,
 } from 'lucide-react';
 import type { RuntimeLogEntry, RuntimeOpsMetrics, SubprocessKind } from '@harness/api-contracts';
-import { opsApi, type DataSourceKind } from '../../services/platformApi';
+import {
+  opsApi,
+  runtimeStrategiesApi,
+  type DataSourceKind,
+  type RuntimeStrategiesSnapshot,
+} from '../../services/platformApi';
 import { copyTextToClipboard } from '../../utils/clipboard';
 
 export function RuntimeOpsPane({
@@ -30,21 +37,38 @@ export function RuntimeOpsPane({
   const [moduleFilter, setModuleFilter] = useState('');
   const [loading, setLoading] = useState(false);
   const [recyclingId, setRecyclingId] = useState<string | null>(null);
+  const [runtimeStrategies, setRuntimeStrategies] = useState<RuntimeStrategiesSnapshot | null>(null);
+  const [switchingStrategy, setSwitchingStrategy] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [mRes, lRes] = await Promise.all([
+      const [mRes, lRes, rsRes] = await Promise.all([
         opsApi.getMetrics(),
         opsApi.getLogs(levelFilter, moduleFilter),
+        runtimeStrategiesApi.list().catch(() => ({ data: null, source: 'unavailable' as DataSourceKind })),
       ]);
       setSource(mRes.source);
       setMetrics(mRes.data);
       setLogs(lRes.data);
+      setRuntimeStrategies(rsRes.data);
     } finally {
       setLoading(false);
     }
   }, [contractMock, levelFilter, moduleFilter]);
+
+  async function handleSelectStrategy(strategyId: string) {
+    setSwitchingStrategy(strategyId);
+    try {
+      const next = await runtimeStrategiesApi.setDefault(strategyId);
+      setRuntimeStrategies(next);
+      onToast(`已将默认运行时引擎切换为 ${strategyId}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换运行时策略失败', true);
+    } finally {
+      setSwitchingStrategy(null);
+    }
+  }
 
   useEffect(() => {
     void loadAll();
@@ -121,6 +145,68 @@ export function RuntimeOpsPane({
           </button>
         </div>
       </div>
+
+      {runtimeStrategies && runtimeStrategies.strategies.length > 0 && (
+        <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden">
+          <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2 font-semibold">
+              <Layers className="w-4 h-4 text-indigo-500" />
+              <span>可插拔运行时引擎策略 ({runtimeStrategies.strategies.length})</span>
+            </span>
+            <span className="text-[11px] text-zinc-500">
+              在「工具与插件」启用 Codex CLI Worker 插件后，将自动热挂载 external-codex-cli 策略
+            </span>
+          </div>
+          <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+            {runtimeStrategies.strategies.map((strategy) => {
+              const active = strategy.id === runtimeStrategies.defaultStrategyId;
+              return (
+                <div key={strategy.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-zinc-900 dark:text-zinc-100">{strategy.name}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 font-mono text-[10px] text-zinc-500">
+                        {strategy.id}
+                      </span>
+                      {strategy.capabilities?.streaming && (
+                        <span className="px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-700 dark:text-sky-300 text-[10px]">
+                          流式输出
+                        </span>
+                      )}
+                      {strategy.capabilities?.parallelNodes && (
+                        <span className="px-1.5 py-0.5 rounded bg-violet-500/12 text-violet-700 dark:text-violet-300 text-[10px]">
+                          DAG 并行图
+                        </span>
+                      )}
+                      {strategy.capabilities?.externalWorker && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px]">
+                          外部工作节点
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-zinc-500 leading-relaxed">{strategy.description}</p>
+                  </div>
+                  {active ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium shrink-0">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      当前默认
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={switchingStrategy === strategy.id}
+                      onClick={() => void handleSelectStrategy(strategy.id)}
+                      className="px-3 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:border-indigo-400 font-medium disabled:opacity-40 shrink-0"
+                    >
+                      {switchingStrategy === strategy.id ? '切换中...' : '设为默认'}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {metrics && (
         <section className="grid sm:grid-cols-2 gap-3" aria-label="Token 用量">

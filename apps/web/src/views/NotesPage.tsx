@@ -1,10 +1,49 @@
-import { useCallback, useEffect, useState } from 'react';
-import { BookOpen, Brain, Check, Inbox, Plus, Sparkles, Trash2, X } from 'lucide-react';
-import type { EvolutionInboxItem, MemoryRecord, MemoryScope } from '@harness/api-contracts';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Archive,
+  BookOpen,
+  Brain,
+  Check,
+  Download,
+  Inbox,
+  PauseCircle,
+  Pin,
+  PlayCircle,
+  Plus,
+  Sparkles,
+  Trash2,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import type {
+  EvolutionInboxItem,
+  MemoryCardKind,
+  MemoryRecord,
+  MemoryScope,
+} from '@harness/api-contracts';
 import { apiFetch, type ExperienceNote } from '../api';
-import { memoryApi, type DataSourceKind } from '../services/workbenchApi';
+import {
+  memoryApi,
+  type DataSourceKind,
+  type MemoryPrivacySettingsView,
+} from '../services/workbenchApi';
+import { MemoryRecallSandbox } from '../components/memory/MemoryRecallSandbox';
+import { MemoryCardItem } from '../components/memory/MemoryCardItem';
+import { copyTextToClipboard } from '../utils/clipboard';
 
-type KnowledgeTab = 'wiki' | 'memory' | 'inbox';
+type KnowledgeView = 'preferences' | 'facts' | 'pitfalls' | 'wiki' | 'inbox' | 'archived';
+
+const L1_TOKEN_BUDGET = 400;
+
+function estimateTokensApprox(text: string): number {
+  let cjk = 0;
+  for (const ch of text) {
+    if (/[\u4e00-\u9fff]/.test(ch)) cjk += 1;
+  }
+  const rest = text.length - cjk;
+  return Math.ceil(cjk * 1.1 + rest / 3.5);
+}
 
 export function NotesPage({
   notes,
@@ -21,7 +60,7 @@ export function NotesPage({
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [tab, setTab] = useState<KnowledgeTab>('wiki');
+  const [view, setView] = useState<KnowledgeView>('facts');
 
   // Wiki notes state (100% existing capability)
   const [creating, setCreating] = useState(false);
@@ -34,35 +73,96 @@ export function NotesPage({
   const [history, setHistory] = useState<{ id: string; rows: ExperienceNote[] }>();
   const [busy, setBusy] = useState(false);
 
-  // Track 5 Memory + Evolution Inbox state
-  const [memScope, setMemScope] = useState<MemoryScope | 'all'>('all');
+  // O-Memory V2 state
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
   const [memSource, setMemSource] = useState<DataSourceKind>('unavailable');
   const [creatingMem, setCreatingMem] = useState(false);
   const [newMemScope, setNewMemScope] = useState<MemoryScope>(activeWorkspaceDir ? 'project' : 'user');
+  const [newMemKind, setNewMemKind] = useState<MemoryCardKind>('fact');
   const [newMemTitle, setNewMemTitle] = useState('');
+  const [newMemSubject, setNewMemSubject] = useState('');
+  const [newMemPredicate, setNewMemPredicate] = useState('');
   const [newMemContent, setNewMemContent] = useState('');
   const [newMemTags, setNewMemTags] = useState('');
+  const [newMemPinned, setNewMemPinned] = useState(false);
+  const [conflictHint, setConflictHint] = useState<MemoryRecord[] | null>(null);
 
   const [inbox, setInbox] = useState<EvolutionInboxItem[]>([]);
   const [inboxSource, setInboxSource] = useState<DataSourceKind>('unavailable');
+  const [privacy, setPrivacy] = useState<MemoryPrivacySettingsView | null>(null);
+  const [exportingMd, setExportingMd] = useState(false);
 
   const split = (value: string) => value.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
 
   const loadMemoryData = useCallback(async () => {
-    const [mRes, iRes] = await Promise.all([
-      memoryApi.listMemories(memScope === 'all' ? undefined : memScope, activeWorkspaceDir),
+    const [mRes, iRes, pRes] = await Promise.all([
+      memoryApi.listMemories({ workspaceDir: activeWorkspaceDir }),
       memoryApi.listEvolutionInbox(activeWorkspaceDir),
+      memoryApi.getPrivacy().catch(() => ({ data: null, source: 'unavailable' as DataSourceKind })),
     ]);
     setMemories(mRes.data);
     setMemSource(mRes.source);
     setInbox(iRes.data);
     setInboxSource(iRes.source);
-  }, [memScope, activeWorkspaceDir, contractMock]);
+    setPrivacy(pRes.data);
+  }, [activeWorkspaceDir, contractMock]);
 
   useEffect(() => {
     void loadMemoryData();
   }, [loadMemoryData]);
+
+  const activeMemories = useMemo(
+    () => memories.filter((m) => (m.status ?? 'active') === 'active'),
+    [memories],
+  );
+  const archivedMemories = useMemo(
+    () => memories.filter((m) => m.status === 'archived'),
+    [memories],
+  );
+  const preferenceMemories = useMemo(
+    () => activeMemories.filter((m) => m.scope === 'user' || m.kind === 'preference'),
+    [activeMemories],
+  );
+  const factMemories = useMemo(
+    () =>
+      activeMemories.filter(
+        (m) =>
+          m.scope !== 'user' &&
+          m.kind !== 'preference' &&
+          m.kind !== 'pitfall' &&
+          m.kind !== 'sop',
+      ),
+    [activeMemories],
+  );
+  const pitfallMemories = useMemo(
+    () => activeMemories.filter((m) => m.kind === 'pitfall'),
+    [activeMemories],
+  );
+  const sopMemories = useMemo(
+    () => activeMemories.filter((m) => m.kind === 'sop'),
+    [activeMemories],
+  );
+  const pinnedL1 = useMemo(
+    () => activeMemories.filter((m) => Boolean(m.pinned)),
+    [activeMemories],
+  );
+  const l1EstimatedTokens = useMemo(
+    () =>
+      pinnedL1.reduce(
+        (sum, m) => sum + estimateTokensApprox(`${m.title}\n${m.content}`) + 8,
+        0,
+      ),
+    [pinnedL1],
+  );
+  const pendingInboxCount = inbox.filter((i) => i.status === 'pending').length;
+
+  function openNewMemoryForm(defaultKind: MemoryCardKind, defaultScope: MemoryScope, defaultPin = false) {
+    setNewMemKind(defaultKind);
+    setNewMemScope(defaultScope);
+    setNewMemPinned(defaultPin);
+    setConflictHint(null);
+    setCreatingMem(true);
+  }
 
   function openEditor(note?: ExperienceNote) {
     setEditing(note);
@@ -135,21 +235,62 @@ export function NotesPage({
   async function handleSaveMemory() {
     if (!newMemTitle.trim() || !newMemContent.trim()) return;
     try {
-      await memoryApi.saveMemory({
+      const res = await memoryApi.saveMemory({
         scope: newMemScope,
+        kind: newMemKind,
+        subject: newMemSubject.trim() || undefined,
+        predicate: newMemPredicate.trim() || undefined,
         title: newMemTitle.trim(),
         content: newMemContent.trim(),
         tags: split(newMemTags),
+        pinned: newMemPinned,
         workspaceDir: activeWorkspaceDir,
       });
       setCreatingMem(false);
       setNewMemTitle('');
+      setNewMemSubject('');
+      setNewMemPredicate('');
       setNewMemContent('');
       setNewMemTags('');
-      onToast('已保存持久化记忆');
+      setNewMemPinned(false);
+      if (res.conflicts && res.conflicts.length > 0) {
+        setConflictHint(res.conflicts);
+        onToast(`已保存记忆，检测到 ${res.conflicts.length} 条同主题候选冲突，可考虑使用「替代升级」`);
+      } else {
+        setConflictHint(null);
+        onToast('已保存记忆卡片');
+      }
       await loadMemoryData();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function handleToggleAutoLearn() {
+    if (!privacy) return;
+    try {
+      const next = await memoryApi.updatePrivacy({ autoLearnPaused: !privacy.autoLearnPaused });
+      setPrivacy(next);
+      onToast(next.autoLearnPaused ? '已暂停后台自动学习提炼' : '已恢复后台自动学习提炼');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '更新隐私设置失败', true);
+    }
+  }
+
+  async function handleExportMarkdown() {
+    setExportingMd(true);
+    try {
+      const res = await memoryApi.exportMarkdown(activeWorkspaceDir);
+      const copied = await copyTextToClipboard(res.markdown);
+      onToast(
+        copied
+          ? `已导出并复制 ${res.count} 条生效记忆的 Markdown 快照`
+          : `已生成 ${res.count} 条记忆的 Markdown 快照`,
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '导出失败（请先确保记忆隐私与导出后端就绪）', true);
+    } finally {
+      setExportingMd(false);
     }
   }
 
@@ -164,329 +305,250 @@ export function NotesPage({
     }
   }
 
-  const pendingInboxCount = inbox.filter((i) => i.status === 'pending').length;
+  const navTabs: Array<{ id: KnowledgeView; label: string; count: number; icon: typeof Brain }> = [
+    { id: 'preferences', label: '用户习惯', count: preferenceMemories.length, icon: UserCheck },
+    { id: 'facts', label: '项目事实', count: factMemories.length, icon: Brain },
+    { id: 'pitfalls', label: '避坑规则', count: pitfallMemories.length, icon: AlertTriangle },
+    { id: 'wiki', label: '常用流程与知识', count: notes.length + sopMemories.length, icon: BookOpen },
+    { id: 'inbox', label: '待审核', count: pendingInboxCount, icon: Inbox },
+    { id: 'archived', label: '历史与归档', count: archivedMemories.length, icon: Archive },
+  ];
+
+  const currentMemoryList =
+    view === 'preferences'
+      ? preferenceMemories
+      : view === 'facts'
+        ? factMemories
+        : view === 'pitfalls'
+          ? pitfallMemories
+          : view === 'archived'
+            ? archivedMemories
+            : [];
 
   return (
-    <div id="knowledge-top" className="max-w-4xl mx-auto px-6 py-7 space-y-6">
+    <div id="knowledge-top" className="max-w-5xl mx-auto px-6 py-7 space-y-6">
+      {/* Header + L1 Budget + Privacy Controls */}
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">记忆与领域知识</h1>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-            管理版本化领域知识、三层长期记忆（用户/项目/会话）以及任务完成后自动提炼的待审核沉淀队列。
+        <div className="space-y-1">
+          <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">记忆与知识中心</h1>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            四层记忆与双时间轴知识库：L1 置顶核心习惯受 400 Token 预算保护不破坏 KV Cache，L2 项目知识与避坑规则按需两段式召回。
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {privacy && (
+            <button
+              type="button"
+              onClick={() => void handleToggleAutoLearn()}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-medium transition ${
+                privacy.autoLearnPaused
+                  ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300'
+                  : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] text-zinc-700 dark:text-zinc-200'
+              }`}
+            >
+              {privacy.autoLearnPaused ? <PlayCircle className="w-3.5 h-3.5" /> : <PauseCircle className="w-3.5 h-3.5" />}
+              {privacy.autoLearnPaused ? '自动学习已暂停' : '自动学习运行中'}
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setTab('wiki')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
-              tab === 'wiki'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-            }`}
+            disabled={exportingMd}
+            onClick={() => void handleExportMarkdown()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] text-zinc-700 dark:text-zinc-200 hover:border-zinc-300 disabled:opacity-40"
           >
-            <BookOpen className="w-3.5 h-3.5" />
-            领域知识 ({notes.length})
+            <Download className="w-3.5 h-3.5" />
+            {exportingMd ? '导出中...' : '导出 Markdown'}
           </button>
-          <button
-            type="button"
-            onClick={() => setTab('memory')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
-              tab === 'memory'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-            }`}
-          >
-            <Brain className="w-3.5 h-3.5" />
-            长期记忆 ({memories.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('inbox')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
-              tab === 'inbox'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-            }`}
-          >
-            <Inbox className="w-3.5 h-3.5" />
-            待审核沉淀 {pendingInboxCount > 0 ? `(${pendingInboxCount})` : ''}
-          </button>
+          {memSource !== 'unavailable' && (
+            <button
+              type="button"
+              onClick={() =>
+                openNewMemoryForm(
+                  view === 'preferences' ? 'preference' : view === 'pitfalls' ? 'pitfall' : 'fact',
+                  view === 'preferences' ? 'user' : activeWorkspaceDir ? 'project' : 'user',
+                  view === 'preferences',
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              新增记忆卡片
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Tab 1: Existing Versioned Domain Wiki Notes */}
-      {tab === 'wiki' && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between text-xs text-zinc-500">
-            <span>启用后按标题、标签、系统与必需工具自动匹配，每轮最多注入 3 条 / 3000 字符。</span>
-            <button
-              type="button"
-              onClick={() => openEditor()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              新建笔记
+      {/* L1 KV-Cache Core Budget Strip */}
+      <div className="rounded-2xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-2.5">
+          <Pin className="w-4 h-4 text-emerald-500 shrink-0" />
+          <div>
+            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+              L1 常驻核心记忆快照 ({pinnedL1.length} 条置顶)
+            </span>
+            <span className="text-zinc-500 ml-2">
+              仅置顶项进入稳定 System Prompt 前缀，按 ID 确定性排序，零时间戳扰动
+            </span>
+          </div>
+        </div>
+        <div className="flex items-center gap-2.5 tabular-nums">
+          <span
+            className={`font-mono font-medium ${
+              l1EstimatedTokens > L1_TOKEN_BUDGET
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-emerald-600 dark:text-emerald-400'
+            }`}
+          >
+            约 {l1EstimatedTokens} / {L1_TOKEN_BUDGET} Tokens
+          </span>
+          <div className="w-24 h-1.5 rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">
+            <div
+              className={`h-full ${l1EstimatedTokens > L1_TOKEN_BUDGET ? 'bg-amber-500' : 'bg-emerald-500'}`}
+              style={{ width: `${Math.min(100, (l1EstimatedTokens / L1_TOKEN_BUDGET) * 100)}%` }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Live Two-Stage Recall Debugger */}
+      {memSource !== 'unavailable' && (
+        <MemoryRecallSandbox activeWorkspaceDir={activeWorkspaceDir} onToast={onToast} />
+      )}
+
+      {/* Primary View Switcher */}
+      <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-xs w-fit max-w-full">
+        {navTabs.map(({ id, label, count, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setView(id)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
+              view === id
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Icon className="w-3.5 h-3.5" />
+            <span>{label}</span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-200/70 dark:bg-zinc-700/70 tabular-nums">
+              {count}
+            </span>
+          </button>
+        ))}
+      </div>
+
+      {/* Create Memory Card Form */}
+      {creatingMem && (
+        <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/60 bg-white dark:bg-[#16161a] p-5 space-y-3 text-xs shadow-sm">
+          <div className="flex items-center justify-between font-semibold text-sm">
+            <span>新增结构化记忆卡片</span>
+            <button type="button" onClick={() => setCreatingMem(false)} className="text-zinc-400">
+              <X className="w-4 h-4" />
             </button>
           </div>
-
-          {creating && (
-            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3 shadow-sm">
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-medium">
-                  {editing ? `编辑知识 (v${editing.version})` : '新增知识'}
-                </span>
-                <button type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
+          <div className="grid sm:grid-cols-4 gap-3">
+            <select
+              value={newMemKind}
+              onChange={(e) => setNewMemKind(e.target.value as MemoryCardKind)}
+              className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2"
+            >
+              <option value="preference">用户习惯 (preference)</option>
+              <option value="fact">项目事实 (fact)</option>
+              <option value="decision">架构决策 (decision)</option>
+              <option value="pitfall">避坑规则 (pitfall)</option>
+              <option value="sop">常用流程 (sop)</option>
+            </select>
+            <select
+              value={newMemScope}
+              onChange={(e) => setNewMemScope(e.target.value as MemoryScope)}
+              className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2"
+            >
+              <option value="user">用户全局 (user)</option>
+              {activeWorkspaceDir && <option value="project">项目共享 (project)</option>}
+              {activeWorkspaceDir && <option value="workspace">当前 Worktree (workspace)</option>}
+            </select>
+            <input
+              value={newMemSubject}
+              onChange={(e) => setNewMemSubject(e.target.value)}
+              placeholder="主题 Subject（可选，用于冲突识别）"
+              className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
+            />
+            <input
+              value={newMemPredicate}
+              onChange={(e) => setNewMemPredicate(e.target.value)}
+              placeholder="属性 Predicate（可选，如 framework）"
+              className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
+            />
+          </div>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <input
+              value={newMemTitle}
+              onChange={(e) => setNewMemTitle(e.target.value)}
+              placeholder="记忆标题（例如：后端 HTTP 框架采用 Hono）"
+              className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
+            />
+            <input
+              value={newMemTags}
+              onChange={(e) => setNewMemTags(e.target.value)}
+              placeholder="标签（逗号分隔，例如：backend, hono）"
+              className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
+            />
+          </div>
+          <textarea
+            value={newMemContent}
+            onChange={(e) => setNewMemContent(e.target.value)}
+            rows={3}
+            placeholder="记忆正文内容（落盘前会自动过滤 Bearer / Secret 等敏感凭据）..."
+            className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent p-3"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300 cursor-pointer">
               <input
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="笔记标题（例如：部署 Ubuntu 服务的标准步骤）"
-                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-sm"
+                type="checkbox"
+                checked={newMemPinned}
+                onChange={(e) => setNewMemPinned(e.target.checked)}
+                className="rounded"
               />
-              <div className="grid gap-3 sm:grid-cols-3 text-xs text-zinc-500">
-                {(
-                  [
-                    ['匹配标签', tags, setTags, '部署，构建'],
-                    ['系统限制', systems, setSystems, 'win32, linux, darwin'],
-                    ['必需工具', tools, setTools, 'read_file, run_command'],
-                  ] as const
-                ).map(([label, value, set, hint]) => (
-                  <label key={label}>
-                    {label}
-                    <input
-                      value={value}
-                      onChange={(e) => set(e.target.value)}
-                      placeholder={hint}
-                      className="mt-1 w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-transparent p-2 text-zinc-900 dark:text-zinc-100"
-                    />
-                  </label>
-                ))}
-              </div>
-              <textarea
-                value={content}
-                onChange={(e) => setContent(e.target.value)}
-                rows={5}
-                placeholder="写下希望助手记住的规范、命令或避坑注意事项..."
-                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-3 text-sm"
-              />
-              <div className="flex justify-end items-center">
-                <span className="mr-auto text-xs text-zinc-500 tabular-nums">
-                  {title.trim().length + content.trim().length + 8} / 3000 字符
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleSave()}
-                  disabled={
-                    busy || !title.trim() || !content.trim() || title.trim().length + content.trim().length + 8 > 3000
-                  }
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40"
-                >
-                  保存笔记
-                </button>
-              </div>
-            </div>
-          )}
-
-          {notes.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-12 text-center space-y-2">
-              <BookOpen className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
-              <div className="text-sm text-zinc-500">还没有经验笔记</div>
-              <div className="text-xs text-zinc-400">
-                可手动新建，或在对话完成后点击消息下方的「总结为经验笔记」自动提炼。
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {notes.map((n) => (
-                <div
-                  key={n.id}
-                  className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-2.5"
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{n.title}</h3>
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => void handleToggle(n)}
-                        className={`text-xs px-2.5 py-1 rounded-full font-medium transition ${
-                          n.enabled
-                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
-                            : 'bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400'
-                        }`}
-                      >
-                        {n.enabled ? '生效中' : '已停用'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDelete(n.id)}
-                        className="text-zinc-400 hover:text-rose-500"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-500">
-                    <span>v{n.version ?? 1}</span>
-                    {n.tags.map((tag, i) => (
-                      <span key={i}>#{tag}</span>
-                    ))}
-                    {n.envConstraints?.os?.length ? <span>系统 {n.envConstraints.os.join(' / ')}</span> : null}
-                    {n.envConstraints?.requiredCapabilities?.length ? (
-                      <span>依赖 {n.envConstraints.requiredCapabilities.join(', ')}</span>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="ml-auto text-indigo-600 dark:text-indigo-300"
-                      onClick={() => {
-                        openEditor(n);
-                        document.getElementById('knowledge-top')?.scrollIntoView();
-                      }}
-                    >
-                      编辑
-                    </button>
-                    {(n.version ?? 1) > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => (history?.id === n.id ? setHistory(undefined) : void revisions(n.id))}
-                      >
-                        {history?.id === n.id ? '收起版本' : '版本历史'}
-                      </button>
-                    )}
-                  </div>
-                  <p className="text-sm text-zinc-600 dark:text-zinc-300 whitespace-pre-wrap break-words leading-relaxed">
-                    {n.content}
-                  </p>
-                  {history?.id === n.id &&
-                    history.rows.map((old) => (
-                      <details key={old.version} className="border-t border-zinc-200 dark:border-zinc-700 pt-2 text-xs">
-                        <summary className="cursor-pointer">
-                          v{old.version} | {old.title} | {old.enabled ? '启用' : '停用'} | {new Date(old.updatedAt).toLocaleString()}
-                        </summary>
-                        <p className="my-2 whitespace-pre-wrap break-words">{old.content}</p>
-                        <button
-                          type="button"
-                          className="text-indigo-600 dark:text-indigo-300"
-                          onClick={() => void revisions(n.id, old.version)}
-                        >
-                          恢复这一版及启用状态
-                        </button>
-                      </details>
-                    ))}
-                </div>
-              ))}
-            </div>
-          )}
+              <span>置顶为 L1 核心记忆（常驻 System Prompt 前缀，不建议勾选过多以保持在 400 Token 内）</span>
+            </label>
+            <button
+              type="button"
+              disabled={!newMemTitle.trim() || !newMemContent.trim()}
+              onClick={() => void handleSaveMemory()}
+              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+            >
+              保存记忆卡片
+            </button>
+          </div>
         </div>
       )}
 
-      {/* Tab 2: 3-Tier Persistent Memory (Track 5 Contract) */}
-      {tab === 'memory' && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex items-center gap-1 text-xs">
-              {(
-                [
-                  ['all', '全部'],
-                  ['user', '用户全局'],
-                  ['project', '项目工作区'],
-                  ['session', '会话临时'],
-                ] as const
-              ).map(([val, label]) => (
-                <button
-                  key={val}
-                  type="button"
-                  onClick={() => setMemScope(val)}
-                  className={`px-2.5 py-1 rounded-lg transition ${
-                    memScope === val
-                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-medium'
-                      : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-500'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-              {memSource === 'contract_preview' && (
-                <span className="ml-2 text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-                  契约预览
-                </span>
-              )}
-            </div>
-
-            {memSource !== 'unavailable' && (
-              <button
-                type="button"
-                onClick={() => setCreatingMem(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                新增记忆
-              </button>
-            )}
+      {conflictHint && conflictHint.length > 0 && (
+        <div className="rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 text-xs space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-amber-800 dark:text-amber-200">
+              检测到同主题同属性（Subject + Predicate）既有生效记忆，建议对旧卡片执行「替代升级」以保持双时间轴一致
+            </span>
+            <button type="button" onClick={() => setConflictHint(null)} className="text-amber-600">
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
+          <div className="text-amber-700 dark:text-amber-300">
+            {conflictHint.map((c) => `${c.title} (${c.id})`).join(' | ')}
+          </div>
+        </div>
+      )}
 
-          {creatingMem && (
-            <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3 text-xs">
-              <div className="flex items-center justify-between font-semibold text-sm">
-                <span>新增持久化记忆</span>
-                <button type="button" onClick={() => setCreatingMem(false)} className="text-zinc-400">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="grid sm:grid-cols-3 gap-3">
-                <select
-                  value={newMemScope}
-                  onChange={(e) => setNewMemScope(e.target.value as MemoryScope)}
-                  className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2"
-                >
-                  <option value="user">用户全局偏好</option>
-                  {activeWorkspaceDir && <option value="project">项目长期规范</option>}
-                </select>
-                <input
-                  value={newMemTitle}
-                  onChange={(e) => setNewMemTitle(e.target.value)}
-                  placeholder="记忆标题"
-                  className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
-                />
-                <input
-                  value={newMemTags}
-                  onChange={(e) => setNewMemTags(e.target.value)}
-                  placeholder="标签（逗号分隔）"
-                  className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
-                />
-              </div>
-              <textarea
-                value={newMemContent}
-                onChange={(e) => setNewMemContent(e.target.value)}
-                rows={3}
-                placeholder="记忆正文内容..."
-                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent p-3"
-              />
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  disabled={!newMemTitle.trim() || !newMemContent.trim()}
-                  onClick={() => void handleSaveMemory()}
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
-                >
-                  保存记忆
-                </button>
-              </div>
-            </div>
-          )}
-
+      {/* Memory Card Views: preferences / facts / pitfalls / archived */}
+      {(view === 'preferences' || view === 'facts' || view === 'pitfalls' || view === 'archived') && (
+        <div className="space-y-3">
           {memSource === 'unavailable' ? (
             <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
               <Brain className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
               <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-                等待 Track 5（三层长期记忆）后端合并
+                当前未连接到长期记忆后端
               </div>
-              <p className="text-xs text-zinc-500 max-w-md mx-auto">
-                待 `/api/v2/memory` 路由合并后即可启用。现在你可以先在「领域知识」中管理笔记，或开启契约预览查看界面。
-              </p>
               {onToggleContractMock && (
                 <button
                   type="button"
@@ -498,41 +560,195 @@ export function NotesPage({
                 </button>
               )}
             </div>
-          ) : (
-            <div className="space-y-3">
-              {memories.map((m) => (
-                <div
-                  key={m.id}
-                  className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-4 space-y-2 text-xs"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">{m.title}</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 font-medium">
-                        {m.scope}
-                      </span>
-                      <span className="text-[10px] text-zinc-400">
-                        {m.source === 'auto_distilled' ? '自动提炼' : '手动录入'} | 命中 {m.hits} 次
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void memoryApi.deleteMemory(m.id).then(loadMemoryData)}
-                      className="text-zinc-400 hover:text-rose-500"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <p className="text-zinc-600 dark:text-zinc-300 leading-relaxed">{m.content}</p>
-                </div>
-              ))}
+          ) : currentMemoryList.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center text-xs text-zinc-400">
+              该分类下暂无记忆卡片
             </div>
+          ) : (
+            currentMemoryList.map((m) => (
+              <MemoryCardItem key={m.id} memory={m} onMutated={loadMemoryData} onToast={onToast} />
+            ))
           )}
         </div>
       )}
 
-      {/* Tab 3: Auto-Distilled Evolution Inbox (Track 5 Contract) */}
-      {tab === 'inbox' && (
+      {/* View: SOP & Versioned Domain Wiki Notes */}
+      {view === 'wiki' && (
+        <div className="space-y-5">
+          {sopMemories.length > 0 && (
+            <div className="space-y-3">
+              <div className="text-xs font-semibold text-zinc-500">已转正的常用流程 (SOP 记忆卡片)</div>
+              {sopMemories.map((m) => (
+                <MemoryCardItem key={m.id} memory={m} onMutated={loadMemoryData} onToast={onToast} />
+              ))}
+            </div>
+          )}
+
+          <div className="space-y-4">
+            <div className="flex items-center justify-between text-xs text-zinc-500">
+              <span>版本化领域知识：启用后按标题、标签、系统与必需工具自动匹配。</span>
+              <button
+                type="button"
+                onClick={() => openEditor()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                新建领域笔记
+              </button>
+            </div>
+
+            {creating && (
+              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3 shadow-sm">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-medium">
+                    {editing ? `编辑知识 (v${editing.version})` : '新增知识'}
+                  </span>
+                  <button type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <input
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="笔记标题（例如：部署 Ubuntu 服务的标准步骤）"
+                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-sm"
+                />
+                <div className="grid gap-3 sm:grid-cols-3 text-xs text-zinc-500">
+                  {(
+                    [
+                      ['匹配标签', tags, setTags, '部署，构建'],
+                      ['系统限制', systems, setSystems, 'win32, linux, darwin'],
+                      ['必需工具', tools, setTools, 'read_file, run_command'],
+                    ] as const
+                  ).map(([label, value, set, hint]) => (
+                    <label key={label}>
+                      {label}
+                      <input
+                        value={value}
+                        onChange={(e) => set(e.target.value)}
+                        placeholder={hint}
+                        className="mt-1 w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-transparent p-2 text-zinc-900 dark:text-zinc-100"
+                      />
+                    </label>
+                  ))}
+                </div>
+                <textarea
+                  value={content}
+                  onChange={(e) => setContent(e.target.value)}
+                  rows={5}
+                  placeholder="写下希望助手记住的规范、命令或避坑注意事项..."
+                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-3 text-sm"
+                />
+                <div className="flex justify-end items-center">
+                  <span className="mr-auto text-xs text-zinc-500 tabular-nums">
+                    {title.trim().length + content.trim().length + 8} / 3000 字符
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleSave()}
+                    disabled={
+                      busy || !title.trim() || !content.trim() || title.trim().length + content.trim().length + 8 > 3000
+                    }
+                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40"
+                  >
+                    保存笔记
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {notes.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-2">
+                <BookOpen className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
+                <div className="text-sm text-zinc-500">还没有领域知识笔记</div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {notes.map((n) => (
+                  <div
+                    key={n.id}
+                    className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{n.title}</h3>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggle(n)}
+                          className={`text-xs px-2.5 py-1 rounded-full font-medium transition ${
+                            n.enabled
+                              ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                              : 'bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400'
+                          }`}
+                        >
+                          {n.enabled ? '生效中' : '已停用'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(n.id)}
+                          className="text-zinc-400 hover:text-rose-500"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-500">
+                      <span>v{n.version ?? 1}</span>
+                      {n.tags.map((tag, i) => (
+                        <span key={i}>#{tag}</span>
+                      ))}
+                      {n.envConstraints?.os?.length ? <span>系统 {n.envConstraints.os.join(' / ')}</span> : null}
+                      {n.envConstraints?.requiredCapabilities?.length ? (
+                        <span>依赖 {n.envConstraints.requiredCapabilities.join(', ')}</span>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="ml-auto text-indigo-600 dark:text-indigo-300"
+                        onClick={() => {
+                          openEditor(n);
+                          document.getElementById('knowledge-top')?.scrollIntoView();
+                        }}
+                      >
+                        编辑
+                      </button>
+                      {(n.version ?? 1) > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => (history?.id === n.id ? setHistory(undefined) : void revisions(n.id))}
+                        >
+                          {history?.id === n.id ? '收起版本' : '版本历史'}
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-sm text-zinc-600 dark:text-zinc-300 whitespace-pre-wrap break-words leading-relaxed">
+                      {n.content}
+                    </p>
+                    {history?.id === n.id &&
+                      history.rows.map((old) => (
+                        <details key={old.version} className="border-t border-zinc-200 dark:border-zinc-700 pt-2 text-xs">
+                          <summary className="cursor-pointer">
+                            v{old.version} | {old.title} | {old.enabled ? '启用' : '停用'} | {new Date(old.updatedAt).toLocaleString()}
+                          </summary>
+                          <p className="my-2 whitespace-pre-wrap break-words">{old.content}</p>
+                          <button
+                            type="button"
+                            className="text-indigo-600 dark:text-indigo-300"
+                            onClick={() => void revisions(n.id, old.version)}
+                          >
+                            恢复这一版及启用状态
+                          </button>
+                        </details>
+                      ))}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* View: Auto-Distilled Evolution Inbox */}
+      {view === 'inbox' && (
         <div className="space-y-3">
           {inboxSource === 'contract_preview' && (
             <div className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
@@ -540,21 +756,8 @@ export function NotesPage({
             </div>
           )}
           {inboxSource === 'unavailable' ? (
-            <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center space-y-3">
-              <Inbox className="w-8 h-8 text-zinc-300 dark:text-zinc-700 mx-auto" />
-              <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
-                等待 Track 5（任务后零打扰自动沉淀队列）后端合并
-              </div>
-              {onToggleContractMock && (
-                <button
-                  type="button"
-                  onClick={onToggleContractMock}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  开启契约预览
-                </button>
-              )}
+            <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center text-xs text-zinc-400">
+              当前未连接到自动沉淀队列
             </div>
           ) : inbox.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-zinc-200 dark:border-zinc-800 p-10 text-center text-xs text-zinc-400">

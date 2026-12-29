@@ -560,7 +560,17 @@ export function MinimalComposer({
           <div className="flex items-center gap-3 tabular-nums">
             <span>{runtimeKind === 'cloud' ? '云端服务模式' : '桌面本机模式'}</span>
             {workspaceContext.rulesFile && (
-              <span className="text-zinc-500 dark:text-zinc-400">规范: {workspaceContext.rulesFile}</span>
+              <span
+                className="text-zinc-500 dark:text-zinc-400"
+                title={
+                  workspaceContext.rulesTruncated
+                    ? `规则文件共 ${workspaceContext.rulesBytes ?? 0} 字节，已附带文件路径指针供 Agent 按需分段读取`
+                    : undefined
+                }
+              >
+                规范: {workspaceContext.rulesFile}
+                {workspaceContext.rulesTruncated ? ' (超长指针)' : ''}
+              </span>
             )}
             {contractMock && (
               <span className="text-amber-600 dark:text-amber-400 font-medium">契约预览已开启</span>

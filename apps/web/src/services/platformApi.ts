@@ -725,4 +725,64 @@ export const opsApi = {
   },
 };
 
+export interface RuntimeStrategyDescriptorView {
+  id: string;
+  name: string;
+  description: string;
+  capabilities?: {
+    streaming?: boolean;
+    parallelNodes?: boolean;
+    externalWorker?: boolean;
+  };
+}
+
+export interface RuntimeStrategiesSnapshot {
+  defaultStrategyId: string;
+  strategies: RuntimeStrategyDescriptorView[];
+}
+
+export const runtimeStrategiesApi = {
+  async list(): Promise<DomainResult<RuntimeStrategiesSnapshot | null>> {
+    return fetchPlatformWithFallback(
+      () => apiFetch<RuntimeStrategiesSnapshot>('/api/v2/runtime-strategies'),
+      () => ({
+        defaultStrategyId: 'linear',
+        strategies: [
+          {
+            id: 'linear',
+            name: '线性单循环运行时',
+            description: '默认轻量单线工具循环，保护主对话 KV Cache 连续前缀。',
+            capabilities: { streaming: true },
+          },
+          {
+            id: 'dag',
+            name: 'ReAct-DAG 并行状态图运行时',
+            description: '按依赖边拆分多节点并行执行，失败时仅重跑最小失效闭包。',
+            capabilities: { streaming: true, parallelNodes: true },
+          },
+        ],
+      }),
+      null,
+    );
+  },
+
+  async setDefault(strategyId: string): Promise<RuntimeStrategiesSnapshot> {
+    if (isContractMockEnabled()) {
+      const current = await this.list();
+      return {
+        defaultStrategyId: strategyId,
+        strategies: current.data?.strategies ?? [],
+      };
+    }
+    const res = await apiFetch<{ ok: boolean } & RuntimeStrategiesSnapshot>('/api/v2/runtime-strategies/default', {
+      method: 'PUT',
+      body: JSON.stringify({ strategyId }),
+    });
+    return {
+      defaultStrategyId: res.defaultStrategyId,
+      strategies: res.strategies,
+    };
+  },
+};
+
 export type { DataSourceKind };

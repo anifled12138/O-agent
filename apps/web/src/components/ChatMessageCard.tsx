@@ -17,9 +17,12 @@ import {
   Pencil,
   FileText,
   Image as ImageIcon,
+  Brain,
+  AlertTriangle,
 } from 'lucide-react';
 import type { MountedUiPanelView } from '@harness/api-contracts';
 import type { ChatMessageItem, StructuredDiff, ToolCallTrace, UiArtifactPayload } from '../api';
+import { memoryApi } from '../services/workbenchApi';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { DiffViewer } from './DiffViewer';
 import { UiArtifactCard } from './UiArtifactCard';
@@ -78,8 +81,115 @@ function toolFriendlyLabel(name: string): string {
     promote_tool: '固化升级自举工具',
     save_skill: '沉淀可复用项目技能',
     register_automation: '注册定时自动化任务',
+    recall_memory: '检索长期记忆',
+    compact_context: '压缩对话上下文',
+    delegate_codex_worker: '派发 Codex CLI 隔离编码',
+    delegate_a2a_task: '委派远端 A2A 代理任务',
+    lsp_diagnostics: 'LSP 静态诊断检查',
+    git_status: '查看 Git 变更状态',
+    git_diff: '查看 Git 差异',
+    apply_patch: '应用结构化代码补丁',
+    browser_control: '浏览器自动化与视觉交互',
   };
   return map[name] ?? `调用工具 ${name}`;
+}
+
+interface RecalledMemorySummaryItem {
+  id: string;
+  title: string;
+  kind?: string;
+}
+
+function extractMemoryRecalls(toolCalls: ToolCallTrace[]): {
+  count: number;
+  zeroRecallOnly: boolean;
+  items: RecalledMemorySummaryItem[];
+} {
+  const recallCalls = toolCalls.filter((tc) => tc.name === 'recall_memory' && tc.status === 'done');
+  if (recallCalls.length === 0) return { count: 0, zeroRecallOnly: false, items: [] };
+  const map = new Map<string, RecalledMemorySummaryItem>();
+  let allZero = true;
+  for (const tc of recallCalls) {
+    const out = tc.output as { zeroRecall?: boolean; items?: Array<{ id?: string; title?: string; kind?: string }> } | null;
+    if (!out || typeof out !== 'object') continue;
+    if (!out.zeroRecall) allZero = false;
+    if (Array.isArray(out.items)) {
+      for (const item of out.items) {
+        if (typeof item?.id === 'string' && typeof item?.title === 'string' && !map.has(item.id)) {
+          map.set(item.id, { id: item.id, title: item.title, kind: item.kind });
+        }
+      }
+    }
+  }
+  const items = [...map.values()];
+  return { count: items.length, zeroRecallOnly: allZero && items.length === 0, items };
+}
+
+function MemoryRecallPill({
+  toolCalls,
+  onToast,
+}: {
+  toolCalls: ToolCallTrace[];
+  onToast?: (msg: string, err?: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [flaggedIds, setFlaggedIds] = useState<Record<string, boolean>>({});
+  const summary = extractMemoryRecalls(toolCalls);
+  if (summary.count === 0 && !summary.zeroRecallOnly) return null;
+
+  async function handleFlag(id: string) {
+    try {
+      await memoryApi.reportCounterexample(id);
+      setFlaggedIds((prev) => ({ ...prev, [id]: true }));
+      onToast?.('已将该记忆标记为反例，后续召回权重将自动下降');
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : '标记反例失败', true);
+    }
+  }
+
+  return (
+    <div className="rounded-xl border border-indigo-200/70 dark:border-indigo-900/50 bg-indigo-50/40 dark:bg-indigo-950/20 text-xs overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/5 transition"
+      >
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          <Brain className="w-3.5 h-3.5" />
+          {summary.zeroRecallOnly
+            ? '本轮记忆检索: 零召回 (0 额外 Token)'
+            : `本轮使用了 ${summary.count} 条长期记忆`}
+        </span>
+        {summary.items.length > 0 &&
+          (open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />)}
+      </button>
+      {open && summary.items.length > 0 && (
+        <div className="border-t border-indigo-200/60 dark:border-indigo-900/40 px-3 py-2 space-y-1.5 bg-white/70 dark:bg-zinc-950/50">
+          {summary.items.map((item) => (
+            <div key={item.id} className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {item.kind && (
+                  <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 text-[10px]">
+                    {item.kind}
+                  </span>
+                )}
+                <span className="text-zinc-700 dark:text-zinc-200 truncate">{item.title}</span>
+              </div>
+              <button
+                type="button"
+                disabled={flaggedIds[item.id]}
+                onClick={() => void handleFlag(item.id)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-500 hover:text-amber-600 disabled:opacity-40 shrink-0"
+              >
+                <AlertTriangle className="w-3 h-3" />
+                {flaggedIds[item.id] ? '已记反例' : '内容有误'}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function extractDiff(output: unknown): StructuredDiff | null {
@@ -391,6 +501,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
 
       {message.toolCalls.length > 0 && (
         <div className="space-y-1.5">
+          <MemoryRecallPill toolCalls={message.toolCalls} onToast={pluginCtx?.onToast} />
           {message.toolCalls.map((tc) => (
             <ToolCallRow key={tc.id} tool={tc} pluginCtx={pluginCtx} />
           ))}
@@ -488,7 +599,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             <span className="ml-auto font-mono text-[11px] text-zinc-400 whitespace-nowrap shrink-0">
               {message.usage.totalTokens.toLocaleString()} tokens
               {message.usage.cachedPromptTokens > 0
-                ? ` · 缓存命中 ${message.usage.cachedPromptTokens.toLocaleString()}`
+                ? ` | 缓存命中 ${message.usage.cachedPromptTokens.toLocaleString()}`
                 : ''}
             </span>
           )}

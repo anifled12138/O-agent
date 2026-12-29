@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Activity, CheckCircle2, RefreshCw, ShieldCheck, Sparkles, XCircle } from 'lucide-react';
+import { Activity, CheckCircle2, Play, RefreshCw, ShieldCheck, Sparkles, XCircle } from 'lucide-react';
 import type { DeploymentHealthSummary, EvalSuiteSummary } from '@harness/api-contracts';
 import { evalApi, type DataSourceKind } from '../../services/workbenchApi';
 
@@ -7,15 +7,18 @@ export function EvalHealthPane({
   runtimeKind,
   contractMock,
   onToggleContractMock,
+  onToast,
 }: {
   runtimeKind: 'cloud' | 'local';
   contractMock: boolean;
   onToggleContractMock: () => void;
+  onToast?: (msg: string, err?: boolean) => void;
 }) {
   const [source, setSource] = useState<DataSourceKind>('unavailable');
   const [suites, setSuites] = useState<EvalSuiteSummary[]>([]);
   const [health, setHealth] = useState<DeploymentHealthSummary | null>(null);
   const [loading, setLoading] = useState(false);
+  const [runningSuiteId, setRunningSuiteId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -32,6 +35,22 @@ export function EvalHealthPane({
   useEffect(() => {
     void load();
   }, [load]);
+
+  async function handleRunSuite(suiteId: string) {
+    setRunningSuiteId(suiteId);
+    try {
+      const res = await evalApi.runSuite(suiteId);
+      onToast?.(
+        `评测完成: ${res.report.passedCases}/${res.report.totalCases} 通过 (${Math.round(res.report.passRate * 100)}%)`,
+        !res.ok,
+      );
+      await load();
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : '运行评测失败', true);
+    } finally {
+      setRunningSuiteId(null);
+    }
+  }
 
   if (source === 'unavailable') {
     return (
@@ -109,16 +128,35 @@ export function EvalHealthPane({
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{suite.name}</h3>
               <p className="text-xs text-zinc-500 mt-0.5">{suite.description}</p>
             </div>
-            {suite.lastRun && (
-              <div className="flex items-center gap-3 text-xs tabular-nums">
-                <span className="px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-semibold">
-                  通过率 {Math.round(suite.lastRun.passRate * 100)}% ({suite.lastRun.passedCases}/{suite.lastRun.totalCases})
-                </span>
-                <span className="text-zinc-500">
-                  缓存命中 {Math.round(suite.lastRun.cacheHitRate * 100)}%
-                </span>
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-2.5 text-xs tabular-nums">
+              {suite.lastRun && (
+                <>
+                  <span
+                    className={`px-2.5 py-1 rounded-full font-semibold ${
+                      suite.lastRun.passRate >= 1
+                        ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    通过率 {Math.round(suite.lastRun.passRate * 100)}% ({suite.lastRun.passedCases}/{suite.lastRun.totalCases})
+                  </span>
+                  <span className="text-zinc-500">
+                    缓存命中 {Math.round(suite.lastRun.cacheHitRate * 100)}%
+                  </span>
+                </>
+              )}
+              {suite.id === 'omemory-bench' && source === 'live' && (
+                <button
+                  type="button"
+                  disabled={runningSuiteId === suite.id}
+                  onClick={() => void handleRunSuite(suite.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  {runningSuiteId === suite.id ? '运行中...' : '立即运行基准'}
+                </button>
+              )}
+            </div>
           </div>
 
           {suite.lastRun && (

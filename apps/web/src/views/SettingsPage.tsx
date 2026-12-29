@@ -245,6 +245,7 @@ export function SettingsPage({
           runtimeKind={runtimeKind}
           contractMock={contractMock}
           onToggleContractMock={onToggleContractMock}
+          onToast={onToast}
         />
       )}
 

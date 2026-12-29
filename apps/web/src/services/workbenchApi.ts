@@ -10,8 +10,12 @@ import type {
   GitFileDiff,
   GitStatusSummary,
   LspDiagnosticItem,
+  MemoryCardKind,
+  MemoryLifecycleStatus,
   MemoryRecord,
   MemoryScope,
+  RecallMemoryRequest,
+  RecallMemoryResult,
   SubagentRoleProfile,
   SubagentTaskView,
 } from '@harness/api-contracts';
@@ -56,12 +60,30 @@ async function fetchWithContractFallback<T>(
 export interface WorkspaceProjectContextView {
   rulesFile?: string | null;
   rulesContent?: string;
+  rulesTruncated?: boolean;
+  rulesPath?: string;
+  rulesBytes?: number;
   skills: Array<{
     name: string;
     description: string;
     relPath: string;
     scope: 'workspace' | 'global';
   }>;
+}
+
+export interface MemoryPrivacySettingsView {
+  autoLearnPaused: boolean;
+  isolatedProjectIds: string[];
+  updatedAt: string;
+}
+
+export interface MemoryVersionSnapshot {
+  version: number;
+  title: string;
+  content: string;
+  tags: string[];
+  enabled: boolean;
+  updatedAt: string;
 }
 
 export const workspaceContextApi = {
@@ -204,10 +226,28 @@ export const agentsApi = {
 };
 
 export const memoryApi = {
-  async listMemories(scope?: MemoryScope, workspaceDir?: string): Promise<DomainResult<MemoryRecord[]>> {
+  async listMemories(
+    scopeOrOpts?:
+      | MemoryScope
+      | {
+          scope?: MemoryScope;
+          status?: MemoryLifecycleStatus;
+          pinned?: boolean;
+          workspaceDir?: string;
+          projectId?: string;
+        },
+    legacyWorkspaceDir?: string,
+  ): Promise<DomainResult<MemoryRecord[]>> {
+    const opts =
+      typeof scopeOrOpts === 'string' || scopeOrOpts === undefined
+        ? { scope: scopeOrOpts, workspaceDir: legacyWorkspaceDir }
+        : scopeOrOpts;
     const params = new URLSearchParams();
-    if (scope) params.set('scope', scope);
-    if (workspaceDir) params.set('workspaceDir', workspaceDir);
+    if (opts.scope) params.set('scope', opts.scope);
+    if (opts.status) params.set('status', opts.status);
+    if (opts.pinned !== undefined) params.set('pinned', opts.pinned ? '1' : '0');
+    if (opts.workspaceDir) params.set('workspaceDir', opts.workspaceDir);
+    if (opts.projectId) params.set('projectId', opts.projectId);
     const qs = params.toString() ? `?${params.toString()}` : '';
     return fetchWithContractFallback(
       async () => {
@@ -215,7 +255,12 @@ export const memoryApi = {
         return res.memories ?? [];
       },
       () =>
-        contractPreviewStore.memories.filter((m) => (!scope || m.scope === scope)),
+        contractPreviewStore.memories.filter(
+          (m) =>
+            (!opts.scope || m.scope === opts.scope) &&
+            (!opts.status || (m.status ?? 'active') === opts.status) &&
+            (opts.pinned === undefined || Boolean(m.pinned) === opts.pinned),
+        ),
       [],
     );
   },
@@ -223,17 +268,32 @@ export const memoryApi = {
   async saveMemory(input: {
     id?: string;
     scope: MemoryScope;
+    kind?: MemoryCardKind;
+    subject?: string;
+    predicate?: string;
     title: string;
     content: string;
     tags: string[];
     enabled?: boolean;
+    pinned?: boolean;
+    status?: MemoryLifecycleStatus;
+    validFrom?: string;
+    validTo?: string | null;
     workspaceDir?: string;
-  }): Promise<DomainResult<MemoryRecord>> {
+    sessionId?: string;
+  }): Promise<DomainResult<MemoryRecord> & { conflicts?: MemoryRecord[] }> {
     if (isContractMockEnabled()) {
       const now = new Date().toISOString();
       const record: MemoryRecord = {
         id: input.id ?? `mem_${Date.now().toString(36)}`,
         scope: input.scope,
+        kind: input.kind ?? 'fact',
+        subject: input.subject || input.title,
+        predicate: input.predicate || '',
+        pinned: Boolean(input.pinned),
+        status: input.status ?? 'active',
+        validFrom: input.validFrom ?? now,
+        recordedAt: now,
         title: input.title,
         content: input.content,
         tags: input.tags,
@@ -241,6 +301,10 @@ export const memoryApi = {
         source: 'manual',
         confidence: 1,
         hits: 0,
+        retrievedCount: 0,
+        usedCount: 0,
+        verifiedSuccessCount: 0,
+        counterexamples: 0,
         createdAt: now,
         updatedAt: now,
       };
@@ -257,23 +321,220 @@ export const memoryApi = {
           content: input.content,
           tags: input.tags,
           enabled: input.enabled,
+          pinned: input.pinned,
+          kind: input.kind,
+          subject: input.subject,
+          predicate: input.predicate,
+          status: input.status,
+          validFrom: input.validFrom,
+          validTo: input.validTo,
         }),
       });
       return { data: res.memory, source: 'live' };
     }
-    const res = await apiFetch<{ memory: MemoryRecord }>('/api/v2/memory', {
+    const res = await apiFetch<{ memory: MemoryRecord; conflicts?: MemoryRecord[] }>('/api/v2/memory', {
       method: 'POST',
       body: JSON.stringify(input),
     });
-    return { data: res.memory, source: 'live' };
+    return { data: res.memory, conflicts: res.conflicts, source: 'live' };
   },
 
-  async deleteMemory(id: string): Promise<void> {
+  async patchMemory(
+    id: string,
+    patch: Partial<{
+      title: string;
+      content: string;
+      tags: string[];
+      enabled: boolean;
+      pinned: boolean;
+      status: MemoryLifecycleStatus;
+      kind: MemoryCardKind;
+      subject: string;
+      predicate: string;
+    }>,
+  ): Promise<MemoryRecord> {
+    if (isContractMockEnabled()) {
+      const existing = contractPreviewStore.memories.find((m) => m.id === id);
+      if (!existing) throw new Error('记忆不存在');
+      Object.assign(existing, patch, { updatedAt: new Date().toISOString() });
+      return existing;
+    }
+    const res = await apiFetch<{ memory: MemoryRecord }>(`/api/v2/memory/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    return res.memory;
+  },
+
+  async supersedeMemory(
+    id: string,
+    replacement: {
+      title?: string;
+      content: string;
+      tags?: string[];
+      kind?: MemoryCardKind;
+      subject?: string;
+      predicate?: string;
+      pinned?: boolean;
+      validFrom?: string;
+    },
+  ): Promise<MemoryRecord> {
+    if (isContractMockEnabled()) {
+      const now = new Date().toISOString();
+      const old = contractPreviewStore.memories.find((m) => m.id === id);
+      if (!old) throw new Error('记忆不存在');
+      const next: MemoryRecord = {
+        ...old,
+        id: `mem_${Date.now().toString(36)}`,
+        title: replacement.title ?? old.title,
+        content: replacement.content,
+        tags: replacement.tags ?? old.tags,
+        kind: replacement.kind ?? old.kind,
+        pinned: replacement.pinned ?? old.pinned,
+        status: 'active',
+        validFrom: replacement.validFrom ?? now,
+        validTo: undefined,
+        invalidatedAt: undefined,
+        supersededBy: undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+      old.status = 'archived';
+      old.validTo = now;
+      old.invalidatedAt = now;
+      old.supersededBy = next.id;
+      contractPreviewStore.memories.unshift(next);
+      return next;
+    }
+    const res = await apiFetch<{ memory: MemoryRecord }>(`/api/v2/memory/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ supersede: replacement }),
+    });
+    return res.memory;
+  },
+
+  async getHistory(id: string): Promise<MemoryVersionSnapshot[]> {
+    if (isContractMockEnabled()) return [];
+    const res = await apiFetch<{ history: MemoryVersionSnapshot[] }>(
+      `/api/v2/memory/${encodeURIComponent(id)}/history`,
+    );
+    return res.history ?? [];
+  },
+
+  async restoreVersion(id: string, version: number): Promise<MemoryRecord> {
+    const res = await apiFetch<{ memory: MemoryRecord }>(
+      `/api/v2/memory/${encodeURIComponent(id)}/restore/${version}`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+    return res.memory;
+  },
+
+  async reportCounterexample(id: string): Promise<MemoryRecord> {
+    if (isContractMockEnabled()) {
+      const target = contractPreviewStore.memories.find((m) => m.id === id);
+      if (!target) throw new Error('记忆不存在');
+      target.counterexamples = (target.counterexamples ?? 0) + 1;
+      return target;
+    }
+    const res = await apiFetch<{ memory: MemoryRecord }>(`/api/v2/memory/${encodeURIComponent(id)}/feedback`, {
+      method: 'POST',
+      body: JSON.stringify({ outcome: 'counterexample' }),
+    });
+    return res.memory;
+  },
+
+  async recall(
+    req: RecallMemoryRequest & { workspaceDir?: string; sessionId?: string },
+  ): Promise<RecallMemoryResult> {
+    if (isContractMockEnabled()) {
+      const q = req.query.trim().toLowerCase();
+      if (!q || /^(你好|继续|hi|hello)$/.test(q)) {
+        return { mode: 'search', zeroRecall: true, totalMatched: 0, items: [] };
+      }
+      if (req.mode === 'read') {
+        const set = new Set(req.ids ?? []);
+        const items = contractPreviewStore.memories
+          .filter((m) => set.has(m.id))
+          .map((m) => ({
+            ...(m as unknown as import('@harness/api-contracts').MemoryDetail),
+            links: [],
+          }));
+        return { mode: 'read', zeroRecall: items.length === 0, totalMatched: items.length, items };
+      }
+      const matched = contractPreviewStore.memories.filter(
+        (m) => m.title.toLowerCase().includes(q) || m.content.toLowerCase().includes(q),
+      );
+      if (req.mode === 'history') {
+        return {
+          mode: 'history',
+          zeroRecall: matched.length === 0,
+          totalMatched: matched.length,
+          items: matched.map((m) => ({
+            ...(m as unknown as import('@harness/api-contracts').MemoryDetail),
+            links: [],
+          })),
+        };
+      }
+      return {
+        mode: 'search',
+        zeroRecall: matched.length === 0,
+        totalMatched: matched.length,
+        items: matched.slice(0, req.limit ?? 5).map((m) => ({
+          id: m.id,
+          kind: m.kind ?? 'fact',
+          title: m.title,
+          subject: m.subject ?? m.title,
+          score: 85,
+        })),
+      };
+    }
+    return apiFetch<RecallMemoryResult>('/api/v2/memory/recall', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  },
+
+  async getPrivacy(): Promise<DomainResult<MemoryPrivacySettingsView | null>> {
+    return fetchWithContractFallback(
+      async () => {
+        const res = await apiFetch<{ settings: MemoryPrivacySettingsView }>('/api/v2/memory/privacy');
+        return res.settings;
+      },
+      () => ({
+        autoLearnPaused: false,
+        isolatedProjectIds: [],
+        updatedAt: new Date().toISOString(),
+      }),
+      null,
+    );
+  },
+
+  async updatePrivacy(patch: Partial<Pick<MemoryPrivacySettingsView, 'autoLearnPaused' | 'isolatedProjectIds'>>): Promise<MemoryPrivacySettingsView> {
+    if (isContractMockEnabled()) {
+      return {
+        autoLearnPaused: Boolean(patch.autoLearnPaused),
+        isolatedProjectIds: patch.isolatedProjectIds ?? [],
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    const res = await apiFetch<{ settings: MemoryPrivacySettingsView }>('/api/v2/memory/privacy', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+    return res.settings;
+  },
+
+  async exportMarkdown(workspaceDir?: string): Promise<{ markdown: string; count: number; exportedAt: string }> {
+    const qs = workspaceDir ? `?workspaceDir=${encodeURIComponent(workspaceDir)}` : '';
+    return apiFetch<{ markdown: string; count: number; exportedAt: string }>(`/api/v2/memory/export${qs}`);
+  },
+
+  async deleteMemory(id: string, hard = false): Promise<void> {
     if (isContractMockEnabled()) {
       contractPreviewStore.memories = contractPreviewStore.memories.filter((m) => m.id !== id);
       return;
     }
-    await apiFetch(`/api/v2/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await apiFetch(`/api/v2/memory/${encodeURIComponent(id)}${hard ? '?hard=1' : ''}`, { method: 'DELETE' });
   },
 
   async listEvolutionInbox(workspaceDir?: string): Promise<DomainResult<EvolutionInboxItem[]>> {
@@ -386,5 +647,12 @@ export const evalApi = {
       }),
       { suites: [], health: null },
     );
+  },
+
+  async runSuite(suiteId: string): Promise<{ ok: boolean; report: NonNullable<EvalSuiteSummary['lastRun']> }> {
+    return apiFetch<{ ok: boolean; report: NonNullable<EvalSuiteSummary['lastRun']> }>('/api/v2/eval/run', {
+      method: 'POST',
+      body: JSON.stringify({ suiteId }),
+    });
   },
 };
