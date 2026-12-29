@@ -1,4 +1,5 @@
-import { applyGeneration, type ModelPolicy, type ModelLimits, positive } from './policy.js';
+import { nativeCompletion } from './native.js';
+import { catalog, applyGeneration, type ModelPolicy, type ModelLimits, positive } from './policy.js';
 import type { CapabilityContract, ChatMessage, ModelUsage, ToolCallRequest } from '@harness/protocol';
 
 export type ProviderKind =
@@ -118,7 +119,9 @@ interface AnthropicBlock {
   id?: string;
   name?: string;
   input?: Record<string, unknown>;
+  signature?: string;
 }
+type SignedAnthropicCall = ToolCallRequest & { thinkingBlocks?: AnthropicBlock[] };
 interface AnthropicMessage {
   model?: string;
   stop_reason?: string;
@@ -168,6 +171,8 @@ async function consumeAnthropic(res: Response, cb: StreamCallbacks): Promise<Ant
           } else if (d.type === 'thinking_delta') {
             b.thinking = (b.thinking ?? '') + d.thinking;
             cb.onReasoningDelta?.(d.thinking);
+          } else if (d.type === 'signature_delta') {
+            b.signature = (b.signature ?? '') + d.signature;
           } else if (d.type === 'input_json_delta') {
             args.set(i, (args.get(i) ?? '') + d.partial_json);
           }
@@ -313,16 +318,13 @@ async function fetchWithRetry(
  */
 export class HttpModelClient implements ModelClient {
   constructor(public readonly config: ProviderConfig) {}
-  private checkProtocol() {
-    if (this.config.kind === 'gemini' && !/\/openai\/?$/.test(this.config.baseUrl)) {
-      throw new Error(
-        'Native Gemini generateContent unsupported. Configure the Gemini /openai compatibility endpoint.',
-      );
-    }
+  private get native() {
+    return this.config.kind === 'ollama' ||
+      (this.config.kind === 'gemini' && !/\/openai\/?$/.test(this.config.baseUrl));
   }
 
   async complete(request: CompletionRequest): Promise<CompletionResponse> {
-    this.checkProtocol();
+    if (this.native) return nativeCompletion(this.config, request, fetchWithRetry);
     if (this.config.kind === 'anthropic') {
       return this.completeAnthropic(request);
     }
@@ -330,7 +332,7 @@ export class HttpModelClient implements ModelClient {
   }
 
   async streamComplete(request: CompletionRequest, callbacks: StreamCallbacks): Promise<CompletionResponse> {
-    this.checkProtocol();
+    if (this.native) return nativeCompletion(this.config, request, fetchWithRetry, callbacks);
     if (this.config.kind === 'anthropic') {
       return this.completeAnthropic(request, callbacks);
     }
@@ -657,6 +659,7 @@ export class HttpModelClient implements ModelClient {
         nonSystem.push({
           role: 'assistant',
           content: [
+            ...((m.toolCalls[0] as SignedAnthropicCall).thinkingBlocks ?? []),
             ...(m.content ? [{ type: 'text', text: m.content }] : []),
             ...m.toolCalls.map((tc) => ({
               type: 'tool_use',
@@ -747,6 +750,8 @@ export class HttpModelClient implements ModelClient {
         toolCalls.push({ id: block.id, name: block.name, arguments: block.input ?? {} });
       }
     }
+    const signed = data.content?.filter(b => (b.type === 'thinking' && b.signature) || b.type === 'redacted_thinking');
+    if (toolCalls.length && signed?.length) (toolCalls[0] as SignedAnthropicCall).thinkingBlocks = signed;
     if (!streamed) {
       if (thinking) callbacks?.onReasoningDelta?.(thinking);
       if (textParts.length) callbacks?.onTextDelta?.(textParts.join(''));
@@ -896,13 +901,37 @@ export async function fetchProviderModels(params: {
       } | undefined;
       if (typeof caps?.image_input?.supported === 'boolean') limits.vision = caps.image_input.supported;
       if (typeof caps?.thinking?.supported === 'boolean') limits.reasoning = caps.thinking.supported;
+      if (params.kind === 'gemini') {
+        const known = catalog(params.kind, id);
+        if (typeof m.thinking === 'boolean') limits.reasoning = m.thinking;
+        limits.reasoning ??= known.reasoning;
+        if (limits.reasoning) {
+          limits.thinkingMode = known.thinkingMode ?? (m.thinkingLevel ? 'level' : 'budget');
+          limits.efforts = known.efforts ?? ['low','medium','high'];
+        }
+      }
+      if (params.kind === 'anthropic' && caps?.thinking?.supported && !caps.thinking.types?.adaptive?.supported) {
+        limits.thinkingMode = 'budget';
+        limits.efforts = ['off','low','medium','high'];
+      }
       if (params.kind === 'anthropic' && caps?.thinking?.types?.adaptive?.supported) {
+        limits.thinkingMode = 'adaptive';
+        limits.reasoning = true;
         limits.efforts = ['low','medium','high','xhigh','max'].filter(e => caps.effort?.[e]?.supported === true);
       }
       if (params.kind === 'ollama' && Array.isArray(m.capabilities)) {
         limits.vision = m.capabilities.includes('vision');
         limits.tools = m.capabilities.includes('tools');
         limits.reasoning = m.capabilities.includes('thinking');
+        limits.efforts = limits.reasoning ? ['off', 'on'] : [];
+        limits.thinkingMode = 'boolean';
+      }
+      const values = (m.thinking as { values?: unknown[] } | undefined)?.values;
+      if (params.kind === 'ollama' && Array.isArray(values)) {
+        const levels = ['low','medium','high'].filter(level => values.includes(level));
+        limits.thinkingMode = levels.length ? 'level' : 'boolean';
+        limits.reasoning = !!levels.length || values.includes(true);
+        limits.efforts = levels.length ? levels : limits.reasoning ? [...(values.includes(false) ? ['off'] : []), 'on'] : [];
       }
       if (Object.keys(limits).length) params.discovered?.set(id, limits);
     }
@@ -1058,8 +1087,8 @@ export async function fetchProviderModels(params: {
                 signal: AbortSignal.timeout(3000), redirect: 'error',
               });
               if (info.ok) {
-                const { capabilities, model_info } = await info.json() as { capabilities?: unknown; model_info?: unknown };
-                observe([{ name, capabilities, model_info }]);
+                const details = await info.json() as Record<string, unknown>;
+                observe([{ name, capabilities: details.capabilities, model_info: details.model_info, thinking: details.thinking }]);
               }
             }));
           }

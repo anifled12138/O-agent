@@ -74,5 +74,6 @@ it('does not dispatch truncated tools or silently use an incompatible Gemini API
   send({ type: 'message_stop' });
   expect(await client.streamComplete(input, {})).toMatchObject({ finishReason: 'length', toolCalls: [] });
   const gemini = new HttpModelClient({ ...client.config, kind: 'gemini' });
+  vi.stubGlobal('fetch', async () => Response.json({ choices: [{ message: { content: 'wrong protocol' } }] }));
   await expect(gemini.complete(input)).rejects.toThrow(/Gemini/);
 });

@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import { newId } from '@harness/protocol';
 import {
-  catalog,
+  catalog, referencePrices, refreshPrices,
   createModelClient,
   defaultWindow,
   fetchProviderModels,
@@ -18,6 +18,20 @@ import type { ServerRouteContext } from './context.js';
  * Provider & Model management routes (Track 3 territory).
  */
 export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void {
+  const reload = () => {
+    try { refreshPrices(); }
+    catch (err) { console.warn('参考价格刷新失败，继续使用上次有效价格', err); }
+  };
+  reload();
+  const timer = setInterval(reload, 24 * 60 * 60 * 1000);
+  timer.unref();
+  ctx.kernel.rootScope.effect('provider-prices', () => clearInterval(timer));
+  app.get('/api/v2/providers/prices', c => c.json(referencePrices()));
+  app.post('/api/v2/providers/prices/refresh', c => {
+    try { return c.json(refreshPrices()); }
+    catch { return c.json({ error: '价格表刷新失败，保留上次有效价格' }, 400); }
+  });
+
   // 3. Providers (CRUD + Live Model Fetch + Global Enabled Model Order + Test)
   app.get('/api/v2/providers', (c) => {
     return c.json({

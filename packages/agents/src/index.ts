@@ -19,6 +19,7 @@ export interface SubagentLaunchInput {
   prompt: string;
   providerId?: string;
   modelId?: string;
+  maxTokens?: number;
   maxSteps?: number;
   timeoutMs?: number;
 }
@@ -28,3 +29,5 @@ export interface SubagentOrchestratorService {
   listTasks(sessionId: string): SubagentTaskView[];
   launch(input: SubagentLaunchInput): Promise<SubagentTaskView>;
 }
+export * from './roles.js';
+export * from './runner.js';

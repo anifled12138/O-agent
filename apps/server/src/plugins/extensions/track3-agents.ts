@@ -1,9 +1,181 @@
+import { newId, type ModelUsage } from '@harness/protocol';
+import { prepareBatch, resolveRole, routeModel, executeTask, type AgentTask, type Role, type SubagentOrchestratorService } from '@harness/agents';
+import { policyAuthorizer, type ApprovalBroker } from '../../approval.js';
+import type { CustomSubagentDispatcher, PromptContributor } from '../../agent-runner.js';
+import type { ServerRouteContext } from '../../routes/context.js';
+import type { AsyncTaskCoordinator, SubagentExecutor } from '../async-tasks.js';
 import type { TrackPluginExtensionContext } from './types.js';
 
-/**
- * Reserved Track 3 plugin extension slot (`feat/t3-subagent-tier`).
- * Register writable multi-agent & custom Subagent orchestrator specs here without touching `plugin-center.ts`.
- */
-export function registerTrack3AgentPlugins(_ctx: TrackPluginExtensionContext): void {
-  // Owned exclusively by Track 3.
+type Host = Pick<ServerRouteContext, 'resolveModelClient' | 'buildRemoteToolExecutor'> & { approvalBroker: ApprovalBroker };
+type Dispatch = Parameters<CustomSubagentDispatcher>[0];
+
+export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }: TrackPluginExtensionContext): void {
+  pluginCenter.registerSpec({
+    id: 'core:subagent', name: '多角色子代理', category: 'runtime', defaultEnabled: true,
+    description: '按角色在只读或独立 Git 工作树中执行任务。工作树基于 HEAD，结果需主代理审阅。命令需审批。',
+    tools: ['spawn_subagent', 'message_subagent'],
+    factory: () => ({
+      id: 'core:subagent', name: '多角色子代理',
+      setup(kernel, scope) {
+        // The frozen main runner supplies a legacy single-task schema. Augment only
+        // its per-request copy, without changing any shared kernel capability.
+        runtimeHooks?.register({
+          id: 'agents.spawn-schema',
+          beforeModelRequest({ tools }) {
+            const index = tools.findIndex(t => t.name === 'spawn_subagent');
+            if (index < 0) return;
+            const fields: Record<string, import('@harness/protocol').JsonSchema> = {
+              role: { type: 'string', description: '角色 ID，默认 researcher' },
+              task: { type: 'string', description: '任务及验收要求' },
+              mode: { type: 'string', enum: ['read_only', 'writable_worktree'] },
+              maxSteps: { type: 'integer' }, maxTokens: { type: 'integer' }, timeoutMs: { type: 'integer' },
+            };
+            tools[index] = {
+              ...tools[index],
+              description: '提供 task 或 1 至 8 项 tasks 并行执行。可写角色从 HEAD 派生独立工作树，验证命令需审批。预算只能下调。异步结果由收件箱通知。',
+              inputSchema: { type: 'object', properties: {
+                ...fields, async: { type: 'boolean' },
+                tasks: { type: 'array', items: { type: 'object', properties: { ...fields }, required: ['task'] } },
+              } },
+            };
+          },
+        }, scope);
+        const stop = new AbortController();
+        const pending = new Map<string, { role: Role; parent: Dispatch }>();
+        const running = new Set<ReturnType<typeof executeTask>>();
+        scope.beforeDispose(async () => {
+          stop.abort();
+          await Promise.allSettled(running);
+        });
+        const host = () => kernel.services.require<Host>('agents.host');
+        const run = async (parent: Dispatch, role: Role, prompt: string, id: string,
+          history?: Parameters<SubagentExecutor>[0]['history']) => {
+          const { session } = parent;
+          const task: AgentTask = {
+            id, sessionId: session.id, roleId: role.id, roleName: role.name, mode: role.mode,
+            status: 'queued', prompt, startedAt: new Date().toISOString(), steps: 0, toolCalls: 0,
+            decisions: [], tests: [], usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, totalTokens: 0 },
+          };
+          const provider = store.getProvider(role.providerId ?? session.providerId ?? parent.modelClient.config.id);
+          if (role.providerId && !provider) throw new Error('指定供应商不存在');
+          const selected = routeModel(role, provider?.models.filter(m => m.enabled && !m.missingUpstream && m.limits?.tools !== false)
+            .map(m => m.id) ?? []);
+          const model = role.providerId || selected || role.defaultEffort
+            ? host().resolveModelClient(role.providerId ?? session.providerId,
+              selected ?? (role.providerId ? undefined : session.model), role.defaultEffort ?? undefined)
+            : parent.modelClient;
+          const result = executeTask({
+            task, role, kernel, model, history, nodeId: session.executionNodeId,
+            workspaceDir: session.workspaceDir, remote: parent.remoteToolExecutor,
+            signal: AbortSignal.any([stop.signal, parent.signal]),
+            save: t => store.agents.saveTask(t),
+            authorize: async (tool, call, dir, signal) => {
+              const latest = store.getSession(session.id);
+              if (!latest || latest.workspaceDir !== session.workspaceDir || latest.executionNodeId !== session.executionNodeId)
+                return false;
+              if (role.mode === 'writable_worktree' && latest.permissionProfile === 'readonly') return false;
+              if (['web_fetch', 'web_search'].includes(tool.name))
+                return latest.permissionProfile === 'workspace_auto';
+              return policyAuthorizer({
+                profile: latest.permissionProfile, source: role.mode === 'read_only' ? 'subagent' : 'agent',
+                workspaceDir: dir, rules: [{ tool: 'run_command', decision: 'ask' }],
+                ask: async (_, args) => {
+                  const { promise } = host().approvalBroker.request({
+                    sessionId: session.id, toolCallId: call.id, toolName: tool.name, args,
+                    reason: '子代理 ' + role.name + ' · ' + id + ' · ' + dir,
+                  }, signal);
+                  return await promise !== 'deny';
+                },
+              })(tool, call.arguments);
+            },
+          });
+          running.add(result);
+          try { return await result; } finally { running.delete(result); }
+        };
+
+        const asyncRun: SubagentExecutor = async ({ sessionId, taskId, role: name, prompt, signal, history }) => {
+          const item = pending.get(taskId);
+          const session = store.getSession(sessionId);
+          if (!session || (item && item.parent.session.id !== sessionId)) throw new Error('会话无效');
+          const prior = item ? undefined : store.agents.listTasks(sessionId).find(t => t.id === taskId);
+          if (!item && (!prior || prior.status === 'running')) throw new Error('子任务不存在或仍在运行');
+          const role = item?.role ?? resolveRole(store.agents.listRoles(), { roleId: prior?.roleId ?? name });
+          if (role.mode === 'writable_worktree' && session.permissionProfile === 'readonly') throw new Error('只读会话');
+          const parent: Dispatch = item?.parent ?? {
+            session, args: {}, kernel, signal, modelClient: host().resolveModelClient(session.providerId, session.model),
+            remoteToolExecutor: host().buildRemoteToolExecutor(session),
+          };
+          // A follow-up has its own result and review directory. Never overwrite an earlier diff.
+          const executionId = prior ? newId('sub') : taskId;
+          const { task, history: messages } = await run({ ...parent, signal }, role, prompt, executionId, history);
+          if (task.status !== 'completed') throw new Error(task.error);
+          return { toolCalls: task.toolCalls, history: messages, reply: JSON.stringify({
+            taskId, executionId, worktreePath: task.worktreePath, branchName: task.branchName,
+            changedFiles: task.changedFiles, tests: task.tests.map(t => [t.command, t.exitCode]),
+            summary: task.summary, diff: task.diff,
+          }) };
+        };
+        kernel.provideService(scope, 'agents.background', asyncRun);
+
+        const dispatch: CustomSubagentDispatcher = async parent => {
+          const coordinator = kernel.getService<AsyncTaskCoordinator>('async.coordinator');
+          const { session, args } = parent;
+          const jobs = prepareBatch(store.agents.listRoles(), args).map(({role, prompt}) => {
+            if (role.mode === 'writable_worktree' && (session.permissionProfile === 'readonly' || parent.remoteToolExecutor))
+              throw new Error('只读或远程会话不可派发可写任务');
+            if (role.providerId && !store.getProvider(role.providerId)) throw new Error('指定供应商不存在');
+            return { id: newId('sub'), role, prompt };
+          });
+          const effectClass = jobs.some(j => j.role.mode === 'writable_worktree') ? 'compensatable' : 'read_only';
+          if (args.async === true) {
+            if (!coordinator) throw new Error('异步任务插件未启用');
+            const tasks = await Promise.all(jobs.map(async ({ id, role, prompt }) => {
+              pending.set(id, { role, parent });
+              try {
+                const record = await coordinator.launchSubagent({ sessionId: session.id, branchId: parent.branchId,
+                  workspaceDir: session.workspaceDir, existingTaskId: id, role: role.id, prompt });
+                return { async: true, taskId: record.id, status: record.status };
+              } finally { pending.delete(id); }
+            }));
+            return { output: args.tasks ? { tasks } : tasks[0], summary: '已派发 ' + tasks.length + ' 个子任务', effectClass };
+          }
+          const results = await Promise.all(jobs.map(j => run(parent, j.role, j.prompt, j.id)));
+          const tasks = results.map(r => r.task);
+          const usage: ModelUsage = { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, totalTokens: 0 };
+          for (const t of tasks) for (const k of Object.keys(usage) as (keyof ModelUsage)[]) usage[k] += t.usage[k];
+          return { output: args.tasks ? { tasks } : tasks[0], usage, effectClass,
+            summary: tasks.map(t => t.roleName + ' ' + (t.error ?? t.summary)).join('\n').slice(0, 2000) };
+        };
+        const service: SubagentOrchestratorService = {
+          listRoles: () => store.agents.listRoles(),
+          listTasks: id => store.agents.listTasks(id),
+          async launch(input) {
+            const session = store.getSession(input.sessionId);
+            if (!session || session.workspaceDir !== input.workspaceDir) throw new Error('会话工作区不匹配');
+            if (input.providerId && !store.getProvider(input.providerId)) throw new Error('指定供应商不存在');
+            const role = resolveRole(store.agents.listRoles(), { ...input, role: input.roleName });
+            if (input.providerId || input.modelId) {
+              role.providerId = input.providerId ?? session.providerId;
+              role.modelId = input.modelId;
+            }
+            const parent = {
+              session, kernel, signal: stop.signal, args: {},
+              modelClient: host().resolveModelClient(session.providerId, session.model),
+              remoteToolExecutor: host().buildRemoteToolExecutor(session),
+            };
+            if (!input.prompt.trim() || input.prompt.length > 32000) throw new Error('任务描述无效');
+            if (role.mode === 'writable_worktree' && (parent.remoteToolExecutor || session.permissionProfile === 'readonly'))
+              throw new Error('只读或远程会话不可派发可写任务');
+            return (await run(parent, role, input.prompt, newId('sub'))).task;
+          },
+        };
+        kernel.provideService(scope, 'agents.runner', Object.assign(dispatch, service));
+        kernel.provideService<PromptContributor>(scope, 'prompt.contributor.agents', ({ session, isRemote }) =>
+          'spawn_subagent 使用 role 指定角色 ID，task 描述任务。可多次 async=true 并行派发，收件箱自动通知。' +
+          'writable_worktree 从 HEAD 创建隔离目录，需要审阅 Diff、测试和未提交文件，不自动合并。可用角色 ' +
+          store.agents.listRoles().filter(r => r.mode === 'read_only' || (!isRemote && session.permissionProfile !== 'readonly'))
+            .map(r => r.id + '(' + r.mode + ')').join(', '));
+      },
+    }),
+  });
 }
