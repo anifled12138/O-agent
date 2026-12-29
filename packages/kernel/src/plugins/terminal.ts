@@ -30,6 +30,13 @@ interface ManagedBgProcess {
 }
 
 const MAX_BUFFER_CHARS = 32_768;
+const DEFAULT_TIMEOUT_MS = 120_000;
+
+function preview(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  const head = Math.floor(limit * 0.6);
+  return text.slice(0, head) + '\n…[省略中段]…\n' + text.slice(head - limit);
+}
 
 const SENSITIVE_ENV_RE =
   /(^NODE_OPTIONS$|^NODE_PATH$|^BASH_ENV$|^ENV$|^LD_PRELOAD$|^DYLD_|^O_AGENT_CAS_DIR$|API_?KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY)/i;
@@ -244,7 +251,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           pluginId,
           effectClass: 'irreversible',
           description:
-            '在当前工作区目录中执行前台终端命令（Linux 下支持 bubblewrap OS 级文件系统/网络隔离沙箱）。',
+            '在工作区执行前台命令（Linux 支持 bubblewrap）。超长输出保留各流首尾，返回 truncated、stdoutBytes、stderrBytes 与 totalBytes，本地运行时将完整记录转存为工具产物。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -252,7 +259,8 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               timeoutMs: {
                 type: 'integer',
                 description:
-                  'Timeout in ms, default 20000, configured maximum ' + (readCfg().maxTimeoutMs ?? 600000),
+                  'Timeout in ms, default ' + Math.min(DEFAULT_TIMEOUT_MS, readCfg().maxTimeoutMs ?? 600000) +
+                  ', configured maximum ' + (readCfg().maxTimeoutMs ?? 600000),
               },
             },
             required: ['command'],
@@ -262,10 +270,31 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
         async (args, ctx) => {
           const command = String(args.command ?? '').trim();
           if (!command) throw new Error('command 不能为空');
-          const timeout = Number(args.timeoutMs ?? 20000);
-          if (timeout < 1000 || timeout > (readCfg().maxTimeoutMs ?? 600000) || timeout > 2147483647)
+          const cfg = readCfg();
+          const maximum = cfg.maxTimeoutMs ?? 600000;
+          const timeout = Number(args.timeoutMs ?? Math.min(DEFAULT_TIMEOUT_MS, maximum));
+          if (timeout < 1000 || timeout > maximum || timeout > 2147483647)
             throw new Error('Timeout outside configured bounds');
-          const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, readCfg());
+          const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, cfg);
+          const result = (exitCode: number | null, stdout: string, stderr: string, captureError?: string) => {
+            const stdoutBytes = Buffer.byteLength(stdout);
+            const stderrBytes = Buffer.byteLength(stderr);
+            const limit = Math.floor((ctx.maxInlineChars ?? 16_384) * 0.85);
+            const half = Math.floor(limit / 2);
+            const out = preview(stdout, limit - Math.min(stderr.length, half));
+            const err = preview(stderr, limit - Math.min(stdout.length, half));
+            const truncated = out !== stdout || err !== stderr || !!captureError;
+            const meta = {
+              command, sandboxBackend: execSpec.backend, platform: process.platform, exitCode,
+              stdoutBytes, stderrBytes, totalBytes: stdoutBytes + stderrBytes, captureError,
+            };
+            return {
+              output: { ...meta, truncated, stdout: out, stderr: err },
+              artifactOutput: truncated ? JSON.stringify({ ...meta, stdout, stderr }) : undefined,
+              summary: (exitCode === 0 ? '执行命令成功' : '命令退出码 ' + (exitCode ?? '未知')) +
+                ' [' + execSpec.backend + ']：' + command.slice(0, 56),
+            };
+          };
 
           try {
             const pending = execFileAsync(execSpec.file, execSpec.args, {
@@ -280,31 +309,12 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               pending.child[stream]?.setEncoding('utf8').on('data', (chunk) => ctx.onOutput?.(stream, chunk));
             }
             const { stdout, stderr } = await pending;
-            return {
-              output: {
-                command,
-                sandboxBackend: execSpec.backend,
-                platform: process.platform,
-                exitCode: 0,
-                stdout: stdout.slice(0, 16384),
-                stderr: stderr.slice(0, 8192),
-              },
-              summary: `执行命令成功 [${execSpec.backend}]：${command.slice(0, 56)}`,
-            };
+            return result(0, stdout, stderr);
           } catch (err) {
             ctx.signal?.throwIfAborted();
-            const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
-            return {
-              output: {
-                command,
-                sandboxBackend: execSpec.backend,
-                platform: process.platform,
-                exitCode: typeof e.code === 'number' ? e.code : null,
-                stdout: String(e.stdout ?? '').slice(0, 12000),
-                stderr: String(e.stderr ?? e.message ?? '').slice(0, 8192),
-              },
-              summary: `命令退出码 ${e.code ?? 1} [${execSpec.backend}]：${command.slice(0, 56)}`,
-            };
+            const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+            return result(typeof e.code === 'number' ? e.code : null, e.stdout ?? '', e.stderr ?? '',
+              typeof e.code === 'number' ? undefined : e.message);
           }
         },
       );

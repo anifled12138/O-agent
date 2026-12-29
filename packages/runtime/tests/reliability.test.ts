@@ -28,7 +28,7 @@ it('validates budget limits and keeps independent model and step caps', () => {
   for (const maxSteps of [0, -1, 1.2, Infinity, NaN]) {
     expect(() => normalizeRunBudget({ maxSteps })).toThrow();
   }
-  expect(normalizeRunBudget({ maxSteps: 60 })).toMatchObject({ maxSteps: 60, maxModelRequests: 40 });
+  expect(normalizeRunBudget({ maxSteps: 60 })).toMatchObject({ maxSteps: 60, maxModelRequests: 160 });
 });
 
 it.each(['run_command','run_async_command','run_preset'])('accounts for failed %s without repeating execution', async commandTool => {

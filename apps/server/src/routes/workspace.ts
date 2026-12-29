@@ -93,7 +93,13 @@ export function registerWorkspaceRoutes(app: Hono, ctx: ServerRouteContext): voi
     if (session.executionNodeId !== ctx.config.runtimeId) {
       return c.json({ rulesFile: null, skills: [] });
     }
-    const workspaceCtx = await loadWorkspaceProjectContext(session.workspaceDir, ctx.config.dataDir);
+    let contextWindow: number | undefined;
+    try {
+      contextWindow = ctx.resolveModelClient(session.providerId, session.model).config.contextWindow;
+    } catch {
+      // Project discovery is also available before the first provider is configured.
+    }
+    const workspaceCtx = await loadWorkspaceProjectContext(session.workspaceDir, ctx.config.dataDir, { contextWindow });
     return c.json(workspaceCtx);
   });
 }

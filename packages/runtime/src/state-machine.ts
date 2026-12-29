@@ -74,6 +74,7 @@ export function normalizeRunBudget(partial?: Partial<RunBudget>, interactive = f
   if (partial !== undefined && (!partial || typeof partial !== 'object' || Array.isArray(partial))) {
     throw new Error('budget must be an object');
   }
+  // Interactive sessions opt out of defaults only. Explicit caller limits still apply.
   const budget = { ...DEFAULT_RUN_BUDGET };
   if (interactive) {
     delete budget.maxSteps;

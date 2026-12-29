@@ -57,6 +57,12 @@ export class StepMonitor {
     return this.count;
   }
 
+  // A changed diagnostic or input is useful even if the whole batch failed.
+  // Alternating tool batches are advisory. File reversals are observed effects.
+  get madeProgress(): boolean {
+    return this.count === 1 && this.cycle?.source !== 'file';
+  }
+
   resetSequence(): void {
     this.tools.length = 0;
     this.files.clear();

@@ -26,7 +26,7 @@ import {
   defaultContextCompactor, needsLocalCompaction, resolveCompressAt, estimateTextTokens, estimateChatMessagesTokens,
   createInitialTaskState,
   hydrateTurnsToMessages,
-  spillToolOutputIfNeeded,
+  spillToolOutputIfNeeded, toolInlineChars,
 } from './context-manager.js';
 import {
   classifyToolFailure,
@@ -60,6 +60,7 @@ export interface RuntimeToolExecResult {
   mutatedPath?: string;
   effectClass?: EffectClass;
   llmOverrideOutput?: unknown;
+  artifactOutput?: string;
 }
 
 export interface RunAgentParams {
@@ -276,6 +277,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   };
   const maxVerificationAttempts = Math.max(1, params.maxVerificationAttempts ?? 2);
   const contextWindow = params.modelClient.config.contextWindow || 128_000;
+  // Very small windows still need room for instructions, tool definitions and a response.
+  const maxInlineChars = Math.min(contextWindow, toolInlineChars(contextWindow));
 
   try {
     params.kernel.events.append({
@@ -922,6 +925,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           ): Promise<RuntimeToolExecResult> => {
             const res = await lease.invoke(name, args, {
               onAccess: access.onAccess,
+              maxInlineChars,
               runId,
               taskId: params.sessionId,
               sessionId: params.sessionId,
@@ -931,9 +935,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               runtimeId: params.kernel.runtimeId,
               signal: params.signal,
             });
-            return { output: res.output, summary: res.summary, llmOverrideOutput: res.llmOverrideOutput };
+            return { output: res.output, summary: res.summary, llmOverrideOutput: res.llmOverrideOutput, artifactOutput: res.artifactOutput };
           };
 
+          let failedCommandOutput: string | undefined;
           let dispatched = false;
           const baseExec = () => {
             dispatched = true;
@@ -975,15 +980,40 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                 )
               : await baseExec();
 
+            const rawForModel = JSON.stringify(
+              execRes.llmOverrideOutput !== undefined ? execRes.llmOverrideOutput : execRes.output,
+            );
+            const spilled = await spillToolOutputIfNeeded({
+              rawOutput: rawForModel,
+              artifactOutput: execRes.artifactOutput,
+              maxInlineChars,
+              runId,
+              sessionId: params.sessionId,
+              toolCallId: tc.id,
+              toolName: tc.name,
+              workspaceDir: params.isWorkspaceLocal !== false ? params.workspaceDir : undefined,
+            });
+
+            if (spilled.artifact) {
+              artifacts.push(spilled.artifact);
+              params.persistence?.saveArtifact(spilled.artifact);
+              params.emit?.({ type: 'artifact_created', artifact: spilled.artifact });
+              invocation.resultArtifactPath = spilled.artifact.relPath;
+              invocation.evidence!.producedArtifactId = spilled.artifact.id;
+            }
+
             let acceptedInBackground = false;
             if (COMMAND_TOOLS.has(tc.name)) {
               const result = execRes.output as { exitCode?: number; backgrounded?: boolean; status?: string;
-                taskId?: string; stderr?: string; stdout?: string; output?: string } | null;
+                taskId?: string; stderr?: string; stdout?: string; output?: string; captureError?: string } | null;
               acceptedInBackground = tc.name !== 'run_command' && result?.backgrounded === true &&
                 !!result.taskId && result.status !== 'failed';
               if (!acceptedInBackground && (result?.exitCode !== 0 || result?.status === 'failed')) {
                 if (typeof result?.exitCode === 'number') invocation.evidence!.outcome = 'confirmed_failure';
-                const detail = [result?.stderr, result?.stdout, result?.output].filter(Boolean).join('\n').slice(-4000);
+                failedCommandOutput = spilled.inlineContent;
+                // Artifact names vary per attempt. Compare captured output, including hidden middle sections.
+                fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'error', execRes.artifactOutput ?? rawForModel]));
+                const detail = [result?.stdout, result?.output, result?.stderr, result?.captureError].filter(Boolean).join('\n').slice(-4000);
                 throw new Error(`Command failed (exitCode=${result?.exitCode ?? 'unknown'}): ${detail}`);
               }
               if (!acceptedInBackground) commandFailures.delete(commandKey);
@@ -1011,27 +1041,6 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               executedCommands.push(effectiveArgs.command);
             }
 
-            const rawForModel = JSON.stringify(
-              execRes.llmOverrideOutput !== undefined ? execRes.llmOverrideOutput : execRes.output,
-            );
-            const spilled = await spillToolOutputIfNeeded({
-              rawOutput: rawForModel,
-              maxInlineChars: Math.min(12000, contextWindow),
-              runId,
-              sessionId: params.sessionId,
-              toolCallId: tc.id,
-              toolName: tc.name,
-              workspaceDir: params.isWorkspaceLocal !== false ? params.workspaceDir : undefined,
-            });
-
-            if (spilled.artifact) {
-              artifacts.push(spilled.artifact);
-              params.persistence?.saveArtifact(spilled.artifact);
-              params.emit?.({ type: 'artifact_created', artifact: spilled.artifact });
-              invocation.resultArtifactPath = spilled.artifact.relPath;
-              invocation.evidence!.producedArtifactId = spilled.artifact.id;
-            }
-
             if (cap?.tier === 'L2_CAPSULE') invocation.evidence!.outputDigest = computeDigest(execRes.output);
             invocation.evidence!.outcome = acceptedInBackground ? 'accepted' : 'confirmed_success';
             invocation.status = 'done';
@@ -1043,7 +1052,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             recordToolEvent(invocation);
             params.emit?.({ type: 'tool_result', invocation, output: execRes.output });
 
-            fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'done', execRes.output]));
+            fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'done', execRes.artifactOutput ?? execRes.output]));
 
             await params.hooks?.emit('afterToolCall', {
               runId,
@@ -1064,7 +1073,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             const errMsg = err instanceof Error ? err.message : String(err);
             if (COMMAND_TOOLS.has(tc.name)) commandFailures.set(commandKey, errMsg);
             const failureClass: RuntimeFailureClass = classifyToolFailure(errMsg, tc.name);
-            fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'error', errMsg]));
+            if (!fingerprints.has(tc)) fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'error', errMsg]));
 
             if (!dispatched) invocation.evidence!.outcome = 'not_started';
             invocation.status = 'error';
@@ -1099,11 +1108,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             return {
               tc,
               stepId: toolStepId,
-              content: JSON.stringify({
-                error: errMsg,
-                failureClass,
-                guidance: getFailureGuidance(failureClass),
-              }),
+              content: failedCommandOutput
+                ? JSON.stringify({ error: errMsg.split(': ', 1)[0], failureClass, guidance: getFailureGuidance(failureClass) })
+                    + '\n' + failedCommandOutput
+                : JSON.stringify({ error: errMsg, failureClass, guidance: getFailureGuidance(failureClass) }),
             };
           }
         };
@@ -1159,7 +1167,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           toolResults.map(({ tc, content }) => fingerprints.get(tc) ?? computeDigest([tc.name, tc.arguments, content])),
           Boolean(canParallel),
         );
-        budgetTracker.recordStep({ allToolsFailed, madeProgress: !allToolsFailed && identicalBatches === 1 });
+        budgetTracker.recordStep({ allToolsFailed, madeProgress: monitor.madeProgress });
         const limit = budgetTracker.checkBeforeStep();
         const repeatedFailure = allToolsFailed && identicalBatches >= 3;
         const stopReason = limit.reason ?? (repeatedFailure ? 'max_no_progress' : undefined);

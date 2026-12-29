@@ -70,11 +70,11 @@ export interface RunBudgetUsage extends ModelUsage {
 }
 
 export const DEFAULT_RUN_BUDGET: RunBudget = {
-  maxSteps: 30,
-  maxModelRequests: 40,
-  maxWallClockMs: 10 * 60 * 1000,
-  maxConsecutiveFailures: 4,
-  maxNoProgressSteps: 5,
+  maxSteps: 120,
+  maxModelRequests: 160,
+  maxWallClockMs: 30 * 60 * 1000,
+  maxConsecutiveFailures: 8,
+  maxNoProgressSteps: 10,
 };
 
 export type RuntimeFailureClass =

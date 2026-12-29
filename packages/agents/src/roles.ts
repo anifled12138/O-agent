@@ -2,12 +2,15 @@ import type { SubagentRoleProfile } from '@harness/protocol';
 
 export type Role = SubagentRoleProfile & { maxTokens: number };
 
+const MAX_STEPS = 500;
+const MAX_TIMEOUT_MS = 3_600_000;
+
 function preset(id: string, name: string, description: string, mode: Role['mode']): Role {
   const writable = mode === 'writable_worktree';
   return {
     id, name, description, systemPrompt: description, builtIn: true,
     mode, allowedTools: ['*'],
-    maxSteps: writable ? 32 : 8, timeoutMs: writable ? 600000 : 90000,
+    maxSteps: writable ? 80 : 24, timeoutMs: writable ? 1_200_000 : 180_000,
     maxTokens: writable ? 180000 : 48000, updatedAt: new Date().toISOString(),
   };
 }
@@ -46,9 +49,9 @@ export function validateRole(input: Partial<Role>, id: string, previous?: Role):
     allowedTools: !tools.length || tools.includes('*') ? ['*'] : [...new Set(tools)],
     providerId: optional(r.providerId),
     modelId: optional(r.modelId), defaultEffort: optional(r.defaultEffort),
-    maxSteps: bounded(r.maxSteps ?? base.maxSteps, 200, 'maxSteps'),
+    maxSteps: bounded(r.maxSteps ?? base.maxSteps, MAX_STEPS, 'maxSteps'),
     maxTokens: bounded(r.maxTokens ?? base.maxTokens, 5000000, 'maxTokens'),
-    timeoutMs: bounded(r.timeoutMs ?? base.timeoutMs, 3600000, 'timeoutMs'),
+    timeoutMs: bounded(r.timeoutMs ?? base.timeoutMs, MAX_TIMEOUT_MS, 'timeoutMs'),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -60,8 +63,8 @@ export function resolveRole(roles: Role[], args: Record<string, unknown>) {
   if (!role || (args.mode && args.mode !== role.mode)) throw new Error('角色不存在或模式不匹配');
   return { ...role,
     name: requested && requested !== role.id && requested !== role.name ? requested.slice(0, 80) : role.name,
-    maxSteps: bounded(args.maxSteps ?? role.maxSteps, role.maxSteps, 'maxSteps'),
-    timeoutMs: bounded(args.timeoutMs ?? role.timeoutMs, role.timeoutMs, 'timeoutMs'),
+    maxSteps: bounded(args.maxSteps ?? role.maxSteps, MAX_STEPS, 'maxSteps'),
+    timeoutMs: bounded(args.timeoutMs ?? role.timeoutMs, MAX_TIMEOUT_MS, 'timeoutMs'),
     maxTokens: bounded(args.maxTokens ?? role.maxTokens, role.maxTokens, 'maxTokens'),
   };
 }

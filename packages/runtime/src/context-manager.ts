@@ -56,12 +56,18 @@ export function estimateChatMessagesTokens(messages: ChatMessage[]): number {
   return total;
 }
 
+export function toolInlineChars(contextWindow = 0): number {
+  return Math.max(12_000, Math.min(48_000, Math.floor(contextWindow * 0.08)));
+}
+
 /**
  * Spills oversized tool outputs to `.o-artifacts/` inside the workspace so full logs/data
  * are never permanently discarded, while keeping the LLM context lean and cache-friendly.
  */
 export async function spillToolOutputIfNeeded(params: {
   rawOutput: string;
+  artifactOutput?: string;
+  contextWindow?: number;
   runId: string;
   sessionId: string;
   toolCallId: string;
@@ -69,18 +75,19 @@ export async function spillToolOutputIfNeeded(params: {
   workspaceDir?: string;
   maxInlineChars?: number;
 }): Promise<{ inlineContent: string; artifact?: RunArtifactRecord }> {
-  const maxInline = params.maxInlineChars ?? 12_000;
-  if (params.rawOutput.length <= maxInline) {
+  const maxInline = params.maxInlineChars ?? toolInlineChars(params.contextWindow);
+  const full = params.artifactOutput ?? params.rawOutput;
+  if (params.artifactOutput === undefined && full.length <= maxInline) {
     return { inlineContent: params.rawOutput };
   }
 
-  const headLen = Math.floor(maxInline * 0.65);
-  const tailLen = Math.floor(maxInline * 0.2);
-  const head = params.rawOutput.slice(0, headLen);
-  const tail = params.rawOutput.slice(-tailLen);
+  const headLen = Math.floor(maxInline * 0.51);
+  const tailLen = Math.floor(maxInline * 0.34);
+  const preview = params.rawOutput.length <= maxInline ? params.rawOutput
+    : params.rawOutput.slice(0, headLen) + '\n…[省略中段]…\n' + params.rawOutput.slice(-tailLen);
 
   let artifact: RunArtifactRecord | undefined;
-  let artifactHint = '请缩小查询范围或分页读取。';
+  let artifactHint = '无本地工作区，未落盘，请缩小查询范围或分页读取。';
 
   if (params.workspaceDir) {
     try {
@@ -90,7 +97,9 @@ export async function spillToolOutputIfNeeded(params: {
       const relPath = `.o-artifacts/${fileName}`;
       const absPath = await safeResolveReal(params.workspaceDir, relPath);
       await fs.mkdir(path.dirname(absPath), { recursive: true });
-      await fs.writeFile(absPath, params.rawOutput, { encoding: 'utf8', flag: 'wx' });
+      await fs.writeFile(absPath, full, { encoding: 'utf8', flag: 'wx', mode: 0o600, flush: true });
+      const digest = sha256Hex(full);
+      if (sha256Hex(await fs.readFile(absPath)) !== digest) throw new Error('Artifact readback mismatch');
       artifact = {
         id: newId('art'),
         runId: params.runId,
@@ -99,17 +108,17 @@ export async function spillToolOutputIfNeeded(params: {
         kind: 'tool_output',
         name: fileName,
         relPath,
-        bytes: Buffer.byteLength(params.rawOutput, 'utf8'),
-        digest: `sha256:${sha256Hex(params.rawOutput)}`,
+        bytes: Buffer.byteLength(full, 'utf8'),
+        digest: `sha256:${digest}`,
         createdAt: new Date().toISOString(),
       };
-      artifactHint = `完整输出（${params.rawOutput.length} 字符）已落盘至 ${relPath}，可用 read_file 或 grep_search 按需检索。`;
-    } catch {
-      // Fallback to inline truncation if workspace is not locally writable (e.g., remote node)
+      artifactHint = `完整输出（${full.length} 字符）已落盘至 ${relPath}，可用 read_file 或 grep_search 按需检索。`;
+    } catch (error) {
+      artifactHint = '输出落盘失败，未能保存完整记录：' + String(error);
     }
   }
 
-  const inlineContent = `${head}\n\n...[工具输出已截断，原长 ${params.rawOutput.length} 字符；${artifactHint}]...\n\n${tail}`;
+  const inlineContent = '[工具输出已截断，' + artifactHint + ']\n' + preview;
   return { inlineContent, artifact };
 }
 

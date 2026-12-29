@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getRequestListener } from '@hono/node-server';
 import { MockModelClient } from '@harness/provider';
+import { DEFAULT_RUN_BUDGET } from '@harness/protocol';
 import { endpoint, rpcFrames, taskState } from '@harness/a2a';
 import { HarnessServerApp } from '../../../apps/server/src/app.js';
 import type { Task } from '../../../apps/server/src/store-a2a.js';
@@ -91,7 +92,7 @@ it('discovers and mounts a peer, streams real runs, persists credentials and ali
   const remote = b.app.store.a2a.task(events.at(-1)!.remoteId!)!;
   const run = b.app.store.runtime.getRun(remote.runId!)!;
   expect(run.status).toBe('completed');
-  expect(run.budget.maxSteps).toBe(30);
+  expect(run.budget.maxSteps).toBe(DEFAULT_RUN_BUDGET.maxSteps);
   expect(run.finalMessageId).toBeTruthy();
   expect(b.app.store.getSession(remote.sessionId!)?.permissionProfile).toBe('workspace_auto');
   expect((await b.rpc('tasks/cancel', { id: remote.id })).error.code).toBe(-32002);

@@ -31,6 +31,7 @@ export interface HookToolExecResult {
   mutatedPath?: string;
   effectClass?: EffectClass;
   llmOverrideOutput?: unknown;
+  artifactOutput?: string;
 }
 
 export interface AroundToolContext extends HookBaseContext {

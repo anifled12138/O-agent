@@ -38,13 +38,14 @@ it('continues beyond 40 model requests and injects one advisory at step 30', asy
   expect(prompts[30]).toContain('已执行 30 步');
   expect(events.filter(e => e.kind === 'run.guidance')).toHaveLength(1);
   expect(events.filter(e => e.kind === 'run.step_reviewed')).toHaveLength(42);
-  expect(normalizeRunBudget()).toMatchObject({ maxSteps: 30, maxModelRequests: 40, maxWallClockMs: 600000 });
+  expect(normalizeRunBudget()).toMatchObject({ maxSteps: 120, maxModelRequests: 160, maxWallClockMs: 1_800_000,
+    maxConsecutiveFailures: 8, maxNoProgressSteps: 10 });
 });
 
-it('warns on three equal batches and stops after five unchanged retries', async () => {
-  const { res, prompts } = await exercise(Array(10).fill(1));
+it('warns on three equal batches and stops after ten unchanged retries', async () => {
+  const { res, prompts } = await exercise(Array(12).fill(1));
   expect(prompts[3]).toContain('连续 3 步');
-  expect(res.run.usage.steps).toBe(6);
+  expect(res.run.usage.steps).toBe(11);
   expect(res.run.budgetExhaustionReason).toBe('max_no_progress');
 });
 

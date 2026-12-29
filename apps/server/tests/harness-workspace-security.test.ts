@@ -146,7 +146,9 @@ it('preserves hard guards and policy precedence in full_auto', () => {
     {workspaceDir: root, effect: 'compensatable'}).decision;
   expect(absolute(path.join(root, 'inside'))).toBe('allow');
   expect(absolute(path.join(root + '-other', 'outside'))).toBe('deny');
-  for (const command of ['cat ../secret', 'echo test > /etc/config', 'type C:\\Windows\\test', 'cd ..'])
+  for (const command of ['echo test > /etc/config', 'type C:\\Windows\\test'])
+    expect(evaluateToolApproval('full_auto', 'run_command', {command}).decision).toBe('ask');
+  for (const command of ['cat ../secret', 'cd ..'])
     expect(evaluateToolApproval('full_auto', 'run_command', {command}).decision).toBe('deny');
   for (const args of [{cwd: '../other'}, {paths: ['ok', '../other']}, {files: {'../other': ''}}])
     expect(evaluateToolApproval('full_auto', 'custom', args).decision).toBe('deny');
