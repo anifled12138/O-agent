@@ -163,14 +163,14 @@ export class BudgetTracker {
       return {
         exhausted: true,
         reason: 'max_steps',
-        message: `已达到单轮最大工具执行步数上限（${this.budget.maxSteps} 步）`,
+        message: `本次运行已执行 ${this.usage.steps} 步，达到设定的 ${this.budget.maxSteps} 步上限`,
       };
     }
     if (this.budget.maxModelRequests !== undefined && this.usage.modelRequests >= this.budget.maxModelRequests) {
       return {
         exhausted: true,
         reason: 'max_model_requests',
-        message: `已达到单次运行最大模型请求上限（${this.budget.maxModelRequests} 次）`,
+        message: `本次运行已请求模型 ${this.usage.modelRequests} 次，达到设定的 ${this.budget.maxModelRequests} 次上限`,
       };
     }
     if (
@@ -180,7 +180,7 @@ export class BudgetTracker {
       return {
         exhausted: true,
         reason: 'max_total_tokens',
-        message: `已达到 Token 预算上限（${this.usage.totalTokens}/${this.budget.maxTotalTokens}）`,
+        message: `本次运行已使用 ${this.usage.totalTokens} 个 Token，设定上限为 ${this.budget.maxTotalTokens} 个`,
       };
     }
     if (
@@ -190,21 +190,21 @@ export class BudgetTracker {
       return {
         exhausted: true,
         reason: 'max_wall_clock',
-        message: `已达到单次运行最大时长上限（${Math.round(this.budget.maxWallClockMs / 1000)}s）`,
+        message: `本次运行已达到设定的 ${this.budget.maxWallClockMs / 1000} 秒时限`,
       };
     }
     if (this.usage.consecutiveFailures >= this.budget.maxConsecutiveFailures) {
       return {
         exhausted: true,
         reason: 'max_consecutive_failures',
-        message: `连续 ${this.usage.consecutiveFailures} 步工具调用全部失败，已触发自动熔断`,
+        message: `连续 ${this.usage.consecutiveFailures} 步的工具调用均失败，已停止重试`,
       };
     }
     if (this.usage.noProgressSteps >= this.budget.maxNoProgressSteps) {
       return {
         exhausted: true,
         reason: 'max_no_progress',
-        message: `连续 ${this.usage.noProgressSteps} 步未产生有效进展（重复无效循环），已自动停止`,
+        message: `连续 ${this.usage.noProgressSteps} 步完全重复，无进展，已停止执行`,
       };
     }
     return { exhausted: false };

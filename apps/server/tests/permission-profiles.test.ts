@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { getRequestListener } from '@hono/node-server';
 import { chromium } from 'playwright-core';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +27,7 @@ beforeEach(async () => {
   await start();
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   await app.shutdown();
   await rm(dir, {recursive: true, force: true, maxRetries: 3});
 });
@@ -75,6 +76,86 @@ function turn(session: ChatSession, calls: [string, Record<string, unknown>][], 
   });
 }
 
+const settingsUrl = '/api/v2/settings/approval';
+const putSettings = (protectVaultFiles: unknown) => app.app.request(settingsUrl, {
+  method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({protectVaultFiles}),
+});
+
+it('reads the persisted vault policy at the chat approval gate after restart', async () => {
+  expect(await (await app.app.request(settingsUrl)).json()).toEqual({protectVaultFiles: true});
+  app.store.saveProvider({id: 'demo', model: 'demo', baseUrl: 'mock://demo', kind: 'mock',
+    name: 'test', contextWindow: 128000}, null, true);
+  const session = await create('full_auto');
+  expect(await (await putSettings(false)).json()).toEqual({protectVaultFiles: false});
+  for (const bad of [undefined, 'false', 0, null]) expect((await putSettings(bad)).status).toBe(400);
+  await app.shutdown();
+  await start();
+  expect(await (await app.app.request(settingsUrl)).json()).toEqual({protectVaultFiles: false});
+  expect(app.store.getSetting('approval_protect_vault', true)).toBe(false);
+
+  const approvals: string[] = [];
+  const unsubscribe = app.approvalBroker.subscribe(event => {
+    if (event.type !== 'requested') return;
+    approvals.push(event.approval.toolName);
+    app.approvalBroker.resolve(event.approval.id, 'deny', session.id);
+  });
+  const direct = await turn(app.store.getSession(session.id)!, [
+    ['write_file', {path: '.master.key', content: 'background'}],
+  ], () => {});
+  expect(direct.toolCalls[0].status).toBe('done');
+  expect(await readFile(join(session.workspaceDir, '.master.key'), 'utf8')).toBe('background');
+  const complete = vi.spyOn(MockModelClient.prototype, 'complete');
+  const chat = async (content: string) => {
+    complete.mockResolvedValueOnce({
+      content: '', model: 'demo', latencyMs: 1, finishReason: 'tool_calls',
+      toolCalls: [{id: content, name: 'write_file', arguments: {path: 'harness.db-shm', content}}],
+      usage: {promptTokens: 20, cachedPromptTokens: 0, completionTokens: 3, totalTokens: 23},
+    });
+    const response = await app.app.request('/api/v2/sessions/' + session.id + '/chat', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({content}),
+    });
+    return response.text();
+  };
+  const file = join(session.workspaceDir, 'harness.db-shm');
+  expect(await chat('permitted')).not.toContain('approval_required');
+  expect(approvals).toEqual([]);
+  expect(await readFile(file, 'utf8')).toBe('permitted');
+  expect(await (await putSettings(true)).json()).toEqual({protectVaultFiles: true});
+  expect(await chat('blocked')).toContain('approval_required');
+  expect(approvals).toEqual(['write_file']);
+  expect(await readFile(file, 'utf8')).toBe('permitted');
+  unsubscribe();
+});
+
+it('rolls back the setting if verification cannot read the requested value', async () => {
+  await putSettings(false);
+  const db = new DatabaseSync(join(dir, 'harness.db'));
+  try {
+    db.exec("CREATE TRIGGER lose_setting AFTER UPDATE ON app_settings WHEN NEW.key = 'approval_protect_vault' " +
+      "BEGIN DELETE FROM app_settings WHERE key = NEW.key; END");
+    expect((await putSettings(true)).status).toBe(500);
+    expect(app.store.getSetting('approval_protect_vault', null)).toBe(false);
+  } finally { db.close(); }
+});
+
+it('returns only the latest run stop reason across restart and clears it after success', async () => {
+  const session = await create();
+  const detail = async () => (await app.app.request('/api/v2/sessions/' + session.id)).json();
+  expect(await detail()).not.toHaveProperty('lastPauseReason');
+  const msg = await turn(session, Array.from({length: 3}, () => ['read_file', {path: 'missing.txt'}]), () => {});
+  expect(msg.run).toMatchObject({status: 'budget_exhausted', budgetExhaustionReason: 'max_no_progress'});
+  await app.shutdown();
+  await start();
+  const latest = app.store.runtime.getLatestRun(session.id)!;
+  expect(latest.stopReason).toContain('失败');
+  expect(await detail()).toMatchObject({lastPauseReason: latest.stopReason});
+  app.store.runtime.saveRun({...latest, stopReason: undefined});
+  expect(await detail()).toMatchObject({lastPauseReason: 'max_no_progress'});
+  await turn(app.store.getSession(session.id)!, [], () => {});
+  expect(app.store.runtime.getLatestRun(session.id)?.status).toBe('completed');
+  expect(await detail()).not.toHaveProperty('lastPauseReason');
+});
+
 it('executes a regular command, waits for an answer and protects sensitive writes even after allow_auto', async () => {
   const session = await create('full_auto');
   const approvals: unknown[] = [], answers: string[] = [];
@@ -116,10 +197,13 @@ it('allows cross-directory read_file in workspace_auto and full_auto without pro
     expect(wsMsg.toolCalls[0]).toMatchObject({status: 'done', output: {content: 'outside-content-ok'}});
 
     const fullSession = await create('full_auto');
+    const output = join(outsideDir, 'new.txt');
     const fullApprovals: unknown[] = [];
     const fullMsg = await turn(fullSession, [
       ['read_file', {path: outsideFile}],
       ['run_command', {command: `node -p "require('fs').readFileSync('${outsideFile.replaceAll('\\', '/')}','utf8')"`}],
+      ['write_file', {path: output, content: 'outside-write-ok'}],
+      ['run_command', {command: 'cd ..'}],
     ], ev => {
       if (ev.type === 'approval_required') {
         fullApprovals.push(ev.approval);
@@ -129,9 +213,31 @@ it('allows cross-directory read_file in workspace_auto and full_auto without pro
     expect(fullApprovals).toEqual([]);
     expect(fullMsg.toolCalls[0]).toMatchObject({status: 'done', output: {content: 'outside-content-ok'}});
     expect(fullMsg.toolCalls[1]).toMatchObject({status: 'done', output: {exitCode: 0}});
+    expect(await readFile(output, 'utf8')).toBe('outside-write-ok');
+    expect(fullMsg.toolCalls[3]).toMatchObject({status: 'done', output: {exitCode: 0}});
   } finally {
     await rm(outsideDir, {recursive: true, force: true});
   }
+});
+
+it('applies a workspace patch automatically and waits for approval before writing outside', async () => {
+  const session = await create();
+  const inside = join(session.workspaceDir, 'sample.txt');
+  const outside = join(dir, 'reviewed.txt');
+  await writeFile(inside, 'before\n');
+  const approvals: string[] = [];
+  const msg = await turn(session, [
+    ['apply_patch', {patch: '--- a/sample.txt\n+++ b/sample.txt\n@@ -1 +1 @@\n-before\n+after\n'}],
+    ['write_file', {path: outside, content: 'approved'}],
+  ], ev => {
+    if (ev.type !== 'approval_required') return;
+    approvals.push(ev.approval.toolName);
+    app.approvalBroker.resolve(ev.approval.id, 'allow', session.id);
+  });
+  expect(approvals).toEqual(['write_file']);
+  expect(msg.toolCalls.map(call => call.status)).toEqual(['done', 'done']);
+  expect(await readFile(inside, 'utf8')).toBe('after\n');
+  expect(await readFile(outside, 'utf8')).toBe('approved');
 });
 
 it('observes a changed profile on the next call and checks the actual preset command', async () => {
@@ -150,9 +256,11 @@ it('observes a changed profile on the next call and checks the actual preset com
   ], ev => {
     if (ev.type !== 'approval_required') return;
     approvals.push(ev.approval.args.command ?? ev.approval.args.path);
-    app.approvalBroker.resolve(ev.approval.id, ev.approval.toolName === 'write_file' ? 'allow_auto' : 'deny', session.id);
+    const decision = ev.approval.toolName === 'write_file' ? 'allow_auto'
+      : ev.approval.args.command === 'node --version' ? 'allow' : 'deny';
+    app.approvalBroker.resolve(ev.approval.id, decision, session.id);
   });
-  expect(approvals).toEqual(['first.txt', 'echo DROP TABLE demo']);
+  expect(approvals).toEqual(['first.txt', 'node --version', 'echo DROP TABLE demo']);
   expect(await readFile(join(session.workspaceDir, 'second.txt'), 'utf8')).toBe('two');
   expect(msg.toolCalls[2]).toMatchObject({status: 'done', output: {exitCode: 0}});
   expect(msg.toolCalls[3]).toMatchObject({status: 'error'});
@@ -224,19 +332,18 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('renders the three modes and re
     const listbox = page.getByRole('listbox', { name: '选择权限策略' });
     await listbox.waitFor();
     const options = await listbox.getByRole('option').allTextContents();
-    expect(options.map(t => ['工作区自动（推荐）', '全自动（高危确认）', '每次确认'].find(label => t.includes(label)))).toEqual([
-      '工作区自动（推荐）',
-      '全自动（高危确认）',
-      '每次确认',
-    ]);
-    await listbox.getByRole('option', { name: /全自动（高危确认）/ }).click();
+    const labels = ['工作区自动', '全自动', '每次确认'];
+    expect(options.map(t => labels.find(label => t.includes(label)))).toEqual(labels);
+    await listbox.getByRole('option', { name: /全自动/ }).click();
     await page.locator('[aria-label="权限策略"][data-profile="full_auto"]').waitFor();
-    expect(await selector.getAttribute('title')).toContain('仅高危破坏操作与提问需确认');
+    const title = await selector.getAttribute('title');
+    expect(title).toContain('全自动');
     expect(app.store.getSession(session.id)?.permissionProfile).toBe('full_auto');
     await page.reload();
     await openSession();
     await page.locator('[aria-label="权限策略"][data-profile="full_auto"]').waitFor();
     expect(await selector.textContent()).toContain('全自动');
+    expect(await selector.getAttribute('title')).toBe(title);
     await selector.click();
     await page.getByRole('listbox', { name: '选择权限策略' }).getByRole('option', { name: /每次确认/ }).click();
     await page.locator('[aria-label="权限策略"][data-profile="ask_every_time"]').waitFor();
