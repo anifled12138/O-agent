@@ -12,7 +12,7 @@ type Dispatch = Parameters<CustomSubagentDispatcher>[0];
 export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }: TrackPluginExtensionContext): void {
   pluginCenter.registerSpec({
     id: 'core:subagent', name: '多角色子代理', category: 'runtime', defaultEnabled: true,
-    description: '按角色在只读或独立 Git 工作树中执行任务。工作树基于 HEAD，结果需主代理审阅。命令需审批。',
+    description: '按角色在只读或独立 Git 工作树中执行任务。工作树基于 HEAD，结果需主代理审阅。命令按会话权限审批。',
     tools: ['spawn_subagent', 'message_subagent'],
     factory: () => ({
       id: 'core:subagent', name: '多角色子代理',
@@ -32,7 +32,7 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
             };
             tools[index] = {
               ...tools[index],
-              description: '提供 task 或 1 至 8 项 tasks 并行执行。可写角色从 HEAD 派生独立工作树，验证命令需审批。预算只能下调。异步结果由收件箱通知。',
+              description: '提供 task 或 1 至 8 项 tasks 并行执行。可写角色从 HEAD 派生独立工作树，验证命令按会话权限审批。预算只能下调。异步结果由收件箱通知。',
               inputSchema: { type: 'object', properties: {
                 ...fields, async: { type: 'boolean' },
                 tasks: { type: 'array', items: { type: 'object', properties: { ...fields }, required: ['task'] } },
@@ -51,6 +51,8 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
         const run = async (parent: Dispatch, role: Role, prompt: string, id: string,
           history?: Parameters<SubagentExecutor>[0]['history']) => {
           const { session } = parent;
+          if (role.mode === 'writable_worktree' && parent.remoteToolExecutor)
+            throw new Error('远程会话不可派发可写任务');
           const task: AgentTask = {
             id, sessionId: session.id, roleId: role.id, roleName: role.name, mode: role.mode,
             status: 'queued', prompt, startedAt: new Date().toISOString(), steps: 0, toolCalls: 0,
@@ -73,18 +75,19 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
               const latest = store.getSession(session.id);
               if (!latest || latest.workspaceDir !== session.workspaceDir || latest.executionNodeId !== session.executionNodeId)
                 return false;
-              if (role.mode === 'writable_worktree' && latest.permissionProfile === 'readonly') return false;
-              if (['web_fetch', 'web_search'].includes(tool.name))
-                return latest.permissionProfile === 'workspace_auto';
               return policyAuthorizer({
                 profile: latest.permissionProfile, source: role.mode === 'read_only' ? 'subagent' : 'agent',
-                workspaceDir: dir, rules: [{ tool: 'run_command', decision: 'ask' }],
+                workspaceDir: dir, rules: [],
                 ask: async (_, args) => {
-                  const { promise } = host().approvalBroker.request({
+                  const { approval, promise } = host().approvalBroker.request({
                     sessionId: session.id, toolCallId: call.id, toolName: tool.name, args,
                     reason: '子代理 ' + role.name + ' · ' + id + ' · ' + dir,
                   }, signal);
-                  return await promise !== 'deny';
+                  parent.emit?.({ type: 'approval_required', approval });
+                  const decision = await promise;
+                  const permissionProfile = decision === 'allow_auto' ? store.allowWorkspaceAuto(session.id) : undefined;
+                  parent.emit?.({ type: 'approval_resolved', approvalId: approval.id, decision, permissionProfile });
+                  return decision !== 'deny';
                 },
               })(tool, call.arguments);
             },
@@ -100,7 +103,6 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
           const prior = item ? undefined : store.agents.listTasks(sessionId).find(t => t.id === taskId);
           if (!item && (!prior || prior.status === 'running')) throw new Error('子任务不存在或仍在运行');
           const role = item?.role ?? resolveRole(store.agents.listRoles(), { roleId: prior?.roleId ?? name });
-          if (role.mode === 'writable_worktree' && session.permissionProfile === 'readonly') throw new Error('只读会话');
           const parent: Dispatch = item?.parent ?? {
             session, args: {}, kernel, signal, modelClient: host().resolveModelClient(session.providerId, session.model),
             remoteToolExecutor: host().buildRemoteToolExecutor(session),
@@ -121,8 +123,8 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
           const coordinator = kernel.getService<AsyncTaskCoordinator>('async.coordinator');
           const { session, args } = parent;
           const jobs = prepareBatch(store.agents.listRoles(), args).map(({role, prompt}) => {
-            if (role.mode === 'writable_worktree' && (session.permissionProfile === 'readonly' || parent.remoteToolExecutor))
-              throw new Error('只读或远程会话不可派发可写任务');
+            if (role.mode === 'writable_worktree' && parent.remoteToolExecutor)
+              throw new Error('远程会话不可派发可写任务');
             if (role.providerId && !store.getProvider(role.providerId)) throw new Error('指定供应商不存在');
             return { id: newId('sub'), role, prompt };
           });
@@ -164,16 +166,14 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
               remoteToolExecutor: host().buildRemoteToolExecutor(session),
             };
             if (!input.prompt.trim() || input.prompt.length > 32000) throw new Error('任务描述无效');
-            if (role.mode === 'writable_worktree' && (parent.remoteToolExecutor || session.permissionProfile === 'readonly'))
-              throw new Error('只读或远程会话不可派发可写任务');
             return (await run(parent, role, input.prompt, newId('sub'))).task;
           },
         };
         kernel.provideService(scope, 'agents.runner', Object.assign(dispatch, service));
-        kernel.provideService<PromptContributor>(scope, 'prompt.contributor.agents', ({ session, isRemote }) =>
+        kernel.provideService<PromptContributor>(scope, 'prompt.contributor.agents', ({ isRemote }) =>
           'spawn_subagent 使用 role 指定角色 ID，task 描述任务。可多次 async=true 并行派发，收件箱自动通知。' +
           'writable_worktree 从 HEAD 创建隔离目录，需要审阅 Diff、测试和未提交文件，不自动合并。可用角色 ' +
-          store.agents.listRoles().filter(r => r.mode === 'read_only' || (!isRemote && session.permissionProfile !== 'readonly'))
+          store.agents.listRoles().filter(r => r.mode === 'read_only' || !isRemote)
             .map(r => r.id + '(' + r.mode + ')').join(', '));
       },
     }),

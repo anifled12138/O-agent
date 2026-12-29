@@ -62,6 +62,15 @@ export async function loadWorkspacePresets(workspaceDir: string): Promise<Worksp
   }
 }
 
+/** Resolve the actual command for approval and pin it until the invocation. */
+export async function bindPresetForApproval(workspaceDir: string, args: Record<string, unknown>) {
+  const preset = (await loadWorkspacePresets(workspaceDir)).find(p => p.name === args.name);
+  if (!preset) return false;
+  args.command = preset.command;
+  args.cwd = preset.cwd ?? '.';
+  return true;
+}
+
 export async function saveWorkspacePreset(
   workspaceDir: string,
   preset: WorkspacePresetScript,
@@ -160,6 +169,7 @@ export class TraceCrystallizerManager {
     workspaceDir: string;
     name: string;
     asyncOverride?: boolean;
+    approved?: { command: unknown; cwd: unknown };
   }): Promise<{
     preset: WorkspacePresetScript;
     result: Awaited<ReturnType<AsyncTaskCoordinator['runAsyncCommand']>>;
@@ -171,6 +181,8 @@ export class TraceCrystallizerManager {
         `预设脚本 "${params.name}" 不存在。可用预设：${presets.map((p) => p.name).join(', ') || '(无)'}`,
       );
     }
+    if (params.approved && (params.approved.command !== preset.command || params.approved.cwd !== (preset.cwd ?? '.')))
+      throw new Error('预设内容已变更，请重新审批');
     const sess = this.store.getSession(params.sessionId);
     const useAsync = params.asyncOverride ?? Boolean(preset.async);
     const result = await this.asyncCoordinator.runAsyncCommand({
@@ -538,6 +550,7 @@ export function createTraceCrystallizerPlugin(manager: TraceCrystallizerManager)
             sessionId: ctx.sessionId ?? ctx.taskId,
             workspaceDir: ctx.workspaceDir,
             name: String(args.name ?? ''),
+            approved: { command: args.command, cwd: args.cwd },
             asyncOverride: args.async !== undefined ? Boolean(args.async) : undefined,
           });
           return {

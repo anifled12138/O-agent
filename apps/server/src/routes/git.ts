@@ -15,7 +15,7 @@ export function registerGitRoutes(app: Hono, ctx: ServerRouteContext) {
       const lsp = route.startsWith('lsp/');
       if (!ctx.pluginCenter.isEnabled(lsp?'core:lsp':'core:git')) return c.json({error:'插件未启用'},409);
       if (!lsp && method !== 'get') {
-        if (session.permissionProfile === 'readonly') return c.json({error:'只读会话'},403);
+        // These mutations are explicit user actions. Agent Git tools go through the approval gate.
         if (ctx.store.runtime.getActiveLease(session.id)) return c.json({error:'任务正在执行'},409);
         const origin = c.req.header('origin');
         if (origin && origin !== new URL(c.req.url).origin && !ctx.extraOrigins.includes(origin) &&

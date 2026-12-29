@@ -5,9 +5,9 @@ import { ApprovalBroker, evaluateToolApproval } from '../src/approval.js';
 import { HarnessServerApp } from '../src/app.js';
 
 describe('Module 2: Permission Profiles, Approval Broker, Attachments & Compaction', () => {
-  it('evaluates tool approvals accurately across readonly, workspace_auto, and ask_every_time', () => {
-    expect(evaluateToolApproval('readonly', 'read_file', { path: 'a.txt' }).requiresApproval).toBe(false);
-    expect(evaluateToolApproval('readonly', 'write_file', { path: 'a.txt' }).requiresApproval).toBe(true);
+  it('evaluates tool approvals accurately across full_auto, workspace_auto, and ask_every_time', () => {
+    expect(evaluateToolApproval('full_auto', 'read_file', { path: 'a.txt' }).requiresApproval).toBe(false);
+    expect(evaluateToolApproval('full_auto', 'write_file', { path: 'a.txt' }).decision).toBe('allow');
 
     expect(evaluateToolApproval('workspace_auto', 'write_file', { path: 'a.txt' }).requiresApproval).toBe(false);
     expect(evaluateToolApproval('workspace_auto', 'run_command', { command: 'git status' }).requiresApproval).toBe(false);

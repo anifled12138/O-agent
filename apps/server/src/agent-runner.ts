@@ -45,6 +45,7 @@ import {
   resolveActivePlanStepId,
   syncExternalUserEditsBeforeTurn,
 } from './plugins/workspace-attribution.js';
+import { bindPresetForApproval } from './plugins/trace-crystallizer.js';
 import type { CronScheduler } from './scheduler.js';
 import type { ToolWorkshopManager } from './tool-manager.js';
 import type { BranchStagingManager } from './plugins/branch-staging.js';
@@ -72,7 +73,7 @@ export type StreamEvent =
   | { type: 'text_delta'; delta: string }
   | { type: 'plan_update'; steps: PlanStep[] }
   | { type: 'approval_required'; approval: PendingApproval }
-  | { type: 'approval_resolved'; approvalId: string; decision: string }
+  | { type: 'approval_resolved'; approvalId: string; decision: string; permissionProfile?: ChatSession['permissionProfile'] }
   | { type: 'question_required'; question: PendingQuestion }
   | { type: 'question_resolved'; questionId: string; answer: string }
   | { type: 'tool_start'; tool: ToolCallTrace }
@@ -240,7 +241,7 @@ export async function runIsolatedSubagentTurn(params: {
   params.signal.addEventListener('abort', onParentAbort, { once: true });
 
   const allowedSubTools =
-    params.session.permissionProfile === 'workspace_auto'
+    params.session.permissionProfile !== 'ask_every_time'
       ? PARALLEL_SAFE_TOOLS
       : WORKSPACE_READ_ONLY_TOOLS;
 
@@ -252,7 +253,7 @@ export async function runIsolatedSubagentTurn(params: {
       try {
         const readOnlyContracts = lease
           .listContracts()
-          .filter((c) => allowedSubTools.has(c.name));
+          .filter((c) => allowedSubTools.has(c.name) && c.effectClass === 'read_only' && c.tier === 'BUILTIN');
         const res = await params.modelClient.complete({
           messages: subMessages,
           tools: readOnlyContracts,
@@ -280,6 +281,9 @@ export async function runIsolatedSubagentTurn(params: {
           res.toolCalls.map(async (tc) => {
             toolCallsCount++;
             try {
+              const cap = readOnlyContracts.find(c => c.name === tc.name);
+              if (!cap || evaluateToolApproval(params.session.permissionProfile, tc.name, tc.arguments, cap.tier,
+                { source: 'subagent', effect: cap.effectClass }).decision !== 'allow') throw new Error('子代理权限不足');
               const out = params.remoteToolExecutor
                 ? await params.remoteToolExecutor(tc.name, tc.arguments)
                 : await lease.invoke(tc.name, tc.arguments, {
@@ -338,6 +342,7 @@ export type PromptContributor = (ctx: {
 }) => Promise<string | undefined> | string | undefined;
 
 export type CustomSubagentDispatcher = (ctx: {
+  emit?: (event: StreamEvent) => void;
   session: ChatSession;
   args: Record<string, unknown>;
   branchId?: string;
@@ -727,7 +732,7 @@ export async function runRealAgentTurn(params: {
   }
   session.status = 'running';
   session.updatedAt = new Date().toISOString();
-  store.saveSession(session);
+  store.saveRunSession(session);
 
   // 2. Sync any legitimate between-turn user edits into WorkspaceStore & capture pre-turn checkpoint
   let checkpointId: string | undefined;
@@ -775,7 +780,7 @@ export async function runRealAgentTurn(params: {
       if (compactRes.compacted) {
         session.compactedSummary = compactRes.summary;
         session.compactedUpToMessageId = compactRes.compactedUpToMessageId;
-        store.saveSession(session);
+        store.saveRunSession(session);
         emit({
           type: 'context_compacted',
           beforeTokens: compactRes.beforeTokens,
@@ -959,6 +964,7 @@ export async function runRealAgentTurn(params: {
       canRunToolWithoutApproval: (tc) => {
         const cap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
         return !evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments, cap?.tier, {
+          workspaceDir: remoteToolExecutor ? undefined : session.workspaceDir,
           effect: cap?.effectClass,
           external: Boolean(cap && (cap.tags.includes('mcp') || cap.tier === 'L3_RELEASE')),
         }).requiresApproval;
@@ -968,13 +974,17 @@ export async function runRealAgentTurn(params: {
           (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
             ? store.getCustomTool(String(tc.arguments.nameOrId))
             : undefined;
-        const mountedCap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
+        const mountedCap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name)
+          ?? extraTools.find(c => c.name === tc.name);
+        if (tc.name === 'run_preset' && (remoteToolExecutor || !await bindPresetForApproval(session.workspaceDir, tc.arguments)))
+          return { allowed: false, reason: '无法核实预设命令' };
         const check = evaluateToolApproval(
           session.permissionProfile,
           tc.name,
           tc.arguments,
           existingTargetTool?.tier ?? mountedCap?.tier,
           {
+            workspaceDir: remoteToolExecutor ? undefined : session.workspaceDir,
             effect: mountedCap?.effectClass,
             external: Boolean(
               mountedCap && (mountedCap.tags.includes('mcp') || mountedCap.tier === 'L3_RELEASE'),
@@ -999,13 +1009,9 @@ export async function runRealAgentTurn(params: {
         );
         emit({ type: 'approval_required', approval });
         const decision = await promise;
-        emit({ type: 'approval_resolved', approvalId: approval.id, decision });
-        if (decision === 'allow_auto') {
-          session.permissionProfile = 'workspace_auto';
-          store.saveSession(session);
-          return { allowed: true };
-        }
-        if (decision === 'allow') {
+        if (decision === 'allow_auto') session.permissionProfile = store.allowWorkspaceAuto(session.id);
+        emit({ type: 'approval_resolved', approvalId: approval.id, decision, permissionProfile: session.permissionProfile });
+        if (decision === 'allow' || decision === 'allow_auto') {
           return { allowed: true };
         }
         return { allowed: false, reason: '用户拒绝了此操作，请尊重决定并调整方案。' };
@@ -1069,7 +1075,7 @@ export async function runRealAgentTurn(params: {
 
           session.planSteps = nextSteps;
           session.updatedAt = stepNow;
-          store.saveSession(session);
+          store.saveRunSession(session);
           emit({ type: 'plan_update', steps: nextSteps });
           return {
             output: {
@@ -1107,6 +1113,7 @@ export async function runRealAgentTurn(params: {
           const customRunner = kernel.getService<CustomSubagentDispatcher>('agents.runner');
           if (customRunner) {
             const customRes = await customRunner({
+              emit,
               session,
               args: tc.arguments,
               branchId: effectiveBranchId,
@@ -1217,7 +1224,7 @@ export async function runRealAgentTurn(params: {
             signal,
           );
           session.status = 'waiting_user';
-          store.saveSession(session);
+          store.saveRunSession(session);
           emit({ type: 'question_required', question });
           try {
             const answer = await promise;
@@ -1229,7 +1236,7 @@ export async function runRealAgentTurn(params: {
             };
           } finally {
             session.status = 'running';
-            store.saveSession(session);
+            store.saveRunSession(session);
           }
         }
 
@@ -1290,7 +1297,7 @@ export async function runRealAgentTurn(params: {
         if (ev.type === 'run_status') {
           session.status = mapRunStatusToSessionStatus(ev.status);
           session.updatedAt = new Date().toISOString();
-          store.saveSession(session);
+          store.saveRunSession(session);
           emit(ev);
         } else if (ev.type === 'steering_injected' || ev.type === 'run_guidance') {
           emit(ev);
@@ -1401,7 +1408,7 @@ export async function runRealAgentTurn(params: {
         ? 'waiting_async'
         : mappedStatus;
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    store.saveRunSession(session);
 
     emit({
       type: 'done',
@@ -1427,7 +1434,7 @@ export async function runRealAgentTurn(params: {
     }
     session.status = signal.aborted ? 'idle' : 'error';
     session.updatedAt = new Date().toISOString();
-    store.saveSession(session);
+    store.saveRunSession(session);
     emit({ type: 'error', error: errMsg });
     throw err;
   }

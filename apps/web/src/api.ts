@@ -1,3 +1,6 @@
+import type { PermissionProfile } from '../../../packages/protocol/src/permissions';
+export { DEFAULT_PERMISSION_PROFILE, PERMISSION_PROFILES, type PermissionProfile } from '../../../packages/protocol/src/permissions';
+
 export interface DesktopBridge {
   isDesktop: boolean;
   platform: string;
@@ -145,7 +148,17 @@ export interface ToolCallTrace {
   durationMs?: number;
 }
 
-export type PermissionProfile = 'readonly' | 'workspace_auto' | 'ask_every_time';
+export const permissionLabels: Record<PermissionProfile, string> = {
+  workspace_auto: '工作区自动（推荐）',
+  full_auto: '全自动（高危确认）',
+  ask_every_time: '每次确认',
+};
+
+export const permissionDescriptions: Record<PermissionProfile, string> = {
+  workspace_auto: '自动执行工作区内可逆修改和预设脚本，其他命令、外部工具与动态 UI 需确认',
+  full_auto: '仅高危破坏操作与提问需确认',
+  ask_every_time: '修改文件、执行命令与外部调用前逐一确认',
+};
 
 export interface MessageAttachment {
   id: string;
@@ -686,7 +699,7 @@ export type ChatStreamEvent =
   | { type: 'text_delta'; delta: string }
   | { type: 'plan_update'; steps: PlanStep[] }
   | { type: 'approval_required'; approval: PendingApproval }
-  | { type: 'approval_resolved'; approvalId: string; decision: string }
+  | { type: 'approval_resolved'; approvalId: string; decision: string; permissionProfile?: PermissionProfile }
   | { type: 'question_required'; question: PendingQuestion }
   | { type: 'question_resolved'; questionId: string; answer: string }
   | { type: 'tool_start'; tool: ToolCallTrace }

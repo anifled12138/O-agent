@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ArrowRight, CheckCircle2, Globe, KeyRound, Shield, Sparkles, X } from 'lucide-react';
-import type { PermissionProfile } from '../../api';
+import { PERMISSION_PROFILES, permissionLabels, permissionDescriptions, type PermissionProfile } from '../../api';
 
 export function OnboardingModal({
   open,
@@ -99,25 +99,23 @@ export function OnboardingModal({
                 <span>第二步：选择默认工具执行权限</span>
               </div>
               <div className="space-y-2">
-                {(
-                  [
-                    ['workspace_auto', '工作区自动（推荐）', '工作区内读写和常规构建自动执行，高危/外部命令弹窗审批'],
-                    ['ask_every_time', '每次确认', '所有修改文件与命令执行前均由你逐一确认'],
-                    ['readonly', '只读安全', '仅允许查阅与检索代码，任何变更必须显式批准'],
-                  ] as const
-                ).map(([value, title, desc]) => (
+                {PERMISSION_PROFILES.map(value => (
                   <button
                     key={value}
                     type="button"
                     onClick={() => onChangePermission(value)}
                     className={`w-full text-left rounded-xl border p-3 transition ${
                       defaultPermission === value
-                        ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-500/10'
+                        ? value === 'full_auto'
+                          ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/40'
+                          : 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-500/10'
                         : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-900'
                     }`}
                   >
-                    <div className="font-medium text-zinc-900 dark:text-zinc-100">{title}</div>
-                    <div className="text-[11px] text-zinc-500 mt-0.5">{desc}</div>
+                    <div className="font-medium text-zinc-900 dark:text-zinc-100">{permissionLabels[value]}</div>
+                    <div className={`text-[11px] mt-0.5 ${value === 'full_auto' ? 'text-amber-800 dark:text-amber-300' : 'text-zinc-500'}`}>
+                      {permissionDescriptions[value]}
+                    </div>
                   </button>
                 ))}
               </div>

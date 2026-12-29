@@ -311,6 +311,11 @@ describe('UI host', () => {
     expect(await (await api(uri + '/invoke/metrics_l3', 'POST', { args: { value: 5 } })).json()).toMatchObject({
       output: { value: 5 },
     });
+    const { session } = await (await api('/api/v2/sessions', 'POST', {})).json() as {session: {id: string}};
+    const invoke = () => api(uri + '/invoke/metrics_l3', 'POST', { sessionId: session.id, args: { value: 7 } });
+    expect((await invoke()).status).toBe(403);
+    server.store.saveSession({ ...server.store.getSession(session.id)!, permissionProfile: 'full_auto' });
+    expect(await (await invoke()).json()).toMatchObject({ output: { value: 7 } });
     await expect(update({ files: { 'tools/sum.js': 'bad' } })).rejects.toThrow();
     const old = await ticket();
     const updated = '<html><body>Updated UI</body></html>';

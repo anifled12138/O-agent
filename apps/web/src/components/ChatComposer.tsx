@@ -1,10 +1,10 @@
+import { PermissionSelector } from './PermissionSelector';
 import { effortChoices, effortNames } from '../api';
 import { useEffect, useMemo, useRef, type ClipboardEvent } from 'react';
 import {
   Send,
   Square,
   Paperclip,
-  Shield,
   X,
   FileText,
   Image as ImageIcon,
@@ -239,19 +239,7 @@ export function ChatComposer({
               </select>
             )}
             {/* Permission Profile Selector */}
-            <div className="inline-flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 rounded-lg px-2 py-1 text-xs text-zinc-600 dark:text-zinc-300">
-              <Shield className="w-3 h-3 text-zinc-400 shrink-0" />
-              <select
-                value={permissionProfile}
-                onChange={(e) => onChangePermission(e.target.value as PermissionProfile)}
-                className="bg-transparent focus:outline-none text-xs cursor-pointer"
-                title="切换工具执行权限策略"
-              >
-                <option value="workspace_auto" className="bg-white dark:bg-zinc-900">工作区自动</option>
-                <option value="readonly" className="bg-white dark:bg-zinc-900">只读安全</option>
-                <option value="ask_every_time" className="bg-white dark:bg-zinc-900">每次确认</option>
-              </select>
-            </div>
+            <PermissionSelector value={permissionProfile} onChange={onChangePermission} />
           </div>
 
           <div className="flex items-center gap-2">

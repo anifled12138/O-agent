@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HarnessServerApp } from '../src/app.js';
+import { policyAuthorizer } from '../src/approval.js';
 import { matchesCron } from '../src/scheduler.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -98,7 +99,10 @@ describe('Stage C: MCP Client Plugin, Workspace AGENTS.md/Skills Loader & Cron S
       const invoked = await lease.invoke(
         'echo_upper',
         { text: 'hello mcp' },
-        { taskId: 't1', nodeId: 'n1', toolCallId: 'tc1', workspaceDir: dataDir, runtimeId: 'r1' },
+        {
+          taskId: 't1', nodeId: 'n1', toolCallId: 'tc1', workspaceDir: dataDir, runtimeId: 'r1',
+          authorize: policyAuthorizer({profile: 'full_auto', source: 'agent', workspaceDir: dataDir, rules: []}),
+        },
       );
       expect(JSON.stringify(invoked.output)).toContain('HELLO MCP');
     } finally {

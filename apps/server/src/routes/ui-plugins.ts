@@ -9,6 +9,7 @@ import {
   type PluginUiPermission,
   type UiPanelTicketResponse,
 } from '@harness/protocol';
+import { evaluateToolApproval } from '../approval.js';
 import { DEFAULT_PLUGIN_KV_QUOTA_BYTES } from '../store-plugins.js';
 import type { RouteRegistrar } from './context.js';
 import type { LoadedPluginBundleView } from '../plugin-bundle.js';
@@ -203,10 +204,16 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
         cap.name !== toolName ||
         cap.version !== bundle.version ||
         cap.status !== 'active' ||
-        !cap.tags.includes(pluginId) ||
-        (session?.permissionProfile === 'readonly' && cap.effectClass !== 'read_only')
+        !cap.tags.includes(pluginId)
       )
         return c.json({ error: 'Tool not permitted' }, 403);
+      // Panel RPC cannot present an interactive chat approval. Never execute a pending ask.
+      if (session) {
+        const check = evaluateToolApproval(session.permissionProfile, toolName, body.args ?? {}, cap.tier, {
+          workspaceDir: session.workspaceDir, effect: cap.effectClass, external: cap.tags.includes('mcp'),
+        });
+        if (check.decision !== 'allow') return c.json({ error: check.reason }, 403);
+      }
       // Without a session, even L3 tools see only a new, empty, disposable workspace.
       if (!session) temp = await mkdtemp(path.join(tmpdir(), 'oagent-panel-'));
       const current = manager.getBundle(pluginId);

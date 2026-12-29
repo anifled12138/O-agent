@@ -3,6 +3,8 @@ import { promises as fs } from 'node:fs';
 import type { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import {
+  DEFAULT_PERMISSION_PROFILE,
+  isPermissionProfile,
   newId,
   type MessageAttachment,
   type RecoveryPolicyId,
@@ -10,7 +12,7 @@ import {
 import { safeResolveReal } from '@harness/kernel';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
 import { normalizeRunBudget } from '@harness/runtime';
-import type { ApprovalDecision, PermissionProfile } from '../approval.js';
+import type { ApprovalDecision } from '../approval.js';
 import { compactSessionContext, estimateSessionContextTokens } from '../compaction.js';
 import {
   computeStepInvalidationClosure,
@@ -24,6 +26,10 @@ import type { BrowserSessions } from '../plugins/browser.js';
 import type { ServerRouteContext } from './context.js';
 
 export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void {
+  function invalidProfile(value: unknown) {
+    return { error: value === 'readonly' ? 'readonly 权限档位已移除，请使用 ask_every_time' : '无效的 permissionProfile' };
+  }
+
   // 4. Sessions CRUD
   app.get('/api/v2/sessions', (c) => {
     return c.json({ sessions: ctx.store.listSessions() });
@@ -31,12 +37,15 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
 
   app.post('/api/v2/sessions', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as {
+      permissionProfile?: unknown;
       title?: string;
       providerId?: string;
       model?: string;
       executionNodeId?: string;
       workspaceDir?: string;
     };
+    if (body.permissionProfile !== undefined && !isPermissionProfile(body.permissionProfile))
+      return c.json(invalidProfile(body.permissionProfile), 400);
     const id = newId('sess');
     const wsDir = body.workspaceDir?.trim()
       ? path.resolve(body.workspaceDir.trim())
@@ -51,14 +60,16 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
       model: body.model ?? defaultProv?.model ?? null,
       executionNodeId: body.executionNodeId ?? ctx.config.runtimeId,
       workspaceDir: wsDir,
-      permissionProfile: 'workspace_auto',
+      permissionProfile: body.permissionProfile ?? DEFAULT_PERMISSION_PROFILE,
       status: 'idle',
       planSteps: [],
       createdAt: now,
       updatedAt: now,
     };
     ctx.store.saveSession(session);
-    return c.json({ session });
+    const saved = ctx.store.getSession(session.id);
+    if (saved?.permissionProfile !== session.permissionProfile) return c.json({ error: '权限保存验证失败' }, 500);
+    return c.json({ session: saved });
   });
 
   app.get('/api/v2/sessions/:id', (c) => {
@@ -107,11 +118,9 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
         }
       }
     }
-    if (
-      body.permissionProfile &&
-      ['readonly', 'workspace_auto', 'ask_every_time'].includes(body.permissionProfile)
-    ) {
-      session.permissionProfile = body.permissionProfile as PermissionProfile;
+    if (body.permissionProfile !== undefined) {
+      if (!isPermissionProfile(body.permissionProfile)) return c.json(invalidProfile(body.permissionProfile), 400);
+      session.permissionProfile = body.permissionProfile;
     }
     if (body.workspaceDir !== undefined && body.workspaceDir.trim()) {
       if (session.executionNodeId === ctx.config.runtimeId) {
@@ -123,7 +132,9 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
     }
     session.updatedAt = new Date().toISOString();
     ctx.store.saveSession(session);
-    return c.json({ session });
+    const saved = ctx.store.getSession(session.id);
+    if (saved?.permissionProfile !== session.permissionProfile) return c.json({ error: '权限保存验证失败' }, 500);
+    return c.json({ session: saved });
   });
 
   app.delete('/api/v2/sessions/:id', async (c) => {

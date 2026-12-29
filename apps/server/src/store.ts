@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import {
+  DEFAULT_PERMISSION_PROFILE,
   computeDigest,
   computePrefixHash,
   type CapabilityTier,
@@ -14,7 +15,7 @@ import {
 } from '@harness/protocol';
 import { workspaceCAS, type WorkspaceManifest } from '@harness/dag';
 import { constrain, defaultWindow, type ModelLimits, inferModelDefaults, type ModelOption, type ProviderConfig } from '@harness/provider';
-import type { PermissionProfile } from './approval.js';
+import { normalizePermissionProfile, type PermissionProfile } from './approval.js';
 import { RuntimeStore } from './store-runtime.js';
 import { WorkspaceStore } from './store-workspace.js';
 import { EvolutionStore } from './store-evolution.js';
@@ -314,7 +315,7 @@ export class HarnessStore {
     `);
 
     this.ensureColumn('sessions', 'model', 'TEXT');
-    this.ensureColumn('sessions', 'permission_profile', "TEXT NOT NULL DEFAULT 'workspace_auto'");
+    this.ensureColumn('sessions', 'permission_profile', `TEXT NOT NULL DEFAULT '${DEFAULT_PERMISSION_PROFILE}'`);
     this.ensureColumn('sessions', 'compacted_summary', 'TEXT');
     this.ensureColumn('sessions', 'compacted_up_to_msg_id', 'TEXT');
     this.ensureColumn('sessions', 'active_branch_id', 'TEXT');
@@ -369,6 +370,21 @@ export class HarnessStore {
     }
   }
 
+  // A running turn holds an older session object while PATCH may change its permissions.
+  saveRunSession(s: ChatSession): void {
+    const row = this.db.prepare('SELECT permission_profile FROM sessions WHERE id = ?').get(s.id);
+    if (row) s.permissionProfile = normalizePermissionProfile(row.permission_profile);
+    this.saveSession(s);
+  }
+
+  allowWorkspaceAuto(id: string): PermissionProfile {
+    this.db.prepare(`UPDATE sessions SET permission_profile = 'workspace_auto'
+      WHERE id = ? AND permission_profile IN ('ask_every_time', 'readonly')`).run(id);
+    const profile = this.getSession(id)?.permissionProfile;
+    if (!profile || profile === 'ask_every_time') throw new Error('工作区自动权限保存验证失败');
+    return profile;
+  }
+
   saveSession(s: ChatSession): void {
     this.db
       .prepare(
@@ -396,7 +412,7 @@ export class HarnessStore {
         s.model,
         s.executionNodeId,
         s.workspaceDir,
-        s.permissionProfile ?? 'workspace_auto',
+        normalizePermissionProfile(s.permissionProfile),
         s.compactedSummary ?? null,
         s.compactedUpToMessageId ?? null,
         s.status,
@@ -438,9 +454,6 @@ export class HarnessStore {
   }
 
   private mapSession(r: Record<string, unknown>): ChatSession {
-    const rawPerm = String(r.permission_profile || 'workspace_auto');
-    const permissionProfile: PermissionProfile =
-      rawPerm === 'readonly' || rawPerm === 'ask_every_time' ? rawPerm : 'workspace_auto';
     return {
       id: String(r.id),
       title: String(r.title),
@@ -448,7 +461,7 @@ export class HarnessStore {
       model: r.model ? String(r.model) : null,
       executionNodeId: String(r.execution_node_id),
       workspaceDir: String(r.workspace_dir),
-      permissionProfile,
+      permissionProfile: normalizePermissionProfile(r.permission_profile),
       compactedSummary: r.compacted_summary ? String(r.compacted_summary) : undefined,
       compactedUpToMessageId: r.compacted_up_to_msg_id ? String(r.compacted_up_to_msg_id) : undefined,
       status: String(r.status) as ChatSession['status'],

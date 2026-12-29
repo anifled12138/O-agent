@@ -1,3 +1,4 @@
+import { cronContext } from './approval.js';
 import { newId, type RunStatus } from '@harness/protocol';
 import type { HarnessStore, ScheduledJob } from './store.js';
 
@@ -197,7 +198,7 @@ export class CronScheduler {
     this.store.saveScheduledJob(job);
 
     try {
-      const res = await this.executeJob(job);
+      const res = await cronContext.run(true, () => this.executeJob(job));
       const latest = this.store.getScheduledJob(id) ?? job;
       latest.sessionId = res.sessionId;
       if (res.runStatus === 'budget_exhausted') {

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { newId, type RunBudget, type RunStatus } from '@harness/protocol';
+import { DEFAULT_PERMISSION_PROFILE, newId, type RunBudget, type RunStatus } from '@harness/protocol';
 import { loadOrCreateMasterSecret } from '@harness/provider';
 import { HarnessServerApp } from './app.js';
+import { evaluateToolApproval } from './approval.js';
 import { runRealAgentTurn } from './agent-runner.js';
 import {
   exportDeclarativeProfile,
@@ -47,6 +48,7 @@ async function main() {
     console.log(`O-Agent Headless CLI (V2)
 Usage:
   o-agent run --prompt "<task>" [--session <id>|--resume <id>] [--workspace <dir>] [--provider <id>] [--model <name>] [--max-steps <n>] [--max-tokens <n>] [--max-model-requests <n>] [--max-wall-ms <n>] [--json|--jsonl] [--allow-all] [--data-dir <dir>]
+    --allow-all permits routine tools only. High-risk operations require a human and are denied here.
   o-agent events [--verify] [--limit 50] [--data-dir <dir>]
   o-agent runs --session <id> [--data-dir <dir>]
   o-agent profile-export --out <file.json> [--data-dir <dir>]
@@ -162,7 +164,7 @@ Usage:
           model: model ?? defaultProv?.model ?? null,
           executionNodeId: harness.config.runtimeId,
           workspaceDir,
-          permissionProfile: 'workspace_auto' as const,
+          permissionProfile: DEFAULT_PERMISSION_PROFILE,
           status: 'idle' as const,
           planSteps: [],
           createdAt: now,
@@ -216,7 +218,9 @@ Usage:
         signal: abort.signal,
         emit: (ev) => {
           if (ev.type === 'approval_required') {
-            harness.approvalBroker.resolve(ev.approval.id, flags['allow-all'] ? 'allow' : 'deny');
+            const { id, toolName, args } = ev.approval;
+            const allow = flags['allow-all'] && evaluateToolApproval('full_auto', toolName, args).decision === 'allow';
+            harness.approvalBroker.resolve(id, allow ? 'allow' : 'deny');
           }
           if (jsonlMode) {
             process.stdout.write(`${JSON.stringify(ev)}\n`);

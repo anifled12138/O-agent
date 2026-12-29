@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   apiFetch,
+  DEFAULT_PERMISSION_PROFILE,
+  permissionLabels,
   buildOrderedEnabledModels,
   streamChatTurn,
   streamStepRewrite,
@@ -94,7 +96,7 @@ export function useActiveSession(params: {
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
   const [selectedModel, setSelectedModel] = useState<string>('');
   const [turnEffort, setTurnEffort] = useState('');
-  const [defaultPermission, setDefaultPermission] = useState<PermissionProfile>('workspace_auto');
+  const [defaultPermission, setDefaultPermission] = useState<PermissionProfile>(DEFAULT_PERMISSION_PROFILE);
 
   const [streaming, setStreaming] = useState(false);
   const [streamingMsg, setStreamingMsg] = useState<ChatMessageItem | null>(null);
@@ -209,9 +211,10 @@ export function useActiveSession(params: {
           );
         } else if (ev.type === 'approval_resolved') {
           setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
-          if (ev.decision === 'allow_auto') {
+          if (ev.decision === 'allow_auto' && ev.permissionProfile) {
+            const permissionProfile = ev.permissionProfile;
             setSessions((prev) =>
-              prev.map((s) => (s.id === sessionId ? { ...s, permissionProfile: 'workspace_auto' } : s)),
+              prev.map((s) => (s.id === sessionId ? { ...s, permissionProfile } : s)),
             );
           }
         } else if (ev.type === 'question_required') {
@@ -380,18 +383,13 @@ export function useActiveSession(params: {
           method: 'POST',
           body: JSON.stringify({
             title: cleanTitle,
+            permissionProfile: defaultPermission,
             providerId: selectedProviderId || undefined,
             model: selectedModel || undefined,
           }),
         });
-        let created = res.session;
-        if (defaultPermission !== 'workspace_auto') {
-          const patched = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${created.id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ permissionProfile: defaultPermission }),
-          });
-          created = patched.session;
-        }
+        const created = res.session;
+        if (created.permissionProfile !== defaultPermission) throw new Error('新会话权限与所选档位不一致');
         setSessions((prev) => [created, ...prev]);
         setActiveSessionId(created.id);
         setMessages([]);
@@ -769,20 +767,19 @@ export function useActiveSession(params: {
 
   const handleChangePermission = useCallback(
     async (profile: PermissionProfile) => {
-      setDefaultPermission(profile);
-      if (!activeSession) return;
+      if (!activeSession) {
+        setDefaultPermission(profile);
+        return;
+      }
       try {
         const res = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${activeSession.id}`, {
           method: 'PATCH',
           body: JSON.stringify({ permissionProfile: profile }),
         });
         setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
-        const labels: Record<PermissionProfile, string> = {
-          workspace_auto: '工作区自动（高危命令弹窗确认）',
-          readonly: '只读安全（写文件与命令均需确认）',
-          ask_every_time: '每次确认',
-        };
-        showToast(`已切换权限策略：${labels[profile]}`);
+        if (res.session.permissionProfile !== profile) throw new Error('权限更新未生效');
+        setDefaultPermission(res.session.permissionProfile);
+        showToast(`已切换至${permissionLabels[res.session.permissionProfile]}`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
       }

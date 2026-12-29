@@ -5,8 +5,10 @@ import type { PendingApproval } from '../api';
 export function ApprovalCard({
   approval,
   onResolve,
+  allowSwitch = true,
 }: {
   approval: PendingApproval;
+  allowSwitch?: boolean;
   onResolve: (approvalId: string, decision: 'allow' | 'allow_auto' | 'deny') => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
@@ -56,15 +58,17 @@ export function ApprovalCard({
           <Check className="w-3.5 h-3.5" />
           允许一次
         </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void decide('allow_auto')}
-          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
-        >
-          <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-          切换工作区自动并允许
-        </button>
+        {allowSwitch && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void decide('allow_auto')}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+            切换工作区自动并允许
+          </button>
+        )}
         <button
           type="button"
           disabled={busy}

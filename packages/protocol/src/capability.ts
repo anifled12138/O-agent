@@ -1,3 +1,5 @@
+export * from './permissions.js';
+
 export type CapabilityTier = 'BUILTIN' | 'L1_FRAGMENT' | 'L2_CAPSULE' | 'L3_RELEASE';
 
 export type CapabilityRuntimeScope = 'portable' | 'local-only' | 'cloud-only';

@@ -117,8 +117,31 @@ it('denies unadvertised tools, blocks over-budget requests and interrupts a nonr
   expect((await launch({ task: 'read' }, client)).output).toMatchObject({ status: 'failed', error: expect.stringContaining('白名单') });
   expect((await launch({ task: 'hang', timeoutMs: 20 }, { config: client.config, complete: () => new Promise(() => {}) })).output)
     .toMatchObject({ status: 'failed', error: 'budget_exhausted: timeout' });
-  session.permissionProfile = 'readonly';
-  await expect(launch({ task: 'write', role: 'implementer' }, client)).rejects.toThrow('只读');
+  session.permissionProfile = 'full_auto';
+  app.store.saveSession(session);
+  expect((await launch({ task: 'read', role: 'researcher' }, client)).output)
+    .toMatchObject({ status: 'failed', error: expect.stringContaining('白名单') });
+});
+
+it('auto-runs ordinary writable worktree calls but rolls back after a denied high-risk call', async () => {
+  await repo();
+  session.permissionProfile = 'full_auto';
+  app.store.saveSession(session);
+  const calls = [write('isolated'), reply('', 'run_command', { command: 'node --version' })];
+  const done = await launch({ role: 'tester', task: 'test' }, new MockModelClient((_, i) => calls[i] ?? reply('done')));
+  const task = done.output as AgentTask;
+  expect(task).toMatchObject({ status: 'completed', tests: [{ exitCode: 0 }] });
+  expect(await readFile(join(task.worktreePath!, 'new.txt'), 'utf8')).toBe('isolated');
+  expect(git('status', '--porcelain').trim()).toBe('M base.txt');
+  const before = git('worktree', 'list');
+  const denied = launch({ role: 'tester', task: 'rollback' }, new MockModelClient((_, i) =>
+    !i ? write('temporary') : reply('', 'run_command', { command: 'git reset --hard' })));
+  await vi.waitFor(() => expect(app.approvalBroker.listBySession(session.id)).toHaveLength(1), { timeout: 8000 });
+  const approval = app.approvalBroker.listBySession(session.id)[0];
+  expect(approval.args.command).toBe('git reset --hard');
+  app.approvalBroker.resolve(approval.id, 'deny', session.id);
+  expect((await denied).output).toMatchObject({ status: 'failed', error: expect.stringContaining('Permission denied') });
+  expect(git('worktree', 'list')).toBe(before);
 });
 
 it('persists custom role, binds the chosen model after restart and supports update/delete', async () => {

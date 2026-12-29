@@ -68,7 +68,7 @@ export function buildBootstrapMetaContracts(): CapabilityContract[] {
       name: 'create_tool',
       effectClass: 'idempotent',
       description:
-        '现场编写、通过安全审计与沙箱测试并永久热挂载一个可复用工具。默认创建 L1 纯函数 `(input) => ({...})`（零 I/O）；若需读取工作区文件或访问公开 HTTPS 接口，可设 tier="L3_RELEASE" 并声明最小 permissions（签名 `async (input, broker) => ({...})`，支持 `broker.fs.read/write` 与 `broker.http.fetch`，需经用户弹窗批准）。',
+        '现场编写、通过安全审计与沙箱测试并永久热挂载一个可复用工具。默认创建 L1 纯函数 `(input) => ({...})`（零 I/O）；若需读取工作区文件或访问公开 HTTPS 接口，可设 tier="L3_RELEASE" 并声明最小 permissions（签名 `async (input, broker) => ({...})`，支持 `broker.fs.read/write` 与 `broker.http.fetch`，按会话权限审批）。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -130,7 +130,7 @@ export function buildBootstrapMetaContracts(): CapabilityContract[] {
           note: { type: 'string', description: '本次修复或演进说明' },
           permissions: {
             type: 'object',
-            description: '可选（仅 L3）：更新权限清单（修改权限会触发用户审批）',
+            description: '可选（仅 L3）：更新权限清单（按会话权限审批）',
             properties: {
               fsReadPaths: { type: 'array', items: { type: 'string' } },
               fsWritePaths: { type: 'array', items: { type: 'string' } },
@@ -148,7 +148,7 @@ export function buildBootstrapMetaContracts(): CapabilityContract[] {
       name: 'promote_tool',
       effectClass: 'idempotent',
       description:
-        '对已经过验证的自举工具发起等级固化升级：L1→L2（执行确定性回放一致性校验）或 L2→L3（升级为受控 Broker 插件，需用户审批权限）。',
+        '对已经过验证的自举工具发起等级固化升级：L1→L2（执行确定性回放一致性校验）或 L2→L3（升级为受控 Broker 插件，按会话权限审批）。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -207,7 +207,7 @@ export function buildBootstrapMetaContracts(): CapabilityContract[] {
       name: 'register_automation',
       effectClass: 'irreversible',
       description:
-        '将已验证的周期性任务或自举工具工作流注册为 5 段 Cron 定时自动化任务（需经用户审批后启用），支持在云端 24 小时无人值守自动运行。',
+        '将已验证的周期性任务或自举工具工作流注册为 5 段 Cron 定时自动化任务（按会话权限审批），支持在云端 24 小时无人值守自动运行。',
       inputSchema: {
         type: 'object',
         properties: {

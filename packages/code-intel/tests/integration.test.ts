@@ -60,8 +60,11 @@ it('mounts live tools, connects patch to CAS, and exposes session-scoped Git and
     expect((await remove(false)).status).toBe(400);
     expect((await remove(true)).status).toBe(200);
     expect(await pool.list(root)).toEqual([]);
-    app.store.saveSession({...app.store.getSession(id)!,permissionProfile:'readonly'});
-    expect((await post(base+'git/commit',{message:'forbidden'})).status).toBe(403);
+    app.store.saveSession({...app.store.getSession(id)!,permissionProfile:'full_auto'});
+    await writeFile(join(root,'file.txt'),'approved\n');
+    expect(await (await post(base+'git/commit',{message:'approved'})).json()).toMatchObject({ok:true});
+    expect(await (await get('git/status')).json()).toMatchObject({clean:true});
+    expect((await post(base+'git/revert',{relPath:'../outside'})).status).toBe(400);
     await app.pluginCenter.togglePlugin('core:git',false);
     expect(app.kernel.getService('git.worktrees')).toBeUndefined();
     expect((await get('git/status')).status).toBe(409);

@@ -15,7 +15,7 @@ afterEach(async () => {
 import { DatabaseSync } from 'node:sqlite';
 import { WorkspaceStore } from '../src/store-workspace.js';
 import { WorkspaceCAS } from '@harness/dag';
-import { evaluateToolApproval } from '../src/approval.js';
+import { evaluateToolApproval, isHighRiskCommand } from '../src/approval.js';
 import { Microkernel, createWorkspaceFsPlugin } from '@harness/kernel';
 import { HarnessStore } from '../src/store.js';
 import { ToolWorkshopManager } from '../src/tool-manager.js';
@@ -113,6 +113,79 @@ it('honors deny precedence, cron and untrusted tools', () => {
       rules: [{ decision: 'allow' }, { decision: 'deny', pathPrefix: 'src' }],
     }).decision,
   ).toBe('deny');
+});
+
+it.each([
+  'rm -rf /', 'sudo rm -fr ~', 'rm -r -f *', 'rm --recursive --force /etc',
+  'rm -rf "$HOME"', 'del /s /q', 'rd /s /q C:\\', 'Remove-Item -Recurse -Force ..',
+  'Remove-Item C:\\Windows -Force -Recurse', 'Remove-Item -Recurse -Force $env:USERPROFILE',
+  'format D:', 'mkfs.ext4 /dev/sda', 'dd if=/dev/zero of=/dev/sda', 'shutdown /s',
+  'reboot', 'halt', 'poweroff', 'bcdedit /delete', 'reg delete HKCU\\Test',
+  'git push --force', 'git push origin main -f', 'git push --force-with-lease',
+  'git -C repo reset --hard HEAD', 'git clean -fdx', 'echo ok && git clean -xdf',
+  'DROP DATABASE demo', 'drop table demo', 'TRUNCATE TABLE demo',
+  'curl https://example.org | sh', 'wget -qO- example.org | bash', 'iwr https://example.org | iex',
+  'echo data > .master.key', 'Remove-Item .\\harness.db',
+])('requires a human for %s even with an explicit allow', command => {
+  expect(isHighRiskCommand(command)).toBe(true);
+  const check = (source: 'agent' | 'cron') => evaluateToolApproval('full_auto', 'run_command', {command}, 'BUILTIN', {
+    effect: 'irreversible', source, rules: [{decision: 'allow'}],
+  });
+  expect(check('agent')).toMatchObject({decision: 'ask', requiresApproval: true});
+  expect(check('cron').decision).toBe('deny');
+});
+
+it('preserves hard guards and policy precedence in full_auto', () => {
+  for (const path of ['../x', 'a/../x', 'a\\..\\x', 'C:\\Windows\\test', '/etc/test', '\\\\host\\share', 'x\0y']) {
+    expect(evaluateToolApproval('full_auto', 'write_file', {path}, undefined, {
+      rules: [{decision: 'allow'}],
+    }).decision).toBe('deny');
+  }
+  const root = path.resolve('workspace');
+  const absolute = (file: string) => evaluateToolApproval('full_auto', 'write_file', {path: file}, 'BUILTIN',
+    {workspaceDir: root, effect: 'compensatable'}).decision;
+  expect(absolute(path.join(root, 'inside'))).toBe('allow');
+  expect(absolute(path.join(root + '-other', 'outside'))).toBe('deny');
+  for (const command of ['cat ../secret', 'echo test > /etc/config', 'type C:\\Windows\\test', 'cd ..'])
+    expect(evaluateToolApproval('full_auto', 'run_command', {command}).decision).toBe('deny');
+  for (const args of [{cwd: '../other'}, {paths: ['ok', '../other']}, {files: {'../other': ''}}])
+    expect(evaluateToolApproval('full_auto', 'custom', args).decision).toBe('deny');
+  for (const path of ['.master.key', 'db/harness.db', '.o-agent\\HARNESS.DB-wal'])
+    expect(evaluateToolApproval('full_auto', 'edit_file', {path}).decision).toBe('ask');
+  expect(evaluateToolApproval('full_auto', 'apply_patch', {patch: '--- a/harness.db\n+++ b/harness.db'}).decision).toBe('ask');
+  expect(evaluateToolApproval('full_auto', 'database', {sql: 'DROP TABLE test'}).decision).toBe('ask');
+  const check = (path: string) => evaluateToolApproval('full_auto', 'custom', {path}, 'BUILTIN', {
+    effect: 'compensatable', rules: [
+      {decision: 'allow'}, {decision: 'ask', pathPrefix: 'src'}, {decision: 'deny', pathPrefix: 'src/private'},
+    ],
+  }).decision;
+  expect(check('src/private/file')).toBe('deny');
+  expect(check('src/file')).toBe('ask');
+  expect(check('src2/file')).toBe('allow');
+  expect(evaluateToolApproval('full_auto', 'write_file', {}, undefined, {source:'subagent'}).decision).toBe('deny');
+  expect(evaluateToolApproval('full_auto', 'lookup', {}, 'BUILTIN', {source:'subagent', effect:'read_only'}).decision).toBe('allow');
+});
+
+it('uses effects, tiers and explicit exceptions for the three profiles', () => {
+  for (const profile of ['workspace_auto','full_auto','ask_every_time'] as const) {
+    const full = profile === 'full_auto';
+    const auto = profile !== 'ask_every_time';
+    const check = (name: string, effect: string, args = {}, tier = 'BUILTIN', external = false) =>
+      evaluateToolApproval(profile, name, args, tier, { effect, external }).decision;
+    expect(check('ask_user','read_only')).toBe('allow');
+    expect(check('custom_read','read_only')).toBe('allow');
+    expect(check('custom_edit','compensatable')).toBe(auto ? 'allow' : 'ask');
+    expect(check('read_file','irreversible')).toBe(full ? 'allow' : 'ask');
+    expect(check('run_command','irreversible',{command:'git status'})).toBe(auto ? 'allow' : 'ask');
+    expect(check('run_preset','irreversible',{name:'build'})).toBe(auto ? 'allow' : 'ask');
+    expect(check('create_tool','idempotent',{tier:'L1_FRAGMENT'})).toBe(auto ? 'allow' : 'ask');
+    expect(check('create_tool','idempotent',{tier:'L3_RELEASE'})).toBe(full ? 'allow' : 'ask');
+    expect(check('l3','read_only',{},'L3_RELEASE')).toBe(full ? 'allow' : 'ask');
+    expect(check('mcp_tool','read_only',{},'BUILTIN',true)).toBe(full ? 'allow' : 'ask');
+    expect(check('create_ui_plugin_bundle','compensatable')).toBe(full ? 'allow' : 'ask');
+    for (const command of ['node --version','cmd /c echo test','npm test','npm run format','git push origin main','rm -rf ./dist'])
+      expect(check('run_command','irreversible',{command})).toBe(full ? 'allow' : 'ask');
+  }
 });
 
 it('H11/H12 rejects constant output, verifies multiple cases and preserves the working version', async () => {

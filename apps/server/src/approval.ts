@@ -1,9 +1,20 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { safeResolveReal } from '@harness/kernel';
-import type { CapabilityContract } from '@harness/protocol';
-import { newId } from '@harness/protocol';
+import {
+  DEFAULT_PERMISSION_PROFILE, isPermissionProfile, newId,
+  type CapabilityContract, type PermissionProfile,
+} from '@harness/protocol';
 
-export type PermissionProfile = 'readonly' | 'workspace_auto' | 'ask_every_time';
+export type { PermissionProfile };
+
+// Scheduled work, including nested agent calls, has no interactive approver.
+export const cronContext = new AsyncLocalStorage<boolean>();
+
+export function normalizePermissionProfile(raw: unknown): PermissionProfile {
+  if (raw === 'readonly') return 'ask_every_time';
+  return isPermissionProfile(raw) ? raw : DEFAULT_PERMISSION_PROFILE;
+}
 
 export type ApprovalDecision = 'allow' | 'allow_auto' | 'deny';
 
@@ -17,22 +28,98 @@ export interface PendingApproval {
   createdAt: string;
 }
 
-const READ_ONLY_TOOLS = new Set([
-  'list_files',
-  'read_file',
-  'grep_search',
-  'glob_files',
-  'read_background_output',
-  'update_plan',
-  'ask_user',
-  'spawn_subagent',
-  'message_subagent',
-  'inspect_tool',
-  'render_ui',
-  'list_presets',
-  'schedule_timer',
-  'set_acceptance_contract',
-]);
+// Compatibility for callers without a mounted contract. A supplied effect always wins.
+const legacyEffects: Readonly<Record<string, CapabilityContract['effectClass']>> = {
+  list_files: 'read_only', read_file: 'read_only', grep_search: 'read_only', glob_files: 'read_only',
+  read_background_output: 'read_only', update_plan: 'read_only', ask_user: 'read_only',
+  spawn_subagent: 'read_only', message_subagent: 'read_only', inspect_tool: 'read_only',
+  render_ui: 'read_only', list_presets: 'read_only', schedule_timer: 'read_only',
+  set_acceptance_contract: 'read_only', git_status: 'read_only',
+  write_file: 'compensatable', edit_file: 'compensatable', fs_write: 'compensatable',
+  save_skill: 'compensatable', manage_task: 'compensatable',
+};
+
+const sensitiveFile = /(?:^|[\\/\s"'<>:=])(?:\.master\.key|harness\.db(?:-wal|-shm)?)(?:$|[\\/\s"'<>:;|&])/i;
+const destructiveSql = /\b(?:drop\s+(?:database|table)|truncate\s+table)\b/i;
+const remoteScript = /\b(?:curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)(?:\.exe)?\b[^;\n]*\|\s*(?:sudo\s+)?(?:\/\S+\/)?(?:sh|bash|zsh|dash|iex|invoke-expression|pwsh|powershell)\b/i;
+
+function destructiveDelete(part: string): boolean {
+  if (/\b(?:del|erase|rd|rmdir)(?:\.exe)?\s/.test(part) && /\/[sq]\b/.test(part)) return true;
+  const match = /(?:^|[\s/\\(])(?:rm|rmdir|remove-item|ri|del|erase|rd)(?:\.exe)?\s+(.+)/.exec(part);
+  if (!match) return false;
+  const args = match[1].split(/\s+/);
+  const recursiveOrForced = args.some(arg => /^(?:-[a-z]*[rf][a-z]*|--recursive|--force)$/.test(arg));
+  return recursiveOrForced && args.some(arg =>
+    /(?:^|[\\/])\.(?:git|ssh)(?:[\\/]|$)/.test(arg) || /[*?]/.test(arg) || /^(?:[a-z]:)?[\\/]/.test(arg) || /^\.[\\/]?$/.test(arg) ||
+    /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(arg) ||
+    /^(?:~\w*|\$(?:env:)?(?:home|userprofile|systemroot|windir)|%(?:userprofile|systemroot|windir)%)(?:[\\/]|$)/.test(arg));
+}
+
+/** Detect destructive shell operations on Windows and POSIX, including chained commands. */
+export function isHighRiskCommand(command: string): boolean {
+  const text = command.replace(/\\\r?\n/g, '').replace(/["']/g, '').toLowerCase();
+  if (sensitiveFile.test(text) || destructiveSql.test(text) || remoteScript.test(text)) return true;
+
+  return text.split(/[;&|\n]/).some(part => {
+    if (destructiveDelete(part)) return true;
+    if (/(?:^|[\s/\\(])(?:mkfs(?:\.\w+)?|shutdown|reboot|halt|poweroff|bcdedit)(?:\.exe)?(?:\s|$)/.test(part) ||
+        /(?:^\s*|[\\/])format(?:\.exe)?(?:\s|$)|\bformat(?:\.exe)?\s+[a-z]:/.test(part) ||
+        /\b(?:dd(?:\.exe)?\s+.*?\bif\s*=|reg(?:\.exe)?\s+delete\b)/.test(part)) return true;
+    if (!/\bgit(?:\.exe)?\s/.test(part)) return false;
+    return /\bpush\b.*\s(?:--force(?:-with-lease)?\b|-[a-z]*f[a-z]*\b|\+\S+:)/.test(part) ||
+      /\breset\b.*\s--hard\b/.test(part) || /\bclean\b.*\s(?:--force\b|-[a-z]*f[a-z]*\b)/.test(part);
+  });
+}
+
+// A relative traversal stays forbidden even when normalization would cancel it.
+// For absolute paths require an authoritative workspace root on the same platform.
+function workspacePath(value: string, root?: string): string | undefined {
+  if (/(^|[\\/])\.\.([\\/]|$)|\0/.test(value)) return undefined;
+  if (!/^[\\/]|^[A-Za-z]:/.test(value)) return value;
+  if (!root || !path.isAbsolute(value)) return undefined;
+  const rel = path.relative(root, value);
+  return path.isAbsolute(rel) || /^(?:\.\.)(?:[\\/]|$)/.test(rel) ? undefined : rel;
+}
+
+// Check literal shell operands too. Root/parent deletion commands must prompt.
+function hasUnsafeOperand(command: string, root?: string): boolean {
+  if (!command) return false;
+  const words = command.replace(/["']/g, '').replace(/^\s*cmd(?:\.exe)?(?:\s+\/[cdks])+\s+/i, '')
+    .split(/[\s;|&<>=]+/);
+  return words.some(word => !/^https?:\/\//i.test(word) && workspacePath(word, root) === undefined);
+}
+
+function toolPaths(tool: string, args: Record<string, unknown>): string[] {
+  const paths = [args.path, args.relPath, args.filePath, args.cwd, args.root, args.targetPath,
+    ...(Array.isArray(args.paths) ? args.paths : [])]
+    .filter((item): item is string => typeof item === 'string');
+  if (tool === 'apply_patch' && typeof args.patch === 'string') {
+    for (const header of args.patch.matchAll(/^(?:---|\+\+\+) ([^\t\r\n]+)/gm)) {
+      if (header[1] !== '/dev/null') paths.push(header[1].replace(/^[ab]\//, ''));
+    }
+  }
+  if (args.files && typeof args.files === 'object' && !Array.isArray(args.files)) paths.push(...Object.keys(args.files));
+  if (args.permissions && typeof args.permissions === 'object') {
+    const permissions = args.permissions as Record<string, unknown>;
+    for (const list of [permissions.fsReadPaths, permissions.fsWritePaths]) {
+      if (Array.isArray(list)) paths.push(...list.filter((p): p is string => typeof p === 'string'));
+    }
+  }
+  return paths;
+}
+
+function workspaceAllowed(tool: string, args: Record<string, unknown>, tier: string | undefined, effect: string) {
+  switch (tool) {
+    case 'run_command': return args.command === 'git status';
+    case 'run_preset': return true;
+    case 'create_tool': return (args.tier ?? 'L1_FRAGMENT') === 'L1_FRAGMENT';
+    case 'update_tool':
+    case 'promote_tool': return tier === 'L1_FRAGMENT' && !args.permissions;
+    case 'create_ui_plugin_bundle':
+    case 'update_ui_plugin_ui': return false;
+    default: return effect === 'compensatable';
+  }
+}
 
 export type PolicyDecision = 'allow' | 'ask' | 'deny';
 export interface PolicyRule {
@@ -54,55 +141,57 @@ export function evaluateToolApproval(
     effect?: string;
     source?: PolicyRule['source'];
     external?: boolean;
+    workspaceDir?: string;
   } = {},
 ): { decision: PolicyDecision; requiresApproval: boolean; reason: string } {
-  const source = options.source ?? 'agent';
+  const source = cronContext.getStore() && options.source !== 'subagent' ? 'cron' : options.source ?? 'agent';
   const command = String(args.command ?? '');
-  const rawPath = String(args.path ?? '').replaceAll('\\', '/');
+  const paths = toolPaths(toolName, args);
   const normalize = (p: string) => {
     const value = path.posix.normalize(p.replaceAll('\\', '/'));
     return process.platform === 'win32' ? value.toLowerCase() : value;
   };
-  const file = normalize(rawPath);
-  const external = options.external || existingToolTier === 'L3_RELEASE';
-  const read = !external && READ_ONLY_TOOLS.has(toolName);
-  const effect = options.effect ?? (read ? 'read_only' : external ? 'irreversible' : 'unknown');
+  const relative = paths.map(file => workspacePath(file, options.workspaceDir));
+  const files = relative.filter((file): file is string => file !== undefined).map(normalize);
+  const matchesPrefix = (prefix: string) => {
+    const dir = normalize(prefix);
+    return files.some(file => file === dir || file.startsWith(dir + '/'));
+  };
+  const targetTier = toolName === 'create_tool' ? args.tier ?? 'L1_FRAGMENT' : existingToolTier;
+  const external = options.external || targetTier === 'L3_RELEASE';
+  const effect = options.effect ?? (external ? 'irreversible' : legacyEffects[toolName] ?? 'unknown');
+  const read = !external && effect === 'read_only';
   const rules = (options.rules ?? []).filter(
     (r) =>
       (!r.tool || r.tool === toolName) &&
       (!r.effect || r.effect === effect) &&
       (!r.source || r.source === source) &&
       (r.command === undefined || r.command === command) &&
-      (!r.pathPrefix || file === normalize(r.pathPrefix) || file.startsWith(normalize(r.pathPrefix) + '/')),
+      (!r.pathPrefix || matchesPrefix(r.pathPrefix)),
   );
   const match = (d: PolicyDecision) => rules.some((r) => r.decision === d);
+  const commandRisk = isHighRiskCommand(command);
+  const highRisk = commandRisk ||
+    (typeof args.sql === 'string' && destructiveSql.test(args.sql)) ||
+    (typeof args.query === 'string' && destructiveSql.test(args.query)) ||
+    (toolName === 'manage_task' && typeof args.input === 'string' && isHighRiskCommand(args.input)) ||
+    (!read && paths.some(file => sensitiveFile.test(file)));
+  const externalRead = toolName === 'web_fetch' || toolName === 'web_search';
   let decision: PolicyDecision = 'ask';
-  if (
-    match('deny') ||
-    /(^|\/)\.\.(\/|$)|^\/|^[A-Za-z]:|\0/.test(rawPath) ||
-    ((profile === 'readonly' || source === 'subagent') && (!read || effect !== 'read_only'))
-  ) {
+  if (match('deny') || relative.includes(undefined) || command.includes('\0') ||
+      (!commandRisk && hasUnsafeOperand(command, options.workspaceDir)) || (source === 'subagent' && !read)) {
     decision = 'deny';
-  } else if (match('ask')) decision = 'ask';
-  else if (read && effect === 'read_only') decision = 'allow';
-  else if (profile === 'workspace_auto') {
-    if (match('allow')) decision = 'allow';
-    else if (
-      !external &&
-      effect !== 'irreversible' &&
-      (['write_file', 'edit_file', 'fs_write', 'save_skill', 'manage_task', 'run_preset'].includes(toolName) ||
-        (toolName === 'run_command' && command === 'git status') ||
-        (toolName === 'create_tool' && args.tier !== 'L3_RELEASE') ||
-        (toolName === 'update_tool' && !args.permissions && existingToolTier === 'L1_FRAGMENT') ||
-        (toolName === 'promote_tool' && existingToolTier === 'L1_FRAGMENT' && !args.permissions))
-    )
-      decision = 'allow';
+  } else if (highRisk || match('ask')) decision = 'ask';
+  else if (read && !(profile === 'ask_every_time' && externalRead)) decision = 'allow';
+  else if (profile === 'full_auto' || (profile === 'workspace_auto' &&
+      (match('allow') || (!external && workspaceAllowed(toolName, args, existingToolTier, effect))))) {
+    decision = 'allow';
   }
   if (source !== 'agent' && decision === 'ask') decision = 'deny';
   return {
     decision,
     requiresApproval: decision !== 'allow',
-    reason: [decision, source, toolName, existingToolTier ?? args.tier ?? effect].join(' '),
+    reason: [decision, source, toolName, highRisk ? '高危操作' : targetTier ?? effect].join(' '),
   };
 }
 
@@ -115,6 +204,7 @@ export function policyAuthorizer(params: {
   ask?: (tool: CapabilityContract, input: Record<string, unknown>) => Promise<boolean>;
 }) {
   return async (tool: CapabilityContract, input: Record<string, unknown>) => {
+    if (toolPaths(tool.name, input).some(file => workspacePath(file, params.workspaceDir) === undefined)) return false;
     const args = { ...input };
     if (typeof args.path === 'string') {
       const resolved = await safeResolveReal(params.workspaceDir, args.path);
@@ -125,6 +215,7 @@ export function policyAuthorizer(params: {
     }
     const result = evaluateToolApproval(params.profile, tool.name, args, tool.tier, {
       source: params.source,
+      workspaceDir: params.workspaceDir,
       effect: tool.effectClass,
       rules: params.rules,
       external: tool.tags.includes('mcp') || tool.tier === 'L3_RELEASE',
