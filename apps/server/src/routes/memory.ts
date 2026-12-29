@@ -121,12 +121,30 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
     if (scope === 'workspace' && !workspaceId) throw new InputError('缺少工作区');
     const draft = fields(input);
     if (!draft.title || !draft.content) throw new InputError('缺少标题或内容');
-    const record = memory.create({
-      ...draft, title: draft.title, content: draft.content, scope,
-      ...(scope !== 'user' && { workspaceHash, projectId, workspaceId }),
-      sessionId: scope === 'session' ? sessionId : null,
+    const { title, content } = draft;
+    return memory.transaction(() => {
+      const record = memory.create({
+        ...draft, title, content, scope,
+        ...(scope !== 'user' && { workspaceHash, projectId, workspaceId }),
+        sessionId: scope === 'session' ? sessionId : null,
+      });
+      const conflicts = memory.findConflicts(scope, record.projectId, record.workspaceId,
+        record.subject, record.predicate, record.id);
+      return c.json({ memory: record, ...(conflicts.length > 0 && { conflicts }) }, 201);
     });
-    return c.json({ memory: record }, 201);
+  });
+
+  routes.get('/memory/privacy', c => c.json({ settings: memory.getPrivacySettings() }));
+  routes.put('/memory/privacy', async c => c.json({ settings: memory.updatePrivacySettings(await body(c)) }));
+  routes.post('/memory/revoke-session/:sessionId', c => {
+    // Provenance survives removal of the original chat session.
+    const counts = memory.revokeSessionDerived(text(c.req.param('sessionId'), 200));
+    return c.json({ ok: true, ...counts });
+  });
+  routes.get('/memory/export', c => {
+    const ctx = context(c.req.query());
+    c.header('Cache-Control', 'no-store');
+    return c.json(memory.markdownSnapshot(ctx.workspaceId || ctx.projectId || ctx.sessionId ? ctx : undefined));
   });
 
   routes.post('/memory/recall', async c => {
