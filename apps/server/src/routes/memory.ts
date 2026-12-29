@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
-import type { EvolutionInboxDecision, MemoryScope } from '@harness/protocol';
-import { computeWorkspaceHash } from '../plugins/failure-immunity.js';
+import type { EvolutionInboxDecision, MemoryCardKind, MemoryLifecycleStatus, MemoryScope } from '@harness/protocol';
+import { MemoryInputError } from '@harness/wiki';
+import { computeWorkspaceHash, resolveProjectIdentity } from '../plugins/project-identity.js';
 import type { ServerRouteContext } from './context.js';
 
 class InputError extends Error {
@@ -20,20 +21,42 @@ function text(value: unknown, max: number) {
   return value.trim();
 }
 
+function statusOf(value: unknown): MemoryLifecycleStatus {
+  if (value === 'active' || value === 'archived' || value === 'candidate') return value;
+  throw new InputError('记忆状态无效');
+}
+
+function kindOf(value: unknown): MemoryCardKind {
+  if (value === 'fact' || value === 'decision' || value === 'preference' || value === 'pitfall' || value === 'sop') return value;
+  throw new InputError('记忆类型无效');
+}
+
 function fields(input: Record<string, unknown>) {
-  const { title, content, tags, enabled } = input;
+  const { title, content, tags, enabled, pinned, status, kind, subject, predicate, summary,
+    validFrom, validTo, recordedAt, invalidatedAt } = input;
   if (enabled !== undefined && typeof enabled !== 'boolean') throw new InputError('enabled 必须是布尔值');
+  if (pinned !== undefined && typeof pinned !== 'boolean') throw new InputError('pinned 必须是布尔值');
   if (tags !== undefined && (!Array.isArray(tags) || tags.length > 50)) throw new InputError('标签最多 50 个');
   return {
     ...(title !== undefined && { title: text(title, 200) }),
     ...(content !== undefined && { content: text(content, 16000) }),
     ...(tags !== undefined && { tags: tags.map(tag => text(tag, 128)) }),
     ...(enabled !== undefined && { enabled }),
+    ...(pinned !== undefined && { pinned }),
+    ...(status !== undefined && { status: statusOf(status) }),
+    ...(kind !== undefined && { kind: kindOf(kind) }),
+    ...(subject !== undefined && { subject: text(subject, 200) }),
+    ...(predicate !== undefined && { predicate: text(predicate, 200) }),
+    ...(summary !== undefined && { summary: text(summary, 1000) }),
+    ...(validFrom !== undefined && { validFrom: text(validFrom, 64) }),
+    ...(validTo !== undefined && { validTo: validTo === null ? undefined : text(validTo, 64) }),
+    ...(recordedAt !== undefined && { recordedAt: text(recordedAt, 64) }),
+    ...(invalidatedAt !== undefined && { invalidatedAt: invalidatedAt === null ? undefined : text(invalidatedAt, 64) }),
   };
 }
 
 function scopeOf(value: unknown): MemoryScope {
-  if (value === 'user' || value === 'project' || value === 'session') return value;
+  if (value === 'user' || value === 'project' || value === 'workspace' || value === 'session') return value;
   throw new InputError('记忆范围无效');
 }
 
@@ -44,6 +67,7 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
 
   routes.onError((error, c) => {
     if (error instanceof InputError) return c.json({ error: error.message }, error.status);
+    if (error instanceof MemoryInputError) return c.json({ error: error.message }, 400);
     console.error('memory.operation_failed', error);
     return c.json({ error: '记忆操作未完成' }, 500);
   });
@@ -58,7 +82,14 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
     const hashes = new Set([hash, dir && computeWorkspaceHash(dir), session && computeWorkspaceHash(session.workspaceDir)]
       .filter((v): v is string => Boolean(v)));
     if (hashes.size > 1) throw new InputError('工作区不匹配');
-    return { sessionId, workspaceHash: [...hashes][0] as string | undefined };
+    const workspaceHash = [...hashes][0] as string | undefined;
+    const workspaceDir = session ? session.workspaceDir : dir;
+    const identity = workspaceDir ? resolveProjectIdentity(workspaceDir) : undefined;
+    const projectId = input.projectId === undefined ? identity?.projectId ?? workspaceHash : text(input.projectId, 200);
+    const workspaceId = input.workspaceId === undefined ? identity?.workspaceId ?? workspaceHash : text(input.workspaceId, 200);
+    if ((identity && (projectId !== identity.projectId || workspaceId !== identity.workspaceId)) ||
+        (!identity && hash && workspaceId !== hash)) throw new InputError('项目或工作区标识不匹配');
+    return { sessionId, workspaceHash, projectId, workspaceId };
   }
 
   function current(id: string) {
@@ -69,32 +100,60 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
 
   routes.get('/memory', c => {
     const query = c.req.query();
-    const { workspaceHash, sessionId } = context(query);
+    const ctx = context(query);
     const scope = query.scope === undefined ? undefined : scopeOf(query.scope);
-    const memories = memory.list(workspaceHash, sessionId).filter(m => !scope || m.scope === scope);
+    const status = query.status === undefined ? undefined : statusOf(query.status);
+    if (query.pinned !== undefined && !['true', 'false', '1', '0'].includes(query.pinned))
+      throw new InputError('pinned 筛选无效');
+    const pinned = query.pinned === undefined ? undefined : ['true', '1'].includes(query.pinned);
+    const memories = memory.list(ctx.workspaceId ? ctx : undefined).filter(m =>
+      (!scope || m.scope === scope) && (!status || m.status === status) &&
+      (pinned === undefined || m.pinned === pinned) && (query.projectId === undefined || m.projectId === ctx.projectId));
     return c.json({ memories });
   });
 
   routes.post('/memory', async c => {
     const input = await body(c);
     const scope = scopeOf(input.scope);
-    const { sessionId, workspaceHash } = context(input);
+    const { sessionId, workspaceHash, projectId, workspaceId } = context(input);
     if (scope === 'session' && !sessionId) throw new InputError('缺少 sessionId');
-    if (scope === 'project' && !workspaceHash) throw new InputError('缺少工作区');
+    if (scope === 'project' && !projectId) throw new InputError('缺少项目');
+    if (scope === 'workspace' && !workspaceId) throw new InputError('缺少工作区');
     const draft = fields(input);
     if (!draft.title || !draft.content) throw new InputError('缺少标题或内容');
     const record = memory.create({
-      scope, workspaceHash: scope === 'user' ? null : workspaceHash, sessionId: scope === 'session' ? sessionId : null,
-      title: draft.title, content: draft.content, tags: draft.tags ?? [], enabled: draft.enabled ?? true,
+      ...draft, title: draft.title, content: draft.content, scope,
+      ...(scope !== 'user' && { workspaceHash, projectId, workspaceId }),
+      sessionId: scope === 'session' ? sessionId : null,
     });
     return c.json({ memory: record }, 201);
   });
 
+  routes.post('/memory/recall', async c => {
+    const input = await body(c);
+    return c.json(memory.recall(input, context(input)));
+  });
   routes.get('/memory/:id', c => c.json({ memory: current(c.req.param('id')) }));
   routes.patch('/memory/:id', async c => {
-    const changes = fields(await body(c));
+    const input = await body(c);
+    const record = current(c.req.param('id'));
+    if (input.supersede !== undefined) {
+      const replacement = input.supersede === true ? input : input.supersede;
+      if (!replacement || typeof replacement !== 'object' || Array.isArray(replacement))
+        throw new InputError('supersede 需要新记忆');
+      const draft = fields(replacement as Record<string, unknown>);
+      if (!draft.content || (draft.status && draft.status !== 'active') || draft.invalidatedAt)
+        throw new InputError('替代记忆必须提供正文并处于生效态');
+      const saved = memory.supersede(record.id, {
+        scope: record.scope, kind: record.kind, predicate: record.predicate,
+        subject: record.subject === record.title ? draft.title ?? record.title : record.subject,
+        tags: record.tags, pinned: record.pinned, ...draft, title: draft.title ?? record.title, content: draft.content,
+      });
+      return c.json({ memory: saved });
+    }
+    const changes = fields(input);
     if (!Object.keys(changes).length) throw new InputError('缺少可编辑字段');
-    return c.json({ memory: memory.edit(current(c.req.param('id')), changes) });
+    return c.json({ memory: memory.edit(record, changes) });
   });
   routes.get('/memory/:id/history', c => c.json({ history: memory.history(current(c.req.param('id')).id) }));
   routes.post('/memory/:id/restore/:version', c => {
@@ -109,15 +168,22 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
     return c.json({ memory: memory.counterexample(current(c.req.param('id'))) });
   });
   routes.delete('/memory/:id', c => {
-    memory.delete(current(c.req.param('id')).id);
+    const id = current(c.req.param('id')).id;
+    if (c.req.query('hard') === '1') memory.hardDelete(id);
+    else memory.delete(id);
+    if (memory.get(id) || memory.history(id).length) throw new Error('删除记忆校验失败');
     return c.json({ ok: true });
   });
 
   routes.get('/evolution/inbox', c => {
-    const { workspaceHash } = context(c.req.query());
+    const { workspaceHash, projectId } = context(c.req.query());
     const status = c.req.query('status') ?? 'pending';
     if (!['pending', 'dismissed', 'accepted', 'all'].includes(status)) throw new InputError('审核状态无效');
-    return c.json({ items: memory.inbox(workspaceHash, status === 'all' ? undefined : status) });
+    const filter = status === 'all' ? undefined : status;
+    const items = memory.inbox(workspaceHash, filter);
+    if (workspaceHash && projectId && workspaceHash !== projectId)
+      items.push(...memory.inbox(projectId, filter).filter(item => item.kind === 'immunity_card'));
+    return c.json({ items });
   });
 
   routes.post('/evolution/inbox/:id/decision', async c => {
@@ -162,9 +228,15 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
         store.evolution.saveImmunityCard(card);
         if (store.evolution.getImmunityCard(card.id)?.status !== card.status) throw new Error('免疫卡更新失败');
       } else if (accept) {
-        // Global notes have no workspace key. Reviewed SOPs belong to project memory only.
+        // Use the scope captured during review, even if HEAD or the source session has since changed.
         const tags = Array.isArray(item.payload.tags) ? item.payload.tags.map(String) : [];
-        const saved = memory.create({ scope: 'project', workspaceHash: item.workspaceHash, sessionId: null,
+        const saved = memory.create({
+          scope: item.payload.scope === 'workspace' ? 'workspace' : 'project', kind: 'sop',
+          workspaceHash: item.workspaceHash, sessionId: null,
+          projectId: String(item.payload.projectId ?? item.workspaceHash),
+          workspaceId: String(item.payload.workspaceId ?? item.workspaceHash),
+          sourceSessionId: item.sourceSessionId, sourceRunId: item.sourceRunId,
+          sourceCommit: typeof item.payload.sourceCommit === 'string' ? item.payload.sourceCommit : undefined,
           title: text(title, 200), content: text(content, 16000), tags, enabled: true }, item);
         Object.assign(payload, { memoryId: saved.id });
       }

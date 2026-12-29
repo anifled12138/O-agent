@@ -8,7 +8,7 @@ import { estimateTextTokens } from '@harness/runtime';
 import { HarnessServerApp } from '../../../apps/server/src/app.js';
 import { runRealAgentTurn, type PromptContributor } from '../../../apps/server/src/agent-runner.js';
 import type { ChatSession } from '../../../apps/server/src/store.js';
-import { MEMORY_TOKEN_LIMIT } from '../../../apps/server/src/plugins/memory.js';
+import { L1_CORE_MEMORY_TOKEN_LIMIT } from '../../../apps/server/src/plugins/memory.js';
 import { loadWorkspaceProjectContext } from '../../../apps/server/src/workspace-context.js';
 
 let root: string;
@@ -75,7 +75,7 @@ it('persists scoped revisions through restart, recalls only enabled records with
   const same = await createSession(session.workspaceDir);
   const other = await createSession();
   const create = async (scope: string, content: string) => (await request<{ memory: { id: string } }>('/memory', 'POST', {
-    scope, sessionId: session.id, title: 'build', content,
+    scope, sessionId: session.id, title: 'build', content, kind: 'preference', pinned: true,
   }, 201)).memory.id;
   await create('user', 'GLOBAL');
   const project = await create('project', 'PROJECT');
@@ -89,7 +89,7 @@ it('persists scoped revisions through restart, recalls only enabled records with
   expect(block).toContain('REVISED');
   expect(block).toContain('TASK');
   expect(block).not.toContain('超');
-  expect(estimateTextTokens('\n\n' + block)).toBeLessThanOrEqual(MEMORY_TOKEN_LIMIT);
+  expect(estimateTextTokens('\n\n' + block)).toBeLessThanOrEqual(L1_CORE_MEMORY_TOKEN_LIMIT);
   expect(server.store.memory.get(huge)?.hits).toBe(0);
   expect(await prompt(same)).toContain('REVISED');
   expect(await prompt(same)).not.toContain('TASK');
@@ -108,7 +108,7 @@ it('persists scoped revisions through restart, recalls only enabled records with
 });
 
 it('rejects inconsistent contexts and removes both memory services on hot disable', async () => {
-  const input = { title: 'preference', content: 'pref-marker', scope: 'project' };
+  const input = { title: 'preference', content: 'pref-marker', scope: 'project', kind: 'preference', pinned: true };
   await request('/memory', 'POST', input, 400);
   await request('/memory', 'POST', { ...input, sessionId: session.id, workspaceDir: root }, 400);
   await request('/memory', 'POST', { ...input, scope: 'session', sessionId: 'missing' }, 404);
@@ -125,7 +125,7 @@ it('rejects inconsistent contexts and removes both memory services on hot disabl
   expect(server.runtimeHooks.listIds().filter(id => id === 'plugin:memory')).toHaveLength(1);
 });
 
-it('reviews successful evidence asynchronously and injects only the approved edit on the next real turn', async () => {
+it('reviews successful evidence asynchronously and makes approved edits available only on demand', async () => {
   await turn(session);
   await new Promise(resolve => setImmediate(resolve));
   expect(await inbox()).toEqual([]);
@@ -161,10 +161,13 @@ it('reviews successful evidence asynchronously and injects only the approved edi
   const { item } = await decide(wiki.id, edited);
   await decide(wiki.id, edited, 409);
   const system = await turn(same);
-  expect(system).toContain('REVIEWED_928');
+  expect(system).not.toContain('REVIEWED_928');
   expect(system).not.toContain('build-check-781');
   expect(await turn(await createSession())).not.toContain('REVIEWED_928');
   const id = String(item.payload.memoryId);
+  const read = () => request<{ items: { content: string }[] }>('/memory/recall', 'POST',
+    { sessionId: same.id, query: '', mode: 'read', ids: [id] });
+  expect((await read()).items).toMatchObject([{ content: 'REVIEWED_928', sourceRunId: wiki.sourceRunId }]);
   const unrelated = await server.kernel.getService<PromptContributor>('prompt.contributor.memory')!({
     session: same, userContent: 'translate poetry', isRemote: false,
   });
@@ -172,9 +175,11 @@ it('reviews successful evidence asynchronously and injects only the approved edi
   expect(server.store.memory.get(id)?.hits).toBe(1);
   for (let i = 0; i < 2; i++) await request('/memory/' + id + '/feedback', 'POST', { outcome: 'counterexample' });
   expect(server.store.memory.get(id)).toMatchObject({ enabled: false, staleReason: 'counterexamples' });
+  expect((await read()).items).toEqual([]);
   expect(await prompt()).toBeUndefined();
   await request('/memory/' + id, 'PATCH', { enabled: true });
-  expect(await prompt()).toContain('REVIEWED_928');
+  expect((await read()).items).toMatchObject([{ content: 'REVIEWED_928' }]);
+  expect(await prompt()).toBeUndefined();
   server.store.memory.list(undefined, undefined, Date.now() + 34 * 86_400_000);
   expect(server.store.memory.get(id)).toMatchObject({ enabled: false, staleReason: 'idle' });
   expect(await prompt()).toBeUndefined();
