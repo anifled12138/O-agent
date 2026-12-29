@@ -1,7 +1,8 @@
 import { Hono, type Context } from 'hono';
 import type { ServerRouteContext } from './context.js';
 import { OpsError } from '../store-ops.js';
-import { Notifier, required, saveChannel } from '../ops/notifier.js';
+import type { DeliveryQueue } from '../plugins/extensions/track10-ops.js';
+import { required, saveChannel } from '../ops/notifier.js';
 import { TriggerService } from '../ops/webhooks.js';
 import { metrics, recycle } from '../ops/metrics.js';
 import { Backups, rotate } from '../ops/migration.js';
@@ -34,6 +35,32 @@ async function body(c: Context): Promise<Record<string, unknown>> {
   throw new OpsError(400, '需要 JSON 对象');
 }
 
+function prometheus(ctx: ServerRouteContext) {
+  const counts = ctx.store.ops.operationalCounts();
+  const memory = process.memoryUsage();
+  const lines: string[] = [];
+  function metric(name: string, help: string, value: number) {
+    const key = 'oagent_' + name;
+    const type = name.endsWith('_total') ? 'counter' : 'gauge';
+    lines.push(`# HELP ${key} ${help}`, `# TYPE ${key} ${type}`, `${key} ${value}`);
+  }
+  metric('uptime_seconds', 'Server process uptime in seconds.', process.uptime());
+  metric('memory_rss_bytes', 'Resident memory in bytes.', memory.rss);
+  metric('memory_heap_used_bytes', 'Used JavaScript heap in bytes.', memory.heapUsed);
+  metric('active_sessions', 'Sessions running, waiting or verifying.', counts.active);
+  metric('active_runs', 'Runs owned by this runtime.', ctx.runManager.getActiveSessionIds().length);
+  metric('recovery_interrupted_sessions', 'Sessions interrupted before completion.', counts.interrupted);
+  metric('recovery_needs_reconciliation_sessions', 'Sessions requiring reconciliation.', counts.reconciliation);
+  metric('recovery_active_leases', 'Persisted run leases.', counts.leases);
+  metric('scheduled_job_misfires_total', 'Missed cron slots observed across all policies.', counts.misfires);
+  metric('notification_success_total', 'Acknowledged deliveries including successful replays.', counts.sent);
+  metric('notification_dlq_total', 'Deliveries entering dead letter state.', counts.dead);
+  metric('notification_retrying', 'Unconfirmed deliveries in the retry queue.', counts.retrying);
+  metric('notification_dead_letters', 'Deliveries awaiting manual replay.', counts.deadLetters);
+  metric('capability_epoch', 'Current capability epoch.', ctx.kernel.currentEpoch);
+  return lines.join('\n') + '\n';
+}
+
 export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
   const ops = ctx.store.ops;
   const backups = new Backups(ops, ctx.config.dataDir);
@@ -44,7 +71,7 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
     if (!instance) throw new OpsError(503, '运维插件未启用');
     return instance;
   }
-  const notifier = () => service<Notifier>('ops.notifier');
+  const notifier = () => service<DeliveryQueue>('ops.notifier');
   const triggers = () => service<TriggerService>('ops.triggers');
   routes.onError((error, c) => {
     if (error instanceof OpsError) return c.json({ error: error.message }, error.status);
@@ -122,6 +149,40 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
     return c.json({ ok: true, decision });
   });
 
+  // The automation creation and patch routes pass schedule options through to CronScheduler.
+  // Read the persisted policy and missed-slot history without disclosing prompts or run output.
+  routes.get(`${base}/schedules`, c => c.json({ jobs: ctx.scheduler.listJobs().map(job => ({
+    id: job.id, timezone: job.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+    misfirePolicy: job.misfirePolicy, misfireCount: job.misfireCount, lastMisfiredAt: job.lastMisfiredAt,
+  })) }));
+  routes.get(`${base}/dlq`, c => c.json({ deliveries: ops.deliveries() }));
+  routes.post(`${base}/dlq/:id/replay`, async c => c.json({ delivery: await notifier().replay(c.req.param('id')) }));
+  routes.get(`${base}/metrics/prometheus`, c => {
+    c.header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    return c.body(prometheus(ctx));
+  });
+  // Newest matching page in journal order. Hashes refer to original records, not redacted projections.
+  // integrity=true verifies the whole original journal and is intentionally opt-in for large databases.
+  routes.get(`${base}/audit/export`, c => {
+    const { kind, since, limit = '100', format = 'json', integrity = 'false' } = c.req.query();
+    if (!/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 1000 ||
+        !['json', 'jsonl'].includes(format) || !['true', 'false'].includes(integrity))
+      throw new OpsError(400, 'Expected limit 1-1000, format json or jsonl and integrity true or false');
+    let start: string | undefined;
+    if (since !== undefined) {
+      const date = new Date(/^\d+$/.test(since) ? Number(since) : Date.parse(since));
+      if (!Number.isFinite(date.getTime())) throw new OpsError(400, 'Invalid since timestamp');
+      start = date.toISOString();
+    }
+    const events = ops.auditEvents(kind, start, Number(limit));
+    const chain = integrity === 'true' ? ctx.store.verifyEventChain() : undefined;
+    const summary = chain && { valid: chain.valid, totalEvents: chain.totalEvents };
+    if (format === 'json') return c.json({ events, integrity: summary });
+    if (summary) c.header('X-Audit-Chain-Valid', String(summary.valid));
+    c.header('Content-Type', 'application/x-ndjson; charset=utf-8');
+    return c.body(events.map(event => JSON.stringify(event) + '\n').join(''));
+  });
+
   routes.get(`${base}/metrics`, async c => c.json(await metrics(ctx)));
   routes.get(`${base}/logs`, c => {
     const level = c.req.query('level');
@@ -145,7 +206,22 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
     const input = await body(c);
     if (Object.keys(input).some(k => k !== 'force') || (input.force !== undefined && typeof input.force !== 'boolean'))
       throw new OpsError(400,'请在服务启动时配置主密钥和回退密钥');
-    return c.json(rotate(ops, ctx.vault, input.force === true));
+    const force = input.force === true;
+    return c.json(ops.transaction(() => {
+      const result = rotate(ops, ctx.vault, force);
+      // Keep queued notices readable after removal of the fallback key.
+      for (const row of ops.db.prepare('SELECT id,payload_json FROM ops_delivery_dlq').all()) {
+        const { encrypted } = JSON.parse(String(row.payload_json));
+        const next = ctx.vault.reencrypt(encrypted, force);
+        if (!next.changed) { result.skippedCount++; continue; }
+        const payload = JSON.stringify({ encrypted: next.ciphertext });
+        ops.db.prepare('UPDATE ops_delivery_dlq SET payload_json=? WHERE id=?').run(payload, row.id);
+        if (ops.delivery(String(row.id))?.payloadJson !== payload ||
+            ctx.vault.decrypt(next.ciphertext) !== ctx.vault.decrypt(encrypted)) throw new Error('Delivery rotation failed');
+        result.rotatedCount++;
+      }
+      return result;
+    }));
   });
   app.route('/', routes);
 }
