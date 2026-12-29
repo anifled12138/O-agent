@@ -14,7 +14,7 @@ export const CODE_INTEL_PACKAGE_VERSION = '2.0.0';
  */
 export interface WorktreePoolService {
   list(workspaceDir: string): Promise<WorktreeInfo[]>;
-  create(params: { workspaceDir: string; label: string; baseRef?: string }): Promise<WorktreeInfo>;
+  create(params: { workspaceDir: string; label: string; baseRef?: string; ownerTaskId?: string }): Promise<WorktreeInfo>;
   diff(worktreePath: string): Promise<GitFileDiff[]>;
   remove(worktreePath: string, force?: boolean): Promise<{ ok: boolean }>;
 }
@@ -28,3 +28,9 @@ export interface CodeIntelService {
   commit(workspaceDir: string, req: GitCommitRequest): Promise<{ ok: boolean; commitSha?: string }>;
   diagnostics(workspaceDir: string, relPaths?: string[]): Promise<LspDiagnosticItem[]>;
 }
+
+export * from './git.js';
+export * from './pool.js';
+export * from './patch.js';
+export * from './lsp.js';
+export * from './plugins.js';

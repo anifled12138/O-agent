@@ -1,0 +1,164 @@
+import { expect, it, afterEach } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtemp, mkdir, readFile, writeFile, rm, rename, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { applyPatch, git, gitStatus, gitDiff, gitCommit, gitBranch, revertFile, WorktreePool, LanguageService, repoMap } from '../src/index.js';
+import { GitStore } from '../../../apps/server/src/store-git.js';
+
+const dirs: string[] = [];
+async function fixture() {
+  const parent = await mkdtemp(join(tmpdir(),'track2-'));
+  dirs.push(parent);
+  const root = join(parent,'project');
+  await mkdir(root);
+  return {root,parent};
+}
+afterEach(async()=>{
+  for (const dir of dirs.splice(0)) await rm(dir,{recursive:true,force:true,maxRetries:3});
+});
+
+async function repo() {
+  const {root,parent} = await fixture();
+  await git(root,['init','-b','main']);
+  await git(root,['config','user.name','Test']);
+  await git(root,['config','user.email','test@example.invalid']);
+  await git(root,['config','core.autocrlf','false']);
+  await git(root,['config','commit.gpgsign','false']);
+  await writeFile(join(root,'a.txt'),'one\ntwo\n');
+  expect((await gitStatus(root)).files[0].status).toBe('untracked');
+  await gitCommit(root,{message:'init',paths:['a.txt']});
+  return {root,parent};
+}
+
+const multi = [
+  '--- a/a.txt','+++ b/a.txt','@@ -1,2 +1,2 @@',' one','-two','+changed',
+  '--- /dev/null','+++ b/sub/b.txt','@@ -0,0 +1 @@','+new','\\ No newline at end of file',
+  '--- a/c.txt','+++ /dev/null','@@ -1 +0,0 @@','-old',
+].join('\n');
+
+it('preflights, relocates hunks, preserves EOL, adds and deletes with access records',async()=>{
+  const {root} = await fixture();
+  const events:string[] = [];
+  await writeFile(join(root,'a.txt'),'extra\r\none\r\ntwo\r\n');
+  await writeFile(join(root,'c.txt'),'old\n');
+  await applyPatch(root,multi,{onAccess:(k,p)=>events.push(k+':'+p)});
+  expect(await readFile(join(root,'a.txt'),'utf8')).toBe('extra\r\none\r\nchanged\r\n');
+  expect(await readFile(join(root,'sub/b.txt'),'utf8')).toBe('new');
+  expect(await readdir(root)).not.toContain('c.txt');
+  expect(events).toEqual(['read:a.txt','read:sub/b.txt','read:c.txt','write:a.txt','write:sub/b.txt','write:c.txt']);
+  await expect(applyPatch(root,multi.replaceAll('a.txt','../outside'))).rejects.toThrow();
+});
+
+it('rolls back published bytes and created directories on a late failure, refuses ambiguous matches',async()=>{
+  const {root} = await fixture();
+  await writeFile(join(root,'a.txt'),'one\ntwo\n');
+  await writeFile(join(root,'c.txt'),'old\n');
+  await expect(applyPatch(root,multi,{onAccess:(k,p)=>{
+    if (k==='write' && p==='c.txt') throw Error('injected');
+  }})).rejects.toThrow('injected');
+  expect(await readFile(join(root,'a.txt'),'utf8')).toBe('one\ntwo\n');
+  expect(await readFile(join(root,'c.txt'),'utf8')).toBe('old\n');
+  expect((await readdir(root)).sort()).toEqual(['a.txt','c.txt']);
+  await writeFile(join(root,'a.txt'),'x\none\ntwo\none\ntwo\n');
+  await expect(applyPatch(root,multi)).rejects.toThrow(/不唯一/);
+});
+
+it('reads hunks and binary changes, commits only selected paths, restores a tracked file',async()=>{
+  const {root} = await repo();
+  await writeFile(join(root,'a.txt'),'one\nthree\n');
+  await writeFile(join(root,'中文 space.txt'),'hi\n');
+  await writeFile(join(root,'binary'),Buffer.from([0,1,2]));
+  await git(root,['add','a.txt']);
+  expect((await gitDiff(root,'a.txt'))[0].hunks[0].lines).toEqual([
+    {kind:'context',oldLine:1,newLine:1,content:'one'},
+    {kind:'delete',oldLine:2,content:'two'},{kind:'add',newLine:2,content:'three'},
+  ]);
+  expect((await gitDiff(root,'binary'))[0].binary).toBe(true);
+  expect((await gitDiff(root,'中文 space.txt'))[0].hunks[0].lines[0].content).toBe('hi');
+  await gitCommit(root,{message:'one path',paths:['中文 space.txt']});
+  expect(await git(root,['show','HEAD:a.txt'])).toBe('one\ntwo\n');
+  expect((await gitStatus(root)).files.find(f=>f.relPath==='a.txt')?.staged).toBe(true);
+  await revertFile(root,'a.txt');
+  expect(await readFile(join(root,'a.txt'),'utf8')).toBe('one\ntwo\n');
+  expect((await gitBranch(root,'create','topic')).branches).toContain('topic');
+  await expect(revertFile(root,'../a.txt')).rejects.toThrow();
+});
+
+it('isolates changes, reloads ownership after SQLite restart, includes committed edits and cleans missing trees',async()=>{
+  const {root,parent} = await repo();
+  const file = join(parent,'test.db');
+  let db = new DatabaseSync(file);
+  try {
+    const first = new WorktreePool(new GitStore(db));
+    const tree = await first.create({workspaceDir:root,label:'parallel',ownerTaskId:'t'});
+    await writeFile(join(tree.path,'a.txt'),'changed\n');
+    expect(await readFile(join(root,'a.txt'),'utf8')).toBe('one\ntwo\n');
+    db.close();
+    db = new DatabaseSync(file);
+    const pool = new WorktreePool(new GitStore(db));
+    expect(await pool.list(root)).toMatchObject([{id:tree.id,status:'dirty',ownerTaskId:'t'}]);
+    await expect(pool.remove(tree.path)).rejects.toThrow(/未提交/);
+    await gitCommit(tree.path,{message:'task',paths:['a.txt']});
+    expect((await pool.diff(tree.path))[0]).toMatchObject({relPath:'a.txt',additions:1,deletions:2});
+    expect(await pool.remove(tree.path)).toMatchObject({ok:true,retainedBranch:tree.branch});
+    expect((await gitBranch(root)).branches).toContain(tree.branch);
+    await expect(pool.remove(root,true)).rejects.toThrow();
+    const missing = await pool.create({workspaceDir:root,label:'missing'});
+    await rename(missing.path,join(parent,'relocated'));
+    expect(await pool.list(root)).toEqual([]);
+    expect(await git(root,['worktree','list'])).not.toContain(missing.branch);
+    expect((await gitBranch(root)).branches).not.toContain(missing.branch);
+    expect((await gitStatus(root)).clean).toBe(true);
+  } finally {db.close();}
+},60000);
+
+it('degrades without a server and outlines symbols',async()=>{
+  const {root} = await fixture();
+  await writeFile(join(root,'example.py'),'def test(): pass');
+  const lsp = new LanguageService(async()=>undefined);
+  expect(await lsp.query(root,'example.py','diagnostics')).toMatchObject({available:false,diagnostics:[]});
+  expect((await repoMap(root)).files[0].symbols[0]).toMatchObject({name:'test',line:1});
+});
+
+it('reads split JSON-RPC diagnostics for the current file',async()=>{
+  const {root} = await fixture();
+  await writeFile(join(root,'a.ts'),'const n: number = "错";');
+  const fixtureServer = String.raw`
+    process.stdin.on('data',buf=>{
+      for (const s of buf.toString().split(/Content-Length: \d+\r\n\r\n/).filter(Boolean)) {
+        const m = JSON.parse(s);
+        if (m.id == null) continue;
+        const result = m.method==='initialize' ? {capabilities:{diagnosticProvider:{}}} :
+          {items:[{message:'类型错误',code:2322,severity:1,range:{start:{line:0,character:6},end:{line:0,character:7}}}]};
+        const data = JSON.stringify({jsonrpc:'2.0',id:m.id,result});
+        process.stdout.write('Content-Length: '+Buffer.byteLength(data)+'\r\n\r\n');
+        setTimeout(()=>process.stdout.write(data),5);
+      }
+    });`;
+  const lsp = new LanguageService(async()=>({command:process.execPath,args:['-e',fixtureServer]}));
+  expect(await lsp.diagnostics(root,['a.ts'])).toMatchObject([{line:1,column:7,severity:'error',code:'2322',message:'类型错误'}]);
+});
+
+it.runIf(process.env.TRACK2_REAL_LSP)('uses a real TypeScript server for diagnostics, definitions and references',async()=>{
+  const {root} = await fixture();
+  await writeFile(join(root,'tsconfig.json'),'{"compilerOptions":{"strict":true}}');
+  await writeFile(join(root,'a.ts'),'const n: number = "wrong";\nconst copy = n;\n');
+  const lsp = new LanguageService();
+  const report = await lsp.query(root,'a.ts','diagnostics');
+  expect(report,JSON.stringify(report)).toMatchObject({available:true,diagnostics:expect.arrayContaining([expect.objectContaining({code:'2322'})])});
+  expect((await lsp.query(root,'a.ts','definition',2,14)).locations[0]).toMatchObject({line:1,column:7});
+  expect((await lsp.query(root,'a.ts','references',2,14)).locations.length).toBeGreaterThanOrEqual(2);
+});
+
+it.runIf(process.env.TRACK2_PYRIGHT)('uses Pyright on the latest Python contents',async()=>{
+  const {root} = await fixture();
+  await writeFile(join(root,'bad.py'),'value: int = "text"\n');
+  const lsp = new LanguageService();
+  const first = await lsp.query(root,'bad.py','diagnostics');
+  expect(first,JSON.stringify(first)).toMatchObject({available:true,diagnostics:expect.arrayContaining([
+    expect.objectContaining({severity:'error',line:1}),
+  ])});
+  await writeFile(join(root,'bad.py'),'value: int = 1\n');
+  expect(await lsp.query(root,'bad.py','diagnostics')).toMatchObject({available:true,diagnostics:[]});
+});
