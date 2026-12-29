@@ -21,6 +21,47 @@ import type {
 } from '@harness/api-contracts';
 import { apiFetch, fetchDomain, getDomain, type DomainResult } from './httpClient';
 
+export interface DagNodeView {
+  id: string;
+  title: string;
+  goal?: string;
+  dependsOn: string[];
+  status: 'pending' | 'running' | 'done' | 'failed' | 'interrupted' | 'skipped' | 'invalidated';
+  attemptCount: number;
+  startedAt?: string;
+  endedAt?: string;
+  durationMs?: number;
+  summary?: string;
+  failureReason?: string;
+  checkpointId?: string;
+  artifacts: string[];
+  updatedAt: string;
+}
+
+export interface DagGraph {
+  sessionId: string;
+  nodes: DagNodeView[];
+  edges: { from: string; to: string }[];
+  updatedAt: string;
+}
+
+const dagPath = (sessionId: string) => `/api/v2/sessions/${encodeURIComponent(sessionId)}/dag`;
+async function changeNode(sessionId: string, nodeId: string, action: 'retry' | 'skip', reason?: string) {
+  const graph = await apiFetch<DagGraph>(`${dagPath(sessionId)}/nodes/${encodeURIComponent(nodeId)}/${action}`, {
+    method: 'POST', body: JSON.stringify({ reason }),
+  });
+  const expected = action === 'retry' ? 'pending' : 'skipped';
+  if (graph.sessionId !== sessionId || graph.nodes.find(node => node.id === nodeId)?.status !== expected)
+    throw new Error('未能确认节点状态，请刷新后重试');
+  return graph;
+}
+
+export const dagApi = {
+  get: (sessionId: string) => getDomain<DagGraph>(dagPath(sessionId)),
+  retryNode: (sessionId: string, nodeId: string) => changeNode(sessionId, nodeId, 'retry'),
+  skipNode: (sessionId: string, nodeId: string, reason?: string) => changeNode(sessionId, nodeId, 'skip', reason),
+};
+
 export interface WorkspaceProjectContextView {
   rulesFile?: string | null;
   rulesContent?: string;

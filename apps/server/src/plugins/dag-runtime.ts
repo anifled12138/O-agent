@@ -1,15 +1,19 @@
 import { newId, type EventKind, type RunBudget } from '@harness/protocol';
 import { linearRuntimeStrategy, runDagTurn, type DagOutcome, type RunAgentParams } from '@harness/runtime';
+import { captureWorkspaceSnapshot } from '@harness/dag';
+import type { DagNode, DagTransition } from '../store-dag.js';
 import { computeStepInvalidationClosure } from '../step-graph.js';
-import type { HarnessStore, PlanStep } from '../store.js';
+import type { HarnessStore, PlanStep, StoredCheckpoint } from '../store.js';
 import { runContexts } from './meta-tools.js';
 
 const maxParallel = 3;
 const maxNodeRetries = 1;
 const concise = (text: string) => text.trim().slice(0, 1200);
 
-export function shouldUseDagExecution(planSteps: PlanStep[] | undefined): boolean {
-  if (!planSteps || planSteps.filter(s => s.status !== 'done').length < 2) return false;
+const satisfied = (step: Pick<DagNode, 'status'>) => step.status === 'done' || step.status === 'skipped';
+
+export function shouldUseDagExecution(planSteps: PlanStep[] | undefined, resuming = false): boolean {
+  if (!planSteps?.length || (!resuming && planSteps.filter(s => s.status !== 'done').length < 2)) return false;
   const degrees = new Map(planSteps.map(s => [s.id, s.dependsOn?.length ?? 0]));
   if (degrees.size !== planSteps.length || degrees.has('')) return false;
   const children = new Map<string, string[]>();
@@ -22,7 +26,7 @@ export function shouldUseDagExecution(planSteps: PlanStep[] | undefined): boolea
     }
   }
   const roots = planSteps.filter(s => !degrees.get(s.id));
-  if (!children.size && roots.filter(s => s.status !== 'done').length < 2) return false;
+  if (!resuming && !children.size && roots.filter(s => s.status !== 'done').length < 2) return false;
   const queue = roots.map(s => s.id);
   for (const id of queue) {
     for (const child of children.get(id) ?? []) {
@@ -34,7 +38,7 @@ export function shouldUseDagExecution(planSteps: PlanStep[] | undefined): boolea
   return queue.length === planSteps.length;
 }
 
-function nodePrompt(step: PlanStep, byId: Map<string, PlanStep>, goal: string, failure?: string) {
+function nodePrompt(step: DagNode, byId: Map<string, DagNode>, goal: string, failure?: string) {
   return [
     `[${step.id}] ${step.title}`, step.goal,
     ...(step.dependsOn ?? []).map(id => {
@@ -49,9 +53,10 @@ function nodePrompt(step: PlanStep, byId: Map<string, PlanStep>, goal: string, f
 export async function runSmartDag(params: RunAgentParams, store: HarnessStore) {
   const { sessionId, kernel, workspaceDir } = params;
   const session = store.getSession(sessionId);
+  const durable = store.dag.listDagNodes(sessionId);
   const linear = () => linearRuntimeStrategy.run({ ...params, runtimeStrategyId: linearRuntimeStrategy.descriptor.id });
   if (!session || session.workspaceDir !== workspaceDir || session.activeBranchId || (params.branchId && params.branchId !== 'main') ||
-      !shouldUseDagExecution(session.planSteps)) return linear();
+      !shouldUseDagExecution(session.planSteps, durable.length > 0)) return linear();
 
   // The host binds the run before supplying its live compaction callback.
   // Standalone strategy clients have no chat context to mirror.
@@ -59,57 +64,47 @@ export async function runSmartDag(params: RunAgentParams, store: HarnessStore) {
   const host = params.runId && params.onContextReady && !params.signal?.aborted
     ? registry.require({ runId: params.runId, sessionId, workspaceDir, taskId: sessionId, toolCallId: 'dag',
       nodeId: kernel.runtimeId, runtimeId: kernel.runtimeId, epoch: kernel.currentEpoch }) : undefined;
-  if (host?.priorMessagesOverride !== undefined) return linear();
+  if (host?.priorMessagesOverride !== undefined || host?.taskMode === 'new') return linear();
+  // A fresh chat after a finished plan still needs an answer to the new message.
+  if (host && durable.length && durable.every(satisfied) && host.taskMode !== 'continue' &&
+      !params.initialTaskState) return linear();
 
-  const steps = session.planSteps;
+  let current = session;
+  const steps = store.dag.graph(session, durable).nodes;
   const byId = new Map(steps.map(step => [step.id, step]));
-  // Stage each transition privately so a concurrent sibling cannot re-save a
-  // transition whose transaction rolled back.
-  const persist = (step: PlanStep, patch: Partial<PlanStep>, invalidated?: Set<string>) => {
-    const updatedAt = new Date().toISOString();
-    const next = steps.map(s => {
-      if (s === step) return { ...step, ...patch, updatedAt };
-      if (!invalidated?.has(s.id)) return s;
-      return { ...s, status: 'invalidated' as const, summary: undefined, checkpointId: undefined,
-        failureReason: undefined, updatedAt };
-    });
-    const saved = store.withSessionWrite(() => {
-      const current = store.getSession(sessionId);
-      if (!current || JSON.stringify(current.planSteps) !== JSON.stringify(steps))
-        throw new Error('DAG plan changed during execution');
-      store.saveSession({ ...current, planSteps: next, updatedAt });
-      const verified = store.getSession(sessionId);
-      if (!verified || JSON.stringify(verified.planSteps) !== JSON.stringify(next))
-        throw new Error('DAG plan readback failed');
-      return verified;
-    });
-    next.forEach((s, i) => { if (s !== steps[i]) Object.assign(steps[i], s); });
+  const persist = (step: DagNode, change: DagTransition) => {
+    const saved = store.dag.apply(current, step.id, change);
+    current = saved.session;
+    // Publish only after the complete transaction has been read back.
+    for (const node of saved.nodes) Object.assign(byId.get(node.id)!, node);
     if (host) {
-      host.session.planSteps = saved.planSteps;
-      host.emit({ type: 'plan_update', steps: saved.planSteps });
+      host.session.planSteps = current.planSteps;
+      host.emit({ type: 'plan_update', steps: current.planSteps });
     }
   };
 
   return runDagTurn({ ...params, persistence: params.persistence ?? store.runtime }, async ctx => {
+    if (durable.some(step => step.status === 'running')) throw new Error('DAG node still running');
     const counts = new Map<string, number>();
     const retried = new Set<string>();
-    const preserved = new Set(steps.filter(s => s.status === 'done').map(s => s.id));
+    const preserved = new Set(steps.filter(satisfied).map(s => s.id));
     const { tracker, signal, runId } = ctx;
-    const event = (kind: EventKind, step: PlanStep, extra?: Record<string, unknown>) => {
+    const event = (kind: EventKind, step: DagNode, extra?: Record<string, unknown>) => {
       kernel.events.append({ taskId: sessionId, nodeId: step.id, kind, payload: {
-        runId, nodeId: step.id, status: step.status, revision: step.revision,
+        runId, nodeId: step.id, status: step.status, revision: current.planSteps.find(s => s.id === step.id)?.revision,
         failureReason: step.failureReason, ...extra,
       } });
     };
 
-    const attempt = async (step: PlanStep, budget: RunBudget): Promise<Pick<DagOutcome, 'status' | 'reason'>> => {
+    const attempt = async (step: DagNode, budget: RunBudget): Promise<Pick<DagOutcome, 'status' | 'reason'>> => {
       if (signal.aborted) return { status: 'cancelled' };
       const retry = counts.has(step.id);
       const failure = step.failureReason;
       const id = newId('node');
       const userPrompt = nodePrompt(step, byId, params.userPrompt, failure);
-      const revision = (step.revision ?? 1) + Number(retry || step.status === 'failed');
-      persist(step, { status: 'in_progress', revision, summary: undefined, checkpointId: undefined });
+      const previous = current.planSteps.find(s => s.id === step.id)!;
+      const revision = (previous.revision ?? 1) + Number(step.attemptCount > 0 || step.status === 'failed');
+      persist(step, { status: 'running', revision });
       if (retry) {
         retried.add(step.id);
         event('dag.node_retried', step);
@@ -139,29 +134,46 @@ export async function runSmartDag(params: RunAgentParams, store: HarnessStore) {
           reason = error instanceof Error ? error.message : String(error);
         } finally { unbind?.(); }
       }
+      const artifacts = ctx.artifactPaths(id);
+      let checkpoint: StoredCheckpoint | undefined;
+      if (status === 'completed' && !signal.aborted && params.isWorkspaceLocal !== false) {
+        try {
+          const snapshot = await captureWorkspaceSnapshot(workspaceDir);
+          if (snapshot.captureStatus !== 'complete') throw new Error('未能完整捕获节点检查点');
+          checkpoint = { id: newId('ckpt'), sessionId, workspaceTreeHash: snapshot.workspaceTreeHash,
+            snapshot: { ...snapshot.workspaceSnapshot }, createdAt: new Date().toISOString() };
+        } catch (error) {
+          // A snapshot failure must not automatically replay a successful tool loop.
+          persist(step, { status: 'failed', artifacts, failureReason: String(error) });
+          event('dag.node_failed', step);
+          throw error;
+        }
+      }
       if (signal.aborted || status === 'cancelled') {
-        persist(step, { status: 'pending' });
+        persist(step, { status: 'pending', artifacts });
         event('dag.node_cancelled', step);
         return { status: 'cancelled' };
       }
       if (status === 'completed') {
-        persist(step, { status: 'done', summary, failureReason: undefined });
+        persist(step, { status: 'done', summary, checkpoint, artifacts });
         event('dag.node_completed', step);
         return { status };
       }
 
-      const closure = computeStepInvalidationClosure(steps, step.id);
+      const closure = computeStepInvalidationClosure(current.planSteps, step.id);
       for (const key of closure.preservedDoneIds) preserved.add(key);
-      for (const key of closure.invalidatedIds) preserved.delete(key);
-      persist(step, { status: 'failed', failureReason: reason || status }, new Set(closure.invalidatedIds));
-      event('dag.node_failed', step, { invalidatedIds: closure.invalidatedIds });
+      const invalidated = new Set(closure.invalidatedIds.filter(key => !satisfied(byId.get(key)!)));
+      for (const key of invalidated) preserved.delete(key);
+      persist(step, { status: status === 'interrupted' ? 'interrupted' : 'failed',
+        failureReason: reason || status, artifacts, invalidated });
+      event('dag.node_failed', step, { invalidatedIds: [...invalidated] });
       return { status, reason: step.failureReason };
     };
 
     let status: DagOutcome['status'] = 'completed';
     let budgetExhaustionReason: DagOutcome['budgetExhaustionReason'];
     let reason: string | undefined;
-    while (!signal.aborted && steps.some(step => step.status !== 'done')) {
+    while (!signal.aborted && steps.some(step => !satisfied(step))) {
       const limit = tracker.checkBeforeStep();
       if (limit.exhausted) {
         status = 'budget_exhausted';
@@ -177,8 +189,8 @@ export async function runSmartDag(params: RunAgentParams, store: HarnessStore) {
       };
       const width = Math.min(maxParallel, remaining.maxSteps ?? Infinity, remaining.maxModelRequests ?? Infinity,
         remaining.maxTotalTokens ?? Infinity);
-      const ready = steps.filter(step => step.status !== 'done' &&
-        (step.dependsOn ?? []).every(id => byId.get(id)?.status === 'done')).slice(0, width);
+      const ready = steps.filter(step => !satisfied(step) &&
+        (step.dependsOn ?? []).every(id => satisfied(byId.get(id)!))).slice(0, width);
       if (!ready.length) throw new Error('DAG has no ready nodes');
       const share: RunBudget = { ...budget, maxWallClockMs: budget.maxWallClockMs && budget.maxWallClockMs - usage.elapsedMs };
       for (const key of ['maxSteps', 'maxModelRequests', 'maxTotalTokens'] as const) {
@@ -203,7 +215,8 @@ export async function runSmartDag(params: RunAgentParams, store: HarnessStore) {
     const done = steps.filter(s => s.status === 'done');
     return {
       status, reason, budgetExhaustionReason, completedSteps: done.map(s => s.id),
-      finalText: done.map(s => `[${s.id}] ${s.title}\n${s.summary ?? ''}`.trim()).join('\n\n'),
+      finalText: steps.filter(satisfied).map(s =>
+        `[${s.id}] ${s.title}${s.status === 'skipped' ? ' (skipped)' : ''}\n${s.summary ?? ''}`.trim()).join('\n\n'),
       telemetry: { executedNodeIds: [...counts.keys()], retriedNodeIds: [...retried],
         preservedUpstreamIds: [...preserved], nodeRunCounts: Object.fromEntries(counts) },
     };

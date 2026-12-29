@@ -183,6 +183,31 @@ export const migrations: readonly Migration[] = [
         BEGIN DELETE FROM note_history WHERE id=OLD.id; END;`);
     },
   },
+  {
+    version: 4,
+    name: 'durable_dag_node_runs',
+    up(db) {
+      db.exec(`CREATE TABLE dag_node_runs (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        node_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        goal TEXT,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL CHECK(status IN ('pending','running','done','failed','interrupted','skipped','invalidated')),
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+        started_at TEXT,
+        ended_at TEXT,
+        duration_ms INTEGER CHECK(duration_ms >= 0),
+        summary TEXT,
+        failure_reason TEXT,
+        checkpoint_id TEXT,
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(session_id, node_id)
+      );
+      CREATE INDEX dag_running_sessions ON dag_node_runs(session_id) WHERE status = 'running';`);
+    },
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync, steps: readonly Migration[] = migrations): void {
