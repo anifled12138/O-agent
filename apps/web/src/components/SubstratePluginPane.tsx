@@ -1,4 +1,5 @@
 import { VisionModelSettings } from './VisionModelSettings';
+import { OcrBridgeSettings } from './OcrBridgeSettings';
 import { useEffect, useState } from 'react';
 import {
   Blocks,
@@ -18,7 +19,7 @@ type SearchProviderKey = 'deepseek' | 'exa' | 'tavily' | 'custom';
 
 const PROVIDER_DEFAULTS: Record<SearchProviderKey, { label: string; url: string; hint: string }> = {
   deepseek: {
-    label: 'DeepSeek 官方搜索（推荐 · 与大模型共用 Key）',
+    label: 'DeepSeek 官方搜索（推荐 / 与大模型共用 Key）',
     url: 'https://api.deepseek.com/v1/tools/search',
     hint: '自动复用「模型与供应商」中已配置的 DeepSeek API Key，支持 site:/after:/lang: 搜索语法（5元/1000次成功请求，无结果不计费）',
   },
@@ -237,7 +238,7 @@ export function SubstratePluginPane({
               </div>
               {plugin.requires && plugin.requires.length > 0 && (
                 <div className="text-[11px] font-mono text-zinc-400">
-                  声明依赖：{plugin.requires.join(' · ')}
+                  声明依赖：{plugin.requires.join(', ')}
                 </div>
               )}
               <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">{plugin.description}</p>
@@ -259,6 +260,7 @@ export function SubstratePluginPane({
         </div>
 
         {plugin.id === 'core:vision-model' && <VisionModelSettings enabled={plugin.enabled} refresh={onRefresh}/>}
+        {plugin.id === 'core:vision-bridge' && <OcrBridgeSettings onRefresh={onRefresh} onToast={onToast} />}
         {plugin.tools.length > 0 && (
         /* Tools exposed by this plugin */
         <div className="space-y-2">

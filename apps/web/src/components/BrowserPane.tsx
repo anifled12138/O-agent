@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Globe, Hand, Monitor, Power, RefreshCw, Server, Bot, ArrowDown, ArrowUp } from 'lucide-react';
+import { ArrowRight, Globe, Hand, Monitor, Power, RefreshCw, Server, Bot, ArrowDown, ArrowUp, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { useBrowserPreview } from './useBrowserPreview';
 
@@ -7,6 +7,7 @@ export type Frame = {
   enabled: boolean;
   tabs?: Array<{id:number;active:boolean;url:string}>;
   origins?: string[];
+  profile?: { mode: 'ephemeral' | 'persistent'; profileKey?: string; hasStoredData?: boolean };
   vision?: {id:string;label:string};
   cloud: boolean;
   open?: boolean;
@@ -18,6 +19,8 @@ export type Frame = {
   width: number;
   height: number;
   errors?: string[];
+  consoleErrors?: string[];
+  failedRequests?: string[];
 };
 
 const button = 'inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium hover:bg-zinc-200 dark:hover:bg-zinc-800 disabled:opacity-40';
@@ -30,6 +33,7 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
   const [origins,setOrigins] = useState('');
   const [url,setUrl] = useState('');
   const [text,setText] = useState('');
+  const [profileMode,setProfileMode] = useState<'ephemeral' | 'persistent'>('ephemeral');
   const [shareImage,setShareImage] = useState(false);
   const [visionId,setVisionId] = useState<string>();
   const [lastPage,setLastPage] = useState('');
@@ -74,7 +78,7 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
       if (['switch_tab','close_tab','new_tab'].includes(action)) setText('');
       if (poll) setError(old => old.startsWith('预览中断') ? '' : old);
     } catch (e) {
-      if (seq === sequence.current) setError((poll ? '预览中断 · ' : '') + (e instanceof Error ? e.message : '浏览器操作失败'));
+      if (seq === sequence.current) setError((poll ? '预览中断: ' : '') + (e instanceof Error ? e.message : '浏览器操作失败'));
     } finally {
       if (seq === sequence.current) { inFlight.current = false; setBusy(false); }
     }
@@ -112,14 +116,14 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
         {frame.tabs?.map(tab=><div key={tab.id} className={'flex items-center min-w-24 shrink-0 max-w-44 rounded-lg text-xs '+(tab.active ?
           'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200':'bg-zinc-100 dark:bg-zinc-900')}>
           <button className="truncate px-2 py-2" type="button" title={tab.url} aria-pressed={tab.active}
-            disabled={agent || busy} onClick={()=>void send('switch_tab',{tabId:tab.id})}>{tab.id} · {tab.url.replace(/^https?:\/\//,'')}</button>
+            disabled={agent || busy} onClick={()=>void send('switch_tab',{tabId:tab.id})}>#{tab.id} {tab.url.replace(/^https?:\/\//,'')}</button>
           {(frame.tabs?.length ?? 0)>1 && <button disabled={busy || agent} type="button" className="px-2"
             aria-label={'关闭标签 '+tab.id} onClick={()=>void send('close_tab',{tabId:tab.id})}>×</button>}
         </div>)}
       </div>}
       <form className="flex items-center gap-1.5" onSubmit={e=>{
         e.preventDefault();
-        if (!busy && !agent) void send(frame.open ? 'navigate' : 'open',{url:url.trim(),origins:origins.split(/[\n,，]/).map(s=>s.trim()).filter(Boolean)});
+        if (!busy && !agent) void send(frame.open ? 'navigate' : 'open',{url:url.trim(),origins:origins.split(/[\n,，]/).map(s=>s.trim()).filter(Boolean), ...(frame.open ? {} : {profileMode})});
       }}>
         {frame.open && <button type="button" title="刷新网页" className={button} disabled={busy || agent} onClick={()=>void send('reload')}><RefreshCw size={14}/></button>}
         <input type="url" aria-label="测试页面地址" placeholder={frame.cloud ? '已授权的站点地址' : 'http://localhost:5173'} required className={field}
@@ -128,14 +132,56 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
         {frame.open && <button type="button" disabled={agent || busy || !url.trim() || (frame.tabs?.length ?? 0)>=6}
           className={button} title="在新标签打开地址栏中的网址" onClick={()=>void send('new_tab',{url:url.trim()})}>新标签</button>}
       </form>
-      {frame.open && <p className="break-all text-[11px] text-zinc-500">授权来源 · {frame.origins?.join(' · ')}</p>}
-      {!frame.open ? <div className="py-8 px-3 text-xs text-zinc-500 leading-6">
+      {frame.open && <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span className="break-all">授权来源: {frame.origins?.join(', ')}</span>
+        <span className="inline-flex items-center gap-1.5 shrink-0">
+          <span className={'px-1.5 py-0.5 rounded ' + (frame.profile?.mode === 'persistent'
+            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+            : 'bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300')}>
+            {frame.profile?.mode === 'persistent' ? '持久化登录态' : '临时会话'}
+          </span>
+          {frame.profile?.hasStoredData && !agent && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void send('clear_profile')}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40"
+              title="关闭并清除当前会话保存的持久化登录数据"
+            >
+              <Trash2 size={12} />
+              清除登录态
+            </button>
+          )}
+        </span>
+      </div>}
+      {!frame.open ? <div className="py-6 px-3 text-xs text-zinc-500 leading-6 space-y-3">
         <p>{frame.cloud ? 'localhost 指服务器本身。请使用管理员在 HARNESS_BROWSER_ORIGINS 授权的站点。' : '输入本机开发服务器地址，或使用 HARNESS_BROWSER_ORIGINS 授权的站点。'}</p>
-        <label className="block my-3">额外授权来源（可选，每行一个，最多 8 个）
+        <label className="block">额外授权来源（可选，每行一个，最多 8 个）
           <textarea value={origins} onChange={e=>setOrigins(e.target.value)} className={field+' w-full mt-1'}
             rows={3} placeholder="https://api.example.org"/>
         </label>
-        <p>不填写时只访问初始来源。每个授权来源均可加载资源和打开页面。结束浏览或闲置 15 分钟后清除浏览数据。</p>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 px-3 py-2">
+          <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={profileMode === 'persistent'}
+              onChange={(e) => setProfileMode(e.target.checked ? 'persistent' : 'ephemeral')}
+            />
+            持久化独立登录状态（按当前会话与授权来源保存 Cookie / LocalStorage）
+          </label>
+          {frame.profile?.hasStoredData && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void send('clear_profile')}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40"
+            >
+              <Trash2 size={12} />
+              清除已存登录态
+            </button>
+          )}
+        </div>
+        <p>不填写额外来源时只访问初始来源。每个授权来源均可加载资源和打开新标签页。临时模式下结束浏览或闲置 15 分钟后清除数据。</p>
       </div> : <>
         <div className="overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900">
           <div className="flex items-center gap-2 px-3 py-1 text-xs">
@@ -177,10 +223,36 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
           </button>
           <span className="text-[11px] text-zinc-500">{agent ? '接管后停止新的 Agent 操作' : '交接后 Agent 可读取页面文字和错误'}</span>
         </div>
-        {!!frame.errors?.length && <details className="text-xs text-amber-700 dark:text-amber-400">
-          <summary className="cursor-pointer">最近页面错误 · {frame.errors.length}</summary>
-          {frame.errors.map((line,i)=><p className="font-mono break-all py-1" key={i}>{line}</p>)}
-        </details>}
+        {((frame.consoleErrors?.length ?? 0) > 0 || (frame.failedRequests?.length ?? 0) > 0 || (frame.errors?.length ?? 0) > 0) && (
+          <details className="rounded-xl border border-amber-200/80 dark:border-amber-800/50 bg-amber-50/40 dark:bg-amber-950/20 p-2.5 text-xs text-amber-800 dark:text-amber-300 space-y-2">
+            <summary className="cursor-pointer font-medium">
+              页面诊断（控制台错误 {frame.consoleErrors?.length ?? 0} / 网络失败 {frame.failedRequests?.length ?? 0}）
+            </summary>
+            {!!frame.consoleErrors?.length && (
+              <div className="space-y-1 pt-1">
+                <div className="text-[11px] font-semibold">控制台与脚本错误</div>
+                {frame.consoleErrors.slice(-8).map((line, i) => (
+                  <p className="font-mono text-[11px] break-all" key={`ce-${i}`}>{line}</p>
+                ))}
+              </div>
+            )}
+            {!!frame.failedRequests?.length && (
+              <div className="space-y-1 pt-1 border-t border-amber-200/60 dark:border-amber-800/40">
+                <div className="text-[11px] font-semibold">失败请求</div>
+                {frame.failedRequests.slice(-8).map((line, i) => (
+                  <p className="font-mono text-[11px] break-all" key={`fr-${i}`}>{line}</p>
+                ))}
+              </div>
+            )}
+            {!frame.consoleErrors?.length && !frame.failedRequests?.length && !!frame.errors?.length && (
+              <div className="space-y-1 pt-1">
+                {frame.errors.map((line, i) => (
+                  <p className="font-mono text-[11px] break-all" key={`er-${i}`}>{line}</p>
+                ))}
+              </div>
+            )}
+          </details>
+        )}
       </>}
     </>}
   </section>;
