@@ -14,7 +14,7 @@ export function PluginSettingsForm({
 }) {
   const [settings, setSettings] = useState<PluginPublicSettingsView | null>(null);
   const [loading, setLoading] = useState(true);
-  const [values, setValues] = useState<Record<string, string | number | boolean>>({});
+  const [values, setValues] = useState<Record<string, string | number | boolean | undefined>>({});
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
   const [clearedSecrets, setClearedSecrets] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
@@ -28,12 +28,13 @@ export function PluginSettingsForm({
       if (cancelled) return;
       setSettings(res);
       if (res) {
-        const initVals: Record<string, string | number | boolean> = {};
+        const initVals: Record<string, string | number | boolean | undefined> = {};
         for (const field of res.schema) {
           if (field.type === 'secret') continue;
           const v = res.values[field.key] ?? field.default;
           if (v !== undefined) initVals[field.key] = v;
-          else initVals[field.key] = field.type === 'boolean' ? false : field.type === 'number' ? 0 : '';
+          else if (field.type === 'boolean') initVals[field.key] = false;
+          else initVals[field.key] = undefined;
         }
         setValues(initVals);
       }
@@ -69,9 +70,17 @@ export function PluginSettingsForm({
           secretsPayload[field.key] = secretDrafts[field.key].trim();
         }
       }
+      const cleanValues: Record<string, string | number | boolean> = {};
+      for (const field of settings.schema) {
+        if (field.type === 'secret') continue;
+        const raw = values[field.key];
+        if (raw === undefined) continue;
+        if (!field.required && typeof raw === 'string' && raw === '') continue;
+        cleanValues[field.key] = raw;
+      }
       const next = await pluginLifecycleApi.saveSettings(
         pluginId,
-        values,
+        cleanValues,
         Object.keys(secretsPayload).length > 0 ? secretsPayload : undefined,
       );
       setSettings(next);
@@ -181,9 +190,12 @@ export function PluginSettingsForm({
               {field.type === 'enum' ? (
                 <select
                   value={String(values[field.key] ?? '')}
-                  onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                  onChange={(e) =>
+                    setValues((prev) => ({ ...prev, [field.key]: e.target.value || undefined }))
+                  }
                   className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs"
                 >
+                  {!field.required && <option value="">— 未设置 —</option>}
                   {(field.options ?? []).map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
@@ -195,8 +207,13 @@ export function PluginSettingsForm({
                   type="number"
                   min={field.min}
                   max={field.max}
-                  value={Number(values[field.key] ?? 0)}
-                  onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: Number(e.target.value) }))}
+                  value={values[field.key] === undefined ? '' : Number(values[field.key])}
+                  onChange={(e) =>
+                    setValues((prev) => ({
+                      ...prev,
+                      [field.key]: e.target.value === '' ? undefined : Number(e.target.value),
+                    }))
+                  }
                   className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 font-mono text-xs"
                 />
               ) : (

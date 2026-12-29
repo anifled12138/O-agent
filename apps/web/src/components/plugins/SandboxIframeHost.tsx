@@ -54,6 +54,7 @@ export function SandboxIframeHost({
     onToast,
     onOpenWorkspaceFile,
     onRequestChatPrompt,
+    onReportCrash,
   });
   ctxRef.current = {
     dark,
@@ -63,6 +64,7 @@ export function SandboxIframeHost({
     onToast,
     onOpenWorkspaceFile,
     onRequestChatPrompt,
+    onReportCrash,
   };
 
   // Mint ephemeral read-only ticket (never exposes HARNESS_AUTH_TOKEN to untrusted iframe)
@@ -89,7 +91,7 @@ export function SandboxIframeHost({
         const msg = err instanceof Error ? err.message : '无法签发沙箱加载票据';
         setStatus('error');
         setErrorMsg(msg);
-        onReportCrash(msg);
+        ctxRef.current.onReportCrash(msg);
       });
 
     return () => {
@@ -113,10 +115,10 @@ export function SandboxIframeHost({
       const msg = '插件沙箱握手超时（超过 6 秒未响应 bridge:ready）';
       setStatus('error');
       setErrorMsg(msg);
-      onReportCrash(msg);
+      ctxRef.current.onReportCrash(msg);
     }, HANDSHAKE_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [status, ticketUrl, srcDoc, onReportCrash]);
+  }, [status, ticketUrl, srcDoc]);
 
   // Cleanup MessagePort on unmount
   useEffect(() => {
@@ -186,28 +188,28 @@ export function SandboxIframeHost({
           req.params?.args && typeof req.params.args === 'object' && !Array.isArray(req.params.args)
             ? (req.params.args as Record<string, unknown>)
             : {};
-        return uiPluginsApi.invokeTool(panel.pluginId, toolName, args, latest.sessionId);
+        return uiPluginsApi.invokeTool(panel.pluginId, toolName, args, latest.sessionId, panel.panelId);
       }
 
       case 'plugin.kv.get': {
         if (!hasPermission('read_own_kv')) throw new Error('Permission denied: read_own_kv');
         const key = String(req.params?.key ?? '').trim();
         if (!key) throw new Error('Missing key');
-        return uiPluginsApi.kvGet(panel.pluginId, key);
+        return uiPluginsApi.kvGet(panel.pluginId, key, panel.panelId);
       }
 
       case 'plugin.kv.set': {
         if (!hasPermission('write_own_kv')) throw new Error('Permission denied: write_own_kv');
         const key = String(req.params?.key ?? '').trim();
         if (!key) throw new Error('Missing key');
-        return uiPluginsApi.kvSet(panel.pluginId, key, req.params?.value);
+        return uiPluginsApi.kvSet(panel.pluginId, key, req.params?.value, panel.panelId);
       }
 
       case 'plugin.kv.delete': {
         if (!hasPermission('write_own_kv')) throw new Error('Permission denied: write_own_kv');
         const key = String(req.params?.key ?? '').trim();
         if (!key) throw new Error('Missing key');
-        return { ok: await uiPluginsApi.kvDelete(panel.pluginId, key) };
+        return { ok: await uiPluginsApi.kvDelete(panel.pluginId, key, panel.panelId) };
       }
 
       default:

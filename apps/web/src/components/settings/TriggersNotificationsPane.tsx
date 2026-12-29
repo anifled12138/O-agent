@@ -79,6 +79,7 @@ export function TriggersNotificationsPane({
   const [chSecret, setChSecret] = useState('');
   const [chBotToken, setChBotToken] = useState('');
   const [chChatId, setChChatId] = useState('');
+  const [chCallbackBaseUrl, setChCallbackBaseUrl] = useState('');
   const [chEvents, setChEvents] = useState<NotificationEventKind[]>([
     'approval_required',
     'question_required',
@@ -135,6 +136,7 @@ export function TriggersNotificationsPane({
         secret: chKind === 'feishu' || chKind === 'webhook' ? chSecret.trim() || undefined : undefined,
         botToken: chKind === 'telegram' ? chBotToken.trim() : undefined,
         chatId: chKind === 'telegram' ? chChatId.trim() : undefined,
+        callbackBaseUrl: chCallbackBaseUrl.trim() || undefined,
       });
       setAddingChannel(false);
       setChName('');
@@ -142,6 +144,7 @@ export function TriggersNotificationsPane({
       setChSecret('');
       setChBotToken('');
       setChChatId('');
+      setChCallbackBaseUrl('');
       onToast('已加密保存通知渠道');
       await loadAll();
     } catch (err) {
@@ -335,6 +338,13 @@ export function TriggersNotificationsPane({
                 className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2 font-mono"
               />
             )}
+
+            <input
+              value={chCallbackBaseUrl}
+              onChange={(e) => setChCallbackBaseUrl(e.target.value)}
+              placeholder="可选：公网远程审批回调站点源（如 https://agent.example.com，留空使用服务端默认配置）"
+              className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2 font-mono"
+            />
 
             <div className="space-y-1.5">
               <div className="text-[11px] font-medium text-zinc-500">订阅事件</div>

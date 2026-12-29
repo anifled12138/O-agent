@@ -217,7 +217,7 @@ export function PluginBundlesPane({
   return (
     <div className="flex-1 flex min-h-0 h-full">
       {/* Left Master List */}
-      <aside className="w-80 shrink-0 border-r border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/40 flex flex-col min-h-0">
+      <aside className="w-64 xl:w-72 shrink-0 border-r border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/40 flex flex-col min-h-0">
         <div className="p-3.5 border-b border-zinc-200/80 dark:border-zinc-800 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">插件包与版本</span>
@@ -360,41 +360,41 @@ export function PluginBundlesPane({
                 </div>
               </div>
 
-              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs">
+              <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs">
                 <button
                   type="button"
                   onClick={() => setDetailTab('versions')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 ${
                     detailTab === 'versions'
                       ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
                       : 'text-zinc-500'
                   }`}
                 >
-                  <History className="w-3.5 h-3.5" />
+                  <History className="w-3.5 h-3.5 shrink-0" />
                   版本与回滚
                 </button>
                 <button
                   type="button"
                   onClick={() => setDetailTab('settings')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 ${
                     detailTab === 'settings'
                       ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
                       : 'text-zinc-500'
                   }`}
                 >
-                  <Settings2 className="w-3.5 h-3.5" />
+                  <Settings2 className="w-3.5 h-3.5 shrink-0" />
                   配置与存储
                 </button>
                 <button
                   type="button"
                   onClick={() => setDetailTab('ui')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 ${
                     detailTab === 'ui'
                       ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
                       : 'text-zinc-500'
                   }`}
                 >
-                  <Layers className="w-3.5 h-3.5" />
+                  <Layers className="w-3.5 h-3.5 shrink-0" />
                   UI 挂载点 ({selectedPanels.length})
                 </button>
               </div>
@@ -442,30 +442,30 @@ export function PluginBundlesPane({
                     className="rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
                   >
                     <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-semibold text-sm text-zinc-900 dark:text-zinc-100">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-semibold text-sm text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
                           v{ver.version}
                         </span>
                         {ver.isActive ? (
-                          <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium">
-                            <CheckCircle2 className="w-3 h-3" />
+                          <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium whitespace-nowrap shrink-0">
+                            <CheckCircle2 className="w-3 h-3 shrink-0" />
                             当前激活
                           </span>
                         ) : ver.status === 'pending_approval' ? (
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium whitespace-nowrap shrink-0">
                             待扩权审批
                           </span>
                         ) : ver.status === 'incompatible' ? (
-                          <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 font-medium">
-                            <AlertTriangle className="w-3 h-3" />
+                          <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 font-medium whitespace-nowrap shrink-0">
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
                             不兼容
                           </span>
                         ) : (
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 whitespace-nowrap shrink-0">
                             已归档
                           </span>
                         )}
-                        <span className="font-mono text-[10px] text-zinc-400">
+                        <span className="font-mono text-[10px] text-zinc-400 whitespace-nowrap">
                           SHA256:{ver.digestSha256.slice(0, 12)}
                         </span>
                       </div>

@@ -133,7 +133,7 @@ export function BackupMigrationPane({
               )}
             </div>
             <p className="text-zinc-500">
-              在线执行 SQLite WAL 一致性快照并归档 `plugins/` 与全文件 SHA-256 清单，支持无损迁移至新机器。
+              在线执行 SQLite WAL 一致性快照并归档 <code className="font-mono">plugins/</code> 与全文件 SHA-256 清单，支持无损迁移至新机器。
             </p>
           </div>
           <div className="flex items-center gap-2">

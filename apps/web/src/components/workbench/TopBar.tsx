@@ -48,6 +48,7 @@ export function TopBar({
   timelineOpen,
   contractMock,
   topbarWidgets = [],
+  activeTopbarWidgetKey = null,
   activePluginTitle = null,
   onToggleSidebar,
   onOpenDrawerTab,
@@ -68,6 +69,7 @@ export function TopBar({
   timelineOpen: boolean;
   contractMock: boolean;
   topbarWidgets?: MountedUiPanelView[];
+  activeTopbarWidgetKey?: string | null;
   activePluginTitle?: string | null;
   onToggleSidebar: () => void;
   onOpenDrawerTab: (tab: RightDrawerTab) => void;
@@ -209,7 +211,11 @@ export function TopBar({
       {/* Right: Workbench Drawer Quick Tabs + Runtime Node */}
       <div className="flex items-center gap-1.5 shrink-0">
         {onClickTopbarWidget && (
-          <TopbarPluginWidgets widgets={topbarWidgets} onClickWidget={onClickTopbarWidget} />
+          <TopbarPluginWidgets
+            widgets={topbarWidgets}
+            activeWidgetKey={activeTopbarWidgetKey}
+            onClickWidget={onClickTopbarWidget}
+          />
         )}
 
         {contractMock && (

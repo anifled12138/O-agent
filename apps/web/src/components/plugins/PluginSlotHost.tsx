@@ -145,22 +145,30 @@ export function PluginSlotHost({
  */
 export function TopbarPluginWidgets({
   widgets,
+  activeWidgetKey,
   onClickWidget,
 }: {
   widgets: MountedUiPanelView[];
+  activeWidgetKey?: string | null;
   onClickWidget: (panel: MountedUiPanelView) => void;
 }) {
   if (widgets.length === 0) return null;
   return (
-    <div className="hidden xl:flex items-center gap-1">
+    <div className="flex items-center gap-1">
       {widgets.slice(0, 3).map((w) => {
         const Icon = resolvePluginIcon(w.icon);
+        const key = `${w.pluginId}:${w.panelId}`;
+        const active = activeWidgetKey === key;
         return (
           <button
-            key={`${w.pluginId}:${w.panelId}`}
+            key={key}
             type="button"
             onClick={() => onClickWidget(w)}
-            className="h-7 inline-flex items-center gap-1 px-2 rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+            className={`h-7 inline-flex items-center gap-1 px-2 rounded-lg border text-[11px] font-medium transition ${
+              active
+                ? 'border-indigo-400 dark:border-indigo-500 bg-indigo-50/90 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-200'
+                : 'border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+            }`}
             title={`${w.pluginName} (${w.pluginId} v${w.version})`}
           >
             <Icon className="w-3 h-3 text-indigo-500 shrink-0" />

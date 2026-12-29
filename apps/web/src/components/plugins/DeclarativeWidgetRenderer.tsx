@@ -43,7 +43,7 @@ export function DeclarativeWidgetRenderer({
     }
     setBusyAction(actionId);
     try {
-      const res = await uiPluginsApi.invokeTool(panel.pluginId, toolName, args, sessionId);
+      const res = await uiPluginsApi.invokeTool(panel.pluginId, toolName, args, sessionId, panel.panelId);
       setLastOutput(res.output);
       setLastSummary(res.summary ?? `已执行 ${toolName}`);
       onToast(res.summary ?? `已执行插件工具 ${toolName}`);

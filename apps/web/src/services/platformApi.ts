@@ -144,6 +144,7 @@ export const uiPluginsApi = {
     toolName: string,
     args: Record<string, unknown> = {},
     sessionId?: string | null,
+    panelId?: string,
   ): Promise<{ ok: boolean; output: unknown; summary?: string }> {
     if (isContractMockEnabled()) {
       if (toolName === 'analyze_csv') {
@@ -167,21 +168,26 @@ export const uiPluginsApi = {
     }
     return apiFetch<{ ok: boolean; output: unknown; summary?: string }>(
       `/api/v2/ui-panels/${encodeURIComponent(pluginId)}/invoke/${encodeURIComponent(toolName)}`,
-      { method: 'POST', body: JSON.stringify({ sessionId: sessionId ?? undefined, args }) },
+      {
+        method: 'POST',
+        headers: panelId ? { 'X-O-Agent-Panel-Id': panelId } : undefined,
+        body: JSON.stringify({ sessionId: sessionId ?? undefined, args, ...(panelId ? { panelId } : {}) }),
+      },
     );
   },
 
-  async kvGet(pluginId: string, key: string): Promise<PluginKvItem | null> {
+  async kvGet(pluginId: string, key: string, panelId?: string): Promise<PluginKvItem | null> {
     if (isContractMockEnabled()) {
       return platformPreviewStore.kv.get(pluginId)?.get(key) ?? null;
     }
     const res = await apiFetch<{ item: PluginKvItem | null }>(
       `/api/v2/ui-panels/${encodeURIComponent(pluginId)}/kv/${encodeURIComponent(key)}`,
+      panelId ? { headers: { 'X-O-Agent-Panel-Id': panelId } } : undefined,
     );
     return res.item ?? null;
   },
 
-  async kvSet(pluginId: string, key: string, value: unknown): Promise<PluginKvItem> {
+  async kvSet(pluginId: string, key: string, value: unknown, panelId?: string): Promise<PluginKvItem> {
     if (isContractMockEnabled()) {
       let map = platformPreviewStore.kv.get(pluginId);
       if (!map) {
@@ -199,18 +205,25 @@ export const uiPluginsApi = {
     }
     const res = await apiFetch<{ item: PluginKvItem }>(
       `/api/v2/ui-panels/${encodeURIComponent(pluginId)}/kv/${encodeURIComponent(key)}`,
-      { method: 'PUT', body: JSON.stringify({ value }) },
+      {
+        method: 'PUT',
+        headers: panelId ? { 'X-O-Agent-Panel-Id': panelId } : undefined,
+        body: JSON.stringify({ value, ...(panelId ? { panelId } : {}) }),
+      },
     );
     return res.item;
   },
 
-  async kvDelete(pluginId: string, key: string): Promise<boolean> {
+  async kvDelete(pluginId: string, key: string, panelId?: string): Promise<boolean> {
     if (isContractMockEnabled()) {
       return platformPreviewStore.kv.get(pluginId)?.delete(key) ?? false;
     }
     const res = await apiFetch<{ ok: boolean }>(
       `/api/v2/ui-panels/${encodeURIComponent(pluginId)}/kv/${encodeURIComponent(key)}`,
-      { method: 'DELETE' },
+      {
+        method: 'DELETE',
+        headers: panelId ? { 'X-O-Agent-Panel-Id': panelId } : undefined,
+      },
     );
     return Boolean(res.ok);
   },
@@ -431,6 +444,7 @@ export interface SaveNotificationChannelInput {
   secret?: string;
   botToken?: string;
   chatId?: string;
+  callbackBaseUrl?: string;
 }
 
 export interface SaveInboundTriggerInput {

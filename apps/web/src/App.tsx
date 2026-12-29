@@ -33,6 +33,7 @@ const LazyFallback = (
  */
 export default function App() {
   const [draggingOver, setDraggingOver] = useState(false);
+  const [openTopbarWidgetKey, setOpenTopbarWidgetKey] = useState<string | null>(null);
 
   const ui = useWorkbenchUI();
   const data = useGlobalData(ui.maybePromptOnboarding);
@@ -126,6 +127,9 @@ export default function App() {
   const drawerPanels = uiPanels.bySlot('right_drawer_tab');
   const settingsPanels = uiPanels.bySlot('settings_tab');
   const topbarWidgets = uiPanels.bySlot('topbar_widget');
+  const activeTopbarWidget = openTopbarWidgetKey
+    ? topbarWidgets.find((w) => `${w.pluginId}:${w.panelId}` === openTopbarWidgetKey) ?? null
+    : null;
 
   const activeSidebarPlugin =
     ui.page === 'plugin' && ui.activePluginPage
@@ -147,17 +151,8 @@ export default function App() {
   }
 
   function handleClickTopbarWidget(widget: MountedUiPanelView) {
-    const matchingDrawer = drawerPanels.find((p) => p.pluginId === widget.pluginId);
-    if (matchingDrawer) {
-      void ensureSessionAndOpenDrawer(`plugin:${matchingDrawer.pluginId}:${matchingDrawer.panelId}`);
-      return;
-    }
-    const matchingSidebar = sidebarPanels.find((p) => p.pluginId === widget.pluginId);
-    if (matchingSidebar) {
-      ui.openPluginPage(matchingSidebar.pluginId, matchingSidebar.panelId);
-      return;
-    }
-    ui.showToast(`${widget.pluginName}: ${widget.title}`);
+    const key = `${widget.pluginId}:${widget.panelId}`;
+    setOpenTopbarWidgetKey((prev) => (prev === key ? null : key));
   }
 
   return (
@@ -215,6 +210,7 @@ export default function App() {
             timelineOpen={ui.timelineOpen}
             contractMock={ui.contractMock}
             topbarWidgets={topbarWidgets}
+            activeTopbarWidgetKey={activeTopbarWidget ? openTopbarWidgetKey : null}
             activePluginTitle={activeSidebarPlugin?.title ?? null}
             onToggleSidebar={() => ui.setSidebarOpen((v) => !v)}
             onOpenDrawerTab={ui.openDrawerTab}
@@ -443,6 +439,38 @@ export default function App() {
         onGoSettings={() => ui.setPage('settings')}
         onClose={ui.dismissOnboarding}
       />
+
+      {activeTopbarWidget && (
+        <div
+          className="fixed inset-0 z-40"
+          onClick={() => setOpenTopbarWidgetKey(null)}
+        >
+          <div
+            className="fixed top-14 right-4 z-50 w-[380px] max-w-[calc(100vw-2rem)] max-h-[70vh] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#141418] shadow-2xl overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <PluginSlotHost
+              panel={activeTopbarWidget}
+              dark={ui.dark}
+              sessionId={sess.activeSession?.id ?? null}
+              sessionTitle={sess.activeSession?.title ?? null}
+              workspaceName={activeWorkspaceName}
+              inlineAutoHeight
+              onToast={ui.showToast}
+              onOpenWorkspaceFile={(rel) => {
+                setOpenTopbarWidgetKey(null);
+                ui.openWorkspaceFile(rel);
+              }}
+              onRequestChatPrompt={(prompt) => {
+                setOpenTopbarWidgetKey(null);
+                handlePluginRequestChatPrompt(prompt);
+              }}
+              onReportCrash={uiPanels.reportPanelCrash}
+              onResetQuarantine={uiPanels.resetPanelQuarantine}
+            />
+          </div>
+        </div>
+      )}
 
       {ui.toast && (
         <div
