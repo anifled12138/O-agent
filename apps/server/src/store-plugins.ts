@@ -1,5 +1,17 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { PluginKvItem } from '@harness/protocol';
+import type { PluginKvItem, PluginVersionRecord, PluginVersionStatus, PluginPublicSettingsView } from '@harness/protocol';
+
+import type { PluginBundleManifest } from './plugin-bundle.js';
+
+export interface BundleVersion extends PluginVersionRecord {
+  manifest: PluginBundleManifest;
+}
+
+export interface BundleSettings {
+  values: PluginPublicSettingsView['values'];
+  encrypted: Record<string, string>;
+  updatedAt?: string;
+}
 
 export const DEFAULT_PLUGIN_KV_QUOTA_BYTES = 5 * 1024 * 1024;
 const MAX_KV_KEY_LENGTH = 160;
@@ -27,6 +39,9 @@ export class PluginsStore {
       CREATE INDEX IF NOT EXISTS idx_plugin_versions_active
         ON plugin_bundle_versions(plugin_id, is_active);
 
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_plugin_selected
+        ON plugin_bundle_versions(plugin_id) WHERE is_active = 1;
+
       CREATE TABLE IF NOT EXISTS plugin_bundle_settings (
         plugin_id TEXT PRIMARY KEY,
         settings_json TEXT NOT NULL DEFAULT '{}',
@@ -44,6 +59,111 @@ export class PluginsStore {
       );
       CREATE INDEX IF NOT EXISTS idx_plugin_kv_plugin ON plugin_kv_store(plugin_id);
     `);
+  }
+
+  // Never hold a SQLite transaction across asynchronous kernel or filesystem work.
+  atomic<T>(fn: () => T): T {
+    this.db.exec('SAVEPOINT plugin_change');
+    try {
+      const result = fn();
+      this.db.exec('RELEASE plugin_change');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK TO plugin_change; RELEASE plugin_change');
+      throw err;
+    }
+  }
+
+  pluginIds(): string[] {
+    return this.db.prepare('SELECT DISTINCT plugin_id FROM plugin_bundle_versions ORDER BY plugin_id')
+      .all().map(row => String(row.plugin_id));
+  }
+
+  versions(id: string): BundleVersion[] {
+    return this.db.prepare(
+      'SELECT * FROM plugin_bundle_versions WHERE plugin_id = ? ORDER BY installed_at DESC, rowid DESC',
+    ).all(id).map(row => {
+      const manifest: PluginBundleManifest = JSON.parse(String(row.manifest_json));
+      return {
+        pluginId: id, version: String(row.version), manifest,
+        digestSha256: String(row.digest_sha256), engineVersion: manifest.engineVersion,
+        status: row.status as PluginVersionStatus, isActive: row.is_active === 1,
+        installedAt: String(row.installed_at), changelog: manifest.changelog,
+        incompatibleReason: row.incompatible_reason ? String(row.incompatible_reason) : undefined,
+      };
+    });
+  }
+
+  version(id: string, version: string): BundleVersion {
+    const row = this.versions(id).find(v => v.version === version);
+    if (!row) throw new Error('插件版本不存在');
+    return row;
+  }
+
+  // Never update the digest of an existing version, including on re-import.
+  insertVersion(manifest: PluginBundleManifest, digest: string): BundleVersion {
+    this.db.prepare(`INSERT INTO plugin_bundle_versions
+      (plugin_id, version, digest_sha256, manifest_json, status, installed_at, changelog)
+      VALUES (?, ?, ?, ?, 'quarantined', ?, ?)`).run(manifest.id, manifest.version, digest,
+        JSON.stringify(manifest), new Date().toISOString(), manifest.changelog ?? null);
+    const row = this.version(manifest.id, manifest.version);
+    if (row.digestSha256 !== digest) throw new Error('版本摘要回读失败');
+    return row;
+  }
+
+  mark(id: string, version: string, status: PluginVersionStatus, reason?: string): void {
+    if (status === 'active') {
+      this.db.prepare(`UPDATE plugin_bundle_versions SET status='archived', is_active=0
+        WHERE plugin_id=? AND is_active=1`).run(id);
+    }
+    if (status === 'pending_approval') {
+      this.db.prepare(`UPDATE plugin_bundle_versions SET status='quarantined'
+        WHERE plugin_id=? AND status='pending_approval'`).run(id);
+    }
+    this.db.prepare(`UPDATE plugin_bundle_versions SET status=?,is_active=?,incompatible_reason=?
+      WHERE plugin_id=? AND version=?`).run(status, Number(status === 'active'), reason ?? null, id, version);
+    const row = this.version(id, version);
+    if (row.status !== status || row.isActive !== (status === 'active')) throw new Error('插件状态回读失败');
+  }
+
+  forgetVersion(id: string, version: string): void {
+    this.db.prepare('DELETE FROM plugin_bundle_versions WHERE plugin_id=? AND version=? AND is_active=0')
+      .run(id, version);
+    if (this.versions(id).some(v => v.version === version)) throw new Error('清理归档失败');
+  }
+
+  settings(id: string): BundleSettings {
+    const row = this.db.prepare('SELECT * FROM plugin_bundle_settings WHERE plugin_id=?').get(id);
+    return row ? {
+      values: JSON.parse(String(row.settings_json)),
+      encrypted: JSON.parse(String(row.encrypted_secrets_json)),
+      updatedAt: String(row.updated_at),
+    } : { values: {}, encrypted: {} };
+  }
+
+  saveSettings(id: string, settings: BundleSettings): void {
+    const { values, encrypted } = settings;
+    this.db.prepare(`INSERT INTO plugin_bundle_settings(plugin_id,settings_json,encrypted_secrets_json,updated_at)
+      VALUES (?,?,?,?) ON CONFLICT(plugin_id) DO UPDATE SET settings_json=excluded.settings_json,
+      encrypted_secrets_json=excluded.encrypted_secrets_json,updated_at=excluded.updated_at`)
+      .run(id, JSON.stringify(values), JSON.stringify(encrypted), new Date().toISOString());
+    const saved = this.settings(id);
+    if (JSON.stringify(saved.values) !== JSON.stringify(values) || JSON.stringify(saved.encrypted) !== JSON.stringify(encrypted))
+      throw new Error('插件配置回读失败');
+  }
+
+  purgeData(id: string): void {
+    this.atomic(() => {
+      this.kvPurge(id);
+      this.db.prepare('DELETE FROM plugin_bundle_settings WHERE plugin_id=?').run(id);
+      if (this.settings(id).updatedAt || this.kvList(id, 1).length) throw new Error('插件数据清除失败');
+    });
+  }
+
+  removeBundle(id: string): void {
+    this.purgeData(id);
+    this.db.prepare('DELETE FROM plugin_bundle_versions WHERE plugin_id=?').run(id);
+    if (this.versions(id).length) throw new Error('插件版本清除失败');
   }
 
   private assertValidId(pluginId: string): void {
