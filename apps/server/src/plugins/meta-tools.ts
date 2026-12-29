@@ -7,6 +7,7 @@ import type { RunAgentParams } from '@harness/runtime';
 import type { runRealAgentTurn, StreamEvent } from '../agent-runner.js';
 import { evaluateToolApproval } from '../approval.js';
 import { BOOTSTRAP_META_TOOL_NAMES, buildBootstrapMetaContracts, executeBootstrapMetaTool } from '../bootstrap-tools.js';
+import { BUNDLE_MANAGER_SERVICE, type BundleDraft, type PluginBundleManager } from '../plugin-bundle.js';
 import type { ChatSession, PlanStep, StoredCheckpoint, StoredMessage } from '../store.js';
 import type { AsyncTaskCoordinator } from './async-tasks.js';
 
@@ -25,8 +26,20 @@ export class RunExecutionContextRegistry {
 
   bind(runId: string, run: RunExecutionContext) {
     if (this.runs.has(runId)) throw new Error('重复的运行 ID');
+    // Older runners pass all contracts to the first model request. Filter only
+    // this run's request copy, leaving the lease and subsequent calls intact.
+    const detach = run.hooks?.register({
+      id: 'bootstrap.deferred.' + runId,
+      beforeModelRequest(ctx) {
+        if (ctx.runId !== runId || ctx.stepIndex !== 1) return;
+        for (let i = ctx.tools.length - 1; i >= 0; i--) {
+          const tool = ctx.tools[i];
+          if (tool.exposure === 'deferred' && tool.id.startsWith('bootstrap.')) ctx.tools.splice(i, 1);
+        }
+      },
+    });
     this.runs.set(runId, run);
-    return () => { this.runs.delete(runId); };
+    return () => { detach?.(); this.runs.delete(runId); };
   }
 
   require(ctx: CapabilityExecutionContext): RunExecutionContext {
@@ -67,7 +80,10 @@ export function excludedRunTools(params: TurnParams) {
     excluded.add('message_subagent');
   }
   if (!params.kernel.services.has('async.coordinator') && !params.asyncCoordinator) excluded.add('message_subagent');
-  if (params.bootstrapEnabled === false) for (const name of BOOTSTRAP_META_TOOL_NAMES) excluded.add(name);
+  if (params.bootstrapEnabled === false) {
+    for (const name of BOOTSTRAP_META_TOOL_NAMES) excluded.add(name);
+    excluded.add('manage_plugin');
+  }
   return excluded;
 }
 
@@ -685,5 +701,77 @@ export const uiArtifactsPlugin = () => metaPlugin('core:ui-artifacts', '交互�
 export const subagentsPlugin = () => metaPlugin('core:subagents', '子代理工具', [
   [buildSpawnSubagentContract(), spawnSubagent], [buildMessageSubagentContract(), messageSubagent],
 ]);
-export const bootstrapPlugin = () => metaPlugin('core:bootstrap', '能力自举引擎',
-  buildBootstrapMetaContracts().map(contract => [contract, bootstrapTool]));
+function managePluginContract() {
+  return makeCoreContract({
+    pluginId: 'core:bootstrap', id: 'bootstrap.manage_plugin', name: 'manage_plugin',
+    exposure: 'deferred', effectClass: 'compensatable', tags: ['bootstrap', 'meta', 'run-bound'],
+    description: '列出、检查、创建、更新、回滚或启停版本化插件。单脚本提供 name 和 sourceCode，多文件提供完整 manifest 和 files，更新也可只提供 files 补丁。'
+      + '每个工具都要通过 AST 审计和 sampleInput 沙箱试跑，L3 试跑只使用临时目录，无网络和密钥。改写 L2 脚本默认按 L1 执行。升级新增权限需审批，pending_approval 表示尚未生效。',
+    inputSchema: {
+      type: 'object', required: ['action'], additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'inspect', 'create', 'update', 'rollback', 'toggle'] },
+        pluginId: { type: 'string', description: '目标插件 ID，单脚本默认 ext.tool.<name>' },
+        id: { type: 'string', description: 'pluginId 的别名' },
+        version: { type: 'string', description: 'SemVer，创建默认 1.0.0，更新默认递增补丁号，回滚必填历史版本' },
+        enabled: { type: 'boolean', description: 'toggle 必填' },
+        name: { type: 'string' }, description: { type: 'string' },
+        sourceCode: { type: 'string', description: 'L1 纯函数 input => ({...}) 或 L3 async (input, broker) => ({...})' },
+        tier: { type: 'string', enum: ['L1_FRAGMENT', 'L3_RELEASE'] },
+        sampleInput: { type: 'object' },
+        permissions: { type: 'object', description: '最小权限，timeoutMs 500~30000，maxMemoryMb 32~256' },
+        manifest: { type: 'object', description: '含 id、name、description 和 tools（name、description、entry、sampleInput 等）' },
+        files: { type: 'object', description: '相对路径到 UTF-8 内容，单文件 ≤512 KiB，包 ≤2 MiB' },
+        bundle: { type: 'object', description: '含 manifest 和 files 的便携插件包' },
+      },
+    },
+  });
+}
+
+async function managePlugin(manager: PluginBundleManager, args: BundleDraft & { action?: string; enabled?: boolean },
+  signal?: AbortSignal) {
+  const id = args.pluginId ?? args.id ?? '';
+  switch (args.action) {
+    case 'list':
+      return { bundles: manager.listBundles().map(({ id, name, version, tools, enabled, lifecycleState }) =>
+        ({ id, name, version, tools, enabled, lifecycleState })) };
+    case 'inspect': {
+      const bundle = manager.getBundle(id);
+      if (!bundle) throw new Error('插件包不存在');
+      return { bundle, summary: manager.lifecycle(id) };
+    }
+    case 'create':
+    case 'update': {
+      const result = await manager.publishDraft(args.action, args, signal);
+      if (result.status !== 'active') return { ok: false, ...result };
+      return { ok: true, pluginId: result.bundle.id, version: result.bundle.version, ...result };
+    }
+    case 'rollback':
+      if (!args.version) throw new Error('请指定要回滚的版本');
+      return { ok: true, ...await manager.rollback(id, args.version) };
+    case 'toggle':
+      if (typeof args.enabled !== 'boolean') throw new Error('请指定启用状态 enabled');
+      return { ok: true, bundle: await manager.toggleBundle(id, args.enabled) };
+    default: throw new Error('未知的插件操作');
+  }
+}
+
+export const bootstrapPlugin = (): KernelPlugin => ({
+  id: 'core:bootstrap', name: '能力自举引擎',
+  setup(kernel, scope) {
+    for (const contract of buildBootstrapMetaContracts())
+      registerRunTool(kernel, scope, { ...contract, exposure: 'deferred' }, bootstrapTool);
+    kernel.registerScopedCapability(scope, managePluginContract(), async (args, ctx) => {
+      const manager = kernel.getService<PluginBundleManager>(BUNDLE_MANAGER_SERVICE);
+      if (!manager) throw new Error('插件包管理器未启用');
+      if (ctx.runId || ctx.source) {
+        const run = runContexts(kernel).require(ctx);
+        if (run.excluded.has('manage_plugin')) throw new Error('当前运行未启用 manage_plugin');
+        if ((run.branchId || run.session.activeBranchId) && args.action !== 'list' && args.action !== 'inspect')
+          throw new Error('探索分支禁止修改全局插件');
+      }
+      const output = await managePlugin(manager, args, ctx.signal);
+      return { output, summary: '插件管理 ' + args.action + ('status' in output ? ' ' + output.status : '') };
+    });
+  },
+});

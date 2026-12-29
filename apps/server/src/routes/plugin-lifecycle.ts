@@ -10,6 +10,16 @@ export function registerPluginLifecycleRoutes(app: Hono, ctx: ServerRouteContext
   }, err.message.includes('不存在') ? 404 : 400));
 
   routes.get('/lifecycle', c => c.json({ items: manager.listLifecycle() }));
+  routes.post('/migrate-legacy-tools', async c => {
+    const counts = await manager.migrateLegacyCustomTools(ctx.store);
+    return c.json({ ok: true, ...counts, bundles: manager.listBundles() });
+  });
+  routes.get('/:id/source', async c => {
+    // Only expose the selected, digest-verified portable archive, never settings or arbitrary disk paths.
+    const { manifest, files } = await manager.exportBundle(c.req.param('id'));
+    c.header('Cache-Control', 'no-store');
+    return c.json({ manifest, files });
+  });
   routes.get('/:id/lifecycle', c => c.json({ summary: manager.lifecycle(c.req.param('id')) }));
   routes.post('/preview-upgrade', async c => {
     const { bundle } = await c.req.json();

@@ -21,7 +21,20 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
         sampleInput?: Record<string, unknown>;
         tier?: 'L1_FRAGMENT' | 'L3_RELEASE';
         permissions?: Partial<PermissionManifest>;
+        asBundle?: boolean;
+        version?: string;
       };
+      if (body.asBundle !== undefined && typeof body.asBundle !== 'boolean')
+        return c.json({ error: 'asBundle 必须是布尔值' }, 400);
+      if (body.asBundle) {
+        const result = await ctx.pluginBundleManager.publishDraft('create', {
+          name: body.name, description: body.description, sourceCode: body.sourceCode,
+          tier: body.tier, permissions: body.permissions, sampleInput: body.sampleInput, version: body.version,
+        }, c.req.raw.signal);
+        if (result.status !== 'active')
+          return c.json({ ok: false, ...result }, result.status === 'pending_approval' ? 202 : 409);
+        return c.json({ ok: true, ...result });
+      }
       const res = await ctx.toolManager.createTool({
         name: body.name,
         description: body.description,
