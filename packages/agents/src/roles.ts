@@ -2,25 +2,21 @@ import type { SubagentRoleProfile } from '@harness/protocol';
 
 export type Role = SubagentRoleProfile & { maxTokens: number };
 
-const read = ['list_files', 'read_file', 'grep_search', 'glob_files'];
-const write = [...read, 'write_file', 'edit_file', 'run_command'];
-const research = [...read, 'web_search', 'web_fetch'];
-
-function preset(id: string, name: string, description: string, tools: string[]): Role {
-  const writable = tools.includes('write_file');
+function preset(id: string, name: string, description: string, mode: Role['mode']): Role {
+  const writable = mode === 'writable_worktree';
   return {
     id, name, description, systemPrompt: description, builtIn: true,
-    mode: writable ? 'writable_worktree' : 'read_only', allowedTools: tools,
+    mode, allowedTools: ['*'],
     maxSteps: writable ? 32 : 8, timeoutMs: writable ? 600000 : 90000,
     maxTokens: writable ? 180000 : 48000, updatedAt: new Date().toISOString(),
   };
 }
 
 export const presets = [
-  preset('researcher', '调研员', '只读调研，列出文件路径、行号和证据。', research),
-  preset('implementer', '开发者', '在隔离目录实现需求并运行相关验证，说明改动和风险。', write),
-  preset('reviewer', '审查员', '只读审查，按严重程度给出缺陷、依据和复现步骤。', read),
-  preset('tester', '测试员', '在隔离目录编写测试并执行验证，报告命令和结果。', write),
+  preset('researcher', '调研员', '只读调研，列出文件路径、行号和证据。', 'read_only'),
+  preset('implementer', '开发者', '在隔离目录实现需求并运行相关验证，说明改动和风险。', 'writable_worktree'),
+  preset('reviewer', '审查员', '只读审查，按严重程度给出缺陷、依据和复现步骤。', 'read_only'),
+  preset('tester', '测试员', '在隔离目录编写测试并执行验证，报告命令和结果。', 'writable_worktree'),
 ];
 
 export function bounded(value: unknown, max: number, field: string) {
@@ -40,14 +36,15 @@ export function validateRole(input: Partial<Role>, id: string, previous?: Role):
   const mode = r.mode ?? 'read_only';
   if (mode !== 'read_only' && mode !== 'writable_worktree') throw new Error('无效子代理模式');
   const base = mode === 'read_only' ? presets[0] : presets[1];
-  const tools = r.allowedTools ?? base.allowedTools;
-  if (!Array.isArray(tools) || tools.some(t => !base.allowedTools.includes(t)))
-    throw new Error('工具超出该模式允许范围');
+  const tools = r.allowedTools ?? [];
+  if (!Array.isArray(tools) || tools.some(t => typeof t !== 'string' || (t !== '*' && !/^[a-zA-Z0-9_.:-]{1,128}$/.test(t))))
+    throw new Error('工具名须为 * 或 1 到 128 个字母、数字、下划线、点、冒号或连字符');
   return {
     id, name: field(r.name, 80), mode, builtIn: previous?.builtIn ?? false,
     description: field(r.description ?? '', 500),
     systemPrompt: field(r.systemPrompt ?? base.systemPrompt, 8000),
-    allowedTools: [...new Set(tools)], providerId: optional(r.providerId),
+    allowedTools: !tools.length || tools.includes('*') ? ['*'] : [...new Set(tools)],
+    providerId: optional(r.providerId),
     modelId: optional(r.modelId), defaultEffort: optional(r.defaultEffort),
     maxSteps: bounded(r.maxSteps ?? base.maxSteps, 200, 'maxSteps'),
     maxTokens: bounded(r.maxTokens ?? base.maxTokens, 5000000, 'maxTokens'),

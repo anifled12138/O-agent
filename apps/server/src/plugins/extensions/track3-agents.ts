@@ -4,6 +4,7 @@ import { policyAuthorizer, type ApprovalBroker } from '../../approval.js';
 import type { CustomSubagentDispatcher, PromptContributor } from '../../agent-runner.js';
 import type { ServerRouteContext } from '../../routes/context.js';
 import type { AsyncTaskCoordinator, SubagentExecutor } from '../async-tasks.js';
+import { bindPresetForApproval } from '../trace-crystallizer.js';
 import type { TrackPluginExtensionContext } from './types.js';
 
 type Host = Pick<ServerRouteContext, 'resolveModelClient' | 'buildRemoteToolExecutor'> & { approvalBroker: ApprovalBroker };
@@ -12,7 +13,7 @@ type Dispatch = Parameters<CustomSubagentDispatcher>[0];
 export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }: TrackPluginExtensionContext): void {
   pluginCenter.registerSpec({
     id: 'core:subagent', name: '多角色子代理', category: 'runtime', defaultEnabled: true,
-    description: '按角色在只读或独立 Git 工作树中执行任务。工作树基于 HEAD，结果需主代理审阅。命令按会话权限审批。',
+    description: '按角色使用已挂载工具，只读或在独立 Git 工作树中执行。工具按会话权限审批，工作树基于 HEAD，结果需主代理审阅。',
     tools: ['spawn_subagent', 'message_subagent'],
     factory: () => ({
       id: 'core:subagent', name: '多角色子代理',
@@ -32,7 +33,7 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
             };
             tools[index] = {
               ...tools[index],
-              description: '提供 task 或 1 至 8 项 tasks 并行执行。可写角色从 HEAD 派生独立工作树，验证命令按会话权限审批。预算只能下调。异步结果由收件箱通知。',
+              description: '提供 task 或 1 至 8 项 tasks 并行执行。按角色使用已挂载工具，遵循会话权限。只读角色仅用只读工具，可写角色从 HEAD 派生独立工作树，不自动合并。预算只能下调。异步结果由收件箱通知。',
               inputSchema: { type: 'object', properties: {
                 ...fields, async: { type: 'boolean' },
                 tasks: { type: 'array', items: { type: 'object', properties: { ...fields }, required: ['task'] } },
@@ -67,7 +68,7 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
               selected ?? (role.providerId ? undefined : session.model), role.defaultEffort ?? undefined)
             : parent.modelClient;
           const result = executeTask({
-            task, role, kernel, model, history, nodeId: session.executionNodeId,
+            task, role, kernel, model, history, hooks: runtimeHooks, nodeId: session.executionNodeId,
             workspaceDir: session.workspaceDir, remote: parent.remoteToolExecutor,
             signal: AbortSignal.any([stop.signal, parent.signal]),
             save: t => store.agents.saveTask(t),
@@ -75,8 +76,12 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
               const latest = store.getSession(session.id);
               if (!latest || latest.workspaceDir !== session.workspaceDir || latest.executionNodeId !== session.executionNodeId)
                 return false;
+              if (role.mode === 'read_only' && tool.effectClass !== 'read_only') return false;
+              if (tool.name === 'run_preset' && !await bindPresetForApproval(dir, call.arguments)) return false;
+              // External reads need the interactive policy path even for a read-only role.
+              const external = tool.tags.includes('mcp') || tool.tier === 'L3_RELEASE';
               return policyAuthorizer({
-                profile: latest.permissionProfile, source: role.mode === 'read_only' ? 'subagent' : 'agent',
+                profile: latest.permissionProfile, source: role.mode === 'read_only' && !external ? 'subagent' : 'agent',
                 workspaceDir: dir, rules: [],
                 ask: async (_, args) => {
                   const { approval, promise } = host().approvalBroker.request({
@@ -172,6 +177,7 @@ export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }
         kernel.provideService(scope, 'agents.runner', Object.assign(dispatch, service));
         kernel.provideService<PromptContributor>(scope, 'prompt.contributor.agents', ({ isRemote }) =>
           'spawn_subagent 使用 role 指定角色 ID，task 描述任务。可多次 async=true 并行派发，收件箱自动通知。' +
+          '子代理可按角色和会话权限使用已挂载的 LSP、MCP、浏览器和插件工具，只读角色仅用只读工具。可为调研员绑定低成本或本地模型，节省主上下文。' +
           'writable_worktree 从 HEAD 创建隔离目录，需要审阅 Diff、测试和未提交文件，不自动合并。可用角色 ' +
           store.agents.listRoles().filter(r => r.mode === 'read_only' || !isRemote)
             .map(r => r.id + '(' + r.mode + ')').join(', '));
