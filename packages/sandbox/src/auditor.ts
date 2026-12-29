@@ -1,55 +1,241 @@
+import ts from 'typescript';
 import type { StaticAuditIssue, StaticAuditReport } from '@harness/protocol';
 
-const FORBIDDEN_PATTERNS: Array<{ rule: string; regex: RegExp; message: string; l1Only?: boolean }> = [
-  { rule: 'no-child-process', regex: /\bchild_process\b/, message: 'Direct child_process access is prohibited; use Host Resource Broker.' },
-  { rule: 'no-direct-fs', regex: /(?:['"](?:node:)?fs(?:\/promises)?['"]|(?<!broker\.)\bfs\s*\.)/, message: 'Direct filesystem imports or calls are prohibited; declare fsReadPaths/fsWritePaths and use broker.fs.' },
-  { rule: 'no-direct-net', regex: /(?:['"](?:node:)?(?:net|dgram|http|https|http2|tls)['"]|(?<!broker\.)\b(?:net|dgram|http|https|http2|tls)\s*\.)/, message: 'Direct network modules are prohibited; declare netHttpsHosts and use broker.http.' },
-  { rule: 'no-eval', regex: /\b(?:eval|Function)\s*\(/, message: 'Dynamic eval/Function constructor is prohibited.' },
-  { rule: 'no-process-env', regex: /\bprocess\.(?:env|exit|kill|binding|dlopen)\b/, message: 'Direct process inspection or env access is prohibited; use broker.secret.' },
-  { rule: 'no-require', regex: /\brequire\s*\(/, message: 'Dynamic require() is prohibited inside sandboxed capabilities.' },
-  { rule: 'no-import-meta', regex: /\bimport\s*\(/, message: 'Dynamic import() is prohibited inside sandboxed capabilities.' },
-  { rule: 'no-proto-pollution', regex: /__proto__|constructor\s*\[\s*['"]prototype['"]\s*\]/, message: 'Prototype chain manipulation is prohibited.' },
-  { rule: 'l1-no-fetch', regex: /\bfetch\s*\(/, message: 'L1 pure fragments cannot perform network fetch.', l1Only: true },
-  { rule: 'l1-no-nondeterminism', regex: /\b(?:Math\.random|Date\.now|new\s+Date)\b/, message: 'L1 pure fragments must be deterministic (no Math.random/Date).', l1Only: true },
-];
+const messages = {
+  'no-child-process': 'Direct child_process access is prohibited.',
+  'no-direct-fs': 'Direct filesystem access is prohibited. Declare paths and use broker.fs.',
+  'no-direct-net': 'Direct network modules are prohibited. Declare hosts and use broker.http.',
+  'no-eval': 'Dynamic eval and Function construction are prohibited.',
+  'no-process-env': 'Direct process access is prohibited. Use broker.secret for declared secrets.',
+  'no-require': 'Module loading with require is prohibited.',
+  'no-import-meta': 'Imports, module re-exports and import.meta are prohibited.',
+  'no-proto-pollution': 'Constructor access and prototype manipulation are prohibited.',
+  'l1-no-fetch': 'L1 pure fragments cannot access the network.',
+  'l1-no-nondeterminism': 'L1 pure fragments cannot use clocks or randomness.',
+};
+type Rule = keyof typeof messages;
+const globals = new Set(['globalThis', 'global', 'self', 'window']);
+const networkModules = new Set(['net', 'dgram', 'http', 'https', 'http2', 'tls']);
+const randomMethods = new Set(['randomUUID', 'getRandomValues', 'randomBytes']);
+const maxPolicyPrefix = 128;
 
-/**
- * Static Security Auditor for candidate capability source code.
- * Enforces defense-in-depth before L1 Fragment or L2/L3 Release execution.
- */
+// A single in-memory JS file gives us public syntax diagnostics and lexical bindings.
+// Never resolve imports, load ambient declarations or read files on behalf of a candidate.
+function parse(source: string) {
+  const file = ts.createSourceFile('capability.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const program = ts.createProgram([file.fileName], {
+    target: ts.ScriptTarget.Latest, allowJs: true, noLib: true, noResolve: true, types: [],
+  }, {
+    getSourceFile: name => name === file.fileName ? file : undefined,
+    fileExists: name => name === file.fileName,
+    readFile: () => undefined,
+    getDefaultLibFileName: () => '',
+    getCurrentDirectory: () => '',
+    getCanonicalFileName: name => name,
+    useCaseSensitiveFileNames: () => true,
+    getNewLine: () => '\n',
+    writeFile: () => { throw new Error('Static audit cannot emit files'); },
+  });
+  return { file, program, diagnostic: program.getSyntacticDiagnostics(file)[0] };
+}
+
+function staticValues(checker: ts.TypeChecker) {
+  function initializer(node: ts.Identifier) {
+    const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (decl && ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent)
+      && (decl.parent.flags & ts.NodeFlags.Const)) return decl.initializer;
+  }
+
+  // Cache unknowns as well as values, including cycles. Only a short prefix can
+  // matter for policy names or module roots, even for exponentially growing strings.
+  const strings = new Map<ts.Expression, string | undefined>();
+  function evalStaticString(node: ts.Expression): string | undefined {
+    if (strings.has(node)) return strings.get(node);
+    strings.set(node, undefined);
+    const value = fold(node)?.slice(0, maxPolicyPrefix);
+    strings.set(node, value);
+    return value;
+  }
+
+  function fold(node: ts.Expression): string | undefined {
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isParenthesizedExpression(node)) return evalStaticString(node.expression);
+    if (ts.isIdentifier(node)) {
+      const init = initializer(node);
+      return init && evalStaticString(init);
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = evalStaticString(node.left);
+      const right = evalStaticString(node.right);
+      if (left !== undefined && right !== undefined) return left + right;
+    }
+    if (ts.isTemplateExpression(node)) {
+      let result = node.head.text;
+      for (const span of node.templateSpans) {
+        const value = evalStaticString(span.expression);
+        if (value === undefined) return undefined;
+        result = (result + value + span.literal.text).slice(0, maxPolicyPrefix);
+      }
+      return result;
+    }
+  }
+
+  function memberName(node: ts.PropertyAccessExpression | ts.ElementAccessExpression) {
+    return ts.isPropertyAccessExpression(node) ? node.name.text : evalStaticString(node.argumentExpression);
+  }
+
+  const names = new Map<ts.Expression, string | undefined>();
+  function rootName(node: ts.Expression): string | undefined {
+    if (names.has(node)) return names.get(node);
+    names.set(node, undefined);
+    let name: string | undefined;
+    if (ts.isParenthesizedExpression(node)) name = rootName(node.expression);
+    else if (ts.isIdentifier(node)) {
+      const init = initializer(node);
+      name = init ? rootName(init) : node.text;
+    } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const owner = rootName(node.expression);
+      if (globals.has(owner ?? '')) name = memberName(node);
+      if (owner === 'module' && memberName(node) === 'require') name = 'require';
+      if (owner === 'broker' && memberName(node) === 'http') name = 'broker.http';
+    }
+    names.set(node, name);
+    return name;
+  }
+
+  return { evalStaticString, memberName, rootName };
+}
+
+function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset: number) {
+  const { evalStaticString, memberName, rootName } = staticValues(checker);
+  const issues: StaticAuditIssue[] = [];
+  const seen = new Set<string>();
+
+  function report(node: ts.Node, rule: Rule) {
+    const line = file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1 - offset;
+    const key = rule + ':' + line;
+    if (seen.has(key)) return;
+    seen.add(key);
+    issues.push({ severity: 'error', rule, message: messages[rule], line });
+  }
+
+  function checkModule(node: ts.Node, name: string) {
+    if (name === 'child_process') report(node, 'no-child-process');
+    if (name === 'fs') report(node, 'no-direct-fs');
+    if (networkModules.has(name)) report(node, 'no-direct-net');
+  }
+
+  function checkLoad(node: ts.Node, rule: 'no-import-meta' | 'no-require', specifier?: ts.Expression) {
+    report(node, rule);
+    if (!specifier) return;
+    const name = evalStaticString(specifier);
+    if (name) checkModule(node, name.replace(/^node:/, '').split('/', 1)[0]);
+  }
+
+  function checkGlobal(node: ts.Node, name: string) {
+    checkModule(node, name);
+    if (name === 'require') report(node, 'no-require');
+    if (name === '__proto__') report(node, 'no-proto-pollution');
+    if (name === 'process') report(node, 'no-process-env');
+    if (name === 'eval' || name === 'Function') report(node, 'no-eval');
+    if (l1 && (name === 'fetch' || name === 'XMLHttpRequest' || name === 'WebSocket')) {
+      report(node, 'l1-no-fetch');
+    }
+  }
+
+  function checkMember(node: ts.Node, owner: string | undefined, name: string | undefined) {
+    if (name === undefined) return;
+    if (globals.has(owner ?? '')) checkGlobal(node, name);
+    if (owner === 'module' && name === 'require') report(node, 'no-require');
+    if (l1 && owner === 'broker.http' && name === 'fetch') report(node, 'l1-no-fetch');
+    if (name === 'constructor' || name === '__proto__'
+      || (name === 'setPrototypeOf' && (owner === 'Object' || owner === 'Reflect'))) {
+      report(node, 'no-proto-pollution');
+    }
+    if (l1 && ((owner === 'Math' && name === 'random')
+      || ((owner === 'Date' || owner === 'performance') && name === 'now')
+      || (owner === 'crypto' && randomMethods.has(name)))) {
+      report(node, 'l1-no-nondeterminism');
+    }
+  }
+
+  function checkCall(node: ts.CallExpression | ts.NewExpression) {
+    const callee = node.expression;
+    const [first, second] = node.arguments ?? [];
+    if (callee.kind === ts.SyntaxKind.ImportKeyword) checkLoad(node, 'no-import-meta', first);
+    const name = rootName(callee);
+    if (name === 'require') checkLoad(node, 'no-require', first);
+    if (l1 && name === 'Date' && (ts.isCallExpression(node) || !first)) {
+      report(node, 'l1-no-nondeterminism');
+    }
+    if (first && second && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
+      && rootName(callee.expression) === 'Reflect' && memberName(callee) === 'get') {
+      checkMember(node, rootName(first), evalStaticString(second));
+    }
+  }
+
+  function visit(node: ts.Node): void {
+    if (ts.isImportDeclaration(node) || (ts.isExportDeclaration(node) && node.moduleSpecifier)) {
+      checkLoad(node, 'no-import-meta', node.moduleSpecifier);
+    } else if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
+      report(node, 'no-import-meta');
+    } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      checkCall(node);
+    } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      checkMember(node, rootName(node.expression), memberName(node));
+    } else if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+      const decl = node.parent.parent;
+      const key = node.propertyName ?? node.name;
+      const name = ts.isComputedPropertyName(key) ? evalStaticString(key.expression)
+        : ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined;
+      const owner = ts.isVariableDeclaration(decl) && decl.initializer ? rootName(decl.initializer) : undefined;
+      checkMember(node, owner, name);
+    } else if (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) {
+      const key = node.name;
+      const name = ts.isComputedPropertyName(key) ? evalStaticString(key.expression) : key.text;
+      const assignment = node.parent.parent;
+      if (ts.isBinaryExpression(assignment) && assignment.left === node.parent
+        && assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        checkMember(node, rootName(assignment.right), name);
+      } else if (name === '__proto__') report(node, 'no-proto-pollution');
+    } else if (ts.isIdentifier(node)) {
+      // A property label (broker.fs, { process: ... }) is not a global reference.
+      const parent = node.parent;
+      if (('name' in parent && parent.name === node && !ts.isShorthandPropertyAssignment(parent))
+        || (ts.isBindingElement(parent) && parent.propertyName === node)) return;
+      checkGlobal(node, node.text);
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(file);
+  return issues;
+}
+
+/** Audit JS expressions or modules before execution. Runtime isolation still applies. */
 export function auditCapabilitySource(
   sourceCode: string,
   tier: 'L1_FRAGMENT' | 'L2_CAPSULE' | 'L3_RELEASE',
 ): StaticAuditReport {
-  const issues: StaticAuditIssue[] = [];
-  const lines = sourceCode.split(/\r?\n/);
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    for (const rule of FORBIDDEN_PATTERNS) {
-      if (rule.l1Only && tier === 'L3_RELEASE') continue;
-      if (rule.regex.test(line)) {
-        issues.push({
-          severity: 'error',
-          rule: rule.rule,
-          message: rule.message,
-          line: i + 1,
-        });
-      }
-    }
+  const scannedAt = new Date().toISOString();
+  function failure(rule: string, message: string, line?: number): StaticAuditReport {
+    return { passed: false, scannedAt, issues: [{ severity: 'error', rule, message, line }] };
   }
-
   if (Buffer.byteLength(sourceCode, 'utf8') > 256 * 1024) {
-    issues.push({
-      severity: 'error',
-      rule: 'max-source-size',
-      message: 'Capability source exceeds 256 KiB limit.',
-    });
+    return failure('max-source-size', 'Capability source exceeds 256 KiB limit.');
   }
 
-  return {
-    passed: issues.every((i) => i.severity !== 'error'),
-    issues,
-    scannedAt: new Date().toISOString(),
-  };
+  try {
+    const expression = parse(`const __oagent_cap__ = (\n${sourceCode}\n);`);
+    const { file, program, diagnostic } = expression.diagnostic ? parse(sourceCode) : expression;
+    if (diagnostic) {
+      const line = file.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line + 1;
+      return failure('syntax-error', ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'), line);
+    }
+    const issues = scan(file, program.getTypeChecker(), tier === 'L1_FRAGMENT', expression.diagnostic ? 0 : 1);
+    return { passed: issues.length === 0, issues, scannedAt };
+  } catch (error) {
+    // Deeply nested inputs can exhaust the parser or visitor stack below the byte limit.
+    return failure('analysis-error', `Cannot safely analyze capability source: ${String(error)}`);
+  }
 }
