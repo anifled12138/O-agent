@@ -1,5 +1,6 @@
 import { newId, type ModelUsage } from '@harness/protocol';
-import { prepareBatch, resolveRole, routeModel, executeTask, type AgentTask, type Role, type SubagentOrchestratorService } from '@harness/agents';
+import { prepareBatch, resolveRole, routeModel, executeTask, createAgentTask, runFanOutSubagents,
+  type FanOutService, type Execution, type AgentTask, type Role, type SubagentOrchestratorService } from '@harness/agents';
 import { policyAuthorizer, type ApprovalBroker } from '../../approval.js';
 import type { CustomSubagentDispatcher, PromptContributor } from '../../agent-runner.js';
 import type { ServerRouteContext } from '../../routes/context.js';
@@ -47,22 +48,63 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
         const stop = new AbortController();
         const pending = new Map<string, { role: Role; parent: Dispatch }>();
         const active = new Map<string, { task: AgentTask; controller: AbortController; asyncId?: string }>();
-        const running = new Set<ReturnType<typeof executeTask>>();
+        const running = new Set<Promise<unknown>>();
         scope.beforeDispose(async () => {
           stop.abort();
           await Promise.allSettled(running);
         });
         const host = () => kernel.services.require<Host>('agents.host');
+        const sessionAuthorizer = (session: Dispatch['session'], mode: Role['mode'], name: string,
+          id: string, emit?: Dispatch['emit']): Execution['authorize'] =>
+          async (tool, call, dir, signal) => {
+            const latest = store.getSession(session.id);
+            if (!latest || latest.workspaceDir !== session.workspaceDir || latest.executionNodeId !== session.executionNodeId)
+              return false;
+            if (mode === 'read_only' && tool.effectClass !== 'read_only') return false;
+            if (tool.name === 'run_preset' && !await bindPresetForApproval(dir, call.arguments)) return false;
+            // External reads need the interactive policy path even for a read-only role.
+            const external = tool.tags.includes('mcp') || tool.tier === 'L3_RELEASE';
+            return policyAuthorizer({
+              profile: latest.permissionProfile, source: mode === 'read_only' && !external ? 'subagent' : 'agent',
+              workspaceDir: dir, rules: [],
+              ask: async (_, args) => {
+                const { approval, promise } = host().approvalBroker.request({
+                  sessionId: session.id, toolCallId: call.id, toolName: tool.name, args,
+                  reason: '子代理 ' + name + ' / ' + id + ' / ' + dir,
+                }, signal);
+                emit?.({ type: 'approval_required', approval });
+                const decision = await promise;
+                const permissionProfile = decision === 'allow_auto' ? store.allowWorkspaceAuto(session.id) : undefined;
+                emit?.({ type: 'approval_resolved', approvalId: approval.id, decision, permissionProfile });
+                return decision !== 'deny';
+              },
+            })(tool, call.arguments);
+          };
+
+        // Trusted host helper only. Parent limits and authorization must come
+        // from the calling runtime, never from spawn_subagent model arguments.
+        kernel.provideService<FanOutService>(scope, 'agents.fanout', async options => {
+          const session = store.getSession(options.sessionId);
+          if (!session || session.workspaceDir !== options.workspaceDir || session.executionNodeId !== options.nodeId
+            || host().buildRemoteToolExecutor(session)) throw new Error('Fan-out requires a matching local session');
+          const result = runFanOutSubagents({
+            ...options, kernel, hooks: runtimeHooks,
+            signal: options.signal ? AbortSignal.any([stop.signal, options.signal]) : stop.signal,
+            authorize: async (tool, call, dir, signal, task) => {
+              if (!await options.authorize(tool, call, dir, signal, task)) return false;
+              return sessionAuthorizer(session, task.mode, task.roleName, task.id)(tool, call, dir, signal);
+            },
+          });
+          running.add(result);
+          try { return await result; } finally { running.delete(result); }
+        });
+
         const run = async (parent: Dispatch, role: Role, prompt: string, id: string,
           history?: Parameters<SubagentExecutor>[0]['history'], asyncId?: string) => {
           const { session } = parent;
           if (role.mode === 'writable_worktree' && parent.remoteToolExecutor)
             throw new Error('远程会话不可派发可写任务');
-          const task: AgentTask = {
-            id, sessionId: session.id, roleId: role.id, roleName: role.name, mode: role.mode,
-            status: 'queued', prompt, startedAt: new Date().toISOString(), steps: 0, toolCalls: 0,
-            decisions: [], tests: [], usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, totalTokens: 0 },
-          };
+          const task = createAgentTask(id, session.id, role, prompt);
           const provider = store.getProvider(role.providerId ?? session.providerId ?? parent.modelClient.config.id);
           if (role.providerId && !provider) throw new Error('指定供应商不存在');
           const selected = routeModel(role, provider?.models.filter(m => m.enabled && !m.missingUpstream && m.limits?.tools !== false)
@@ -78,30 +120,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
             workspaceDir: session.workspaceDir, remote: parent.remoteToolExecutor,
             signal: AbortSignal.any([stop.signal, parent.signal, controller.signal]),
             save: t => store.agents.saveTask(t),
-            authorize: async (tool, call, dir, signal) => {
-              const latest = store.getSession(session.id);
-              if (!latest || latest.workspaceDir !== session.workspaceDir || latest.executionNodeId !== session.executionNodeId)
-                return false;
-              if (role.mode === 'read_only' && tool.effectClass !== 'read_only') return false;
-              if (tool.name === 'run_preset' && !await bindPresetForApproval(dir, call.arguments)) return false;
-              // External reads need the interactive policy path even for a read-only role.
-              const external = tool.tags.includes('mcp') || tool.tier === 'L3_RELEASE';
-              return policyAuthorizer({
-                profile: latest.permissionProfile, source: role.mode === 'read_only' && !external ? 'subagent' : 'agent',
-                workspaceDir: dir, rules: [],
-                ask: async (_, args) => {
-                  const { approval, promise } = host().approvalBroker.request({
-                    sessionId: session.id, toolCallId: call.id, toolName: tool.name, args,
-                    reason: '子代理 ' + role.name + ' / ' + id + ' / ' + dir,
-                  }, signal);
-                  parent.emit?.({ type: 'approval_required', approval });
-                  const decision = await promise;
-                  const permissionProfile = decision === 'allow_auto' ? store.allowWorkspaceAuto(session.id) : undefined;
-                  parent.emit?.({ type: 'approval_resolved', approvalId: approval.id, decision, permissionProfile });
-                  return decision !== 'deny';
-                },
-              })(tool, call.arguments);
-            },
+            authorize: sessionAuthorizer(session, role.mode, role.name, id, parent.emit),
           });
           running.add(result);
           try { return await result; } finally {

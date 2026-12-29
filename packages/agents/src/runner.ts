@@ -20,7 +20,15 @@ export interface AgentTask extends SubagentTaskView {
   tests: Array<{ command: string; exitCode: number | null; output: string }>;
 }
 
-interface Execution {
+export function createAgentTask(id: string, sessionId: string, role: Role, prompt: string): AgentTask {
+  return {
+    id, sessionId, roleId: role.id, roleName: role.name, mode: role.mode,
+    status: 'queued', prompt, startedAt: new Date().toISOString(), steps: 0, toolCalls: 0,
+    decisions: [], tests: [], usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, totalTokens: 0 },
+  };
+}
+
+export interface Execution {
   task: AgentTask;
   role: Role;
   kernel: Microkernel;
@@ -30,7 +38,9 @@ interface Execution {
   signal: AbortSignal;
   history?: ChatMessage[];
   hooks?: RuntimeHookRegistry;
-  save(task: AgentTask): void;
+  save?(task: AgentTask): void;
+  /** Fan-in owns cleanup for these trees, including on failed executions. */
+  worktree?: TaskWorktree;
   authorize(tool: CapabilityContract, call: ToolCallRequest, dir: string, signal: AbortSignal): Promise<boolean>;
   remote?: (name: string, args: Record<string, unknown>) => Promise<{ output: unknown }>;
 }
@@ -48,7 +58,7 @@ export async function executeTask(input: Execution) {
   const { task, role, kernel, model, save } = input;
   const timeout = AbortSignal.timeout(role.timeoutMs);
   const signal = AbortSignal.any([input.signal, timeout]);
-  const tree = role.mode === 'writable_worktree' ? new TaskWorktree(input.workspaceDir) : undefined;
+  const tree = role.mode === 'writable_worktree' ? input.worktree ?? new TaskWorktree(input.workspaceDir) : undefined;
   const dir = tree?.dir ?? input.workspaceDir;
   // Older persisted profiles may still contain an empty menu.
   const allTools = !role.allowedTools?.length || role.allowedTools.includes('*');
@@ -74,7 +84,7 @@ export async function executeTask(input: Execution) {
       task.worktreePath = dir;
       task.branchName = tree.branch;
     }
-    save(task);
+    save?.(task);
     await tree?.open(signal);
     while (task.steps < role.maxSteps) {
       signal.throwIfAborted();
@@ -91,7 +101,7 @@ export async function executeTask(input: Execution) {
         if (budget.reason) throw new Error('budget_exhausted: ' + budget.reason);
         task.steps++;
         if (budget.decision) task.decisions.push({ ...budget.decision, step: task.steps });
-        save(task);
+        save?.(task);
         const res = await abortable(model.complete({ messages: history, tools, signal,
           maxTokens: budget.maxTokens, effort: budget.decision?.effort }), signal);
         const count = res.usage;
@@ -107,18 +117,20 @@ export async function executeTask(input: Execution) {
         history.push({ role: 'assistant', content: res.content, reasoning: res.reasoning, toolCalls: res.toolCalls });
         if (!res.toolCalls.length) {
           if (res.finishReason !== 'stop' || !res.content.trim()) throw new Error('未返回有效结论');
-          if (failedChecks.size) throw new Error('验证未通过: ' + [...failedChecks].join(', '));
           if (tree) {
             task.diff = await tree.review(signal);
             task.changedFiles = task.diff.files.map(f => f.relPath);
-            if ((writes || role.id === 'implementer') && !task.changedFiles.length) throw new Error('未检测到可审阅的修改');
+          }
+          if (failedChecks.size) throw new Error('验证未通过: ' + [...failedChecks].join(', '));
+          if (tree) {
+            if ((writes || role.id === 'implementer') && !task.changedFiles?.length) throw new Error('未检测到可审阅的修改');
             if (role.id === 'tester' && !task.tests.length) throw new Error('未执行验证');
           }
           signal.throwIfAborted();
           task.summary = res.content.trim();
           task.status = 'completed';
           task.finishedAt = new Date().toISOString();
-          save(task);
+          save?.(task);
           return { task, history };
         }
         if (res.toolCalls.length > 16) throw new Error('budget_exhausted: tool batch');
@@ -134,7 +146,7 @@ export async function executeTask(input: Execution) {
               throw new Error('不可操作 Git 元数据');
           }
           task.toolCalls++;
-          if (!await input.authorize(contract, call, dir, signal)) throw new Error('Permission denied');
+          if (!await abortable(input.authorize(contract, call, dir, signal), signal)) throw new Error('Permission denied');
           signal.throwIfAborted();
           let output: unknown;
           if (input.remote) {
@@ -180,15 +192,17 @@ export async function executeTask(input: Execution) {
     task.status = input.signal.aborted ? 'cancelled' : 'failed';
     task.error = timeout.aborted ? 'budget_exhausted: timeout' : String(error);
     try {
-      await tree?.rollback();
-      delete task.worktreePath;
-      delete task.branchName;
+      if (!input.worktree) {
+        await tree?.rollback();
+        delete task.worktreePath;
+        delete task.branchName;
+      }
     } catch (rollbackError) {
       task.error += ' / rollback failed: ' + String(rollbackError);
     }
     task.finishedAt = task.endedAt ?? new Date().toISOString();
     if (task.status === 'cancelled') task.endedAt = task.finishedAt;
-    save(task);
+    save?.(task);
     return { task, history };
   }
 }

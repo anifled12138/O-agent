@@ -32,3 +32,5 @@ export interface SubagentOrchestratorService {
 }
 export * from './roles.js';
 export * from './runner.js';
+export * from './worktree.js';
+export * from './fanout.js';

@@ -6,7 +6,7 @@
 
 - `GET /api/v2/agents/roles` 返回 `{ roles }`。POST 同一路径创建角色。单个角色支持 GET、PUT、PATCH、DELETE，路径末尾追加角色 ID。内置角色可以修改，不能删除。
 - 角色的 `maxTokens` 是单次子任务累计输入和输出预算。模型的 `maxTokens` 仍表示单次请求的输出上限。任务只允许下调角色的 `maxTokens`、`maxSteps` 和 `timeoutMs`，各任务独立计量。
-- `researcher` 和 `reviewer` 默认只读，8 步、90 秒、48,000 Token。`implementer` 和 `tester` 默认可写，32 步、600 秒、180,000 Token。
+- `researcher` 和 `reviewer` 默认只读，24 步、180 秒、48,000 Token。`implementer` 和 `tester` 默认可写，80 步、1,200 秒、180,000 Token。
 - 新建角色省略 `allowedTools`、传入 `[]` 或 `["*"]` 时，每步从当前已挂载工具中选择该模式兼容的全部工具。四个内置预设默认使用 `["*"]`。已有角色的显式列表会保留，更新时可用 `PATCH` 设置为 `["*"]`。
 - 显式列表按工具名精确匹配，例如 `["lsp_diagnostics", "custom_mcp_read"]`。名称须匹配 `/^[a-zA-Z0-9_.:-]{1,128}$/`，仅单独的 `*` 表示全部，不能按前缀通配。列表中包含 `*` 时按全部处理。
 - 两种模式都排除 `run-bound` 工具及 `spawn_subagent`、`message_subagent`、`ask_user`、`update_plan`、`render_ui`、`fs_write`、`cap_search`、`cap_forge_l1`。只读角色仅能调用声明为 `read_only` 的工具。MCP 等外部读取仍受会话权限约束。
@@ -33,6 +33,16 @@
 失败或取消时清理任务工作树和私有分支。成功时保留未提交改动，由主代理依据 `worktreePath`、`diff.baseSha`、`diff.files` 与 `diff.patch` 审阅。补丁最多返回 64,000 个字符，截断时 `diff.truncated` 为 true。需在工作树中查看二进制文件和完整改动。不会自动提交或合并。
 
 向 `POST /api/v2/sessions/:id/subagents/:taskId/cancel` 请求取消运行中的同步或异步子任务。请使用 GET 列表中的执行 ID。取消后返回 `{ "ok": true, "status": "cancelled" }`，列表中的 `endedAt` 记录取消时间。会话或任务不存在时返回 404，任务已结束或当前没有可取消的执行时返回 409。工作树清理失败会写入任务的 `error` 字段。
+
+## 宿主调用并行任务与合并
+
+本地宿主可通过 `agents.fanout` 服务调用 `runFanOutSubagents`。调用方提供每项任务的角色、提示和模型，以及父任务剩余的 `parentBudget` 和授权函数 `authorize`。服务会额外检查会话权限。这个入口不增加首轮工具，也不改变 `spawn_subagent` 的审阅流程。
+
+默认并发数为 3。各任务按输入顺序均分父任务剩余步数和 Token，余数依次分配，且不超过角色上限。排队时间计入共同截止时间。只有角色允许且通过父任务授权的工具才能执行。结果按输入顺序返回，包含各项的 `budget`、验证命令记录 `tests`、审阅结果 `diff` 和合并结果 `merge`。批次结果由宿主接收，不写入独立派发任务的历史列表。
+
+默认 `atomic_all` 在任一任务失败或文件冲突时放弃整批合并。`skip_conflicting` 跳过失败任务及所有涉及冲突的任务，其余改动一起写入。跳过任务的批次返回非成功状态，请查看每项的 `merge.applied`。两种策略都在结束前清理临时工作树和私有分支。
+
+也可单独调用 `TaskWorktree.mergeBack()`，调用方仍需在 `finally` 中执行 `rollback()` 清理工作树。只支持普通文件，拒绝符号链接、父目录 HEAD 变化及目标上的本地改动。`rejectDirtyTargets: false` 也不会覆盖本地改动。合并用完整二进制补丁执行 Git 预检，再按工作树原始字节写入并逐个读回。写入或校验失败时按逆序恢复，不暂存也不提交。若外部进程同时改写了文件，恢复会报告冲突，避免覆盖新的内容。
 
 ## 推理与用量
 
