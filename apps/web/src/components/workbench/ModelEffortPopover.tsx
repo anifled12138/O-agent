@@ -12,11 +12,39 @@ function formatCtx(n: number): string {
   return String(n);
 }
 
+const RANKED_EFFORTS = ['on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function adviseEffort(prompt: string, available: string[]): { effort: string; reason: string } | null {
+  const text = prompt.trim();
+  if (text.length < 8 || available.length === 0) return null;
+  const levels = RANKED_EFFORTS.filter((e) => available.includes(e));
+  if (levels.length === 0) return null;
+  const complex =
+    text.length >= 600 ||
+    /重构|架构|多步|证明|迁移|\b(refactor|architecture|prove|migration)\b/i.test(text);
+  const debug = /排查|排障|调试|根因|报错|\b(debug|diagnose|troubleshoot)\b/i.test(text);
+  const plan = /规划|计划|方案|设计|\b(plan|design)\b/i.test(text);
+  const impl = text.length > 80 || /实现|修复|编写|编码|分析|测试|\b(implement|fix|analyze|code|build)\b/i.test(text);
+  const [target, reason] = debug
+    ? ['high', '排障定位']
+    : complex
+      ? ['high', '复杂架构任务']
+      : plan
+        ? ['high', '方案规划']
+        : impl
+          ? ['medium', '编码与分析']
+          : ['low', '简单问询'];
+  const ceiling = RANKED_EFFORTS.indexOf(target);
+  const picked = levels.filter((e) => RANKED_EFFORTS.indexOf(e) <= ceiling).at(-1) ?? levels[0];
+  return picked ? { effort: picked, reason } : null;
+}
+
 export function ModelEffortPopover({
   orderedModels,
   selectedProviderId,
   selectedModel,
   effort,
+  promptText = '',
   disabled = false,
   onSelectModel,
   onEffort,
@@ -25,6 +53,7 @@ export function ModelEffortPopover({
   selectedProviderId: string;
   selectedModel: string;
   effort: string;
+  promptText?: string;
   disabled?: boolean;
   onSelectModel: (providerId: string, modelId: string) => void;
   onEffort: (value: string) => void;
@@ -53,6 +82,10 @@ export function ModelEffortPopover({
     : currentModel?.effort
       ? effortNames[currentModel.effort] ?? currentModel.effort
       : '默认';
+  const recommendation = useMemo(
+    () => (hasReasoning ? adviseEffort(promptText, efforts) : null),
+    [hasReasoning, promptText, efforts],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -234,6 +267,23 @@ export function ModelEffortPopover({
                   })}
                 </div>
               </div>
+
+              {recommendation && (
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-800/50 px-2.5 py-1.5 text-[11px]">
+                  <span className="text-indigo-700 dark:text-indigo-300 truncate">
+                    建议: {effortNames[recommendation.effort] ?? recommendation.effort} ({recommendation.reason})
+                  </span>
+                  {recommendation.effort !== effectiveEffort && !disabled && (
+                    <button
+                      type="button"
+                      onClick={() => onEffort(recommendation.effort)}
+                      className="shrink-0 px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition"
+                    >
+                      采纳
+                    </button>
+                  )}
+                </div>
+              )}
 
               <div className="pt-1 border-t border-zinc-100 dark:border-zinc-800/90 flex items-center justify-between text-[11px] text-zinc-400">
                 <span>{effort ? '仅对本次发送生效' : '当前使用模型默认档位'}</span>

@@ -50,7 +50,7 @@ export function ModelRowEditor({
   onUpdate: (oldId: string, updated: ModelOption) => void;
   onDelete: () => void;
   onTest: () => void;
-  onProbe: () => void;
+  onProbe: (opts?: { probeVision?: boolean; apply?: boolean }) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [draftId, setDraftId] = useState(model.id);
@@ -285,7 +285,7 @@ export function ModelRowEditor({
                 {presets.map(p => <button key={p.label} type="button"
                   aria-pressed={Number(draftCtx) === p.context && output === p.output && ratio === p.ratio}
                   className="px-2 py-1 rounded-md bg-zinc-100 dark:bg-zinc-800 aria-pressed:bg-indigo-600 aria-pressed:text-white"
-                  title={'窗口 ' + p.context + ' · 输出 ' + p.output + ' · 压缩 ' + p.ratio + '%'}
+                  title={'窗口 ' + p.context + ' / 输出 ' + p.output + ' / 压缩 ' + p.ratio + '%'}
                   onClick={()=>{ setDraftCtx(String(p.context)); setPolicy({...policy,maxTokens:p.output,compressAt:p.ratio}); }}>
                   {p.label}
                 </button>)}
@@ -322,7 +322,7 @@ export function ModelRowEditor({
           </div>
 
           <div className="space-y-2 text-xs text-zinc-500 dark:text-zinc-400">
-            <p>模型上限 {limits?.native ?? '未知'} · 服务上限 {limits?.deployed ?? '未知'} · 输出上限 {limits?.output ?? '未知'} · 工具调用 {limits?.tools == null ? '未确认' : limits.tools ? '支持' : '不支持'}</p>
+            <p>模型上限 {limits?.native ?? '未知'} | 服务上限 {limits?.deployed ?? '未知'} | 输出上限 {limits?.output ?? '未知'} | 工具调用 {limits?.tools == null ? '未确认' : limits.tools ? '支持' : '不支持'}</p>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               <label>单次输出上限<input className={field} type="number" min={1} max={outputCeiling} value={output} onChange={e => setPolicy({...policy,maxTokens:Number(e.target.value)})}/></label>
               <label>压缩阈值 (%)<input className={field} type="number" min={50} max={90} value={ratio} onChange={e => setPolicy({...policy,compressAt:Number(e.target.value)})}/></label>
@@ -336,10 +336,14 @@ export function ModelRowEditor({
             {!invalid && <p>预留输出空间、工具和小窗口可能让压缩提前触发。预设不会改变任务 Token 预算。</p>}
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="rounded-md border px-2 py-1 text-indigo-600 dark:text-indigo-300 disabled:opacity-40"
-                disabled={testState?.status === 'testing' || draftId !== model.id} onClick={onProbe}>
+                disabled={testState?.status === 'testing' || draftId !== model.id} onClick={() => onProbe({ probeVision: false, apply: false })}>
                 检测工具与推理
               </button>
-              <span>发送测试请求，最多输出 256 Token，可能收费。不会执行工具或改写模型配置。</span>
+              <button type="button" className="rounded-md border border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/30 px-2 py-1 text-indigo-700 dark:text-indigo-300 font-medium disabled:opacity-40"
+                disabled={testState?.status === 'testing' || draftId !== model.id} onClick={() => onProbe({ probeVision: true, apply: true })}>
+                全量探测并同步能力
+              </button>
+              <span>发送小体积探测请求（含 1x1 视觉校验，最多 256 Token），可自动同步验证结果。</span>
             </div>
             {invalid && <p role="alert" className="text-amber-600">请检查上下文和输出上限、50–90% 压缩阈值和任务 Token 预算。</p>}
           </div>

@@ -334,6 +334,7 @@ export default function App() {
                 permissionProfile={currentPermission}
                 onChangePermission={(prof) => void sess.handleChangePermission(prof)}
                 contextStats={sess.contextStats}
+                lastCompactSavings={sess.lastCompactSavings}
                 compacting={sess.compacting}
                 onCompact={sess.handleCompact}
                 onCompressAt={sess.handleCompressAt}

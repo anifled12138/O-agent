@@ -344,27 +344,67 @@ export function ProviderDetailPane({
     }
   }
 
-  async function handleTestSingleModel(modelId: string, probe = false) {
+  async function handleTestSingleModel(
+    modelId: string,
+    options?: boolean | { probe?: boolean; probeVision?: boolean; apply?: boolean },
+  ) {
+    const opts = typeof options === 'boolean' ? { probe: options } : (options ?? {});
+    const probe = Boolean(opts.probe);
+    const probeVision = Boolean(opts.probeVision);
+    const apply = Boolean(opts.apply);
     setTestStates((prev) => ({ ...prev, [modelId]: { status: 'testing' } }));
     try {
-      const res = await apiFetch<{ reply: string; latencyMs: number; probe?:{toolCall:boolean;reasoningReturned:boolean;truncated:boolean} }>('/api/v2/providers/test', {
+      const res = await apiFetch<{
+        reply?: string;
+        latencyMs?: number;
+        applied?: boolean;
+        provider?: ProviderItem;
+        probe?: {
+          toolCall: boolean;
+          reasoningReturned: boolean;
+          visionSupported?: boolean;
+          promptCacheObserved?: boolean;
+          cachedPromptTokens?: number;
+          truncated: boolean;
+          latencyMs?: number;
+        };
+      }>('/api/v2/providers/test', {
         method: 'POST',
         body: JSON.stringify({
           providerId: !isCreatingNew && provider ? provider.id : undefined,
           name,
           kind,
           baseUrl: baseUrl.trim(),
-          model: modelId, probe,
+          model: modelId,
+          probe,
+          probeVision,
+          apply,
           apiKey: apiKey.trim() || undefined,
         }),
       });
+      if (res.applied && res.provider) {
+        setModels(res.provider.models);
+        await onSaved(res.provider.id);
+      }
+      const p = res.probe;
+      const probeParts = p
+        ? [
+            '工具调用: ' + (p.toolCall ? '已验证' : '未确认'),
+            '推理: ' + (p.reasoningReturned ? '已返回' : '未观察到'),
+            ...(p.visionSupported !== undefined ? ['视觉: ' + (p.visionSupported ? '支持' : '不支持')] : []),
+            ...(p.promptCacheObserved ? [`缓存命中: ${p.cachedPromptTokens ?? 0} tok`] : []),
+            ...(p.truncated ? ['响应被截断'] : []),
+            ...(res.applied ? ['已同步保存'] : ['未确认不代表不支持']),
+          ]
+        : [];
       setTestStates((prev) => ({
         ...prev,
-        [modelId]: { status: 'ok', detail: res.probe
-          ? '工具调用' + (res.probe.toolCall ? '已验证' : '未确认') +
-            ' · 推理内容' + (res.probe.reasoningReturned ? '已返回' : '未观察到') +
-            (res.probe.truncated ? ' · 响应被截断' : '') + ' · 未确认不代表不支持'
-          : `连接正常 · 耗时 ${res.latencyMs}ms · 回复 "${res.reply}"` },
+        [modelId]: {
+          status: 'ok',
+          detail: p
+            ? probeParts.join(' | ')
+            : `连接正常 (${res.latencyMs ?? 0}ms) 回复 "${res.reply ?? ''}"`,
+        },
       }));
     } catch (err) {
       setTestStates((prev) => ({
@@ -739,7 +779,7 @@ export function ProviderDetailPane({
                 onUpdate={handleUpdateModel}
                 onDelete={() => handleDeleteModel(m.id)}
                 onTest={() => void handleTestSingleModel(m.id)}
-                onProbe={() => void handleTestSingleModel(m.id,true)}
+                onProbe={(opts) => void handleTestSingleModel(m.id, { probe: true, ...opts })}
               />
             ))
           )}

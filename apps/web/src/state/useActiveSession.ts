@@ -27,6 +27,12 @@ import { workspaceContextApi, type WorkspaceProjectContextView } from '../servic
 import type { PageKey, RightDrawerTab } from './useWorkbenchUI';
 
 export type PendingEffect = { id: string; toolName: string; startedAt: string; argsDigest: string };
+export interface CompactSavingsView {
+  beforeTokens: number;
+  afterTokens: number;
+  savedTokens: number;
+  savedPercent: number;
+}
 
 function mapRunStatusToSessionStatus(status: string): ChatSession['status'] {
   if (
@@ -103,6 +109,7 @@ export function useActiveSession(params: {
   const [streamingMsg, setStreamingMsg] = useState<ChatMessageItem | null>(null);
   const [pendingSteerCount, setPendingSteerCount] = useState(0);
   const [lastRecoveryReport, setLastRecoveryReport] = useState<ContextRecoveryReport | null>(null);
+  const [lastCompactSavings, setLastCompactSavings] = useState<CompactSavingsView | null>(null);
 
   // Live workspace context & files for @ mentions in MinimalComposer
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFile[]>([]);
@@ -166,7 +173,15 @@ export function useActiveSession(params: {
             );
           }
         } else if (ev.type === 'context_compacted') {
-          showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} → ${ev.afterTokens} tokens）`);
+          const savedTokens = Math.max(0, ev.beforeTokens - ev.afterTokens);
+          const savedPercent = ev.beforeTokens > 0 ? Math.round((savedTokens / ev.beforeTokens) * 100) : 0;
+          setLastCompactSavings({
+            beforeTokens: ev.beforeTokens,
+            afterTokens: ev.afterTokens,
+            savedTokens,
+            savedPercent,
+          });
+          showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} -> ${ev.afterTokens} tokens，节省 ${savedPercent}%）`);
         } else if (ev.type === 'run_status') {
           const nextStatus = mapRunStatusToSessionStatus(ev.status);
           const pauseReason =
@@ -369,6 +384,7 @@ export function useActiveSession(params: {
     setStreamingMsg(null);
     setPendingSteerCount(0);
     setLastRecoveryReport(null);
+    setLastCompactSavings(null);
     setAttachments([]);
     if (activeSessionId) {
       void loadSessionDetail(activeSessionId);
@@ -812,15 +828,31 @@ export function useActiveSession(params: {
     }
     setCompacting(true);
     try {
-      const res = await apiFetch<{ compacted: boolean; beforeTokens: number; afterTokens: number; method?: string }>(
+      const res = await apiFetch<{
+        compacted: boolean;
+        beforeTokens: number;
+        afterTokens: number;
+        savedTokens?: number;
+        savedPercent?: number;
+        method?: string;
+      }>(
         `/api/v2/sessions/${activeSessionId}/compact`,
         { method: 'POST', body: JSON.stringify({ focus }) },
       );
       if (activeSessionIdRef.current !== activeSessionId) return;
       await loadSessionDetail(activeSessionId);
       if (res.compacted) {
+        const savedTokens = res.savedTokens ?? Math.max(0, res.beforeTokens - res.afterTokens);
+        const savedPercent =
+          res.savedPercent ?? (res.beforeTokens > 0 ? Math.round((savedTokens / res.beforeTokens) * 100) : 0);
+        setLastCompactSavings({
+          beforeTokens: res.beforeTokens,
+          afterTokens: res.afterTokens,
+          savedTokens,
+          savedPercent,
+        });
         const label = res.method === 'model' ? '已压缩早期对话' : '已使用本地摘要';
-        showToast(`${label}（${res.beforeTokens} → ${res.afterTokens} tokens）`);
+        showToast(`${label}（${res.beforeTokens} -> ${res.afterTokens} tokens，节省 ${savedPercent}%）`);
       } else {
         showToast('暂无可压缩的早期对话，默认保留最近 4 条消息');
       }
@@ -996,6 +1028,7 @@ export function useActiveSession(params: {
     streamingMsg,
     pendingSteerCount,
     lastRecoveryReport,
+    lastCompactSavings,
     workspaceFiles,
     workspaceContext,
     loadSessionDetail,

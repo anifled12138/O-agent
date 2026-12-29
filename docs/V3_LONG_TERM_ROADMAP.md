@@ -131,7 +131,7 @@
 | **Baseline (V3.0)** | Done | `v3.0-thin-harness` (`de0e5ea`) | 430 passed / 0 failed, 0 TS errors, 16/16 build, live browser E2E PASS, O-Memory-Bench 10/10 | Cloud `1.15.153.41` active (`index-BagTgFO9.js`), Desktop `de0e5ea` packaged & smoke-verified |
 | **M1** | Done | `v3.1-m1-coding-polish` (`29545b8`) | 445 passed / 0 failed, 0 TS errors, 16/16 build, 3-task real git dogfooding PASS, live browser Diff Review E2E PASS (0 errors) | Cloud `1.15.153.41` active (`index-T6o6KCR4.js`, backup verified), Desktop `29545b8` packaged & smoke-verified |
 | **M2** | Done | `v3.2-m2-browser-vision` (`5ab91c4`) | 450 passed / 0 failed, 0 TS errors, 16/16 build, 5 real Chromium self-repair + vision/OCR + multi-tab/persistent tests PASS, live browser & OCR UI E2E PASS (0 errors), live Linux headless Chromium smoke PASS on `1.15.153.41` | Cloud `1.15.153.41` active (`index-D56xzbHd.js`, Playwright Chromium installed & verified), Desktop `5ab91c4` packaged & smoke-verified |
-| **M3** | Pending | - | - | Optional |
+| **M3** | Done | `v3.3-m3-provider-probing` | 464 passed / 0 failed, 0 TS errors, 16/16 build, 14 real-HTTP provider probing & persistence tests PASS, live browser E2E PASS (vLLM 131K discovery, full capability probe + sync, advisory reasoning effort, 3-tier presets persistence across reload, 0 errors) | Optional (deferred to M5 release) |
 | **M4** | Pending | - | - | Optional |
 | **M5** | Pending | - | - | Pending |
 | **M6** | Pending | - | - | Pending |

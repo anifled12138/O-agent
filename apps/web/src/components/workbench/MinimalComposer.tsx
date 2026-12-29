@@ -28,6 +28,13 @@ import {
   type WorkspaceFile,
 } from '../../api';
 import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
+import type { CompactSavingsView } from '../../state/useActiveSession';
+
+const BUDGET_PRESETS = [
+  { id: 'economy', label: '经济', ratio: 65, title: '65% 时自动压缩，优先控制 Token 消耗' },
+  { id: 'balanced', label: '均衡', ratio: 75, title: '75% 时自动压缩，兼顾上下文与成本' },
+  { id: 'performance', label: '性能', ratio: 85, title: '85% 时自动压缩，最大化上下文记忆' },
+] as const;
 
 interface MentionOption {
   kind: 'file' | 'skill' | 'note';
@@ -77,6 +84,7 @@ export function MinimalComposer({
   permissionProfile,
   onChangePermission,
   contextStats,
+  lastCompactSavings,
   compressAt,
   canCompact,
   compacting,
@@ -111,6 +119,7 @@ export function MinimalComposer({
   permissionProfile: PermissionProfile;
   onChangePermission: (profile: PermissionProfile) => void;
   contextStats: ContextStats | null;
+  lastCompactSavings?: CompactSavingsView | null;
   compressAt?: number | null;
   canCompact: boolean;
   compacting: boolean;
@@ -132,6 +141,7 @@ export function MinimalComposer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [highlightIdx, setHighlightIdx] = useState(0);
+  const [compactFocus, setCompactFocus] = useState('');
 
   const orderedModels = useMemo(
     () => buildOrderedEnabledModels(providers, modelOrder),
@@ -454,6 +464,7 @@ export function MinimalComposer({
                 selectedProviderId={selectedProviderId}
                 selectedModel={selectedModel}
                 effort={effort}
+                promptText={input}
                 disabled={streaming}
                 onSelectModel={onSelectModel}
                 onEffort={onEffort}
@@ -572,25 +583,56 @@ export function MinimalComposer({
                   上下文 {formatK(contextStats.estimatedTokens)} / {formatK(contextStats.contextWindow)} ({pct}%)
                   <Minimize2 className={`w-3 h-3 ${compacting ? 'animate-spin' : ''}`} />
                 </summary>
-                <div className="absolute bottom-full right-0 z-30 mb-2 w-64 rounded-2xl border border-zinc-200/90 bg-white p-3.5 text-xs text-zinc-700 shadow-2xl dark:border-zinc-700/80 dark:bg-[#18181d] dark:text-zinc-200 space-y-2.5">
+                <div className="absolute bottom-full right-0 z-30 mb-2 w-72 rounded-2xl border border-zinc-200/90 bg-white p-3.5 text-xs text-zinc-700 shadow-2xl dark:border-zinc-700/80 dark:bg-[#18181d] dark:text-zinc-200 space-y-3">
+                  {/* 3-Tier Context Budget Presets */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium">自动压缩阈值</span>
-                      <div className="flex items-center gap-1.5 tabular-nums">
-                        <span className="font-semibold text-indigo-600 dark:text-indigo-400">
-                          {threshold}%
-                        </span>
-                        {compressAt != null && (
+                      <span className="font-medium">上下文预算预设</span>
+                      {compressAt != null && (
+                        <button
+                          type="button"
+                          disabled={savingCompressAt}
+                          onClick={() => onCompressAt(null)}
+                          className="text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                        >
+                          恢复默认
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {BUDGET_PRESETS.map((preset) => {
+                        const active = threshold === preset.ratio;
+                        return (
                           <button
+                            key={preset.id}
                             type="button"
                             disabled={savingCompressAt}
-                            onClick={() => onCompressAt(null)}
-                            className="text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                            aria-pressed={active}
+                            title={preset.title}
+                            onClick={() => onCompressAt(preset.ratio)}
+                            className={`rounded-xl py-1.5 px-2 text-center font-medium transition border ${
+                              active
+                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                                : 'bg-zinc-50 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                            } disabled:opacity-40`}
                           >
-                            恢复默认
+                            <div>{preset.label}</div>
+                            <div className={`text-[10px] font-mono ${active ? 'text-indigo-100' : 'text-zinc-400'}`}>
+                              {preset.ratio}%
+                            </div>
                           </button>
-                        )}
-                      </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Fine-grained Slider */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-500 dark:text-zinc-400">精细压缩阈值</span>
+                      <span className="font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                        {threshold}%
+                      </span>
                     </div>
                     <input
                       type="range"
@@ -609,16 +651,34 @@ export function MinimalComposer({
                       <span>90%</span>
                     </div>
                   </div>
-                  <p className="leading-5 text-zinc-500 dark:text-zinc-400">
-                    {contextStats.compactorEnabled
-                      ? '手动压缩保留最近 4 条消息。输入 /compact 加空格可指定保留重点。'
-                      : '压缩插件已停用，仅保留回合内应急压缩。'}
-                  </p>
-                  <button type="button" disabled={!canCompact || compacting || streaming}
-                    onClick={() => onCompact()}
-                    className="w-full rounded-xl bg-zinc-100 py-2 font-medium hover:bg-zinc-200 disabled:opacity-50 dark:bg-zinc-800 dark:hover:bg-zinc-700 transition">
-                    {compacting ? '压缩中…' : '立即压缩'}
-                  </button>
+
+                  {lastCompactSavings && (
+                    <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-800/50 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-300 tabular-nums">
+                      上次压缩: {formatK(lastCompactSavings.beforeTokens)} -&gt; {formatK(lastCompactSavings.afterTokens)} (节省 {lastCompactSavings.savedPercent}%)
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 pt-0.5 border-t border-zinc-100 dark:border-zinc-800">
+                    <input
+                      type="text"
+                      value={compactFocus}
+                      onChange={(e) => setCompactFocus(e.target.value)}
+                      placeholder="可选: /compact 保留重点（如报错与待办）"
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={!canCompact || compacting || streaming}
+                      onClick={() => {
+                        const f = compactFocus.trim() || undefined;
+                        setCompactFocus('');
+                        onCompact(f);
+                      }}
+                      className="w-full rounded-xl bg-zinc-100 py-2 font-medium hover:bg-zinc-200 disabled:opacity-50 dark:bg-zinc-800 dark:hover:bg-zinc-700 transition"
+                    >
+                      {compacting ? '压缩中…' : '立即执行 /compact'}
+                    </button>
+                  </div>
                 </div>
               </details>
             )}

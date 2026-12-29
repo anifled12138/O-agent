@@ -12,7 +12,7 @@ import type {
   ProviderItem,
   WorkspaceFile,
 } from '../../api';
-import type { PendingEffect } from '../../state/useActiveSession';
+import type { CompactSavingsView, PendingEffect } from '../../state/useActiveSession';
 import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
 import { ChatMessageCard, type MessagePluginHostContext } from '../ChatMessageCard';
 import { ApprovalCard } from '../ApprovalCard';
@@ -60,6 +60,7 @@ export function ChatStage({
   permissionProfile,
   onChangePermission,
   contextStats,
+  lastCompactSavings,
   compacting,
   onCompact,
   onCompressAt,
@@ -110,6 +111,7 @@ export function ChatStage({
   permissionProfile: PermissionProfile;
   onChangePermission: (profile: PermissionProfile) => void;
   contextStats: ContextStats | null;
+  lastCompactSavings?: CompactSavingsView | null;
   compacting: boolean;
   onCompact: (focus?: string) => void;
   onCompressAt: (value: number | null) => void;
@@ -394,6 +396,7 @@ export function ChatStage({
           permissionProfile={permissionProfile}
           onChangePermission={onChangePermission}
           contextStats={contextStats}
+          lastCompactSavings={lastCompactSavings}
           key={activeSession?.id}
           compressAt={activeSession?.compressAt}
           onCompressAt={onCompressAt}
