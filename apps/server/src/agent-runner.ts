@@ -25,8 +25,9 @@ import {
   type ContextCompactorService,
   formatTaskStateBlock,
   hydrateTurnsToMessages,
-  runAgentRuntime,
+  linearRuntimeStrategy,
   type RuntimeHookRegistry,
+  type RuntimeStrategyRegistryPort,
   type SteeringQueue,
   type VerificationSpec,
 } from '@harness/runtime';
@@ -84,10 +85,11 @@ export type StreamEvent =
   | { type: 'async_task_completed'; task: AsyncTaskRecord }
   | { type: 'wakeup_triggered'; sessionId: string; summary: string }
   | { type: 'capability_created'; capability: CapabilityContract }
-  | { type: 'done'; message: StoredMessage; runStatus?: RunStatus; runId?: string }
+  | { type: 'done'; message: StoredMessage; runStatus?: RunStatus; runId?: string; runtimeStrategyId?: string }
   | { type: 'error'; error: string };
 
 export interface AgentTurnOutput extends StoredMessage {
+  runtimeStrategyId?: string;
   run?: RunRecord;
   verification?: VerificationReport;
 }
@@ -239,6 +241,7 @@ function mapRunStatusToSessionStatus(status: RunStatus): ChatSession['status'] {
  */
 export async function runRealAgentTurn(params: {
   session: ChatSession;
+  runtimeStrategyId?: string;
   userContent: string;
   attachments?: MessageAttachment[];
   modelClient: ModelClient;
@@ -303,6 +306,13 @@ export async function runRealAgentTurn(params: {
   store.runtime.assertReconciled(session.id);
   if (session.activeBranchId && store.evolution.abortIntent(session.activeBranchId)) {
     throw new Error('分支撤销未完成，请先核实工作区并重试放弃分支');
+  }
+  // Resolve before writing a user message. A bare kernel only provides the linear fallback.
+  const registry = kernel.getService<RuntimeStrategyRegistryPort>('runtime.registry');
+  const strategy = registry ? registry.resolve(params.runtimeStrategyId) : linearRuntimeStrategy;
+  const runtimeStrategyId = strategy.descriptor.id;
+  if (params.runtimeStrategyId !== undefined && params.runtimeStrategyId !== runtimeStrategyId) {
+    throw new Error(`Runtime strategy not registered: ${params.runtimeStrategyId}`);
   }
   const runId = newId('run');
   const effectiveBranchId = branchId ?? session.activeBranchId ?? undefined;
@@ -505,8 +515,13 @@ export async function runRealAgentTurn(params: {
       if (block?.trim()) extensionBlocks.push(block.trim());
     }
     const systemPrompt = buildSystemPrompt(session, notes, tools, projectCtxBlock, combinedStateBlock, extensionBlocks);
-    const result = await runAgentRuntime({
+    // A plugin may have been unloaded while assembling the context.
+    if (registry && registry.get(runtimeStrategyId) !== strategy) {
+      throw new Error(`Runtime strategy changed before dispatch: ${runtimeStrategyId}`);
+    }
+    const result = await strategy.run({
       runId,
+      runtimeStrategyId,
       resolveSessionCompressAt: () => store.getSessionCompressAt(session.id),
       onContextReady: compact => { run.compactLive = compact; },
       parentRunId: parentRunId ?? latestRun?.id ?? null,
@@ -689,6 +704,7 @@ export async function runRealAgentTurn(params: {
     }
     const assistantMsg: AgentTurnOutput = {
       id: newId('msg'),
+      runtimeStrategyId,
       sessionId: session.id,
       role: 'assistant',
       content: result.finalText,
@@ -728,6 +744,7 @@ export async function runRealAgentTurn(params: {
       message: assistantMsg,
       runStatus: result.run.status,
       runId: result.run.id,
+      runtimeStrategyId,
     });
     return assistantMsg;
   } catch (err) {

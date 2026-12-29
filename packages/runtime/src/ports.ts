@@ -8,6 +8,34 @@ import type {
   TurnRecord,
   VerificationReport,
 } from '@harness/protocol';
+import type { RunAgentParams, RunAgentResult } from './runner.js';
+
+export interface RuntimeStrategyDescriptor {
+  id: string;
+  name: string;
+  description: string;
+  capabilities: {
+    parallelDag?: boolean;
+    externalWorker?: boolean;
+    streaming?: boolean;
+  };
+}
+
+export interface AgentRuntimeStrategy {
+  descriptor: RuntimeStrategyDescriptor;
+  run: (params: RunAgentParams) => Promise<RunAgentResult>;
+}
+
+export interface RuntimeStrategyRegistryPort {
+  /** Returns an idempotent disposer. The server also binds it to the registering plugin's scope. */
+  register(strategy: AgentRuntimeStrategy): () => void;
+  get(id: string): AgentRuntimeStrategy | undefined;
+  list(): RuntimeStrategyDescriptor[];
+  /** Missing preferences, including an unloaded default, fail explicitly. */
+  resolve(preferredId?: string): AgentRuntimeStrategy;
+  getDefaultId(): string;
+  setDefaultId(id: string): void;
+}
 
 /**
  * Storage port consumed by `@harness/runtime`, decoupling core agent execution from SQLite.

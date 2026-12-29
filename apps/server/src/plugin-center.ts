@@ -1,4 +1,5 @@
 import { contextCompactorPlugin } from './plugins/context-compactor.js';
+import { runtimeEnginePlugins, runtimeRegistry } from './plugins/runtime-engines.js';
 import { bootstrapPlugin, interactionPlugin, planPlugin, subagentsPlugin, uiArtifactsPlugin } from './plugins/meta-tools.js';
 import type { VisionModels } from './plugins/vision-model.js';
 import type { ApprovalBroker } from './approval.js';
@@ -142,6 +143,9 @@ export class PluginCenter {
       dataDir?: string;
     },
   ) {
+    runtimeRegistry(kernel, store);
+    for (const spec of runtimeEnginePlugins()) this.registerSpec(spec);
+
     this.registerSpec({
       id: 'core:workspace-fs',
       name: '工作区文件读写',

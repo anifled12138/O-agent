@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Ajv } from 'ajv';
 const compiled = new WeakMap<object, ReturnType<Ajv['compile']>>();
 function schemaFor(schema: object) {
@@ -169,6 +170,7 @@ export class Microkernel {
   private readonly activeLeases = new Map<string, TurnLease>();
   private readonly drainingQueue: DrainingEntry[] = [];
   private readonly plugins = new Map<string, Scope>();
+  private readonly setupScope = new AsyncLocalStorage<Scope>();
   private readonly pluginDefs = new Map<string, KernelPlugin>();
   private readonly suspendedPlugins = new Map<string, KernelPlugin>();
   private readonly hotSwapHistory: HotSwapRecord[] = [];
@@ -202,6 +204,11 @@ export class Microkernel {
   /** Resolve a named service published by another plugin or host. */
   getService<T>(name: string): T | undefined {
     return this.services.get<T>(name);
+  }
+
+  /** Services can bind registrations to the caller even across concurrent async plugin setups. */
+  get currentPluginScope(): Scope | undefined {
+    return this.setupScope.getStore();
   }
 
   getPluginState(pluginId: string): PluginLifecycleState {
@@ -339,7 +346,7 @@ export class Microkernel {
     this.suspendedPlugins.delete(plugin.id);
     const pluginScope = this.rootScope.fork(`plugin:${plugin.id}`);
     try {
-      await plugin.setup(this, pluginScope);
+      await this.setupScope.run(pluginScope, () => plugin.setup(this, pluginScope));
       this.plugins.set(plugin.id, pluginScope);
     } catch (err) {
       await pluginScope.dispose();
@@ -364,7 +371,7 @@ export class Microkernel {
           this.suspendedPlugins.delete(id);
           const depScope = this.rootScope.fork(`plugin:${id}`);
           try {
-            await waiting.setup(this, depScope);
+            await this.setupScope.run(depScope, () => waiting.setup(this, depScope));
             this.plugins.set(id, depScope);
             progressed = true;
           } catch {
@@ -677,6 +684,7 @@ export class Microkernel {
     }
     await this.drainEligible();
     await this.rootScope.dispose();
+    this.setupScope.disable();
   }
 
   private recordHistoricalBundle(mounted: MountedCapability): void {
