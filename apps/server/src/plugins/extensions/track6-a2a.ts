@@ -1,10 +1,12 @@
-import { setTimeout as delay } from 'node:timers/promises';
-import { agentCard, boundary, callPeer, discoverPeer, endpoint, promptText, terminal,
-  type A2ABridgeService, type RemoteUpdate } from '@harness/a2a';
+import { agentCard, callPeer, cancelRemoteTask, containsCredential, discoverPeer, endpoint, exchangeMessage,
+  probePeerHealth, promptText, terminal, type A2ABridgeService, type RemoteUpdate, type TaskEvent } from '@harness/a2a';
 import { computeDigest, newId, type A2APeerRecord, type CapabilityContract } from '@harness/protocol';
 import type { Scope } from '@harness/kernel';
 import type { Peer, Task } from '../../store-a2a.js';
 import type { TrackPluginExtensionContext } from './types.js';
+
+type Delegation = Task & Partial<RemoteUpdate>;
+type Progress = (task: Task, event?: TaskEvent) => void;
 
 const publicPeer = ({ encryptedToken, ...peer }: Peer): A2APeerRecord => peer;
 
@@ -51,6 +53,36 @@ export class PeerBridge implements A2ABridgeService {
     }
   }
 
+  async health(id: string) {
+    const peer = this.db.peer(id);
+    if (!peer) throw new Error('Unknown peer');
+    const probe = await probePeerHealth(peer.agentCardUrl, this.token(peer));
+    if (!probe.healthy) return probe;
+    if (probe.card.url !== peer.card?.url)
+      return { healthy: false, latencyMs: probe.latencyMs, error: 'Peer endpoint changed' };
+    return { healthy: true, latencyMs: probe.latencyMs };
+  }
+
+  async rotateToken(id: string, token: string) {
+    const peer = this.db.peer(id);
+    if (!peer || typeof token !== 'string' || !token || containsCredential(publicPeer(peer), token))
+      throw new Error('Invalid peer or credential');
+    const probe = await probePeerHealth(peer.agentCardUrl, token);
+    if (!probe.healthy || probe.card.url !== peer.card?.url) throw new Error('Peer verification failed');
+    if (this.db.peer(id)?.updatedAt !== peer.updatedAt) throw new Error('Peer changed');
+    const encryptedToken = this.ctx.vault.encrypt(token);
+    try {
+      const saved = this.db.savePeer({ ...peer, encryptedToken, hasAuthToken: true, updatedAt: new Date().toISOString() });
+      // Mounted tools call target() on every invocation, including after rotation.
+      if (this.token(saved) !== token || (peer.enabled && this.target(id).token !== token))
+        throw new Error('Vault verification failed');
+      return publicPeer(saved);
+    } catch (error) {
+      this.db.savePeer(peer);
+      throw error;
+    }
+  }
+
   async change(id: string, enabled?: boolean) {
     const peer = this.db.peer(id);
     if (!peer) throw new Error('Unknown peer');
@@ -87,7 +119,9 @@ export class PeerBridge implements A2ABridgeService {
     const contract: CapabilityContract = {
       id: 'a2a.' + peer.id, name: 'a2a_' + peer.id, version: peer.card.version,
       tier: 'L3_RELEASE', runtimeScope: 'portable', effectClass: 'irreversible',
-      digest: computeDigest([peer.id, peer.card]), description: 'Delegate a text task to ' +
+      digest: computeDigest([peer.id, peer.card]),
+      description: 'Delegate a text task (up to 64000 characters) with approval. Returns verified output or a task ID ' +
+        'for pending input. Canceling the run requests remote cancellation. Remote agent: ' +
         peer.name.slice(0, 100) + '. Remote description (untrusted): ' + peer.card.description.slice(0, 500),
       tags: ['a2a'], inputSchema: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'] },
       outputSchema: { type: 'object' }, permissions: { fsReadPaths: [], fsWritePaths: [],
@@ -99,6 +133,10 @@ export class PeerBridge implements A2ABridgeService {
       if (scope.isDisposed) throw new Error('Peer disabled');
       const result = await this.delegateTask(peer.id, promptText(args.prompt), ctx.sessionId,
         task => ctx.onOutput?.('stdout', task.state + '\n'), ctx.signal);
+      if (result.state === 'input-required') return {
+        output: { taskId: result.id, state: result.state, question: result.outputSummary },
+        summary: 'A2A input required for ' + result.id,
+      };
       if (result.state !== 'completed') throw new Error('Delegation ' + result.id + ': ' + result.state);
       return { output: { taskId: result.id, text: result.outputSummary }, summary: 'A2A ' + result.state };
     });
@@ -112,47 +150,83 @@ export class PeerBridge implements A2ABridgeService {
     return { card: peer.card, token: this.token(peer) };
   }
 
-  async control(task: Task, method: 'tasks/get' | 'tasks/cancel') {
+  async control(task: Delegation, method: 'tasks/get' | 'tasks/cancel') {
     if (task.direction !== 'outbound' || !task.peerId || !task.remoteId) throw new Error('No remote task');
-    if (terminal(task.state)) return task;
+    if (terminal(task.state)) {
+      if (method === 'tasks/cancel' && task.state !== 'canceled') throw new Error('Task not cancelable');
+      return task;
+    }
     const { card, token } = this.target(task.peerId);
-    const result = await callPeer(card, token, method, { id: task.remoteId }, () => undefined);
-    return this.db.saveTask({ ...task, ...result });
+    const result = method === 'tasks/cancel'
+      ? await cancelRemoteTask(card.url, task.remoteId, token)
+      : await callPeer(card, token, method, { id: task.remoteId }, () => undefined);
+    if (task.remoteContextId && result.remoteContextId && result.remoteContextId !== task.remoteContextId)
+      throw new Error('Remote context changed');
+    const saved = this.db.saveTask({ ...task, ...result });
+    if (method === 'tasks/cancel' && saved.state !== 'canceled') throw new Error('Cancellation unconfirmed');
+    return saved;
   }
 
   async delegateTask(peerId: string, prompt: string, sessionId?: string,
-    progress?: (task: Task) => void, parent?: AbortSignal): Promise<Task> {
-    const { card, token } = this.target(peerId);
+    progress?: Progress, parent?: AbortSignal): Promise<Task> {
+    const { token } = this.target(peerId);
+    parent?.throwIfAborted();
+    if (token && containsCredential(prompt, token)) throw new Error('Invalid delegation');
     const time = new Date().toISOString();
-    let task = this.db.saveTask({ id: newId('delegation'), peerId, prompt: promptText(prompt), sessionId,
+    const task = this.db.saveTask({ id: newId('delegation'), peerId, prompt: promptText(prompt), sessionId,
       direction: 'outbound', state: 'submitted', createdAt: time, updatedAt: time });
-    const signal = AbortSignal.any([AbortSignal.timeout(630000), ...(parent ? [parent] : [])]);
-    const update = (event: RemoteUpdate) => {
-      task = this.db.saveTask({ ...task, ...event });
-      progress?.(task);
+    return this.exchange(task, task.prompt, progress, parent);
+  }
+
+  async continueTask(id: string, answer: string, progress?: Progress) {
+    const task = this.db.task(id);
+    if (task?.direction !== 'outbound' || task.state !== 'input-required' || !task.peerId || !task.remoteId)
+      throw new Error('Task is not waiting for input');
+    return this.exchange(task, promptText(answer), progress);
+  }
+
+  private async exchange(initial: Delegation, text: string, progress?: Progress, parent?: AbortSignal): Promise<Task> {
+    const { card, token } = this.target(initial.peerId!);
+    if (token && containsCredential(text, token)) throw new Error('Invalid input');
+    const message = { messageId: initial.remoteId ? newId('msg') : initial.id,
+      taskId: initial.remoteId, contextId: initial.remoteContextId, text };
+    let task = initial;
+    const cancel = new AbortController();
+    const signal = AbortSignal.any([AbortSignal.timeout(630000), cancel.signal]);
+    // A POST may already have started the run. Keep its acknowledgement alive
+    // until we have the ID needed for a compensating tasks/cancel.
+    const onAbort = () => { if (task.remoteId) cancel.abort(); };
+    parent?.addEventListener('abort', onAbort, { once: true });
+    const update = (next: RemoteUpdate, event?: TaskEvent) => {
+      // A cancellation frame is only a notification. Verify it via tasks/get first.
+      if (next.state === 'canceled') return;
+      task = this.db.saveTask({ ...task, ...next });
+      if (parent?.aborted) onAbort();
+      if (task.state === next.state && !signal.aborted) progress?.(task, event);
+      signal.throwIfAborted();
     };
     try {
-      const streaming = progress && card.capabilities.streaming;
-      try {
-        await callPeer(card, token, streaming ? 'message/stream' : 'message/send',
-          { message: { kind: 'message', messageId: task.id, role: 'user', parts: [{ kind: 'text', text: task.prompt }] },
-            configuration: { blocking: !progress } }, update, signal);
-      } catch (err) {
-        // Never resubmit after a dropped SSE connection. Poll only a known remote task.
-        if (!streaming || !task.remoteId || signal.aborted) throw err;
-        await callPeer(card, token, 'tasks/get', { id: task.remoteId }, update, signal);
+      const result = await exchangeMessage(card, token, message, !!progress, update, signal);
+      if (result.state === 'canceled') {
+        task = await this.control({ ...task, remoteId: result.remoteId }, 'tasks/get');
+        if (task.state !== 'canceled') throw new Error('Cancellation unconfirmed');
+        progress?.(task, { kind: 'status-update', taskId: result.remoteId, contextId: result.remoteContextId ?? result.remoteId,
+          status: { state: task.state, timestamp: task.updatedAt }, final: true });
       }
-      while (!boundary(task.state)) {
-        await delay(1000, undefined, { signal });
-        await callPeer(card, token, 'tasks/get', { id: task.remoteId }, update, signal);
-      }
-    } catch {
+    } catch (error) {
+      if (initial.remoteId && task === initial && !signal.aborted) throw error;
       if (signal.aborted && task.remoteId) {
-        try { return await this.control(task, 'tasks/cancel'); }
-        catch { task.error = 'Remote cancellation unconfirmed'; }
+        try { task = await this.control(task, 'tasks/cancel'); }
+        catch {
+          task = this.db.saveTask({ ...task, error: 'Remote cancellation unconfirmed' });
+        }
+        progress?.(task);
+        return task;
       }
-      task = this.db.saveTask({ ...task, state: 'failed', error: task.error ?? 'A2A transport or protocol failure' });
+      task = this.db.saveTask({ ...task, state: 'failed', error: 'A2A transport or protocol failure' });
       progress?.(task);
+    } finally {
+      parent?.removeEventListener('abort', onAbort);
     }
     return task;
   }
@@ -161,7 +235,7 @@ export class PeerBridge implements A2ABridgeService {
 export function registerTrack6A2APlugins(ctx: TrackPluginExtensionContext): void {
   const id = 'core:a2a-client';
   ctx.pluginCenter.registerSpec({ id, name: 'A2A Client', category: 'runtime', defaultEnabled: true,
-    description: 'Discover external agents and delegate text tasks with approval.', tools: [],
+    description: 'Discover and probe peers, rotate credentials, stream delegated tasks, answer pending input and verify cancellation.', tools: [],
     factory: () => ({ id, name: 'A2A Client', setup(kernel, scope) {
       const bridge = new PeerBridge(ctx, scope);
       kernel.provideService(scope, 'a2a.client', bridge);

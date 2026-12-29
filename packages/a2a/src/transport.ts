@@ -71,7 +71,12 @@ export async function* rpcFrames<T>(res: Response): AsyncGenerator<T> {
       buffer = buffer.slice(split.index + split[0].length);
       const data = frame.split(/\r?\n/).filter(s => s.startsWith('data:'))
         .map(s => s.slice(5).trimStart()).join('\n');
-      if (data) yield JSON.parse(data) as T;
+      if (data) {
+        let parsed: T;
+        try { parsed = JSON.parse(data) as T; }
+        catch { throw new Error('Invalid SSE response'); }
+        yield parsed;
+      }
     }
     if (buffer.length > 4 * 1024 * 1024) throw new Error('SSE frame too large');
   }
