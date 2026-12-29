@@ -7,7 +7,14 @@
 - apply_patch 的 patch 参数使用 unified diff，含 ---、+++ 以及 @@ 区块，增删文件用 /dev/null。仅处理 UTF-8 普通文件，禁止路径越界、符号链接、重命名和重复文件。最多 100 个文件，补丁不超过 2 MB，原文件单个不超过 4 MiB、合计不超过 32 MiB。
 - 先检查所有文件。行号漂移时要求完整旧内容唯一匹配。发布时校验旧内容并逐个替换，结束后读回校验。执行失败逆序补偿。并发冲突会报告回滚不完整，保留外部修改。进程崩溃或断电不具备跨文件事务保证。
 - 启用工作区归因后，运行时通过 onAccess 和 WorkspaceStore.trackFile 记录补丁与还原操作。写入、编辑和补丁成功时附带 lsp 结果。
-- LSP 从运行节点 PATH 查找 typescript-language-server、pyright-langserver 和 gopls。按需启动，读取当前文件，结束后关闭。只在可信开发环境使用这些本机程序。未安装时返回 available=false 及原因。位置使用从 1 开始的 UTF-16 行列。每批最多检查 4 个文件，最多返回每文件 200 个诊断或位置。repo_map 为轻量声明扫描，不依赖语言服务。
+- LSP 从运行节点 PATH 查找 typescript-language-server --stdio（TS/JS）、pyright-langserver --stdio（Python，未找到时尝试 pylsp）、gopls（Go）和 rust-analyzer（Rust）。按需启动，结束后关闭。只在可信开发环境使用这些本机程序。缺少服务时工具返回 available=false 及 reason。位置使用从 1 开始的行号和 UTF-16 列号。每批最多检查 4 个文件，最多返回每文件 200 个诊断或位置。LanguageService.diagnostics 保留数组接口，需检查可用性时使用 inspect。
+
+## 按需发现与代码大纲
+
+- 主运行用 tool_search 搜索 lsp 可激活诊断、定义、引用、悬停与工作区符号工具。后两项绑定主运行，远程工作区转发至执行节点，不加入旧版子代理的首轮工具列表。lsp_hover 接收 path、line、column，返回 text（Markdown 或纯文本）。服务可用但没有文档时 text 为空。
+- lsp_workspace_symbols 接收 query 和可选 limit（1 到 200，默认 50）。从前 200 个源文件识别语言，同一组 TS/JS 仅启动一个服务。symbols 仅保留工作区内有位置的结果，含 name、LSP 数字 kind、可选 containerName、relPath、line、column。查看 unavailable 了解缺失或失败的服务，truncated 表示语言扫描或结果数量受限。
+- 单独搜索 repo_map 或 ast 可获取离线大纲。最多遍历 500 个目录和 200 个源文件，跳过超过 512000 字节的文件。每文件最多 40 个符号，signature 最长 180 字符，方法通过 containerName 标明所属类型。超出扫描、文件或符号数量限制时 truncated 为 true。
+- TS/JS 使用 TypeScript 编译器 AST。Python、Go 和 Rust 使用结构化声明扫描，复杂语法或宏可能遗漏。引用仅在已扫描文件中按相对模块路径、Python 包、Go 包目录和 Rust 模块估算，不执行完整的编译器模块解析。referencedByCount 是直接导入本文件的不同文件数。rank 在此基础上加上 n/(1+n)，其中 n 为直接导入者各自被引用次数之和。结果按 rank 降序排列，同分按路径排序。
 
 ## HTTP
 
