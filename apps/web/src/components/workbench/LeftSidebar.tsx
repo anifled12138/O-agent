@@ -12,8 +12,10 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react';
+import type { MountedUiPanelView } from '@harness/api-contracts';
 import { getAuthToken, setAuthToken, type ChatSession, type HealthInfo, type RuntimeNodeInfo } from '../../api';
 import { RemoteNodeSessionsSection } from '../RemoteNodeSessionsSection';
+import { resolvePluginIcon } from '../plugins/pluginIconMap';
 import type { PageKey } from '../../state/useWorkbenchUI';
 
 function sessionDotClass(status: ChatSession['status']): string {
@@ -45,7 +47,10 @@ export function LeftSidebar({
   toolsCount,
   notesCount,
   dark,
+  sidebarPanels = [],
+  activePluginPage = null,
   onSelectPage,
+  onSelectPluginPage,
   onSelectSession,
   onNewChat,
   onDeleteSession,
@@ -64,7 +69,10 @@ export function LeftSidebar({
   toolsCount: number;
   notesCount: number;
   dark: boolean;
+  sidebarPanels?: MountedUiPanelView[];
+  activePluginPage?: { pluginId: string; panelId: string } | null;
   onSelectPage: (page: PageKey) => void;
+  onSelectPluginPage?: (pluginId: string, panelId: string) => void;
   onSelectSession: (sessionId: string) => void;
   onNewChat: () => void;
   onDeleteSession: (sessionId: string) => void;
@@ -169,6 +177,39 @@ export function LeftSidebar({
               onToast={onToast}
             />
           ))}
+
+        {sidebarPanels.length > 0 && onSelectPluginPage && (
+          <div className="pt-3 space-y-0.5">
+            <div className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+              扩展面板
+            </div>
+            {sidebarPanels.map((panel) => {
+              const Icon = resolvePluginIcon(panel.icon);
+              const isSelected =
+                page === 'plugin' &&
+                activePluginPage?.pluginId === panel.pluginId &&
+                activePluginPage?.panelId === panel.panelId;
+              return (
+                <button
+                  key={`${panel.pluginId}:${panel.panelId}`}
+                  type="button"
+                  onClick={() => onSelectPluginPage(panel.pluginId, panel.panelId)}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition ${
+                    isSelected
+                      ? 'bg-zinc-200/80 dark:bg-zinc-800/90 text-zinc-950 dark:text-white font-medium'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/45 dark:hover:bg-zinc-800/45'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                    <Icon className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                    <span className="truncate">{panel.title}</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-zinc-400 shrink-0">v{panel.version}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Bottom Minimal Navigation */}

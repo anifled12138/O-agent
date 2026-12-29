@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isContractMockEnabled, setContractMockEnabled } from '../services/contractMock';
 
-export type PageKey = 'chat' | 'tools' | 'notes' | 'settings';
-export type RightDrawerTab = 'changes' | 'browser' | 'tasks' | 'insights';
+export type PageKey = 'chat' | 'tools' | 'notes' | 'settings' | 'plugin';
+export type BuiltinDrawerTab = 'changes' | 'browser' | 'tasks' | 'insights';
+export type RightDrawerTab = BuiltinDrawerTab | `plugin:${string}:${string}`;
 
 const ONBOARDING_SEEN_KEY = 'o_agent_onboarding_seen_v2';
 
 export function useWorkbenchUI() {
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('o_agent_theme') === 'dark');
   const [page, setPage] = useState<PageKey>('chat');
+  const [activePluginPage, setActivePluginPage] = useState<{ pluginId: string; panelId: string } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 900 : true,
   );
@@ -57,6 +59,11 @@ export function useWorkbenchUI() {
     setRightOpen(true);
   }, []);
 
+  const openPluginPage = useCallback((pluginId: string, panelId: string) => {
+    setActivePluginPage({ pluginId, panelId });
+    setPage('plugin');
+  }, []);
+
   const toggleContractMock = useCallback(
     (explicit?: boolean) => {
       const next = explicit !== undefined ? explicit : !contractMock;
@@ -64,7 +71,7 @@ export function useWorkbenchUI() {
       setContractMockState(next);
       showToast(
         next
-          ? '已开启契约预览模式（未合入后端的 Track 2-7 面板将展示示例契约数据）'
+          ? '已开启契约预览模式（动态 UI 插件宿主、版本治理、飞书/TG/企业微信通知与监控将展示示例契约数据）'
           : '已关闭契约预览模式，恢复仅显示后端实时数据',
       );
     },
@@ -106,6 +113,8 @@ export function useWorkbenchUI() {
     setDark,
     page,
     setPage,
+    activePluginPage,
+    openPluginPage,
     sidebarOpen,
     setSidebarOpen,
     rightOpen,

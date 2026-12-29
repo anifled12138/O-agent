@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Blocks, Bot, Network, Plug, Plus, Search, Sparkles, ShieldCheck, Wrench, X } from 'lucide-react';
+import { Blocks, Bot, Network, Package, Plug, Plus, Search, Sparkles, ShieldCheck, Wrench, X } from 'lucide-react';
+import type { MountedUiPanelView } from '@harness/api-contracts';
 import { apiFetch, type McpServerStatusView, type SubstratePluginInfo, type ToolItem } from '../api';
 import { ToolDetailPane, tierMeta } from '../components/ToolDetailPane';
 import { SubstratePluginPane } from '../components/SubstratePluginPane';
 import { McpServerPane } from '../components/McpServerPane';
 import { SubagentRolesPane } from '../components/ecosystem/SubagentRolesPane';
 import { A2APeersPane } from '../components/ecosystem/A2APeersPane';
+import { PluginBundlesPane } from '../components/ecosystem/PluginBundlesPane';
 
 const L1_TEMPLATE_CODE = `(input) => {
   const nums = Array.isArray(input.values) ? input.values.map(Number).filter(Number.isFinite) : [];
@@ -37,6 +39,7 @@ export function ToolsPage({
   tools,
   plugins,
   mcpServers,
+  mountedPanels = [],
   contractMock = false,
   onToggleContractMock = () => {},
   onRefresh,
@@ -45,12 +48,13 @@ export function ToolsPage({
   tools: ToolItem[];
   plugins: SubstratePluginInfo[];
   mcpServers: McpServerStatusView[];
+  mountedPanels?: MountedUiPanelView[];
   contractMock?: boolean;
   onToggleContractMock?: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [section, setSection] = useState<'workshop' | 'agents' | 'a2a'>('workshop');
+  const [section, setSection] = useState<'workshop' | 'bundles' | 'agents' | 'a2a'>('workshop');
   const [search, setSearch] = useState('');
   const [selectedKind, setSelectedKind] = useState<'plugin' | 'tool' | 'mcp'>('plugin');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -190,6 +194,18 @@ export function ToolsPage({
           </button>
           <button
             type="button"
+            onClick={() => setSection('bundles')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition ${
+              section === 'bundles'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Package className="w-3.5 h-3.5" />
+            插件包与版本
+          </button>
+          <button
+            type="button"
             onClick={() => setSection('agents')}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition ${
               section === 'agents'
@@ -215,7 +231,15 @@ export function ToolsPage({
         </div>
       </div>
 
-      {section === 'agents' ? (
+      {section === 'bundles' ? (
+        <PluginBundlesPane
+          mountedPanels={mountedPanels}
+          contractMock={contractMock}
+          onToggleContractMock={onToggleContractMock}
+          onRefreshGlobal={onRefresh}
+          onToast={onToast}
+        />
+      ) : section === 'agents' ? (
         <div className="flex-1 overflow-y-auto">
           <SubagentRolesPane
             contractMock={contractMock}
