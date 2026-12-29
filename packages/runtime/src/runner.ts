@@ -37,7 +37,9 @@ import {
 import { createProgressAdvisor, StepMonitor, type StepGuidance } from './step-monitor.js';
 import { HookTimeoutError, RuntimeHookRegistry } from './hooks.js';
 import type { SteeringQueue } from './steering.js';
-import type { CompactionOptions, CompactionResult, ContextCompactorService, RuntimePersistencePort } from './ports.js';
+import type {
+  AgentRuntimeStrategy, CompactionOptions, CompactionResult, ContextCompactorService, RuntimePersistencePort,
+} from './ports.js';
 
 export type RuntimeEvent =
   | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
@@ -62,6 +64,8 @@ export interface RuntimeToolExecResult {
 
 export interface RunAgentParams {
   runId?: string;
+  /** Host-selected strategy, preserved when delegating to the standard loop. */
+  runtimeStrategyId?: string;
   parentRunId?: string | null;
   branchId?: string;
   resolveStepId?: () => string;
@@ -128,6 +132,16 @@ export interface RunAgentResult {
   verification?: VerificationReport;
 }
 
+export const linearRuntimeStrategy: AgentRuntimeStrategy = {
+  descriptor: {
+    id: 'react-linear',
+    name: '单线 ReAct 引擎',
+    description: '按顺序执行 ReAct 步骤，保持模型请求的上下文前缀稳定，支持流式回复。',
+    capabilities: { streaming: true },
+  },
+  run: runAgentRuntime,
+};
+
 const knowledgeByMessage = new WeakMap<ChatMessage, KnowledgeUse[]>();
 
 /** Keep provenance out of model payloads; discarded messages do not count as injections. */
@@ -157,6 +171,7 @@ function inferMutatedPath(toolName: string, args: Record<string, unknown>): stri
  */
 export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentResult> {
   const runId = params.runId ?? newId('run');
+  const runtimeStrategyId = params.runtimeStrategyId ?? linearRuntimeStrategy.descriptor.id;
   const branchId = params.branchId ?? 'main';
   const getActiveStepId = () => params.resolveStepId?.() || `turn_${runId}`;
   const now = new Date().toISOString();
@@ -265,10 +280,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   try {
     params.kernel.events.append({
       taskId: params.sessionId, kind: 'task.created',
-      payload: { runId, branchId, model: params.modelClient.config.model, budget: budgetTracker.budget },
+      payload: { runId, branchId, runtimeStrategyId, model: params.modelClient.config.model, budget: budgetTracker.budget },
     });
     const generation = {
-      model: params.modelClient.config.model, provider: params.modelClient.config.id,
+      runtimeStrategyId, model: params.modelClient.config.model, provider: params.modelClient.config.id,
       systemPromptDigest: computeDigest(params.systemPrompt), budget: { ...budgetTracker.budget },
       knowledge: structuredClone(params.knowledge ?? []),
       plugins: params.kernel.listPluginStates().filter(p => p.state === 'mounted').map(p => p.id).sort(),
@@ -1243,7 +1258,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         taskId: params.sessionId,
         kind: eventKind,
         payload: {
-          runId, branchId, stepIndex,
+          runId, branchId, stepIndex, runtimeStrategyId,
           status: runRecord.status,
           stopReason: runRecord.stopReason,
           budgetExhaustionReason: runRecord.budgetExhaustionReason,

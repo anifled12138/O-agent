@@ -103,6 +103,8 @@ export interface TaskState {
 
 export interface RunGeneration {
   id: string;
+  /** Absent on runs recorded before strategy selection was introduced. */
+  runtimeStrategyId?: string;
   model: string;
   provider: string;
   systemPromptDigest: string;

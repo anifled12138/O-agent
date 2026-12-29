@@ -4,10 +4,37 @@ import type {
   WebFetchMode,
   WebSearchProviderKind,
 } from '@harness/kernel';
+import type { RuntimeStrategyRegistryPort } from '@harness/runtime';
 import type { PortablePluginBundlePackage } from '../plugin-bundle.js';
 import type { ServerRouteContext } from './context.js';
 
 export function registerPluginRoutes(app: Hono, ctx: ServerRouteContext): void {
+  const runtimeStrategies = () => ctx.kernel.services.require<RuntimeStrategyRegistryPort>('runtime.registry');
+  const snapshot = (registry: RuntimeStrategyRegistryPort) => ({
+    defaultStrategyId: registry.getDefaultId(),
+    strategies: registry.list(),
+  });
+
+  app.get('/api/v2/runtime-strategies', (c) => c.json(snapshot(runtimeStrategies())));
+
+  app.put('/api/v2/runtime-strategies/default', async (c) => {
+    const body = await c.req.json<{ strategyId?: unknown }>().catch(() => null);
+    const id = body?.strategyId;
+    if (typeof id !== 'string' || !id.trim()) return c.json({ error: '请提供运行时策略 ID' }, 400);
+    const registry = runtimeStrategies();
+    if (!registry.get(id)) return c.json({ error: `运行时策略未注册: ${id}` }, 404);
+    try {
+      registry.setDefaultId(id);
+      const state = snapshot(registry);
+      if (state.defaultStrategyId !== id || registry.resolve().descriptor.id !== id) {
+        throw new Error('默认运行时策略未生效');
+      }
+      return c.json({ ok: true, ...state });
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 500);
+    }
+  });
+
   // Standard Portable Plugin Bundles (Copy-and-Paste Directory / JSON Import & Export)
   app.get('/api/v2/plugin-bundles', (c) => {
     return c.json({
