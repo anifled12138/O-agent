@@ -633,8 +633,9 @@ export class PluginBundleManager {
         const k = f.key;
         if (f.type === 'secret') {
           delete next.values[k];
-          const value = Object.hasOwn(secrets, k) ? secrets[k] :
+          const rawSecret = Object.hasOwn(secrets, k) ? secrets[k] :
             next.encrypted[k] ? this.vault?.decrypt(next.encrypted[k]) : undefined;
+          const value = rawSecret === null ? undefined : rawSecret;
           validateField(f, value);
           if (value === '' || value === undefined) delete next.encrypted[k];
           else {

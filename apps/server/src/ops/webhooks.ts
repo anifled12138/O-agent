@@ -1,5 +1,5 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { realpathSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdirSync, realpathSync, statSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import { newId, type InboundTriggerView } from '@harness/protocol';
 import type { ServerRouteContext } from '../routes/context.js';
@@ -71,6 +71,10 @@ export class TriggerService {
   }
 
   save(input: Record<string, unknown>, id?: string) {
+    return this.saveWithSecret(input, id).trigger;
+  }
+
+  saveWithSecret(input: Record<string, unknown>, id?: string): { trigger: Trigger; generatedSecret?: string } {
     const { store, config, vault } = this.ctx;
     const old = id ? store.ops.get('triggers', id) : undefined;
     if (id && !old) throw new OpsError(404, '触发器不存在');
@@ -87,7 +91,11 @@ export class TriggerService {
     const sessionId = input.sessionId === undefined ? prev?.sessionId : required(input.sessionId, 200);
     const session = sessionId ? store.getSession(sessionId) : undefined;
     if (sessionId && !session) throw new OpsError(404, '会话不存在');
-    const dir = input.workspaceDir === undefined ? session?.workspaceDir ?? prev?.workspaceDir : required(input.workspaceDir);
+    let dir = input.workspaceDir === undefined ? session?.workspaceDir ?? prev?.workspaceDir : required(input.workspaceDir);
+    if (!dir && !sessionId) {
+      dir = this.ctx.getDefaultWorkspacesRoot();
+      mkdirSync(dir, { recursive: true });
+    }
     if (!dir || !path.isAbsolute(dir)) throw new OpsError(400, '需要会话或绝对工作区路径');
     const workspaceDir = path.resolve(dir);
     if (session && (session.executionNodeId !== config.runtimeId || path.resolve(session.workspaceDir) !== workspaceDir))
@@ -104,7 +112,19 @@ export class TriggerService {
     for (const glob of watchGlobs) {
       if (glob.includes('..') || /[{}()!\\]/.test(glob) || path.isAbsolute(glob)) throw new OpsError(400, '仅支持工作区内的简单 glob');
     }
-    const secret = file ? undefined : required(input.secret ?? input.signingSecret ?? (old?.encrypted && vault.decrypt(old.encrypted)));
+    const suppliedSecret = input.secret ?? input.signingSecret;
+    let generatedSecret: string | undefined;
+    let secret: string | undefined;
+    if (!file) {
+      if (suppliedSecret !== undefined) {
+        secret = required(suppliedSecret);
+      } else if (old?.encrypted) {
+        secret = vault.decrypt(old.encrypted);
+      } else {
+        generatedSecret = 'whsec_' + randomBytes(24).toString('base64url');
+        secret = generatedSecret;
+      }
+    }
     if (redact(name) !== name || (secret && (name.includes(secret) || promptTemplate.includes(secret) ||
         watchGlobs.some(glob => glob.includes(secret)))))
       throw new OpsError(400, '请勿将密钥写入名称或模板');
@@ -125,7 +145,7 @@ export class TriggerService {
       this.watchers.get(triggerId)?.();
       this.watchers.delete(triggerId);
       if (stop) this.watchers.set(triggerId, stop);
-      return saved;
+      return { trigger: saved, generatedSecret };
     } catch (error) {
       stop?.();
       throw error;

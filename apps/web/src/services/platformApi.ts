@@ -634,10 +634,11 @@ export const opsApi = {
     if (isContractMockEnabled()) {
       return { ok: true, message: `已安全回收 ${kind} 进程 (${id})` };
     }
-    return apiFetch<{ ok: boolean; message: string }>(
+    const res = await apiFetch<{ ok: boolean; message?: string }>(
       `/api/v2/ops/subprocesses/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/recycle`,
       { method: 'POST', body: JSON.stringify({}) },
     );
+    return { ok: Boolean(res.ok), message: res.message ?? `已安全回收 ${kind} 进程` };
   },
 
   async listBackups(): Promise<DomainResult<BackupExportSummary[]>> {
@@ -677,10 +678,21 @@ export const opsApi = {
     if (isContractMockEnabled()) {
       return { ok: true, verifiedFiles: 26 };
     }
-    return apiFetch<{ ok: boolean; verifiedFiles: number; error?: string }>('/api/v2/ops/backup/verify', {
+    const res = await apiFetch<{
+      ok?: boolean;
+      verified?: boolean;
+      verifiedFiles?: number;
+      backup?: BackupExportSummary;
+      error?: string;
+    }>('/api/v2/ops/backup/verify', {
       method: 'POST',
       body: JSON.stringify({ backupId }),
     });
+    return {
+      ok: Boolean(res.ok ?? res.verified),
+      verifiedFiles: res.verifiedFiles ?? res.backup?.filesCount ?? 0,
+      error: res.error,
+    };
   },
 
   async rotateVault(): Promise<VaultRotateResult> {

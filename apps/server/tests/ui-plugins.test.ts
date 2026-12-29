@@ -187,6 +187,9 @@ describe('UI host', () => {
     ]) {
       expect([403, 404]).toContain((await server.app.request(root + bad)).status);
     }
+    // Remove injected traversal test symlink so the immutable archive passes SHA-256 verification.
+    await rm(path.join(loaded.sourceDir, 'ui', 'link'), { recursive: true, force: true });
+    await rm(path.join(loaded.sourceDir, 'assets'), { recursive: true, force: true });
     expect(
       (await server.app.request(uri + '/kv', { headers: { Authorization: 'Bearer ' + t.ticket } })).status,
     ).toBe(401);
@@ -199,8 +202,12 @@ describe('UI host', () => {
     expect((await server.app.request(t.entryUrl)).status).toBe(403);
     now.mockRestore();
     const old = await ticket();
+    pkg.manifest.version = '1.0.1';
     await server.pluginBundleManager.importBundle(pkg);
     expect((await server.app.request(old.entryUrl)).status).toBe(403);
+    const upgraded = await ticket();
+    await server.pluginBundleManager.rollback(id, '1.0.0');
+    expect((await server.app.request(upgraded.entryUrl)).status).toBe(403);
     const newer = await ticket();
     pkg.manifest.version = '2.0.0';
     await server.pluginBundleManager.importBundle(pkg);
@@ -229,10 +236,12 @@ describe('UI host', () => {
     expect((await invoke('metrics_sum', { args: [] })).status).toBe(400);
     expect((await invoke('metrics_sum', { sessionId: 'missing' })).status).toBe(404);
     const broken = fixture();
+    broken.manifest.version = '1.0.1';
     broken.files['tools/sum.js'] = 'input=>{throw Error("deliberate")}';
     await server.pluginBundleManager.importBundle(broken);
     expect((await invoke('metrics_sum')).status).toBe(422);
     expect(server.kernel.activeLeaseCount).toBe(initial);
+    broken.manifest.version = '1.0.2';
     broken.manifest.uiPanels![0].permissions = [];
     await server.pluginBundleManager.importBundle(broken);
     expect((await invoke('metrics_sum')).status).toBe(403);
@@ -352,7 +361,7 @@ it('sends a 15-second heartbeat and closes on abort', async () => {
 it('rejects suspended imports and rolls back a partially written new bundle', async () => {
   const pkg = fixture();
   pkg.manifest.requires = ['missing-dependency'];
-  await expect(create(pkg)).rejects.toThrow(/验证失败/);
+  await expect(create(pkg)).rejects.toThrow(/缺少已挂载依赖|验证失败/);
   expect(server.pluginBundleManager.getBundle(id)).toBeUndefined();
   expect(server.kernel.getPluginState(id)).toBe('unmounted');
   expect(existsSync(path.join(dir, 'plugins', id))).toBe(false);

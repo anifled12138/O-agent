@@ -33,7 +33,7 @@ export function registerTrack8UiPlugins(ctx: TrackPluginExtensionContext): void 
             effectClass: 'compensatable',
             description: creating
               ? '审批后导入新 v2 插件。manifest 包含 id/name/version/description、可选 tools（name/description/entry/tier=L1_FRAGMENT 或 L3_RELEASE）及 uiPanels。面板需 id/title/slot/permissions，sandbox_html 使用 ui/*.html，declarative 使用 declarativeSchema。HTML 可加载 /plugin-ui-sdk/bridge.js 和 /plugin-ui-sdk/theme.css，禁止外链脚本和嵌套框架。'
-              : '审批后更新已挂载插件的 UI。传 pluginId 与 files（只合并 ui/ 文件）或 uiPanels（完整替换面板数组）。保留工具和版本，失败恢复旧包。',
+              : '审批后更新已挂载插件的 UI。传 pluginId 与 files（只合并 ui/ 文件）或 uiPanels（完整替换面板数组），可选指定新 SemVer version（未提供时自动递增补丁版本号以保留不可变历史归档）。保留现有工具，失败自动回滚到上一已验证版本。',
             inputSchema: creating
               ? {
                   type: 'object',
@@ -47,6 +47,7 @@ export function registerTrack8UiPlugins(ctx: TrackPluginExtensionContext): void 
                   additionalProperties: false,
                   properties: {
                     pluginId: { type: 'string' },
+                    version: { type: 'string', description: '可选的新 SemVer 版本号；省略时自动递增补丁版本。' },
                     files,
                     uiPanels: { type: 'array', items: { type: 'object' } },
                   },

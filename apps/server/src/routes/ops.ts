@@ -74,14 +74,15 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
   });
   routes.post(`${base}/channels/:id/test`, async c => {
     const log = await notifier().test(c.req.param('id'));
-    return c.json({ ok: log.status === 'sent', log }, log.status === 'sent' ? 200 : 502);
+    return c.json({ ok: log.status === 'sent', error: log.error, log }, log.status === 'sent' ? 200 : 502);
   });
   routes.get(`${base}/notifications/logs`, c => c.json({ logs: ops.notifications() }));
 
   routes.get(`${base}/triggers`, c => c.json({ triggers: ops.list('triggers') }));
   routes.post(`${base}/triggers`, async c => {
     const input = await body(c);
-    return c.json({ trigger: triggers().save(input) });
+    const { trigger, generatedSecret } = triggers().saveWithSecret(input);
+    return c.json(generatedSecret ? { trigger, generatedSecret } : { trigger });
   });
   routes.patch(`${base}/triggers/:id`, async c => {
     const input = await body(c);
@@ -120,16 +121,23 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
   });
 
   routes.get(`${base}/metrics`, async c => c.json(await metrics(ctx)));
-  routes.get(`${base}/logs`, c => c.json({ logs: ops.logs() }));
+  routes.get(`${base}/logs`, c => {
+    const level = c.req.query('level');
+    const mod = c.req.query('module')?.trim().toLowerCase();
+    const filtered = ops.logs().filter(entry =>
+      (!level || level === 'all' || entry.level === level) &&
+      (!mod || entry.module.toLowerCase().includes(mod)));
+    return c.json({ logs: filtered });
+  });
   routes.post(`${base}/subprocesses/:kind/:id/recycle`, async c => {
     await recycle(ctx, c.req.param('kind'), c.req.param('id'));
-    return c.json({ ok: true });
+    return c.json({ ok: true, message: '已安全回收托管进程' });
   });
   routes.get(`${base}/backups`, c => c.json({ backups: ops.backups() }));
   routes.post(`${base}/backup/export`, async c => c.json({ backup: await backups.export() }));
   routes.post(`${base}/backup/verify`, async c => {
     const backup = await backups.verify(required((await body(c)).backupId, 64));
-    return c.json({ verified: backup.verified, backup });
+    return c.json({ ok: backup.verified, verified: backup.verified, verifiedFiles: backup.filesCount, backup });
   });
   routes.post(`${base}/vault/rotate`, async c => {
     const input = await body(c);

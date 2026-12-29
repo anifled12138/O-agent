@@ -139,13 +139,13 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
     // importBundle notifies subscribers before the host has verified or restored the files.
     // A ticket request triggered by that SSE must bind to the final mounted panel.
     let bundle = manager.getBundle(pluginId);
-    const pending = bundle && updatingUi(bundle.sourceDir);
+    const pending = updatingUi(pluginId);
     if (pending) {
       await pending;
       bundle = manager.getBundle(pluginId);
     }
     if (!mounted(bundle)) return c.json({ error: 'Plugin not mounted' }, 404);
-    if (updatingUi(bundle.sourceDir)) return c.json({ error: 'Plugin updating' }, 409);
+    if (updatingUi(pluginId)) return c.json({ error: 'Plugin updating' }, 409);
     const panel = panels(bundle).find((p) => p.id === panelId);
     if (!panel) return c.json({ error: 'Panel not found' }, 404);
     const entry = modeOf(panel) === 'sandbox_html' ? panel.entry! : 'ui/panel.json';
@@ -167,8 +167,9 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
   // The protocol's plugin-scoped host routes omit panelId. The parent checks the sending
   // MessagePort's panel. If it also supplies a selector, enforce that exact panel here.
   function allowed(c: Context, permission: PluginUiPermission, requested?: unknown) {
-    const bundle = manager.getBundle(c.req.param('pluginId')!);
-    if (!mounted(bundle) || updatingUi(bundle.sourceDir)) return false;
+    const pluginId = c.req.param('pluginId')!;
+    const bundle = manager.getBundle(pluginId);
+    if (!mounted(bundle) || updatingUi(pluginId)) return false;
     const ids = [c.req.header('X-O-Agent-Panel-Id'), c.req.query('panelId'), requested].filter(
       (v) => v !== undefined,
     );
@@ -302,7 +303,7 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
     const denied = () => c.text('Forbidden', 403);
     if (!t || t.expires <= Date.now()) return denied();
     const bundle = manager.getBundle(t.pluginId);
-    if (!mounted(bundle) || updatingUi(bundle.sourceDir) || bundle.version !== t.version) return denied();
+    if (!mounted(bundle) || updatingUi(t.pluginId) || bundle.version !== t.version) return denied();
     const panel = panels(bundle).find((p) => p.id === t.panelId);
     if (!panel) return denied();
     try {
@@ -317,7 +318,7 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
       const bytes = await readBundleFile(bundle.sourceDir, rel);
       const current = manager.getBundle(t.pluginId);
       if (
-        updatingUi(bundle.sourceDir) ||
+        updatingUi(t.pluginId) ||
         tickets.get(key) !== t ||
         t.expires <= Date.now() ||
         !mounted(current) ||

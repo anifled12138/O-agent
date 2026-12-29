@@ -327,7 +327,11 @@ export function TriggersNotificationsPane({
                 type="password"
                 value={chSecret}
                 onChange={(e) => setChSecret(e.target.value)}
-                placeholder="可选 HMAC 加签密钥（推荐配置，将加密入库）"
+                placeholder={
+                  chKind === 'webhook'
+                    ? '必填 HMAC-SHA256 签名密钥（将加密入库）'
+                    : '可选 HMAC 加签密钥（推荐配置，将加密入库）'
+                }
                 className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2 font-mono"
               />
             )}
@@ -361,7 +365,9 @@ export function TriggersNotificationsPane({
                 disabled={
                   !chName.trim() ||
                   chEvents.length === 0 ||
-                  (chKind === 'telegram' ? !chBotToken.trim() || !chChatId.trim() : !chWebhookUrl.trim())
+                  (chKind === 'telegram'
+                    ? !chBotToken.trim() || !chChatId.trim()
+                    : !chWebhookUrl.trim() || (chKind === 'webhook' && !chSecret.trim()))
                 }
                 onClick={() => void handleSaveChannel()}
                 className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
