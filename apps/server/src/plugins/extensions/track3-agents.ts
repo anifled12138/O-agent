@@ -5,12 +5,15 @@ import type { CustomSubagentDispatcher, PromptContributor } from '../../agent-ru
 import type { ServerRouteContext } from '../../routes/context.js';
 import type { AsyncTaskCoordinator, SubagentExecutor } from '../async-tasks.js';
 import { bindPresetForApproval } from '../trace-crystallizer.js';
+import { registerCodexWorkerPlugin } from '../worker-codex-cli.js';
 import type { TrackPluginExtensionContext } from './types.js';
 
 type Host = Pick<ServerRouteContext, 'resolveModelClient' | 'buildRemoteToolExecutor'> & { approvalBroker: ApprovalBroker };
 type Dispatch = Parameters<CustomSubagentDispatcher>[0];
 
-export function registerTrack3AgentPlugins({ pluginCenter, store, runtimeHooks }: TrackPluginExtensionContext): void {
+export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): void {
+  registerCodexWorkerPlugin(ctx);
+  const { pluginCenter, store, runtimeHooks } = ctx;
   pluginCenter.registerSpec({
     id: 'core:subagent', name: '多角色子代理', category: 'runtime', defaultEnabled: true,
     description: '按角色使用已挂载工具，只读或在独立 Git 工作树中执行。工具按会话权限审批，工作树基于 HEAD，结果需主代理审阅。',
