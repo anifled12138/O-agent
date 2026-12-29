@@ -28,9 +28,10 @@ export class BundleLifecycle {
     private readonly pluginsRootDir: string,
     vault: SecretVault | undefined,
     private readonly notifyChange: (event: PluginBundleChangeEvent) => void,
+    drainTimeoutMs?: number,
   ) {
     this.archive = new BundleArchive(pluginsRootDir, store.plugins);
-    this.runtime = new BundleRuntime(kernel, store, this.bundles, vault);
+    this.runtime = new BundleRuntime(kernel, store, this.bundles, vault, drainTimeoutMs);
   }
 
   getEnabledOverrides(): Record<string, boolean> {
@@ -186,8 +187,9 @@ export class BundleLifecycle {
     const state = this.kernel.getPluginState(id);
     if (!prior && state !== 'unmounted') throw new Error('插件 ID 已被占用');
     if (prior?.manifest.version === version && state === 'mounted') return this.toView(prior);
+    let dependents: string[] = [];
     try {
-      const dependents = prior ? await this.runtime.unmount(id) : [];
+      if (prior) dependents = await this.runtime.unmount(id);
       const enabled = original?.enabled ?? true;
       if (enabled) await this.runtime.mountRecord(rec);
       if (dependents.some(dep => this.kernel.getPluginState(dep) !== 'mounted'))
@@ -212,12 +214,15 @@ export class BundleLifecycle {
       try {
         await this.runtime.unmount(id);
         if (prior && state !== 'unmounted') await this.runtime.mountRecord(prior, state === 'suspended');
+        if (dependents.some(dep => this.kernel.getPluginState(dep) !== 'mounted'))
+          throw new Error('下游依赖恢复失败');
       } catch (restoreError) {
         if (prior) prior.error = '恢复失败：' + String(restoreError);
         throw new Error('插件切换失败且原版本无法恢复：' + String(restoreError));
       }
       throw new Error('插件切换失败，已恢复原状态：' + String(err));
     }
+    // Publish and revoke the previous panel tickets synchronously, after the SQLite commit.
     this.bundles.set(id, rec);
     this.notifyChange({ kind: rollback ? 'rolled_back' : prior ? 'upgraded' : 'loaded', pluginId: id, version });
     return this.toView(rec);
@@ -282,9 +287,11 @@ export class BundleLifecycle {
     await directory(dir);
     const tomb = await fs.mkdtemp(path.join(this.pluginsRootDir, '.delete-'));
     const moved = path.join(tomb, 'bundle');
-    await fs.rename(dir, moved);
+    let renamed = false;
     try {
       if (rec) await this.runtime.unmount(id);
+      await fs.rename(dir, moved);
+      renamed = true;
       this.dao.atomic(() => {
         const overrides = this.getEnabledOverrides();
         delete overrides[id];
@@ -292,14 +299,15 @@ export class BundleLifecycle {
         this.dao.removeBundle(id);
       });
     } catch (err) {
-      await fs.rename(moved, dir);
+      if (renamed) await fs.rename(moved, dir);
       if (rec && state !== 'unmounted' && this.kernel.getPluginState(id) === 'unmounted')
         await this.runtime.mountRecord(rec, state === 'suspended');
+      await fs.rmdir(tomb);
       throw err;
     }
     this.bundles.delete(id);
-    await fs.rm(tomb, { recursive: true });
     this.notifyChange({ kind: 'deleted', pluginId: id });
+    await fs.rm(tomb, { recursive: true });
   }
 
   getBundle(id: string): LoadedPluginBundleView | undefined {

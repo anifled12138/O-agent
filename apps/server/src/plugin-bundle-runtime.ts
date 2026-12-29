@@ -8,17 +8,57 @@ import { toolEffectClass } from './tool-manager-definitions.js';
 import { dependency, validateField } from './plugins/extensions/track9-plugin-lifecycle.js';
 import type { InternalBundleRecord } from './plugin-bundle-types.js';
 
+// A pinned TurnLease can outlive a mount, even across a rollback to the same version.
+class Release {
+  private inFlight = 0;
+  private drained?: Promise<void>;
+  private wake?: () => void;
+
+  async execute<T>(work: () => Promise<T>) {
+    if (this.drained) throw new Error('Plugin release is draining or retired');
+    this.inFlight++;
+    try {
+      return await work();
+    } finally {
+      if (--this.inFlight === 0) this.wake?.();
+    }
+  }
+
+  drain(id: string, timeoutMs: number) {
+    // All waiters share one deadline. After it, workers retain their own sandbox timeouts.
+    return this.drained ??= new Promise<void>(resolve => {
+      if (!this.inFlight) return resolve();
+      const timer = setTimeout(() => {
+        console.warn('Plugin drain timed out', id, this.inFlight);
+        this.wake?.();
+      }, timeoutMs);
+      this.wake = () => {
+        clearTimeout(timer);
+        this.wake = undefined;
+        resolve();
+      };
+    });
+  }
+}
+
 export class BundleRuntime {
+  private readonly releases = new Map<string, Release>();
+
   constructor(
     private readonly kernel: Microkernel,
     private readonly store: HarnessStore,
     private readonly bundles: ReadonlyMap<string, InternalBundleRecord>,
     private readonly vault?: SecretVault,
-  ) {}
+    private readonly drainTimeoutMs = 5000,
+  ) {
+    if (!Number.isSafeInteger(drainTimeoutMs) || drainTimeoutMs < 0 || drainTimeoutMs > 2147483647)
+      throw new Error('Invalid plugin drain timeout');
+  }
 
   private get dao() { return this.store.plugins; }
 
   async unmount(id: string) {
+    await this.releases.get(id)?.drain(id, this.drainTimeoutMs);
     const report = await this.kernel.unmountPlugin(id);
     if (report.errors.length || this.kernel.getPluginState(id) !== 'unmounted')
       throw new Error('卸载插件失败：' + report.errors.join(', '));
@@ -86,8 +126,6 @@ export class BundleRuntime {
   private async invokeRelease(rec: InternalBundleRecord, item: InternalBundleRecord['toolSources'][number],
     contract: CapabilityContract, workspace: string, args: Record<string, unknown>) {
     const { id } = rec.manifest;
-    if (this.bundles.get(id) !== rec || this.kernel.getPluginState(id) !== 'mounted')
-      throw new Error('插件版本已失效');
     const { schema, values, secretHints } = this.getSettings(id);
     // A converted tool retains grants only for the same code, permissions and selected bundle.
     const original = item.permissions.secretNames.length && this.store.getCustomTool(item.spec.name);
@@ -139,6 +177,14 @@ export class BundleRuntime {
       name: rec.manifest.name,
       requires: rec.manifest.requires?.map(raw => dependency(raw).id),
       setup: (kernel, scope) => {
+        const { id } = rec.manifest;
+        const release = new Release();
+        this.releases.set(id, release);
+        // Also cover dependency suspension and direct kernel shutdown.
+        scope.beforeDispose(() => release.drain(id, this.drainTimeoutMs));
+        scope.effect('forget-release', () => {
+          if (this.releases.get(id) === release) this.releases.delete(id);
+        });
         for (const item of rec.toolSources) {
           const { spec, sourceCode, permissions } = item;
           const now = new Date().toISOString();
@@ -154,6 +200,7 @@ export class BundleRuntime {
             name: spec.name,
             version: rec.manifest.version,
             tier,
+            exposure: 'deferred',
             digest: computeDigest({ version: rec.manifest.version, bundleId: rec.manifest.id, name: spec.name, sourceCode, permissions }),
             runtimeScope: 'portable',
             effectClass: toolEffectClass(tier, permissions),
@@ -169,7 +216,9 @@ export class BundleRuntime {
             updatedAt: now,
           };
 
-          kernel.registerScopedCapability(scope, contract, async (args, ctx) => {
+          kernel.registerScopedCapability(scope, contract, (args, ctx) => release.execute(async () => {
+            if (this.bundles.get(id) !== rec || kernel.getPluginState(id) !== 'mounted')
+              throw new Error('插件版本已失效');
             const res = tier === 'L3_RELEASE'
               ? await this.invokeRelease(rec, item, contract, ctx.workspaceDir, args)
               : await runPureFragment({
@@ -179,7 +228,7 @@ export class BundleRuntime {
                   maxMemoryMb: permissions.maxMemoryMb,
                 });
             return { output: res.output, summary: `调用插件包工具 ${spec.name} (${res.durationMs}ms)` };
-          });
+          }));
         }
       },
     };
