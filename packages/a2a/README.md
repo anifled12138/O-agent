@@ -29,9 +29,9 @@
 ```
 
 - 每条新任务使用唯一 messageId。相同 ID 和相同内容重试返回原任务。输入限 64000 个字符。任务使用独立会话、工作区、默认模型、workspace_auto 权限及非交互运行预算。实例已有 16 个活动会话时暂停接收新任务。
-- `message/send` 默认返回任务快照，设置 `params.configuration.blocking=true` 等待终态或需要输入。流式请求返回任务、状态和最终文本产物。仅导出已落库的最终回答。工作区文件、推理过程和工具轨迹不随响应发送。
+- `message/send` 默认返回任务快照，设置 `params.configuration.blocking=true` 等待终态或需要输入。流式请求先返回任务快照，再发送 `status-update` 和 `artifact-update`。状态为 submitted、working、input-required、completed、failed 或 canceled，只有终态和 input-required 的 final 为 true。仅分块导出已落库的最终回答，按 artifactId 和 append 拼接，lastChunk 表示最后一块。text 保留原文，data 保留 JSON 对象回答，纯文本回答附带任务 ID、状态和时间戳。工作区文件、推理过程和工具轨迹不随响应发送。
 - `tasks/get`、`tasks/cancel` 和 `tasks/resubscribe` 使用 `params.id` 指定任务。断开 SSE 不会取消任务。重订阅从当前快照继续，已完成任务可重读产物。预算耗尽、中断和待核实的副作用映射为 failed。取消以运行记录为准。
-- 提问挂起时用新的 `message/send` 并填写 `params.message.taskId` 回答。权限审批仍在 O-Agent 会话中处理。服务重启后通过任务查询核对运行器恢复状态，不自动重放副作用。
+- 提问或审批挂起时用 `message/send` 或 `message/stream`、新的 messageId、原任务 taskId 和 contextId 回答。重试同一回答时沿用 messageId。仅接受当前会话的待处理问题或一次性审批（`allow` 或 `deny`），不能自动提高权限。服务重启后通过任务查询核对运行器恢复状态，不自动重放副作用。
 
 ### 委派外部 Agent
 
@@ -39,12 +39,15 @@
 
 | 接口 | 作用 |
 | --- | --- |
+| GET /api/v2/a2a/peers/:id/health | 返回 health.healthy、health.latencyMs，失败时附带脱敏错误。Bearer 校验使用随机任务 ID 调用只读 tasks/get，并核对任务不存在的响应 |
+| PUT /api/v2/a2a/peers/:id/token | 提交 authToken，验证远端后加密替换并回读，失败时保留原凭据 |
 | POST /api/v2/a2a/peers/:id/toggle | 提交布尔字段 enabled |
 | DELETE /api/v2/a2a/peers/:id | 卸载并删除 |
-| POST /api/v2/a2a/tasks | 提交 peerId、prompt 和可选 stream，true 返回任务摘要 SSE |
+| POST /api/v2/a2a/tasks | 提交 peerId、prompt 和可选 stream，true 返回含原始任务摘要字段和状态或产物事件字段的 SSE |
+| POST /api/v2/a2a/tasks/:id/continue | 仅用于 input-required 的外部委派，提交 answer 和可选 stream，复用原任务和远端上下文 |
 | GET /api/v2/a2a/tasks | 最近 100 条双向映射 |
 | GET /api/v2/a2a/tasks/:id | 按本地任务 ID 查询，非终态委派向外部服务核对 |
-| POST /api/v2/a2a/tasks/:id/cancel | 请求取消并返回核实后的状态 |
+| POST /api/v2/a2a/tasks/:id/cancel | 请求取消。外部委派先发送 tasks/cancel，再通过 tasks/get 核实 canceled 状态 |
 
 ## MCP 客户端
 
@@ -71,4 +74,4 @@
 
 ## 验证
 
-在仓库根运行 `npm test -- packages/a2a`。集成测试启动两个独立的 HTTP 服务和 SQLite 数据目录，替换模型推理，并用本地 MCP/OAuth 服务验证协议交互。全仓检查使用 `npm run typecheck`、`npm test` 和 `npm run build`。
+在仓库根运行 `npm test -- packages/a2a v4-10-a2a-streaming`。集成测试启动两个独立的 HTTP 服务和 SQLite 数据目录，替换模型推理，并用本地 MCP/OAuth 服务验证协议交互。全仓检查使用 `npm run typecheck`、`npm test` 和 `npm run build`。
