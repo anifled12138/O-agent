@@ -26,11 +26,34 @@ export const goldenSuite: EvalSuiteSummary = {
   caseCount: scenarios.length,
 };
 
-export type Trial = EvalCaseOutcome & { promptTokens: number; completionTokens: number };
-function totalCost(rows: EvalCaseOutcome[]) {
-  return rows.every((t) => t.estimatedCost !== undefined)
-    ? rows.reduce((sum, t) => sum + t.estimatedCost!, 0)
-    : undefined;
+export type Trial = EvalCaseOutcome;
+
+function caseMetrics(cases: Trial[]) {
+  const totalCases = cases.length;
+  if (!totalCases || new Set(cases.map((t) => t.caseId)).size !== totalCases)
+    throw Error('Missing or duplicate cases');
+  const sum = (field: 'totalTokens' | 'promptTokens' | 'completionTokens' | 'durationMs' | 'cachedPromptTokens') =>
+    cases.reduce((n, t) => n + t[field], 0);
+  const passedCases = cases.filter((t) => t.passed).length;
+  const promptTokens = sum('promptTokens');
+  const cachedPromptTokens = sum('cachedPromptTokens');
+  return {
+    totalCases,
+    passedCases,
+    passRate: passedCases / totalCases,
+    avgDurationMs: sum('durationMs') / totalCases,
+    promptTokens,
+    cachedPromptTokens,
+    completionTokens: sum('completionTokens'),
+    totalTokens: sum('totalTokens'),
+    cacheHitRate: promptTokens ? cachedPromptTokens / promptTokens : 0,
+    // Project persisted cases onto the current contract, including older reports.
+    cases: cases.map(({ caseId, title, category, passed, durationMs, promptTokens, cachedPromptTokens,
+      completionTokens, totalTokens, failureReason }) => ({
+      caseId, title, category, passed, durationMs, promptTokens, cachedPromptTokens,
+      completionTokens, totalTokens, failureReason,
+    })),
+  };
 }
 
 export function summarize(
@@ -39,25 +62,13 @@ export function summarize(
   cases: Trial[],
   baseline?: EvalRunMetrics,
 ) {
-  const totalCases = cases.length;
-  if (!totalCases || new Set(cases.map((t) => t.caseId)).size !== totalCases)
-    throw Error('Missing or duplicate cases');
-  const sum = (field: 'totalTokens' | 'promptTokens' | 'durationMs' | 'cachedPromptTokens') =>
-    cases.reduce((n, t) => n + t[field], 0);
-  const passedCases = cases.filter((t) => t.passed).length;
   const report: EvalRunMetrics = {
     runId: randomUUID(),
     suiteId: goldenSuite.id,
     mode,
     modelId,
     createdAt: new Date().toISOString(),
-    totalCases,
-    passedCases,
-    passRate: passedCases / totalCases,
-    avgDurationMs: sum('durationMs') / totalCases,
-    totalTokens: sum('totalTokens'),
-    cacheHitRate: sum('promptTokens') ? sum('cachedPromptTokens') / sum('promptTokens') : 0,
-    cases,
+    ...caseMetrics(cases),
   };
   if (
     baseline &&
@@ -67,13 +78,9 @@ export function summarize(
       cases.some((t) => !baseline.cases.some((b) => b.caseId === t.caseId)))
   )
     throw Error('Baseline suite, mode and case IDs must match');
-  const cost = totalCost(cases);
-  const oldCost = baseline && totalCost(baseline.cases);
   return {
     ...report,
-    estimatedCost: cost,
     comparison: baseline && {
-      costDelta: cost !== undefined && oldCost !== undefined ? cost - oldCost : undefined,
       runId: baseline.runId,
       modelId: baseline.modelId,
       passRateDelta: report.passRate - baseline.passRate,
@@ -97,8 +104,8 @@ export function markdown(r: Report) {
     r.createdAt + ' · ' + r.runId,
     '',
     r.mode === 'mock'
-      ? 'Offline replay. Token counts are runtime estimates. No API charges.'
-      : 'Provider usage with runtime estimates when unavailable. Unpriced runs show N/A.',
+      ? 'Offline replay. Token counts are runtime estimates.'
+      : 'Provider usage with runtime estimates when unavailable.',
     '',
     'Passed ' +
       r.passedCases +
@@ -112,8 +119,7 @@ export function markdown(r: Report) {
       pct(r.cacheHitRate) +
       ' · Mean ' +
       Math.round(r.avgDurationMs) +
-      ' ms · Est. USD ' +
-      (r.estimatedCost?.toFixed(8) ?? 'N/A'),
+      ' ms',
     '',
     b
       ? 'Baseline ' +
@@ -126,22 +132,21 @@ export function markdown(r: Report) {
         b.tokenDelta +
         ' · Δ cache ' +
         pct(b.cacheHitRateDelta) +
-        ' · Δ USD ' +
-        (b.costDelta?.toFixed(8) ?? 'N/A') +
         ' · Regressions ' +
         (b.regressions.join(', ') || 'none')
       : 'No baseline supplied.',
     '',
-    '| Task | Result | ms | Tokens | Cached | Est. USD | Failure |',
-    '|---|---|---:|---:|---:|---:|---|',
+    '| Task | Result | ms | Input | Cached | Output | Total tokens | Failure |',
+    '|---|---|---:|---:|---:|---:|---:|---|',
     ...r.cases.map((t) =>
       [
         '| ' + t.title,
         t.passed ? 'PASS' : 'FAIL',
         t.durationMs,
-        t.totalTokens,
+        t.promptTokens,
         t.cachedPromptTokens,
-        t.estimatedCost?.toFixed(8) ?? 'N/A',
+        t.completionTokens,
+        t.totalTokens,
         cell(t.failureReason ?? '') + ' |',
       ].join(' | '),
     ),
@@ -181,10 +186,18 @@ export async function listReports(root: string): Promise<Report[]> {
   const reports: Report[] = [];
   for (const e of entries) {
     if (!e.isDirectory() || !/^[a-f0-9-]{36}$/.test(e.name)) continue;
-    const report = JSON.parse(await fs.readFile(path.join(root, e.name, 'report.json'), 'utf8'));
+    const report = JSON.parse(await fs.readFile(path.join(root, e.name, 'report.json'), 'utf8')) as Report;
     if (report.runId !== e.name || report.suiteId !== goldenSuite.id || !Array.isArray(report.cases))
       throw Error('Invalid evaluation report ' + e.name);
-    reports.push(report);
+    const { runId, suiteId, mode, modelId, createdAt, cases, comparison } = report;
+    reports.push({
+      runId, suiteId, mode, modelId, createdAt, ...caseMetrics(cases),
+      comparison: comparison && {
+        runId: comparison.runId, modelId: comparison.modelId, passRateDelta: comparison.passRateDelta,
+        tokenDelta: comparison.tokenDelta, cacheHitRateDelta: comparison.cacheHitRateDelta,
+        regressions: comparison.regressions,
+      },
+    });
   }
   return reports.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }

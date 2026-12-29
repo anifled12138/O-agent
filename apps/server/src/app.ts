@@ -791,7 +791,6 @@ export class HarnessServerApp {
       maxTokens: matchedOpt.maxTokens,
       compressAt: matchedOpt.compressAt,
       taskTokens: matchedOpt.taskTokens,
-      rates: matchedOpt.rates,
       limits: matchedOpt.limits,
       effort: effort ?? matchedOpt.effort,
       apiKey,

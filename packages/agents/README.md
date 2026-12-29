@@ -29,14 +29,8 @@
 
 失败或取消时清理任务工作树和私有分支。成功时保留未提交改动，由主代理依据 `worktreePath`、`diff.baseSha`、`diff.files` 与 `diff.patch` 审阅。补丁最多返回 64,000 个字符，截断时 `diff.truncated` 为 true。需在工作树中查看二进制文件和完整改动。不会自动提交或合并。
 
-## 推理与价格
+## 推理与用量
 
 主任务的 `GET /api/v2/sessions/:id/runs` 返回 `usage.reasoningSteps`，保留旧版 `usage.reasoningDecision` 摘要。自动档依据提示、已执行步数、失败与重验信号和剩余预算选择已声明支持的等级。
 
-`GET /api/v2/providers/prices` 查看参考价格。服务启动、每 24 小时和 `POST /api/v2/providers/prices/refresh` 时重新加载。可通过服务端环境变量 `HARNESS_PRICES_FILE` 指定本地 JSON 文件，格式如下。
-
-```json
-{ "openai/gpt-5-mini": { "input": 0.25, "cached": 0.025, "output": 2 } }
-```
-
-单位为每百万文本 Token 的美元价格，DeepSeek 使用峰时价格。文件中的条目覆盖内置表，模型上显式设置的 rates 优先。无效文件保留上一次有效价格。参考值不含存储、工具或缓存写入附加费，未配置价格的模型不估算费用。
+子任务的 Token 上限取角色上限和模型任务上限中的较小值。每次请求同时受上下文窗口和单次输出上限约束。用量包含输入、缓存命中、输出和总 Token，缓存命中计入输入。

@@ -1,72 +1,74 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { referencePrices } from '@harness/provider';
-import type { ModelCostBreakdownItem, RuntimeOpsMetrics, SubprocessHealthItem } from '@harness/protocol';
+import type { ModelUsage, ModelUsageBreakdownItem, RuntimeOpsMetrics, SubprocessHealthItem } from '@harness/protocol';
 import type { ServerRouteContext } from '../routes/context.js';
 import type { BrowserSessions } from '../plugins/browser.js';
 import { OpsError, redact } from '../store-ops.js';
 
 const day = 86400000;
 
-function costs(ctx: ServerRouteContext, now: number) {
-  const { prices, unit } = referencePrices();
-  const providers = new Map(ctx.store.listProviders().map(p => [p.id, p]));
+function emptyUsage(): ModelUsage {
+  return { promptTokens: 0, cachedPromptTokens: 0, completionTokens: 0, totalTokens: 0 };
+}
+
+function addUsage(target: ModelUsage, delta: ModelUsage) {
+  target.promptTokens += delta.promptTokens;
+  target.cachedPromptTokens += delta.cachedPromptTokens;
+  target.completionTokens += delta.completionTokens;
+  target.totalTokens += delta.totalTokens;
+}
+
+function cacheHitRate(usage: ModelUsage) {
+  return usage.promptTokens ? usage.cachedPromptTokens / usage.promptTokens : 0;
+}
+
+function tokenUsage(ctx: ServerRouteContext, now: number) {
   const rows = ctx.store.ops.db.prepare(`
     WITH recent AS (
       SELECT COALESCE(json_extract(r.generation_json,'$.provider'),s.provider_id,'unknown') AS provider,
              COALESCE(json_extract(r.generation_json,'$.model'),s.model,'unknown') AS model,
-             r.created_at>=? AS today, r.usage_json AS usage
+             r.created_at>=? AS today,
+             COALESCE(json_extract(r.usage_json,'$.promptTokens'),0) AS prompt,
+             COALESCE(json_extract(r.usage_json,'$.cachedPromptTokens'),0) AS cached,
+             COALESCE(json_extract(r.usage_json,'$.completionTokens'),0) AS completion,
+             json_extract(r.usage_json,'$.totalTokens') AS total
       FROM runs r LEFT JOIN sessions s ON r.session_id=s.id WHERE r.created_at>=? AND r.created_at<=?
     )
-    SELECT provider,model,today,count(*) AS runs,
-      sum(json_extract(usage,'$.promptTokens')) AS prompt,
-      sum(json_extract(usage,'$.cachedPromptTokens')) AS cached,
-      sum(json_extract(usage,'$.completionTokens')) AS completion,
-      sum(json_extract(usage,'$.totalTokens')) AS total
+    SELECT provider, model, today, count(*) AS runs,
+      sum(prompt) AS promptTokens, sum(max(0,min(prompt,cached))) AS cachedPromptTokens,
+      sum(completion) AS completionTokens, sum(COALESCE(total,prompt+completion)) AS totalTokens
     FROM recent GROUP BY provider,model,today`)
     .all(new Date(now-day).toISOString(), new Date(now-7*day).toISOString(), new Date(now).toISOString());
-  const byModel = new Map<string,ModelCostBreakdownItem>();
-  let totalTokens24h = 0, totalTokens7d = 0, prompt24 = 0, cached24 = 0, usd24 = 0, usd7 = 0;
-  let known24 = true, known7 = true;
+  const daily = emptyUsage();
+  const weekly = emptyUsage();
+  const byModel = new Map<string, ModelUsageBreakdownItem>();
   for (const row of rows) {
     const providerId = String(row.provider), model = String(row.model);
-    const key = JSON.stringify([providerId,model]);
-    const provider = providers.get(providerId);
-    const rate = provider?.models.find(m => m.id === model)?.rates ?? prices[(provider?.kind ?? providerId) + '/' + model];
-    const prompt = Number(row.prompt), cached = Math.min(prompt, Number(row.cached)), completion = Number(row.completion);
-    const total = Number(row.total);
-    const item: ModelCostBreakdownItem = byModel.get(key) ?? {
-      providerId: redact(providerId), model: redact(model), runs: 0, promptTokens: 0, cachedPromptTokens: 0,
-      completionTokens: 0, totalTokens: 0,
+    const key = JSON.stringify([providerId, model]);
+    const item = byModel.get(key) ?? {
+      providerId: redact(providerId), model: redact(model), runs: 0, ...emptyUsage(), cacheHitRate: 0,
     };
+    const usage = {
+      promptTokens: Number(row.promptTokens), cachedPromptTokens: Number(row.cachedPromptTokens),
+      completionTokens: Number(row.completionTokens), totalTokens: Number(row.totalTokens),
+    };
+    if (row.today) addUsage(daily, usage);
+    addUsage(weekly, usage);
+    addUsage(item, usage);
     item.runs += Number(row.runs);
-    item.promptTokens += prompt;
-    item.cachedPromptTokens += cached;
-    item.completionTokens += completion;
-    item.totalTokens += total;
-    totalTokens7d += total;
-    if (row.today) {
-      prompt24 += prompt;
-      cached24 += cached;
-      totalTokens24h += total;
-    }
-    if (rate) {
-      const cost = ((prompt-cached)*rate.input + cached*rate.cached + completion*rate.output)/unit;
-      item.estimatedUsd = (item.estimatedUsd ?? 0) + cost;
-      usd7 += cost;
-      if (row.today) usd24 += cost;
-    } else if (total) {
-      known7 = false;
-      if (row.today) known24 = false;
-    }
-    byModel.set(key,item);
+    item.cacheHitRate = cacheHitRate(item);
+    byModel.set(key, item);
   }
-  return { totalTokens24h, totalTokens7d, cacheHitRate24h: prompt24 ? cached24/prompt24 : 0,
-    estimatedCostUsd24h: known24 ? usd24 : undefined, estimatedCostUsd7d: known7 ? usd7 : undefined,
-    costByModel: [...byModel.values()] };
+  return {
+    promptTokens24h: daily.promptTokens, cachedPromptTokens24h: daily.cachedPromptTokens,
+    completionTokens24h: daily.completionTokens, totalTokens24h: daily.totalTokens, cacheHitRate24h: cacheHitRate(daily),
+    promptTokens7d: weekly.promptTokens, cachedPromptTokens7d: weekly.cachedPromptTokens,
+    completionTokens7d: weekly.completionTokens, totalTokens7d: weekly.totalTokens, cacheHitRate7d: cacheHitRate(weekly),
+    usageByModel: [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens),
+  };
 }
 
 const browsers = (ctx: ServerRouteContext) => ctx.kernel.getService<BrowserSessions>('browser.sessions');
-export async function metrics(ctx: ServerRouteContext): Promise<RuntimeOpsMetrics & { totalTokens7d: number }> {
+export async function metrics(ctx: ServerRouteContext): Promise<RuntimeOpsMetrics> {
   const now = Date.now();
   const subprocesses: SubprocessHealthItem[] = [];
   for (const task of ctx.store.async.listRunningTasks()) {
@@ -100,7 +102,7 @@ export async function metrics(ctx: ServerRouteContext): Promise<RuntimeOpsMetric
   return { generatedAt: new Date(now).toISOString(), uptimeSec: Math.floor(process.uptime()),
     memoryMb: { rss: Math.round(mem.rss/1048576), heapUsed: Math.round(mem.heapUsed/1048576) },
     activeRuns: ctx.runManager.getActiveSessionIds().length, pendingApprovals: ctx.approvalBroker.listAll().length,
-    pendingQuestions: ctx.interactionBroker.listAll().length, ...costs(ctx, now), subprocesses };
+    pendingQuestions: ctx.interactionBroker.listAll().length, ...tokenUsage(ctx, now), subprocesses };
 }
 
 export async function recycle(ctx: ServerRouteContext, kind: string, id: string) {

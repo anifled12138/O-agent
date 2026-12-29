@@ -93,17 +93,20 @@ export function normalizeRunBudget(partial?: Partial<RunBudget>, interactive = f
   return budget;
 }
 
-export function createInitialBudgetUsage(): RunBudgetUsage {
+// Only restore current counters and reasoning history from persisted runs.
+export function createInitialBudgetUsage(usage: Partial<RunBudgetUsage> = {}): RunBudgetUsage {
   return {
-    steps: 0,
-    modelRequests: 0,
-    promptTokens: 0,
-    completionTokens: 0,
-    cachedPromptTokens: 0,
-    totalTokens: 0,
-    elapsedMs: 0,
-    consecutiveFailures: 0,
-    noProgressSteps: 0,
+    steps: usage.steps ?? 0,
+    modelRequests: usage.modelRequests ?? 0,
+    promptTokens: usage.promptTokens ?? 0,
+    completionTokens: usage.completionTokens ?? 0,
+    cachedPromptTokens: usage.cachedPromptTokens ?? 0,
+    totalTokens: usage.totalTokens ?? 0,
+    elapsedMs: usage.elapsedMs ?? 0,
+    consecutiveFailures: usage.consecutiveFailures ?? 0,
+    noProgressSteps: usage.noProgressSteps ?? 0,
+    reasoningDecision: usage.reasoningDecision,
+    reasoningSteps: usage.reasoningSteps,
   };
 }
 
@@ -114,7 +117,7 @@ export class BudgetTracker {
 
   constructor(budget?: Partial<RunBudget>, initialUsage?: Partial<RunBudgetUsage>, interactive = false) {
     this.budget = normalizeRunBudget(budget, interactive);
-    this.usage = { ...createInitialBudgetUsage(), ...initialUsage };
+    this.usage = createInitialBudgetUsage(initialUsage);
     this.startedAtMs = Date.now() - this.usage.elapsedMs;
   }
 

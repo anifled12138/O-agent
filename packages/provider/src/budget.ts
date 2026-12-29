@@ -1,14 +1,6 @@
-import { effectiveRates } from './pricing.js';
 import { resolveAutoEffort } from './policy.js';
 import type { ProviderConfig } from './client.js';
 import type { ReasoningStage, ReasoningStageDecision, RunBudgetUsage } from '@harness/protocol';
-
-export function estimatedCost(config: ProviderConfig, usage: RunBudgetUsage) {
-  const r = effectiveRates(config);
-  if (!r) return undefined;
-  const cached = Math.min(usage.cachedPromptTokens, usage.promptTokens);
-  return ((usage.promptTokens - cached) * r.input + cached * r.cached + usage.completionTokens * r.output) / 1e6;
-}
 
 // Token estimates are approximate. Do not assume a cache hit on the next request.
 export function requestBudget(config: ProviderConfig, usage: RunBudgetUsage, input: number, taskLimit?: number,
@@ -21,13 +13,6 @@ export function requestBudget(config: ProviderConfig, usage: RunBudgetUsage, inp
     tight ||= taskRemaining <= taskLimit * 0.2;
     remaining = Math.min(remaining, taskRemaining);
     if (remaining < 1) return { reason: 'max_total_tokens', message: '预计本次请求会超过任务 Token 预算' } as const;
-  }
-  const rates = config.rates;
-  if (rates?.budget) {
-    const funds = (rates.budget - (estimatedCost(config, usage) ?? 0)) * 1e6 - input * Math.max(rates.input, rates.cached);
-    tight ||= funds <= rates.budget * 1e6 * 0.2;
-    if (funds < 0 || funds < rates.output) return { reason: 'cost_limit', message: '预计本次请求会超过任务费用预算' } as const;
-    if (rates.output) remaining = Math.min(remaining, Math.floor(funds / rates.output));
   }
   const maxTokens = Math.min(config.maxTokens ?? remaining, remaining);
   const decision = config.effort === 'auto' && task

@@ -104,7 +104,7 @@ export function SettingsPage({
         <div>
           <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">设置与平台运维</h1>
           <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-0.5">
-            管理多模型供应商、桌面/云端设备互联、飞书/Telegram/企业微信通知与入站触发器、实时费用监控以及一键备份轮换。
+            管理多模型供应商、桌面/云端设备互联、飞书/Telegram/企业微信通知与入站触发器、模型用量与缓存命中统计以及一键备份轮换。
           </p>
         </div>
 
@@ -221,7 +221,7 @@ export function SettingsPage({
         />
       )}
 
-      {/* Track 10: Runtime Observability, Cost Ledger & Subprocess Hygiene */}
+      {/* Track 10: Runtime Observability, Token Usage & Subprocess Hygiene */}
       {section === 'ops' && (
         <RuntimeOpsPane
           contractMock={contractMock}

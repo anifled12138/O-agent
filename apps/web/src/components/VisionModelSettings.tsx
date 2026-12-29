@@ -52,7 +52,7 @@ export function VisionModelSettings({ enabled, refresh }: {enabled:boolean;refre
       {!settings?.choices.length && settings && <p>请先在模型设置中启用支持图片输入的模型。</p>}
       {enabled && <p>如需更换读图模型，请先停用此插件。</p>}
       <p>启用后，纯文本主模型的新图片将发给所选服务。浏览器截图还需单独勾选授权。读图服务只接收图片和固定提示，主模型接收文字描述。</p>
-      <p>每轮最多 4 次，每次最多输出 1024 Token。辅助请求可能单独计费，未计入主模型费用预算。</p>
+      <p>每轮最多 4 次，每次最多输出 1024 Token。辅助请求可能单独计费。</p>
     </div>
     {notice && <p role="status" className="text-xs">{notice}</p>}
   </section>;

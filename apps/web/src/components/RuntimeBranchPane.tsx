@@ -732,18 +732,28 @@ export function RuntimeBranchPane({
                 <div className="text-[10px] text-zinc-400">总 Token</div>
                 <div className="font-mono text-xs font-medium text-zinc-800 dark:text-zinc-200">
                   {formatTokens(latestRun.usage?.totalTokens ?? 0)}
-                  {latestRun.usage?.reasoningDecision && <div>最近自动思考 · {effortNames[latestRun.usage.reasoningDecision.effort] ?? latestRun.usage.reasoningDecision.effort} · {latestRun.usage.reasoningDecision.reason}</div>}
-                  {latestRun.usage?.estimatedCost != null && <div title="按模型设置的每百万 Token 费率估算">预估费用 {latestRun.usage.estimatedCost.toFixed(5)}</div>}
                 </div>
               </div>
               <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950 p-1.5 border border-zinc-100 dark:border-zinc-800/80">
-                <div className="text-[10px] text-zinc-400">缓存命中</div>
+                <div className="text-[10px] text-zinc-400">缓存命中率</div>
                 <div className="font-mono text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                  {formatTokens(latestRun.usage?.cachedPromptTokens ?? 0)}
+                  {latestRun.usage?.promptTokens
+                    ? ((latestRun.usage.cachedPromptTokens ?? 0) / latestRun.usage.promptTokens * 100).toFixed(1)
+                    : '0'}%
                 </div>
               </div>
             </div>
 
+            <div className="flex flex-wrap gap-x-3 text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+              <span>输入 {(latestRun.usage?.promptTokens ?? 0).toLocaleString()}</span>
+              <span>其中缓存命中 {(latestRun.usage?.cachedPromptTokens ?? 0).toLocaleString()}</span>
+              <span>输出 {(latestRun.usage?.completionTokens ?? 0).toLocaleString()}</span>
+            </div>
+            {latestRun.usage?.reasoningDecision && (
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                最近自动思考 · {effortNames[latestRun.usage.reasoningDecision.effort] ?? latestRun.usage.reasoningDecision.effort} · {latestRun.usage.reasoningDecision.reason}
+              </div>
+            )}
             {latestRun.stopReason && (
               <div className="text-[11px] text-zinc-500 dark:text-zinc-400 bg-zinc-50 dark:bg-zinc-950 rounded-lg px-2 py-1.5">
                 终止说明：{latestRun.stopReason}

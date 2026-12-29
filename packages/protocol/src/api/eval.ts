@@ -8,9 +8,10 @@ export interface EvalCaseOutcome {
   category: 'backend' | 'fullstack_browser' | 'recovery' | 'bootstrap' | 'multi_agent';
   passed: boolean;
   durationMs: number;
-  totalTokens: number;
+  promptTokens: number;
   cachedPromptTokens: number;
-  estimatedCost?: number;
+  completionTokens: number;
+  totalTokens: number;
   failureReason?: string;
 }
 
@@ -23,6 +24,9 @@ export interface EvalRunMetrics {
   totalCases: number;
   passedCases: number;
   avgDurationMs: number;
+  promptTokens: number;
+  cachedPromptTokens: number;
+  completionTokens: number;
   totalTokens: number;
   cacheHitRate: number;
   createdAt: string;

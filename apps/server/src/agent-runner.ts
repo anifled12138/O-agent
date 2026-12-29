@@ -761,7 +761,7 @@ export async function runRealAgentTurn(params: {
     ? latestRun.taskState : undefined;
   const ctxWindow = modelClient.config.contextWindow || 128000;
   const { estimatedTokens, activeMessages } = estimateSessionContextTokens(session, allMessagesNow);
-  if (!modelClient.config.rates && !modelClient.config.taskTokens && !budget?.maxTotalTokens &&
+  if (!modelClient.config.taskTokens && !budget?.maxTotalTokens &&
       !hasHiddenTurns && !session.activeBranchId && estimatedTokens >= ctxWindow * ((modelClient.config.compressAt ?? 72) / 100) && activeMessages.length > 6) {
     try {
       const compactRes = await compactSessionContext({

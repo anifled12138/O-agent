@@ -2,7 +2,7 @@ import type { CapabilityContract, ChatMessage, ReasoningStage, ReasoningStageDec
   ToolCallRequest, ModelUsage } from '@harness/protocol';
 import path from 'node:path';
 import { safeResolveReal, type Microkernel } from '@harness/kernel';
-import { estimatedCost, requestBudget, type ModelClient } from '@harness/provider';
+import { requestBudget, type ModelClient } from '@harness/provider';
 import { BudgetTracker, estimateChatMessagesTokens, estimateTextTokens } from '@harness/runtime';
 import { TaskWorktree } from './worktree.js';
 import type { Role } from './roles.js';
@@ -92,9 +92,7 @@ export async function executeTask(input: Execution) {
           totalTokens: Math.max(count.totalTokens || 0, promptTokens + completionTokens) });
         task.usage = { promptTokens: usage.promptTokens, completionTokens: usage.completionTokens,
           totalTokens: usage.totalTokens, cachedPromptTokens: usage.cachedPromptTokens };
-        if (usage.totalTokens > limit || (model.config.rates?.budget &&
-            (estimatedCost(model.config, usage) ?? 0) > model.config.rates.budget))
-          throw new Error('budget_exhausted: usage');
+        if (usage.totalTokens > limit) throw new Error('budget_exhausted: max_total_tokens');
         if (res.finishReason === 'length') throw new Error('budget_exhausted: output');
         history.push({ role: 'assistant', content: res.content, reasoning: res.reasoning, toolCalls: res.toolCalls });
         if (!res.toolCalls.length) {

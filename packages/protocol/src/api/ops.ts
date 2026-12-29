@@ -81,7 +81,7 @@ export interface SubprocessHealthItem {
   recyclable: boolean;
 }
 
-export interface ModelCostBreakdownItem {
+export interface ModelUsageBreakdownItem {
   providerId: string;
   model: string;
   runs: number;
@@ -89,7 +89,7 @@ export interface ModelCostBreakdownItem {
   cachedPromptTokens: number;
   completionTokens: number;
   totalTokens: number;
-  estimatedUsd?: number;
+  cacheHitRate: number;
 }
 
 export interface RuntimeOpsMetrics {
@@ -99,11 +99,18 @@ export interface RuntimeOpsMetrics {
   activeRuns: number;
   pendingApprovals: number;
   pendingQuestions: number;
+  promptTokens24h: number;
+  cachedPromptTokens24h: number;
+  completionTokens24h: number;
   totalTokens24h: number;
   cacheHitRate24h: number;
-  estimatedCostUsd24h?: number;
-  estimatedCostUsd7d?: number;
-  costByModel: ModelCostBreakdownItem[];
+  promptTokens7d: number;
+  cachedPromptTokens7d: number;
+  completionTokens7d: number;
+  totalTokens7d: number;
+  cacheHitRate7d: number;
+  /** Last seven days by provider and model. Cache hits are a subset of prompt tokens. */
+  usageByModel: ModelUsageBreakdownItem[];
   subprocesses: SubprocessHealthItem[];
 }
 

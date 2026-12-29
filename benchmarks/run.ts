@@ -12,7 +12,6 @@ const { values } = parseArgs({
     model: { type: 'string' },
     baseline: { type: 'string' },
     out: { type: 'string' },
-    rates: { type: 'string' },
     concurrency: { type: 'string', default: '1' },
   },
 });
@@ -22,12 +21,7 @@ if (provider === 'mock' && values.model) throw Error('Pass --provider when speci
 const concurrency = Number(values.concurrency);
 if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > scenarios.length)
   throw Error('Concurrency must be between 1 and ' + scenarios.length);
-const prices = (values.rates ?? process.env.HARNESS_EVAL_RATES)
-  ?.split(',')
-  .map((v) => (v.trim() ? Number(v) : NaN));
-if (prices && (prices.length !== 3 || prices.some((n) => !Number.isFinite(n) || n < 0)))
-  throw Error('Expected --rates input,cached,output in USD per million tokens');
-const live = provider === 'mock' ? undefined : liveClient(provider, values.model ?? '', prices);
+const live = provider === 'mock' ? undefined : liveClient(provider, values.model ?? '');
 const baseline = values.baseline ? JSON.parse(await readFile(values.baseline, 'utf8')) : undefined;
 const mode = live ? 'live_model' : 'mock';
 const model = live ? provider + '/' + live.config.model : 'replay-v1';
@@ -42,7 +36,7 @@ const trials: Trial[] = scenarios.map(([caseId, title, category]) => ({
   cachedPromptTokens: 0,
   totalTokens: 0,
 }));
-if (baseline) summarize(mode, model, trials, baseline); // Reject incompatible baselines before paying for calls.
+if (baseline) summarize(mode, model, trials, baseline); // Reject incompatible baselines before sending requests.
 const queue = [...trials];
 async function worker() {
   for (let trial; (trial = queue.shift()); ) {
@@ -58,7 +52,6 @@ async function worker() {
       await rm(root, { recursive: true, force: true, maxRetries: 3 });
     }
     trial.durationMs = Date.now() - started;
-    if (!live) trial.estimatedCost = 0;
     console.log(trial.caseId, trial.passed ? 'PASS' : trial.failureReason);
   }
 }

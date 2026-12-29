@@ -579,11 +579,17 @@ export const platformPreviewStore = {
       activeRuns: 1,
       pendingApprovals: 0,
       pendingQuestions: 0,
-      totalTokens24h: 482_900,
+      promptTokens24h: 100_000,
+      cachedPromptTokens24h: 74_000,
+      completionTokens24h: 14_200,
+      totalTokens24h: 114_200,
       cacheHitRate24h: 0.74,
-      estimatedCostUsd24h: 0.4182,
-      estimatedCostUsd7d: 2.864,
-      costByModel: [
+      promptTokens7d: 420_000,
+      cachedPromptTokens7d: 319_000,
+      completionTokens7d: 62_900,
+      totalTokens7d: 482_900,
+      cacheHitRate7d: 319_000 / 420_000,
+      usageByModel: [
         {
           providerId: 'prov_deepseek',
           model: 'deepseek-v4-pro',
@@ -592,7 +598,7 @@ export const platformPreviewStore = {
           cachedPromptTokens: 241_000,
           completionTokens: 48_400,
           totalTokens: 360_400,
-          estimatedUsd: 0.296,
+          cacheHitRate: 241_000 / 312_000,
         },
         {
           providerId: 'prov_anthropic',
@@ -602,7 +608,7 @@ export const platformPreviewStore = {
           cachedPromptTokens: 78_000,
           completionTokens: 14_500,
           totalTokens: 122_500,
-          estimatedUsd: 0.1222,
+          cacheHitRate: 78_000 / 108_000,
         },
       ],
       subprocesses: [

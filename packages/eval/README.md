@@ -1,6 +1,6 @@
 # 工程验收基准
 
-在仓库根目录运行 `npm -w @harness/eval run golden`。场景、模型配置、费用口径、报告与 API 见 [benchmarks](../../benchmarks/README.md)。原有 Wiki 配对诊断仍可单独使用。
+在仓库根目录运行 `npm -w @harness/eval run golden`。场景、模型配置、Token 统计、报告与 API 见 [benchmarks](../../benchmarks/README.md)。原有 Wiki 配对诊断仍可单独使用。
 
 # Headless 评测（M1）
 
