@@ -81,8 +81,10 @@ export class PluginBundleManager {
     private readonly store: HarnessStore,
     public readonly pluginsRootDir: string,
     public readonly vault?: SecretVault,
+    options: { drainTimeoutMs?: number } = {},
   ) {
-    this.versions = new BundleLifecycle(kernel, store, pluginsRootDir, vault, event => this.notifyChange(event));
+    this.versions = new BundleLifecycle(kernel, store, pluginsRootDir, vault,
+      event => this.notifyChange(event), options.drainTimeoutMs);
     kernel.provideService(kernel.rootScope, BUNDLE_MANAGER_SERVICE, this);
   }
 

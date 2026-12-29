@@ -18,7 +18,7 @@ export function registerMcpRoutes(root: Hono, ctx: ServerRouteContext): void {
     await next();
   });
   app.get('/api/v2/mcp/servers', (c) => {
-    return c.json({ servers: ctx.mcpManager.listServers() });
+    return c.json({ servers: manager.listServers('protocol') });
   });
 
   app.post('/api/v2/mcp/servers', async (c) => {
@@ -56,16 +56,20 @@ export function registerMcpRoutes(root: Hono, ctx: ServerRouteContext): void {
     return c.json({ ok: true });
   });
 
-  app.get('/api/v2/mcp/servers/:id/resources', c =>
+  const discovery = new Hono();
+  discovery.get('/:id/resources', c =>
     c.json({ resources: manager.listResources(c.req.param('id')) }));
-  app.post('/api/v2/mcp/servers/:id/resources/read', async c =>
+  discovery.post('/:id/resources/read', async c =>
     c.json(await manager.readResource(c.req.param('id'), (await c.req.json()).uri)));
-  app.get('/api/v2/mcp/servers/:id/prompts', c =>
+  discovery.get('/:id/prompts', c =>
     c.json({ prompts: manager.listPrompts(c.req.param('id')) }));
-  app.post('/api/v2/mcp/servers/:id/prompts/get', async c => {
+  discovery.post('/:id/prompts/get', async c => {
     const body = await c.req.json();
     return c.json(await manager.getPrompt(c.req.param('id'), body.name, body.arguments));
   });
+
+  app.route('/api/v2/mcp/servers', discovery);
+  app.route('/api/v2/mcp', discovery);
 
   app.post('/api/v2/mcp/servers/:id/oauth/start', async c => {
     if (!hasBearer(c, ctx)) return c.json({ error: 'Bearer required' }, 401);
