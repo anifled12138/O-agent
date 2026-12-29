@@ -7,8 +7,55 @@ import { OpsError, redact } from '../store-ops.js';
 import { required } from './notifier.js';
 
 type Trigger = InboundTriggerView;
-const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+const digest = (s: string | Buffer) => createHash('sha256').update(s).digest();
+const hash = (s: string | Buffer) => digest(s).toString('hex');
 const invalid = () => new OpsError(401, '签名或时间戳无效');
+
+function verifyToken(value: unknown, secret: string) {
+  if (typeof value !== 'string' || !secret || !timingSafeEqual(digest(value), digest(secret))) throw invalid();
+}
+
+function parseBody(raw: Buffer, authenticated: boolean): unknown {
+  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)); }
+  catch { throw authenticated ? new OpsError(400, '需要 UTF-8 JSON') : invalid(); }
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function identifier(value: unknown) {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+  if (typeof value === 'string' && value.trim() && value.length <= 200) return value.trim();
+}
+
+function telegram(body: Record<string, unknown>) {
+  const updateId = identifier(body.update_id);
+  if (updateId === undefined) throw new OpsError(400, '需要有效的 update_id');
+  const callback = record(body.callback_query);
+  const message = record(body.message ?? body.edited_message);
+  const text = message.text ?? callback.data;
+  if (typeof text !== 'string') throw new OpsError(400, '需要 Telegram 消息文本');
+  const chat = record(message.chat ?? record(callback.message).chat);
+  const sender = record(message.from ?? callback.from);
+  return { platform: 'telegram', updateId, chatId: identifier(chat.id), from: identifier(sender.id), text };
+}
+
+function feishuText(content: unknown) {
+  let data = content;
+  if (typeof content === 'string') {
+    try { data = JSON.parse(content); }
+    catch { return content; } // Some gateways forward plain text.
+  }
+  const text = record(data).text;
+  if (typeof text === 'string') return text;
+  if (typeof content === 'string') return content;
+  throw new OpsError(400, '需要飞书消息文本');
+}
+
+function platformEvidence(delivery: string, raw: Buffer) {
+  return { delivery: hash(delivery), signature: hash(raw) };
+}
 
 function authenticate(kind: Trigger['kind'], headers: Headers, raw: Buffer, secret: string) {
   const github = kind === 'github_webhook';
@@ -96,7 +143,7 @@ export class TriggerService {
       dir = this.ctx.getDefaultWorkspacesRoot();
       mkdirSync(dir, { recursive: true });
     }
-    if (!dir || !path.isAbsolute(dir)) throw new OpsError(400, '需要会话或绝对工作区路径');
+    if (!dir || !path.isAbsolute(dir)) throw new OpsError(400, '需要会话或绝对工作区目录');
     const workspaceDir = path.resolve(dir);
     if (session && (session.executionNodeId !== config.runtimeId || path.resolve(session.workspaceDir) !== workspaceDir))
       throw new OpsError(409, '会话工作区不匹配');
@@ -152,15 +199,41 @@ export class TriggerService {
     }
   }
 
+  // Only generic webhooks accept native platform tokens. Never retry a failed HMAC as a token request.
   receive(id: string, raw: Buffer, headers: Headers) {
     const row = this.ctx.store.ops.get('triggers', id);
     if (!row?.view.enabled || !row.encrypted || row.view.kind === 'file_watch') throw new OpsError(404, '触发器不可用');
     if (this.closed) throw new OpsError(503, '触发器已关闭');
-    const evidence = authenticate(row.view.kind, headers, raw, this.ctx.vault.decrypt(row.encrypted));
-    let payload: unknown;
-    try { payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)); }
-    catch { throw new OpsError(400, '需要 UTF-8 JSON'); }
-    return this.dispatch(row.view, payload, evidence);
+    const { view } = row;
+    const secret = this.ctx.vault.decrypt(row.encrypted);
+    const telegramToken = headers.get('x-telegram-bot-api-secret-token');
+    if (view.kind === 'webhook' && telegramToken !== null) {
+      if (headers.has('x-oagent-signature')) throw invalid();
+      verifyToken(telegramToken, secret);
+      const payload = telegram(record(parseBody(raw, true)));
+      return this.dispatch(view, payload, platformEvidence('telegram:' + payload.updateId, raw));
+    }
+    if (view.kind === 'webhook' && !headers.has('x-oagent-signature')) {
+      const body = record(parseBody(raw, false));
+      if (body.schema !== '2.0' && body.type !== 'url_verification') throw invalid();
+      const header = record(body.header);
+      verifyToken(body.token ?? header.token, secret);
+      if (body.type === 'url_verification') {
+        if (typeof body.challenge !== 'string') throw new OpsError(400, '需要 challenge');
+        return { status: 'challenge' as const, challenge: body.challenge };
+      }
+      const eventId = required(header.event_id, 200);
+      const eventType = typeof header.event_type === 'string' ? header.event_type : undefined;
+      const text = feishuText(record(record(body.event).message).content);
+      return this.dispatch(view, { platform: 'feishu', eventId, eventType, text },
+        platformEvidence('feishu:' + eventId, raw));
+    }
+    const evidence = authenticate(view.kind, headers, raw, secret);
+    const payload = parseBody(raw, true);
+    const text = record(record(payload).text).content;
+    if (view.kind === 'webhook' && typeof text === 'string')
+      return this.dispatch(view, { platform: 'wecom', text }, evidence);
+    return this.dispatch(view, payload, evidence);
   }
 
   private dispatch(view: Trigger, payload: unknown, evidence?: { delivery: string; signature: string }) {
@@ -190,7 +263,7 @@ export class TriggerService {
       if (!runManager.listPendingSteering(session.id).some(s => s.id === item.id)) throw new Error('Queue verification failed');
       const current = store.ops.get('triggers', view.id)!;
       store.ops.save('triggers', { ...current.view, lastTriggeredAt: now, triggerCount: current.view.triggerCount+1 }, current.encrypted);
-      return { sessionId: session.id, inboxId: item.id, status: 'queued' };
+      return { sessionId: session.id, inboxId: item.id, status: 'queued' as const };
     });
     store.ops.log('info', 'triggers', '已入队 ' + view.id);
     runManager.resumePending(queued.sessionId);

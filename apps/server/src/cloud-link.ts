@@ -19,6 +19,9 @@ export interface CloudLinkStatus {
   state: 'disconnected' | 'connecting' | 'connected' | 'error';
   cloudNodeName?: string;
   lastConnectedAt?: string;
+  lastDisconnectedAt?: string;
+  /** Retry attempts since the last configuration change, excluding the initial connection. */
+  reconnectCount: number;
   lastError?: string;
 }
 
@@ -47,13 +50,14 @@ export function httpUrlToNodeWsUrl(httpUrl: string): string {
  */
 export class CloudLinkClient {
   private config: CloudLinkConfig;
-  private ws: WebSocket | null = null;
+  private connection?: { socket: WebSocket; socketAbort: AbortController };
   private state: CloudLinkStatus['state'] = 'disconnected';
   private cloudNodeName?: string;
   private lastConnectedAt?: string;
+  private lastDisconnectedAt?: string;
+  private reconnectCount = 0;
   private lastError?: string;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private retryAttempt = 0;
   private disposed = false;
 
@@ -66,6 +70,7 @@ export class CloudLinkClient {
       listSessions: () => unknown[];
       exportSession: (sessionId: string) => Promise<unknown>;
     },
+    private readonly timing: { heartbeatMs?: number; reconnectBaseMs?: number } = {},
   ) {
     this.config = { ...initialConfig, cloudUrl: normalizeCloudHttpUrl(initialConfig.cloudUrl) };
   }
@@ -83,6 +88,8 @@ export class CloudLinkClient {
       state: this.state,
       cloudNodeName: this.cloudNodeName,
       lastConnectedAt: this.lastConnectedAt,
+      lastDisconnectedAt: this.lastDisconnectedAt,
+      reconnectCount: this.reconnectCount,
       lastError: this.lastError,
     };
   }
@@ -96,6 +103,10 @@ export class CloudLinkClient {
     };
     this.disconnectSocket();
     this.retryAttempt = 0;
+    this.reconnectCount = 0;
+    this.lastDisconnectedAt = undefined;
+    this.lastConnectedAt = undefined;
+    this.cloudNodeName = undefined;
     this.lastError = undefined;
     if (this.config.enabled && this.config.cloudUrl) {
       this.connectNow();
@@ -121,37 +132,25 @@ export class CloudLinkClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-    if (this.ws) {
-      const sock = this.ws;
-      this.ws = null;
-      try {
-        sock.removeAllListeners();
-        sock.on('error', () => {
-          // Suppress errors emitted while tearing down connecting sockets
-        });
-        if (sock.readyState === WebSocket.CONNECTING) {
-          sock.terminate();
-        } else {
-          sock.close();
-        }
-      } catch {
-        // ignore
-      }
+    if (this.connection) {
+      const { socket, socketAbort } = this.connection;
+      this.connection = undefined;
+      socketAbort.abort();
+      this.lastDisconnectedAt = new Date().toISOString();
+      if (socket.readyState === WebSocket.CONNECTING) socket.terminate();
+      else socket.close();
     }
   }
 
   private scheduleReconnect(): void {
     if (this.disposed || !this.config.enabled || !this.config.cloudUrl) return;
     if (this.reconnectTimer) return;
-    const delays = [2000, 4000, 8000, 15000];
-    const delay = delays[Math.min(this.retryAttempt, delays.length - 1)];
+    const base = Math.min(15_000, (this.timing.reconnectBaseMs ?? 2000) * 2 ** Math.min(this.retryAttempt, 10));
+    const delay = base + Math.floor(Math.random() * base / 4);
     this.retryAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
+      this.reconnectCount++;
       this.connectNow();
     }, delay);
   }
@@ -165,16 +164,20 @@ export class CloudLinkClient {
     const wsUrl = httpUrlToNodeWsUrl(this.config.cloudUrl);
     let socket: WebSocket;
     try {
-      socket = new WebSocket(wsUrl);
+      socket = new WebSocket(wsUrl, { handshakeTimeout: 15_000 });
     } catch (err) {
       this.state = 'error';
       this.lastError = err instanceof Error ? err.message : String(err);
       this.scheduleReconnect();
       return;
     }
-    this.ws = socket;
+    const socketAbort = new AbortController();
+    this.connection = { socket, socketAbort };
+    let awaitingPong = false;
+    socket.on('pong', () => { awaitingPong = false; });
 
     socket.on('open', () => {
+      if (socketAbort.signal.aborted) return;
       const selfInfo = this.getSelfNodeInfo();
       const node: RuntimeNodeInfo = {
         sessionTransfer: true,
@@ -188,30 +191,60 @@ export class CloudLinkClient {
         node,
       };
       socket.send(JSON.stringify(regMsg));
+      const heartbeat = setInterval(() => {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        if (awaitingPong) {
+          this.lastError = 'Heartbeat pong timed out';
+          socketAbort.abort();
+          socket.terminate();
+          return;
+        }
+        awaitingPong = true;
+        socket.ping();
+        if (this.state !== 'connected') return;
+        const info = this.getSelfNodeInfo();
+        const hb: WsControlMessage = {
+          type: 'node.heartbeat',
+          nodeId: info.nodeId,
+          activeTaskIds: info.activeTaskIds,
+          capabilityEpoch: info.capabilityEpoch,
+          timestamp: new Date().toISOString(),
+        };
+        socket.send(JSON.stringify(hb));
+      }, this.timing.heartbeatMs ?? 15_000);
+      socketAbort.signal.addEventListener('abort', () => clearInterval(heartbeat), { once: true });
     });
 
     socket.on('message', (raw) => {
+      if (socketAbort.signal.aborted) return;
       let msg: WsControlMessage;
       try {
         msg = JSON.parse(raw.toString('utf8')) as WsControlMessage;
       } catch {
+        this.lastError = 'Invalid relay JSON';
         return;
       }
-      void this.handleMessage(socket, msg);
+      if (!msg || (msg.type !== 'node.registered' && this.state !== 'connected')) return;
+      void this.handleMessage(socket, msg, socketAbort.signal).catch(err => {
+        if (socketAbort.signal.aborted) return;
+        this.state = 'error';
+        this.lastError = err instanceof Error ? err.message : String(err);
+        socketAbort.abort();
+        socket.terminate();
+      });
     });
 
     socket.on('error', (err) => {
+      if (this.connection?.socket !== socket) return;
       this.state = 'error';
       this.lastError = err instanceof Error ? err.message : String(err);
     });
 
     socket.on('close', (code, reasonBuf) => {
-      if (this.ws !== socket) return;
-      this.ws = null;
-      if (this.heartbeatTimer) {
-        clearInterval(this.heartbeatTimer);
-        this.heartbeatTimer = null;
-      }
+      socketAbort.abort();
+      if (this.connection?.socket !== socket) return;
+      this.connection = undefined;
+      this.lastDisconnectedAt = new Date().toISOString();
       if (code === 1008) {
         this.state = 'error';
         this.lastError = `认证失败（Token 不匹配）: ${reasonBuf.toString('utf8') || 'Unauthorized'}`;
@@ -224,7 +257,7 @@ export class CloudLinkClient {
     });
   }
 
-  private async handleMessage(socket: WebSocket, msg: WsControlMessage): Promise<void> {
+  private async handleMessage(socket: WebSocket, msg: WsControlMessage, signal: AbortSignal): Promise<void> {
     if (msg.type === 'node.registered') {
       if (!msg.ok) {
         this.state = 'error';
@@ -237,20 +270,6 @@ export class CloudLinkClient {
       this.lastError = undefined;
       this.lastConnectedAt = new Date().toISOString();
       this.cloudNodeName = msg.cloudNode?.name;
-
-      if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = setInterval(() => {
-        if (socket.readyState !== WebSocket.OPEN) return;
-        const info = this.getSelfNodeInfo();
-        const hb: WsControlMessage = {
-          type: 'node.heartbeat',
-          nodeId: info.nodeId,
-          activeTaskIds: info.activeTaskIds,
-          capabilityEpoch: info.capabilityEpoch,
-          timestamp: new Date().toISOString(),
-        };
-        socket.send(JSON.stringify(hb));
-      }, 15_000);
       return;
     }
 
@@ -258,16 +277,20 @@ export class CloudLinkClient {
       const wsDir = msg.workspaceDir?.trim()
         ? path.resolve(msg.workspaceDir.trim())
         : path.join(this.defaultWorkspacesRoot, `remote_${msg.sessionId}`);
-      await fs.mkdir(wsDir, { recursive: true }).catch(() => {});
-      const lease = this.kernel.acquireLease();
       try {
+        await fs.mkdir(wsDir, { recursive: true });
+        signal.throwIfAborted();
+        const nodeId = this.getSelfNodeInfo().nodeId;
+        const lease = this.kernel.acquireLease();
         const res = await lease.invoke(msg.toolName, msg.args, {
           taskId: msg.sessionId,
-          nodeId: this.getSelfNodeInfo().nodeId,
+          sessionId: msg.sessionId,
+          signal,
+          nodeId,
           toolCallId: msg.requestId,
           workspaceDir: wsDir,
           runtimeId: this.kernel.runtimeId,
-        });
+        }).finally(() => lease.release());
         const ack: WsControlMessage = {
           type: 'remote.ack',
           requestId: msg.requestId,
@@ -283,8 +306,6 @@ export class CloudLinkClient {
           error: err instanceof Error ? err.message : String(err),
         };
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
-      } finally {
-        await lease.release();
       }
       return;
     }

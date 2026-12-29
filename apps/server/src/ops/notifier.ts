@@ -9,7 +9,15 @@ import { OpsError, OpsStore, redact, type Stored } from '../store-ops.js';
 type Channel = Stored<NotificationChannelView>;
 type Secrets = { webhookUrl?: string; botToken?: string; chatId?: string; secret?: string; callbackBaseUrl?: string };
 type Notice = { event: NotificationEventKind; summary: string; approval?: PendingApproval; test?: boolean };
-const events: NotificationEventKind[] = ['run_completed','run_failed','budget_exhausted','approval_required','question_required','cron_failed'];
+const cardHeaders: Record<NotificationEventKind, [string, 'orange' | 'green' | 'red']> = {
+  run_completed: ['任务完成', 'green'],
+  run_failed: ['任务失败', 'red'],
+  budget_exhausted: ['任务预算已耗尽', 'red'],
+  approval_required: ['需要审批', 'orange'],
+  question_required: ['等待回答', 'orange'],
+  cron_failed: ['定时任务失败', 'red'],
+};
+const events = Object.keys(cardHeaders) as NotificationEventKind[];
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 const html = (s: string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const markdown = (s: string) => s.replace(/[*_~<>[\]()`]/g, ' ');
@@ -89,9 +97,11 @@ function message(kind: NotificationChannelView['kind'], config: Secrets, notice:
         text: html(summary) + (link ? `\n<a href="${html(link)}">查看审批</a>` : '') };
       break;
     case 'feishu': {
+      const [title, template] = cardHeaders[notice.event];
       const timestamp = String(Math.floor(Date.now()/1000));
       const sign = config.secret ? createHmac('sha256', timestamp + '\n' + config.secret).digest('base64') : undefined;
       payload = { ...(sign && { timestamp, sign }), msg_type: 'interactive', card: {
+        header: { title: { tag: 'plain_text', content: 'O-Agent | ' + title }, template },
         elements: [{ tag: 'div', text: { tag: 'plain_text', content: summary } },
           ...(link ? [{ tag: 'action', actions: [{ tag: 'button', type: 'primary', url: link,
             text: { tag: 'plain_text', content: '查看审批' } }] }] : [])],
@@ -149,7 +159,7 @@ export class Notifier {
     return token;
   }
 
-  callback(token: string, decision?: string) {
+  callback(token: string, decision?: string, authToken?: string) {
     const [nonce, mac] = token.split('.');
     if (!/^[\w-]{43}\.[\w-]{43}$/.test(token) ||
         !timingSafeEqual(createHmac('sha256', this.key).update(nonce).digest(), Buffer.from(mac,'base64url')))
@@ -162,7 +172,10 @@ export class Notifier {
     const id = String(row.approval_id), session = String(row.session_id);
     const approval = this.broker.get(id);
     if (!approval || approval.sessionId !== session) throw new OpsError(409, '审批已结束');
-    if (!decision) return html(redact(approval.toolName + ' · ' + approval.sessionId + ' · ' + approval.createdAt));
+    if (!decision) {
+      const display = approval.toolName + ' | ' + approval.sessionId + ' | ' + approval.reason;
+      return html(redact(authToken ? display.replaceAll(authToken, '[redacted]') : display));
+    }
     if (decision !== 'allow' && decision !== 'deny') throw new OpsError(400, '仅可单次允许或拒绝');
     const now = Date.now();
     const changed = this.ops.db.prepare(`UPDATE ops_approval_tokens SET consumed_at=?

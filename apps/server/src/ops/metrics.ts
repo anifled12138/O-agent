@@ -67,8 +67,22 @@ function tokenUsage(ctx: ServerRouteContext, now: number) {
   };
 }
 
+function recovery(ctx: ServerRouteContext) {
+  // Count current sessions, not historical runs. Match getActiveLease's persisted ownership check.
+  const row = ctx.store.ops.db.prepare(`
+    SELECT count(*) FILTER (WHERE status='interrupted') AS interrupted,
+           count(*) FILTER (WHERE status='needs_reconciliation') AS reconciliation,
+           (SELECT count(*) FROM run_leases) AS leases
+    FROM sessions`).get()!;
+  return {
+    interruptedSessions: Number(row.interrupted),
+    needsReconciliationSessions: Number(row.reconciliation),
+    activeLeases: Number(row.leases),
+  };
+}
+
 const browsers = (ctx: ServerRouteContext) => ctx.kernel.getService<BrowserSessions>('browser.sessions');
-export async function metrics(ctx: ServerRouteContext): Promise<RuntimeOpsMetrics> {
+export async function metrics(ctx: ServerRouteContext): Promise<RuntimeOpsMetrics & { recovery: ReturnType<typeof recovery> }> {
   const now = Date.now();
   const subprocesses: SubprocessHealthItem[] = [];
   for (const task of ctx.store.async.listRunningTasks()) {
@@ -102,7 +116,7 @@ export async function metrics(ctx: ServerRouteContext): Promise<RuntimeOpsMetric
   return { generatedAt: new Date(now).toISOString(), uptimeSec: Math.floor(process.uptime()),
     memoryMb: { rss: Math.round(mem.rss/1048576), heapUsed: Math.round(mem.heapUsed/1048576) },
     activeRuns: ctx.runManager.getActiveSessionIds().length, pendingApprovals: ctx.approvalBroker.listAll().length,
-    pendingQuestions: ctx.interactionBroker.listAll().length, ...tokenUsage(ctx, now), subprocesses };
+    pendingQuestions: ctx.interactionBroker.listAll().length, ...tokenUsage(ctx, now), recovery: recovery(ctx), subprocesses };
 }
 
 export async function recycle(ctx: ServerRouteContext, kind: string, id: string) {

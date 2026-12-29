@@ -95,6 +95,7 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
   routes.post('/hooks/:triggerId', async c => {
     const raw = await read(c);
     const result = triggers().receive(c.req.param('triggerId'), raw, c.req.raw.headers);
+    if (result.status === 'challenge') return c.json({ challenge: result.challenge }, 200);
     return c.json({ status: result.status }, 202);
   });
 
@@ -103,17 +104,18 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
     c.header('Referrer-Policy','no-referrer');
     c.header('Content-Security-Policy',"default-src 'none'; form-action 'self'; frame-ancestors 'none'");
     const token = c.req.param('token');
-    let decision = c.req.query('decision');
+    // Link previews and crawlers must never decide an approval.
+    let decision: string | undefined;
     if (c.req.method === 'POST') {
       if (c.req.header('content-type')?.includes('application/x-www-form-urlencoded')) {
         decision = new URLSearchParams((await read(c,1024)).toString()).get('decision') ?? undefined;
       } else {
         const input = await body(c);
-        decision = required(input.decision ?? decision, 16);
+        decision = required(input.decision ?? c.req.query('decision'), 16);
       }
       if (!decision) throw new OpsError(400,'缺少审批决定');
-    } else if (c.req.method !== 'GET') decision = undefined;
-    const tool = notifier().callback(token, decision);
+    }
+    const tool = notifier().callback(token, decision, ctx.config.authToken);
     if (!decision) return c.html(`<!doctype html><meta charset="utf-8"><title>O-Agent 审批</title>
       <h1>确认本次工具调用</h1><p>${tool}</p><form method="post">
       <button name="decision" value="deny">拒绝</button> <button name="decision" value="allow">仅允许一次</button></form>`);
