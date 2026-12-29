@@ -1,8 +1,9 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { newId } from '@harness/protocol';
-import type { KernelPlugin } from '../microkernel.js';
+import type { CapabilityHandler, KernelPlugin } from '../microkernel.js';
 import { makeCoreContract } from './shared.js';
 
 const execFileAsync = promisify(execFile);
@@ -248,10 +249,11 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
         makeCoreContract({
           id: 'core.run_command',
           name: 'run_command',
+          exposure: 'core',
           pluginId,
           effectClass: 'irreversible',
           description:
-            '在工作区执行前台命令（Linux 支持 bubblewrap）。超长输出保留各流首尾，返回 truncated、stdoutBytes、stderrBytes 与 totalBytes，本地运行时将完整记录转存为工具产物。',
+            '在工作区执行命令。长输出返回首尾、字节数及 truncated，本地另存捕获日志。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -259,8 +261,8 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               timeoutMs: {
                 type: 'integer',
                 description:
-                  'Timeout in ms, default ' + Math.min(DEFAULT_TIMEOUT_MS, readCfg().maxTimeoutMs ?? 600000) +
-                  ', configured maximum ' + (readCfg().maxTimeoutMs ?? 600000),
+                  '最少 1000 ms，默认 ' + Math.min(DEFAULT_TIMEOUT_MS, readCfg().maxTimeoutMs ?? 600000) +
+                  '，上限 ' + (readCfg().maxTimeoutMs ?? 600000),
               },
             },
             required: ['command'],
@@ -319,12 +321,159 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
         },
       );
 
-      // 2. start_background_command
+      const start: CapabilityHandler = async (args, ctx) => {
+        const command = String(args.command ?? '').trim();
+        if (!command) throw new Error('command 不能为空');
+        const owner = ctx.sessionId ?? ctx.taskId;
+        if (!owner) throw new Error('Missing session');
+        const owned = [...processes.entries()].filter(([, p]) => p.owner === owner);
+        if (owned.length >= 8) {
+          for (const [k, v] of owned) if (v.status === 'exited') processes.delete(k);
+          if (owned.every(([, v]) => v.status === 'running'))
+            throw new Error('Session process limit reached');
+        }
+
+        const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, readCfg());
+        const child = spawn(execSpec.file, execSpec.args, {
+          cwd: ctx.workspaceDir,
+          env: buildSanitizedEnv(),
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+          detached: process.platform !== 'win32',
+        });
+        const id = newId('proc');
+        const entry: ManagedBgProcess = {
+          owner,
+          id,
+          command,
+          cwd: ctx.workspaceDir,
+          sandboxBackend: execSpec.backend,
+          child,
+          outputBuffer: '',
+          status: 'running',
+          exitCode: null,
+          startedAt: new Date().toISOString(),
+        };
+        const appendChunk = (chunk: Buffer) => {
+          entry.outputBuffer += chunk.toString('utf8');
+          if (entry.outputBuffer.length > MAX_BUFFER_CHARS) {
+            entry.outputBuffer = entry.outputBuffer.slice(-MAX_BUFFER_CHARS);
+          }
+        };
+        child.stdout?.on('data', appendChunk);
+        child.stderr?.on('data', appendChunk);
+        child.on('error', (err) => {
+          entry.status = 'exited';
+          entry.exitCode = 1;
+          entry.outputBuffer += `\n[spawn error] ${err.message}`;
+        });
+        child.on('exit', (code) => {
+          entry.status = 'exited';
+          entry.exitCode = code;
+        });
+        processes.set(id, entry);
+
+        try {
+          await once(child, 'spawn');
+        } catch (error) {
+          processes.delete(id);
+          throw error;
+        }
+        await new Promise((r) => setTimeout(r, 400));
+
+        return {
+          output: {
+            processId: id,
+            pid: child.pid ?? null,
+            sandboxBackend: execSpec.backend,
+            status: entry.status,
+            exitCode: entry.exitCode,
+            initialOutput: entry.outputBuffer.slice(-4096),
+          },
+          summary: `已启动后台进程 ${id} [${execSpec.backend}]：${command.slice(0, 48)}`,
+        };
+      };
+
+      const output: CapabilityHandler = async (args, ctx) => {
+        const id = String(args.processId ?? '');
+        const entry = processes.get(id);
+        if (!entry || entry.owner !== (ctx.sessionId ?? ctx.taskId))
+          throw new Error('Unknown background process');
+        const tail = Math.min(Math.max(Number(args.tailChars ?? 6000), 200), MAX_BUFFER_CHARS);
+        return {
+          output: {
+            processId: entry.id,
+            command: entry.command,
+            sandboxBackend: entry.sandboxBackend,
+            status: entry.status,
+            exitCode: entry.exitCode,
+            output: entry.outputBuffer.slice(-tail),
+          },
+          summary: `读取进程 ${id} 日志（状态：${entry.status}）`,
+        };
+      };
+
+      const stop: CapabilityHandler = async (args, ctx) => {
+        const id = String(args.processId ?? '');
+        const entry = processes.get(id);
+        if (!entry || entry.owner !== (ctx.sessionId ?? ctx.taskId))
+          throw new Error('Unknown background process');
+        if (entry.status === 'running') {
+          await stopAndWait(entry.child);
+          entry.status = 'exited';
+        }
+        return {
+          output: { processId: id, stopped: true, exitCode: entry.exitCode },
+          summary: `已停止后台进程 ${id}`,
+        };
+      };
+
+      kernel.registerScopedCapability(
+        scope,
+        makeCoreContract({
+          id: 'core.manage_process',
+          name: 'manage_process',
+          exposure: 'core',
+          pluginId,
+          effectClass: 'irreversible',
+          description: '管理当前会话后台进程（最多 8 个）。start 需 command，output/stop 需 processId，list 列出状态。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', enum: ['start', 'output', 'stop', 'list'] },
+              command: { type: 'string' },
+              processId: { type: 'string' },
+              tailChars: { type: 'integer', description: '日志末尾字符数，默认 6000，范围 200–32768' },
+            },
+            required: ['action'],
+            additionalProperties: false,
+          },
+        }),
+        async (args, ctx) => {
+          switch (args.action) {
+            case 'start': return start(args, ctx);
+            case 'output': return output(args, ctx);
+            case 'stop': return stop(args, ctx);
+            case 'list': {
+              const owner = ctx.sessionId ?? ctx.taskId;
+              const items = [...processes.values()]
+                .filter(p => p.owner === owner)
+                .map(({ id, command, status, exitCode, startedAt, sandboxBackend }) =>
+                  ({ processId: id, command, status, exitCode, startedAt, sandboxBackend }));
+              return { output: { processes: items }, summary: `当前会话有 ${items.length} 个后台进程记录` };
+            }
+            default: throw new Error('Unknown process action');
+          }
+        },
+      );
+
+      // Legacy contracts share the same handlers, ownership checks and process table.
       kernel.registerScopedCapability(
         scope,
         makeCoreContract({
           id: 'core.start_background_command',
           name: 'start_background_command',
+          exposure: 'deferred',
           pluginId,
           effectClass: 'irreversible',
           description:
@@ -337,117 +486,36 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             required: ['command'],
           },
         }),
-        async (args, ctx) => {
-          const command = String(args.command ?? '').trim();
-          if (!command) throw new Error('command 不能为空');
-          const owner = ctx.sessionId ?? ctx.taskId;
-          if (!owner) throw new Error('Missing session');
-          const owned = [...processes.entries()].filter(([, p]) => p.owner === owner);
-          if (owned.length >= 8) {
-            for (const [k, v] of owned) if (v.status === 'exited') processes.delete(k);
-            if (owned.every(([, v]) => v.status === 'running'))
-              throw new Error('Session process limit reached');
-          }
-
-          const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, readCfg());
-          const child = spawn(execSpec.file, execSpec.args, {
-            cwd: ctx.workspaceDir,
-            env: buildSanitizedEnv(),
-            stdio: ['ignore', 'pipe', 'pipe'],
-            detached: process.platform !== 'win32',
-          });
-          const id = newId('proc');
-          const entry: ManagedBgProcess = {
-            owner,
-            id,
-            command,
-            cwd: ctx.workspaceDir,
-            sandboxBackend: execSpec.backend,
-            child,
-            outputBuffer: '',
-            status: 'running',
-            exitCode: null,
-            startedAt: new Date().toISOString(),
-          };
-          const appendChunk = (chunk: Buffer) => {
-            entry.outputBuffer += chunk.toString('utf8');
-            if (entry.outputBuffer.length > MAX_BUFFER_CHARS) {
-              entry.outputBuffer = entry.outputBuffer.slice(-MAX_BUFFER_CHARS);
-            }
-          };
-          child.stdout?.on('data', appendChunk);
-          child.stderr?.on('data', appendChunk);
-          child.on('error', (err) => {
-            entry.status = 'exited';
-            entry.exitCode = 1;
-            entry.outputBuffer += `\n[spawn error] ${err.message}`;
-          });
-          child.on('exit', (code) => {
-            entry.status = 'exited';
-            entry.exitCode = code;
-          });
-          processes.set(id, entry);
-
-          await new Promise((r) => setTimeout(r, 400));
-
-          return {
-            output: {
-              processId: id,
-              pid: child.pid ?? null,
-              sandboxBackend: execSpec.backend,
-              status: entry.status,
-              exitCode: entry.exitCode,
-              initialOutput: entry.outputBuffer.slice(-4096),
-            },
-            summary: `已启动后台进程 ${id} [${execSpec.backend}]：${command.slice(0, 48)}`,
-          };
-        },
+        start,
       );
 
-      // 3. read_background_output
       kernel.registerScopedCapability(
         scope,
         makeCoreContract({
           id: 'core.read_background_output',
           name: 'read_background_output',
+          exposure: 'deferred',
           pluginId,
           effectClass: 'read_only',
-          description: '查看由 start_background_command 启动的后台进程状态与最新输出日志。',
+          description: '读当前会话后台进程状态和日志。',
           inputSchema: {
             type: 'object',
             properties: {
-              processId: { type: 'string', description: '后台进程 ID' },
-              tailChars: { type: 'integer', description: '返回末尾字符数，默认 6000' },
+              processId: { type: 'string' },
+              tailChars: { type: 'integer', description: '默认 6000，范围 200–32768' },
             },
             required: ['processId'],
           },
         }),
-        async (args, ctx) => {
-          const id = String(args.processId ?? '');
-          const entry = processes.get(id);
-          if (!entry || entry.owner !== (ctx.sessionId ?? ctx.taskId))
-            throw new Error('Unknown background process');
-          const tail = Math.min(Math.max(Number(args.tailChars ?? 6000), 200), MAX_BUFFER_CHARS);
-          return {
-            output: {
-              processId: entry.id,
-              command: entry.command,
-              sandboxBackend: entry.sandboxBackend,
-              status: entry.status,
-              exitCode: entry.exitCode,
-              output: entry.outputBuffer.slice(-tail),
-            },
-            summary: `读取进程 ${id} 日志（状态：${entry.status}）`,
-          };
-        },
+        output,
       );
 
-      // 4. stop_background_command
       kernel.registerScopedCapability(
         scope,
         makeCoreContract({
           id: 'core.stop_background_command',
           name: 'stop_background_command',
+          exposure: 'deferred',
           pluginId,
           effectClass: 'idempotent',
           description: '停止一个运行中的后台进程。',
@@ -459,20 +527,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             required: ['processId'],
           },
         }),
-        async (args, ctx) => {
-          const id = String(args.processId ?? '');
-          const entry = processes.get(id);
-          if (!entry || entry.owner !== (ctx.sessionId ?? ctx.taskId))
-            throw new Error('Unknown background process');
-          if (entry.status === 'running') {
-            await stopAndWait(entry.child);
-            entry.status = 'exited';
-          }
-          return {
-            output: { processId: id, stopped: true, exitCode: entry.exitCode },
-            summary: `已停止后台进程 ${id}`,
-          };
-        },
+        stop,
       );
     },
   };

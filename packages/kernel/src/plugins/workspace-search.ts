@@ -65,16 +65,16 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
         makeCoreContract({
           id: 'core.glob_files',
           name: 'glob_files',
+          exposure: 'core',
           pluginId,
           effectClass: 'read_only',
-          description:
-            '按通配符模式快速查找工作区文件（如 "**/*.ts"、"src/*.tsx"、"*config*"），自动忽略 node_modules/.git/dist。',
+          description: '按通配符找文件，最多 12 层，跳过 node_modules/.git/dist 等。',
           inputSchema: {
             type: 'object',
             properties: {
-              pattern: { type: 'string', description: '文件匹配模式，如 "**/*.ts" 或 "*.json"' },
-              path: { type: 'string', description: '可选：限定子目录，默认 "."' },
-              maxResults: { type: 'integer', description: '最多返回条数，默认 80，最大 200' },
+              pattern: { type: 'string', description: '如 **/*.ts' },
+              path: { type: 'string', description: '子目录，默认 .' },
+              maxResults: { type: 'integer', description: '默认 80，最多 200' },
             },
             required: ['pattern'],
           },
@@ -127,18 +127,19 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
         makeCoreContract({
           id: 'core.grep_search',
           name: 'grep_search',
+          exposure: 'core',
           pluginId,
           effectClass: 'read_only',
-          description: '在工作区代码中按关键词或正则表达式搜索匹配行，返回文件路径、行号与命中内容。',
+          description: '默认忽略大小写搜字面量，返回行号和 260 字符预览。最多 800 个 ≤1 MiB 文本文件。',
           inputSchema: {
             type: 'object',
             properties: {
-              query: { type: 'string', description: '搜索关键词或正则表达式' },
-              path: { type: 'string', description: '可选：限定目录或单个文件，默认 "."' },
-              filePattern: { type: 'string', description: '可选：文件名通配过滤，如 "*.ts"' },
-              isRegex: { type: 'boolean', description: '是否将 query 作为正则，默认 false（字面匹配）' },
-              caseSensitive: { type: 'boolean', description: '是否区分大小写，默认 false' },
-              maxMatches: { type: 'integer', description: '最多返回匹配行，默认 60，最大 150' },
+              query: { type: 'string' },
+              path: { type: 'string', description: '文件或目录，默认 .' },
+              filePattern: { type: 'string', description: '如 *.ts' },
+              isRegex: { type: 'boolean' },
+              caseSensitive: { type: 'boolean' },
+              maxMatches: { type: 'integer', description: '默认 60，最多 150 行' },
             },
             required: ['query'],
           },
