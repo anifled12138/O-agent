@@ -8,7 +8,9 @@
     "gen:icon": "node scripts/gen-icon.mjs",
     "start": "electron .",
     "dev": "electron .",
-    "package": "node scripts/package.mjs"
+    "package": "node scripts/package.mjs",
+    "package:zip": "node scripts/package.mjs --zip-only",
+    "smoke": "node scripts/smoke.mjs"
   },
   "devDependencies": {
     "electron": "44.3.0",
@@ -21,8 +23,7 @@
       "output": "../../release/desktop"
     },
     "files": [
-      "main.cjs",
-      "preload.cjs",
+      "*.cjs",
       "assets/**/*"
     ],
     "extraResources": [
@@ -66,6 +67,15 @@
         "dir"
       ],
       "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "artifactName": "O-Agent-Setup-x64.exe",
+      "oneClick": true,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false
+    },
+    "toolsets": {
+      "nsis": "0.0.0"
     }
   }
 }

@@ -1,0 +1,6 @@
+abi <abi/4.0>,
+#include <tunables/global>
+profile o-agent-node /opt/agent-harness-v2/node flags=(unconfined) {
+    userns,
+    include if exists <local/o-agent-node>
+}

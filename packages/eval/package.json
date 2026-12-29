@@ -15,6 +15,7 @@
     "@harness/kernel": "2.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "golden": "cd ../.. && tsx --tsconfig tsconfig.typecheck.json benchmarks/run.ts"
   }
 }

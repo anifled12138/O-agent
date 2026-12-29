@@ -18,7 +18,7 @@ concurrency:
 jobs:
   verify-ubuntu:
     name: Typecheck, Test & Build (Ubuntu)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -58,15 +58,26 @@ jobs:
           test -x "$HARNESS_BROWSER_PATH"
           HARNESS_BROWSER_UI=1 HARNESS_BROWSER_E2E=1 npm test -- apps/server/tests/browser
 
+      - name: Offline engineering benchmarks with sandboxed Chrome
+        run: |
+          export HARNESS_BROWSER_PATH="$(command -v google-chrome)"
+          node_modules/.bin/tsc -p benchmarks/tsconfig.json
+          npm -w @harness/eval run golden -- --out benchmarks/data --concurrency 2 --baseline benchmarks/mock-baseline.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: golden-mock
+          path: benchmarks/data/
+          if-no-files-found: error
+
       - name: Package and smoke-test Linux runtime
-        if: inputs.source_ref != ''
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_REF"
           stage="$RUNNER_TEMP/linux-runtime"
           mkdir -p "$stage"
-          git archive HEAD package.json package-lock.json apps packages deploy README.md LICENSE | tar -x -C "$stage"
+          git archive HEAD package.json package-lock.json tsconfig.base.json tsconfig.typecheck.json apps packages deploy benchmarks README.md LICENSE | tar -x -C "$stage"
           cp --parents -R apps/server/dist apps/web/dist packages/*/dist "$stage"
           (
             cd "$stage"
@@ -84,14 +95,44 @@ jobs:
           curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:18787/api/v2/health
           curl --fail http://127.0.0.1:18787/ -o page.html
           cmp apps/web/dist/index.html page.html
+          kill "$pid"
+          wait "$pid"
+          trap - EXIT
+          export HARNESS_BROWSER_PATH="$(command -v google-chrome)"
+          bash deploy/ubuntu/deploy.sh --prebuilt
+          sudo systemd-analyze verify /etc/systemd/system/agent-harness-v2*.service /etc/systemd/system/agent-harness-v2-backup.timer
+          sudo systemctl restart agent-harness-v2
+          sudo systemctl is-active agent-harness-v2 agent-harness-v2-backup.timer
+          sudo find /var/backups/o-agent -name 'harness-*.db' -size +0c | grep -q .
+          curl -fsS http://127.0.0.1:8787/api/v2/health | jq -e '.ok and .authRequired'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/v2/eval/health)" = 401
         env:
-          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_REF: ${{ inputs.source_ref || github.sha }}
       - uses: actions/upload-artifact@v4
         if: inputs.source_ref != ''
         with:
           name: o-agent-cloud-runtime
           path: o-agent-cloud-runtime.tar.gz*
           if-no-files-found: error
+
+  verify-container:
+    name: Docker Compose, Chromium, isolation and backup
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
+      - name: Build and probe authenticated container
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          trap 'bash deploy/compose.sh logs --tail 80; bash deploy/compose.sh down -v' EXIT
+          bash deploy/compose.sh
+          bash deploy/compose.sh exec -T runtime node deploy/probe.mjs smoke
+          bash deploy/compose.sh exec -T backup node deploy/backup.mjs
+          curl -fsS http://127.0.0.1:8787/api/v2/health | jq -e '.ok and .authRequired'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/v2/eval/health)" = 401
 
   verify-windows:
     name: Typecheck & Test (Windows)
@@ -117,25 +158,32 @@ jobs:
       - name: Run unit & harness tests
         run: npm test
 
-      - name: Build and smoke-test portable Windows desktop
-        if: inputs.source_ref != ''
+      - name: Build and launch portable ZIP and installed NSIS application
         shell: pwsh
+        timeout-minutes: 20
         env:
-          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_REF: ${{ inputs.source_ref || github.sha }}
         run: |
           if ((git rev-parse HEAD) -ne $env:SOURCE_REF) { throw 'Unexpected source commit' }
-          npm run build:desktop
-          if ($LASTEXITCODE) { throw 'Desktop build failed' }
-          $bundle = 'release/desktop/win-unpacked'
-          Set-Content -Path "$bundle/BUILD-INFO" -Value "source_commit=$env:SOURCE_REF" -Encoding ascii -NoNewline
-          $zip = 'O-Agent-Windows-x64.zip'
-          7z a -tzip $zip "./$bundle/*"
-          if ($LASTEXITCODE) { throw 'ZIP creation failed' }
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -Path "$zip.sha256" -Value "$hash  $zip" -Encoding ascii
+          npm.cmd run build:desktop
+          if ($LASTEXITCODE) { throw 'Desktop build or ZIP smoke failed' }
+          $target = Join-Path $env:RUNNER_TEMP 'o-agent-install'
+          $setup = Start-Process -FilePath release/desktop/O-Agent-Setup-x64.exe -ArgumentList "/S /D=$target" -Wait -PassThru -WindowStyle Hidden
+          if ($setup.ExitCode) { throw 'Installer failed' }
+          try {
+            node apps/desktop/scripts/smoke.mjs "$target/O-Agent.exe"
+            if ($LASTEXITCODE) { throw 'Installed desktop smoke failed' }
+          } finally {
+            $remove = Start-Process -FilePath "$target/Uninstall O-Agent.exe" -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
+            if ($remove.ExitCode -or (Test-Path "$target/O-Agent.exe")) { throw 'Uninstall failed' }
+          }
       - uses: actions/upload-artifact@v4
         if: inputs.source_ref != ''
         with:
           name: o-agent-windows-desktop
-          path: O-Agent-Windows-x64.zip*
+          path: |
+            release/desktop/O-Agent-Windows-x64.zip*
+            release/desktop/O-Agent-Setup-x64.exe
+            release/desktop/O-Agent-Setup-x64.exe.sha256
+            release/desktop/windows-update.json
           if-no-files-found: error

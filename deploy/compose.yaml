@@ -1,0 +1,45 @@
+name: o-agent
+services:
+  runtime:
+    image: o-agent:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    env_file: .env
+    pull_policy: build
+    init: true
+    restart: unless-stopped
+    read_only: true
+    shm_size: 512mb
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./sandbox.json
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - data:/var/lib/o-agent
+    tmpfs:
+      - /tmp:mode=1777,size=512m
+  backup:
+    image: o-agent:local
+    pull_policy: never
+    depends_on:
+      runtime:
+        condition: service_healthy
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      disable: true
+    volumes:
+      - data:/var/lib/o-agent:ro
+      - backups:/var/backups/o-agent
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    command: ["sh","-ec","while true; do node deploy/backup.mjs; sleep 86400; done"]
+volumes:
+  data:
+  backups:
