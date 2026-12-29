@@ -20,6 +20,7 @@ import {
   type PermissionProfile,
   type ProviderItem,
   type RuntimeNodeInfo,
+  type SteeringMessageView,
   type WorkspaceFile,
 } from '../api';
 import { workspaceContextApi, type WorkspaceProjectContextView } from '../services/workbenchApi';
@@ -239,6 +240,21 @@ export function useActiveSession(params: {
               : [...draft.toolCalls, ev.tool],
           };
           setStreamingMsg(draft);
+        } else if (ev.type === 'tool_output_delta') {
+          const MAX_LIVE_STREAM_CHARS = 12_000;
+          draft = {
+            ...draft,
+            toolCalls: draft.toolCalls.map((t) => {
+              if (t.id !== ev.toolCallId) return t;
+              const combined = `${t.streamOutput ?? ''}${ev.chunk}`;
+              const trimmed =
+                combined.length > MAX_LIVE_STREAM_CHARS
+                  ? combined.slice(-MAX_LIVE_STREAM_CHARS)
+                  : combined;
+              return { ...t, streamOutput: trimmed };
+            }),
+          };
+          setStreamingMsg(draft);
         } else if (ev.type === 'tool_result') {
           draft = {
             ...draft,
@@ -254,7 +270,6 @@ export function useActiveSession(params: {
           void refreshGlobal();
         } else if (ev.type === 'done') {
           setStreamingMsg(null);
-          setPendingSteerCount(0);
           if (ev.runStatus) {
             const nextStatus = mapRunStatusToSessionStatus(ev.runStatus);
             setSessions((prev) =>
@@ -266,6 +281,12 @@ export function useActiveSession(params: {
           );
           void refreshGlobal();
           void loadSessionDetailRef.current(sessionId);
+          // Re-check shortly in case a queued follow-up turn auto-started right after this run closed
+          setTimeout(() => {
+            if (activeSessionIdRef.current === sessionId && !abortRef.current && !reconnectAbortRef.current) {
+              void loadSessionDetailRef.current(sessionId);
+            }
+          }, 350);
         } else if (ev.type === 'error') {
           showToast(ev.error, true);
         }
@@ -287,6 +308,7 @@ export function useActiveSession(params: {
             pendingApprovals?: PendingApproval[];
             pendingEffects?: PendingEffect[];
             pendingQuestions?: PendingQuestion[];
+            pendingSteering?: SteeringMessageView[];
             contextStats?: ContextStats;
           }>(`/api/v2/sessions/${id}`),
           apiFetch<{ files: WorkspaceFile[] }>(`/api/v2/sessions/${id}/files`).catch(() => ({ files: [] })),
@@ -297,6 +319,11 @@ export function useActiveSession(params: {
         setPendingApprovals(res.pendingApprovals ?? []);
         setEffects({ session: id, rows: res.pendingEffects ?? [] });
         setPendingQuestions(res.pendingQuestions ?? []);
+        if (Array.isArray(res.pendingSteering)) {
+          setPendingSteerCount(res.pendingSteering.length);
+        } else if (!res.isRunning) {
+          setPendingSteerCount(0);
+        }
         setContextStats(res.contextStats ?? null);
         setWorkspaceFiles(filesRes.files ?? []);
         setWorkspaceContext(wsCtx);

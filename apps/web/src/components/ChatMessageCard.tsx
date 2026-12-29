@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -254,6 +254,35 @@ export interface MessagePluginHostContext {
   onResetPanelQuarantine?: (pluginId: string, panelId: string) => void;
 }
 
+interface CommandOutputSummary {
+  command?: string;
+  exitCode?: number | null;
+  timedOut?: boolean;
+  timeoutMs?: number;
+  truncated?: boolean;
+  stdout?: string;
+  stderr?: string;
+  sandboxBackend?: string;
+}
+
+function extractCommandOutput(name: string, output: unknown): CommandOutputSummary | null {
+  if (name !== 'run_command' || !output || typeof output !== 'object') return null;
+  const o = output as Record<string, unknown>;
+  if (typeof o.stdout !== 'string' && typeof o.stderr !== 'string' && o.exitCode === undefined) {
+    return null;
+  }
+  return {
+    command: typeof o.command === 'string' ? o.command : undefined,
+    exitCode: typeof o.exitCode === 'number' || o.exitCode === null ? o.exitCode : undefined,
+    timedOut: o.timedOut === true,
+    timeoutMs: typeof o.timeoutMs === 'number' ? o.timeoutMs : undefined,
+    truncated: o.truncated === true,
+    stdout: typeof o.stdout === 'string' ? o.stdout : '',
+    stderr: typeof o.stderr === 'string' ? o.stderr : '',
+    sandboxBackend: typeof o.sandboxBackend === 'string' ? o.sandboxBackend : undefined,
+  };
+}
+
 function ToolCallRow({
   tool,
   pluginCtx,
@@ -263,15 +292,24 @@ function ToolCallRow({
 }) {
   const diff = extractDiff(tool.output);
   const uiArtifact = extractUiArtifact(tool.output);
+  const cmdOut = extractCommandOutput(tool.name, tool.output);
+  const liveStream = tool.status === 'running' ? tool.streamOutput ?? '' : '';
   const matchedPanels =
     tool.status === 'done' && pluginCtx?.matchToolCards ? pluginCtx.matchToolCards(tool.name) : [];
-  const hasRichCard = Boolean(diff || uiArtifact || matchedPanels.length > 0);
+  const hasRichCard = Boolean(diff || uiArtifact || matchedPanels.length > 0 || liveStream.length > 0);
   const [open, setOpen] = useState(hasRichCard);
+  const livePreRef = useRef<HTMLPreElement | null>(null);
 
-  // Auto-expand when diff or UI artifact arrives asynchronously on live `tool_result`
+  // Auto-expand when diff, UI artifact, or live command stream arrives asynchronously
   useEffect(() => {
     if (hasRichCard) setOpen(true);
   }, [hasRichCard]);
+
+  // Keep live terminal output pinned to tail without scrolling outer chat container
+  useEffect(() => {
+    const el = livePreRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [liveStream]);
 
   return (
     <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 overflow-hidden text-xs">
@@ -292,6 +330,11 @@ function ToolCallRow({
           <span className="font-medium text-zinc-800 dark:text-zinc-200 truncate">
             {tool.summary || toolFriendlyLabel(tool.name)}
           </span>
+          {liveStream.length > 0 && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-medium shrink-0">
+              实时输出
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2 shrink-0 text-zinc-400">
           {diff && (
@@ -307,6 +350,22 @@ function ToolCallRow({
 
       {open && (
         <div className="border-t border-zinc-200 dark:border-zinc-800 px-3 py-2.5 space-y-2.5 bg-white dark:bg-zinc-950/70">
+          {liveStream.length > 0 && (
+            <div className="rounded-lg border border-zinc-800 bg-zinc-950 text-zinc-100 overflow-hidden">
+              <div className="px-2.5 py-1 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between text-[10px] font-mono text-zinc-400">
+                <span className="truncate">
+                  {typeof tool.args.command === 'string' ? `$ ${tool.args.command}` : tool.name}
+                </span>
+                <span className="text-indigo-400 shrink-0 ml-2">streaming</span>
+              </div>
+              <pre
+                ref={livePreRef}
+                className="p-2.5 m-0 max-h-48 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-zinc-200"
+              >
+                {liveStream}
+              </pre>
+            </div>
+          )}
           {diff && <DiffViewer diff={diff} />}
           {uiArtifact && <UiArtifactCard artifact={uiArtifact} />}
           {matchedPanels.map((panel) => (
@@ -330,7 +389,46 @@ function ToolCallRow({
               />
             </div>
           ))}
-          {!diff && !uiArtifact && matchedPanels.length === 0 && (
+          {cmdOut && liveStream.length === 0 && (
+            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-zinc-100 overflow-hidden">
+              <div className="px-2.5 py-1.5 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between gap-2 text-[11px] font-mono">
+                <span className="text-zinc-300 truncate">
+                  $ {cmdOut.command || String(tool.args.command ?? '')}
+                </span>
+                <span className="flex items-center gap-1.5 shrink-0">
+                  {cmdOut.timedOut && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px]">
+                      超时 {cmdOut.timeoutMs ? `${cmdOut.timeoutMs}ms` : ''}
+                    </span>
+                  )}
+                  {cmdOut.truncated && (
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-700 text-zinc-300 text-[10px]">
+                      已截断
+                    </span>
+                  )}
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] ${
+                      cmdOut.exitCode === 0
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-rose-500/20 text-rose-300'
+                    }`}
+                  >
+                    exit {cmdOut.exitCode ?? '?'}
+                  </span>
+                </span>
+              </div>
+              {(cmdOut.stdout || cmdOut.stderr) ? (
+                <pre className="p-2.5 m-0 max-h-56 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-zinc-200">
+                  {[cmdOut.stdout, cmdOut.stderr ? `[stderr]\n${cmdOut.stderr}` : '']
+                    .filter(Boolean)
+                    .join('\n')}
+                </pre>
+              ) : (
+                <div className="px-2.5 py-2 text-[11px] font-mono text-zinc-500">(无标准输出)</div>
+              )}
+            </div>
+          )}
+          {!diff && !uiArtifact && !cmdOut && matchedPanels.length === 0 && liveStream.length === 0 && (
             <div>
               <div className="text-[11px] text-zinc-400 mb-1">参数</div>
               <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
@@ -339,9 +437,11 @@ function ToolCallRow({
             </div>
           )}
           {tool.error && (
-            <div className="text-rose-600 dark:text-rose-400 text-[11px] font-mono">{tool.error}</div>
+            <div className="text-rose-600 dark:text-rose-400 text-[11px] font-mono whitespace-pre-wrap break-words">
+              {tool.error}
+            </div>
           )}
-          {!diff && !uiArtifact && matchedPanels.length === 0 && tool.output !== undefined && (
+          {!diff && !uiArtifact && !cmdOut && matchedPanels.length === 0 && tool.output !== undefined && (
             <div>
               <div className="text-[11px] text-zinc-400 mb-1">返回结果</div>
               <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-56 whitespace-pre-wrap">

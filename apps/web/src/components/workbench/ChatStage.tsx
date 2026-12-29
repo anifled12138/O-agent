@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react';
-import { AlertTriangle, Compass, KeyRound, Play, Sparkles } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, ChevronDown, ChevronRight, Compass, KeyRound, Play, Sparkles } from 'lucide-react';
 import type {
   ChatMessageItem,
   ChatSession,
@@ -138,9 +138,11 @@ export function ChatStage({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const [showCompactedSummary, setShowCompactedSummary] = useState(false);
 
   useEffect(() => {
     stickToBottomRef.current = true;
+    setShowCompactedSummary(false);
   }, [activeSession?.id]);
 
   useEffect(() => {
@@ -168,9 +170,33 @@ export function ChatStage({
       >
         <div className="max-w-3xl mx-auto space-y-6">
           {activeSession?.compactedSummary && (
-            <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 px-3.5 py-2.5 text-xs text-zinc-500 dark:text-zinc-400">
-              <span className="font-medium text-zinc-700 dark:text-zinc-300">早期上下文已摘要压缩：</span>
-              <span className="ml-1">{activeSession.compactedSummary.slice(0, 140)}…</span>
+            <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 text-xs text-zinc-500 dark:text-zinc-400 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowCompactedSummary((v) => !v)}
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-zinc-100/70 dark:hover:bg-zinc-800/40 transition"
+              >
+                <div className="min-w-0 truncate">
+                  <span className="font-medium text-zinc-700 dark:text-zinc-300">早期上下文已摘要压缩：</span>
+                  <span className="ml-1">
+                    {activeSession.compactedSummary.replace(/\s+/g, ' ').slice(0, 120)}
+                    {activeSession.compactedSummary.length > 120 ? '…' : ''}
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400 shrink-0">
+                  {showCompactedSummary ? '收起' : '展开详情'}
+                  {showCompactedSummary ? (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  )}
+                </span>
+              </button>
+              {showCompactedSummary && (
+                <pre className="px-3.5 py-2.5 border-t border-zinc-200/70 dark:border-zinc-800 bg-white/70 dark:bg-zinc-950/60 text-[11px] font-mono leading-relaxed text-zinc-600 dark:text-zinc-300 whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
+                  {activeSession.compactedSummary}
+                </pre>
+              )}
             </div>
           )}
 

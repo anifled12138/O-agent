@@ -143,6 +143,7 @@ export interface ToolCallTrace {
   status: 'running' | 'done' | 'error';
   summary?: string;
   output?: unknown;
+  streamOutput?: string;
   error?: string;
   durationMs?: number;
 }
@@ -741,6 +742,7 @@ export type ChatStreamEvent =
   | { type: 'question_required'; question: PendingQuestion }
   | { type: 'question_resolved'; questionId: string; answer: string }
   | { type: 'tool_start'; tool: ToolCallTrace }
+  | { type: 'tool_output_delta'; toolCallId: string; toolName: string; stream: 'stdout' | 'stderr'; chunk: string }
   | { type: 'tool_result'; tool: ToolCallTrace }
   | { type: 'artifact_created'; artifact: RunArtifactView }
   | { type: 'verification_completed'; report: VerificationReportView }
