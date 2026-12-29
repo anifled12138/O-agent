@@ -6,6 +6,7 @@ export interface ModelLimits {
   output?: number;
   vision?: boolean;
   reasoning?: boolean;
+  thinkingMode?: 'adaptive' | 'budget' | 'level' | 'boolean';
   efforts?: string[];
   tools?: boolean;
 }
@@ -38,6 +39,23 @@ export function catalog(kind: ProviderKind, id: string): ModelLimits {
     return { native: 1047576, output: 32768, vision: true, reasoning: false };
   if (kind === 'deepseek' && ['deepseek-flash','deepseek-v4-flash','deepseek-v4-flash-vision-exp','deepseek-v4-pro'].includes(id))
     return { native: 1000000, output: 384000, reasoning: true, vision:id !== 'deepseek-v4-pro', tools:true, efforts: ['off','low','high','max'] };
+  if (kind === 'openai' && /^(o1|o3|o3-mini|o4-mini)$/.test(name))
+    return { reasoning: true, efforts: ['low','medium','high'] };
+  if (kind === 'gemini') {
+    if (/^gemini-2\.5-(pro|flash|flash-lite)(-preview)?$/.test(name))
+      return { reasoning: true, thinkingMode: 'budget', efforts: [...(name.includes('pro') ? [] : ['off']), 'low','medium','high'] };
+    if (/^gemini-3(\.\d+)?-(pro|flash|flash-lite)(-preview)?$/.test(name))
+      return { reasoning: true, thinkingMode: 'level', efforts: [
+        ...(name.includes('flash') ? ['minimal'] : []), 'low', ...(name.startsWith('gemini-3-pro') ? [] : ['medium']), 'high',
+      ] };
+  }
+  if (kind === 'anthropic') {
+    const claude = name.replace(/-(\d{8}|latest)$/, '');
+    if (/^claude-(3-7-sonnet|(sonnet|opus|haiku)-4(-[015])?)$/.test(claude))
+      return { reasoning: true, thinkingMode: 'budget', efforts: ['off','low','medium','high'] };
+    if (/^claude-(sonnet|opus)-4-6$/.test(claude))
+      return { reasoning: true, thinkingMode: 'adaptive', efforts: ['low','medium','high', ...(claude.includes('opus') ? ['max'] : [])] };
+  }
   return {};
 }
 
@@ -50,7 +68,7 @@ export function defaultWindow(kind: ProviderKind, base: string) {
   return kind === 'ollama' || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])[:/]/i.test(base + '/') ? 8192 : 65536;
 }
 
-const rankedEfforts = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const rankedEfforts = ['on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 export function allowsEffort(limits: ModelLimits | undefined, effort: string) {
   const levels = limits?.efforts;
@@ -70,6 +88,7 @@ export function resolveAutoEffort(limits: ModelLimits | undefined, target = 'low
 export function constrain(m: ModelOption, kind: ProviderKind, base: string, remote: ModelLimits = {}): ModelOption {
   const known = catalog(kind, m.id);
   const limits = { ...known, ...remote };
+  if (kind === 'ollama' && limits.reasoning && !limits.efforts) limits.efforts = ['off', 'on'];
   if (known.native && remote.native) limits.native = Math.min(known.native, remote.native);
   if (known.tools === false) limits.tools = false;
   if (known.reasoning === false) limits.reasoning = false;
@@ -99,10 +118,32 @@ export function constrain(m: ModelOption, kind: ProviderKind, base: string, remo
 export function applyGeneration(body: Record<string, unknown>, config: ProviderConfig, requested?: number, selected?: string) {
   const max = Math.min(positive(requested) ?? Infinity, positive(config.maxTokens) ?? Infinity);
   const modern = config.kind === 'openai' && /^(gpt-[5-9]|o[134])/.test(config.model);
-  if (Number.isFinite(max)) body[modern ? 'max_completion_tokens' : 'max_tokens'] = max;
+  const nativeGemini = config.kind === 'gemini' && !/\/openai\/?$/.test(config.baseUrl);
+  if (Number.isFinite(max)) {
+    if (nativeGemini) body.generationConfig = { ...body.generationConfig as object, maxOutputTokens: max };
+    else if (config.kind === 'ollama') body.options = { ...body.options as object, num_predict: max };
+    else body[modern ? 'max_completion_tokens' : 'max_tokens'] = max;
+  }
   if (modern) delete body.temperature;
   const effort = config.effort === 'auto' ? resolveAutoEffort(config.limits, selected) : config.effort;
-  if (!effort || !config.limits?.efforts?.includes(effort)) return;
+  if (!effort || !allowsEffort(config.limits, effort)) return;
+  const mode = config.limits?.thinkingMode ?? catalog(config.kind, config.model).thinkingMode;
+  const budget = effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 8192;
+  if (config.kind === 'gemini') {
+    if (!nativeGemini) {
+      body.reasoning_effort = effort === 'off' ? 'none' : effort;
+      return;
+    }
+    const thinkingConfig = mode === 'budget'
+      ? { thinkingBudget: effort === 'off' ? 0 : Math.min(budget, Math.max(1, max - 1)) }
+      : { thinkingLevel: effort.toUpperCase() };
+    body.generationConfig = { ...body.generationConfig as object, thinkingConfig };
+    return;
+  }
+  if (config.kind === 'ollama') {
+    body.think = mode === 'level' ? effort : !['off','none'].includes(effort);
+    return;
+  }
   if (config.kind === 'deepseek') {
     body.thinking = { type: effort === 'off' ? 'disabled' : 'enabled' };
     if (effort !== 'off') body.reasoning_effort = effort;
@@ -111,6 +152,18 @@ export function applyGeneration(body: Record<string, unknown>, config: ProviderC
     delete body.temperature;
   }
   else if (config.kind === 'anthropic') {
+    if (effort === 'off') {
+      body.thinking = { type: 'disabled' };
+      return;
+    }
+    if (mode === 'budget') {
+      const available = Math.min(max, positive(body.max_tokens) ?? Infinity) - 1;
+      if (available >= 1024) {
+        body.thinking = { type: 'enabled', budget_tokens: Math.min(budget, available) };
+        delete body.temperature;
+      }
+      return;
+    }
     body.thinking = { type: 'adaptive' };
     body.output_config = { effort };
     delete body.temperature;
