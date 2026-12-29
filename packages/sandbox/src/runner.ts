@@ -3,6 +3,29 @@ import type { JsonSchema } from '@harness/protocol';
 import { auditCapabilitySource } from './auditor.js';
 import type { HostResourceBroker } from './broker.js';
 
+function workerError(message: string, timeout = false) {
+  return Object.assign(new Error(message), { code: timeout ? 'ERR_WORKER_TIMEOUT' : 'ERR_WORKER_RUNTIME' });
+}
+
+function workerDeadline(worker: Worker, label: string, timeoutMs: number, reject: (error: Error) => void) {
+  let settled = false;
+  const finish = (deliver: () => void) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    // Do not release the caller until the worker has actually exited.
+    void worker.terminate().then(deliver).catch(reject);
+  };
+  const timer = setTimeout(() => {
+    finish(() => reject(workerError(`${label} timed out after ${timeoutMs}ms`, true)));
+  }, timeoutMs);
+  worker.on('error', (error) => finish(() => reject(error)));
+  worker.on('exit', (code) => {
+    finish(() => reject(workerError(`${label} worker exited unexpectedly (code=${code})`)));
+  });
+  return { finish, settled: () => settled };
+}
+
 export function validateJsonSchema(
   value: unknown,
   schema: JsonSchema,
@@ -76,14 +99,15 @@ try {
   const result = vm.runInContext(wrapped, ctx, { timeout: workerData.timeoutMs });
   parentPort.postMessage({ ok: true, resultJson: JSON.stringify(result ?? null) });
 } catch (err) {
-  parentPort.postMessage({ ok: false, error: err && err.message ? err.message : String(err) });
+  parentPort.postMessage({ ok: false, error: err && err.message ? err.message : String(err),
+    timeout: err?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' });
 }
 `;
 
 /**
  * L1 Pure-Function Sandbox:
  * Runs in an ephemeral Worker Thread + frozen VM context with ZERO FS/Net/Env/Random/Time access,
- * hard memory limit, timeout termination, and strict JSON Schema validation.
+ * V8 heap limits, a worker deadline including startup, and JSON Schema validation.
  */
 export async function runPureFragment(params: {
   sourceCode: string;
@@ -111,15 +135,6 @@ export async function runPureFragment(params: {
   const maxMemoryMb = Math.min(params.maxMemoryMb ?? 64, 256);
 
   const rawOutput = await new Promise<unknown>((resolve, reject) => {
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      void worker.terminate();
-      fn();
-    };
-
     const worker = new Worker(PURE_WORKER_BOOTSTRAP, {
       eval: true,
       env: {},
@@ -134,14 +149,11 @@ export async function runPureFragment(params: {
       },
     });
 
-    const timer = setTimeout(() => {
-      finish(() => reject(new Error(`L1 fragment timed out after ${timeoutMs}ms`)));
-    }, timeoutMs + 200);
-
-    worker.on('message', (msg: { ok: boolean; resultJson?: string; error?: string }) => {
+    const { finish } = workerDeadline(worker, 'L1 fragment', timeoutMs, reject);
+    worker.on('message', (msg: { ok: boolean; resultJson?: string; error?: string; timeout?: boolean }) => {
       finish(() => {
         if (!msg.ok) {
-          reject(new Error(`L1 fragment runtime error: ${msg.error}`));
+          reject(workerError(`L1 fragment runtime error: ${msg.error}`, msg.timeout));
           return;
         }
         try {
@@ -150,16 +162,6 @@ export async function runPureFragment(params: {
           reject(new Error(`L1 fragment produced non-JSON output: ${String(e)}`));
         }
       });
-    });
-
-    worker.on('error', (err) => {
-      finish(() => reject(err));
-    });
-
-    worker.on('exit', (code) => {
-      if (!settled) {
-        finish(() => reject(new Error(`L1 fragment worker exited unexpectedly (code=${code})`)));
-      }
     });
   });
 
@@ -256,7 +258,7 @@ function callBroker(method, args) {
 
 /**
  * L3 Brokered Capability Runner:
- * Runs audited JS capability code inside an ephemeral Worker Thread (with empty env, hard memory cap,
+ * Runs audited JS capability code inside an ephemeral Worker Thread (with empty env, V8 heap limits,
  * and preemptive timeout termination) communicating with HostResourceBroker solely via serialized JSON-RPC.
  */
 export async function runBrokeredCapability(params: {
@@ -286,15 +288,6 @@ export async function runBrokeredCapability(params: {
   const maxMemoryMb = Math.min(params.maxMemoryMb ?? 128, 256);
 
   const rawOutput = await new Promise<unknown>((resolve, reject) => {
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      void worker.terminate();
-      fn();
-    };
-
     const worker = new Worker(BROKERED_WORKER_BOOTSTRAP, {
       eval: true,
       env: {},
@@ -309,9 +302,7 @@ export async function runBrokeredCapability(params: {
       },
     });
 
-    const timer = setTimeout(() => {
-      finish(() => reject(new Error(`L3 capability timed out after ${timeoutMs}ms`)));
-    }, timeoutMs);
+    const { finish, settled } = workerDeadline(worker, 'L3 capability', timeoutMs, reject);
 
     worker.on('message', async (msg: {
       type: 'rpc' | 'done' | 'secret_denied';
@@ -323,7 +314,7 @@ export async function runBrokeredCapability(params: {
       resultJson?: string;
       error?: string;
     }) => {
-      if (settled) return;
+      if (settled()) return;
       if (msg.type === 'secret_denied') {
         try {
           params.broker.getSecret(String(msg.name ?? ''));
@@ -350,11 +341,11 @@ export async function runBrokeredCapability(params: {
           } else {
             throw new Error(`Unknown broker RPC method: ${String(msg.method)}`);
           }
-          if (!settled) {
+          if (!settled()) {
             worker.postMessage({ type: 'rpc_res', id: msg.id, ok: true, value });
           }
         } catch (err) {
-          if (!settled) {
+          if (!settled()) {
             worker.postMessage({
               type: 'rpc_res',
               id: msg.id,
@@ -369,7 +360,7 @@ export async function runBrokeredCapability(params: {
       if (msg.type === 'done') {
         finish(() => {
           if (!msg.ok) {
-            reject(new Error(msg.error || 'L3 capability runtime error'));
+            reject(workerError(msg.error || 'L3 capability runtime error'));
             return;
           }
           try {
@@ -378,16 +369,6 @@ export async function runBrokeredCapability(params: {
             reject(new Error(`L3 capability produced non-JSON output: ${String(e)}`));
           }
         });
-      }
-    });
-
-    worker.on('error', (err) => {
-      finish(() => reject(err));
-    });
-
-    worker.on('exit', (code) => {
-      if (!settled) {
-        finish(() => reject(new Error(`L3 capability worker exited unexpectedly (code=${code})`)));
       }
     });
   });

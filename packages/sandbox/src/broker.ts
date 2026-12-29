@@ -56,23 +56,15 @@ export class HostResourceBroker {
     if (allowedRoots.length === 0) {
       this.deny(resource, relPath, `Capability has no ${resource} grants in manifest`);
     }
+    if (relPath.includes('\0')) this.deny(resource, relPath, 'Null bytes are not permitted in paths');
     const workspaceAbs = await fs.realpath(path.resolve(this.workspaceRoot));
-    const candidate = await safeResolveReal(workspaceAbs, relPath);
-
-    // Check symlink-resolved realpath (or parent realpath for new files)
+    // The kernel resolves existing links and checks the nearest ancestor for new files.
     let realCandidate: string;
     try {
-      realCandidate = await fs.realpath(candidate);
+      realCandidate = await safeResolveReal(workspaceAbs, relPath);
     } catch {
-      const parentReal = await fs.realpath(path.dirname(candidate)).catch(() => null);
-      if (!parentReal) {
-        this.deny(resource, relPath, `Parent directory does not exist inside workspace`);
-      }
-      realCandidate = path.join(parentReal, path.basename(candidate));
-    }
-
-    if (realCandidate !== workspaceAbs && !realCandidate.startsWith(workspaceAbs + path.sep)) {
-      this.deny(resource, relPath, `Path traversal / symlink escape outside workspace blocked`);
+      // Native filesystem errors can include absolute host paths.
+      this.deny(resource, relPath, 'Path could not be resolved safely within the workspace');
     }
 
     const permitted = allowedRoots.some((allowed) => {
