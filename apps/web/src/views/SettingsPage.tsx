@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, KeyRound, Server, Clock } from 'lucide-react';
+import { Activity, Archive, Bell, Clock, Cpu, KeyRound, Server } from 'lucide-react';
+import type { MountedUiPanelView } from '@harness/api-contracts';
 import {
   buildOrderedEnabledModels,
   type CloudLinkStatus,
@@ -12,6 +13,21 @@ import { GlobalModelsOverview } from '../components/settings/GlobalModelsOvervie
 import { CloudDevicesPane } from '../components/settings/CloudDevicesPane';
 import { AutomationsPane } from '../components/settings/AutomationsPane';
 import { EvalHealthPane } from '../components/settings/EvalHealthPane';
+import { TriggersNotificationsPane } from '../components/settings/TriggersNotificationsPane';
+import { RuntimeOpsPane } from '../components/settings/RuntimeOpsPane';
+import { BackupMigrationPane } from '../components/settings/BackupMigrationPane';
+import { PluginSlotHost } from '../components/plugins/PluginSlotHost';
+import { resolvePluginIcon } from '../components/plugins/pluginIconMap';
+
+type BuiltinSettingsSection =
+  | 'models'
+  | 'devices'
+  | 'automations'
+  | 'notifications'
+  | 'ops'
+  | 'backup'
+  | 'eval';
+type SettingsSection = BuiltinSettingsSection | `plugin:${string}:${string}`;
 
 export function SettingsPage({
   providers,
@@ -19,10 +35,14 @@ export function SettingsPage({
   nodes,
   runtimeKind,
   cloudLink,
+  dark = false,
+  settingsPanels = [],
   contractMock = false,
   onToggleContractMock = () => {},
   onOrderChanged,
   onPulledSession,
+  onReportPanelCrash = () => {},
+  onResetPanelQuarantine = () => {},
   onRefresh,
   onToast,
 }: {
@@ -31,14 +51,18 @@ export function SettingsPage({
   nodes: RuntimeNodeInfo[];
   runtimeKind: 'cloud' | 'local';
   cloudLink: CloudLinkStatus | null;
+  dark?: boolean;
+  settingsPanels?: MountedUiPanelView[];
   contractMock?: boolean;
   onToggleContractMock?: () => void;
   onOrderChanged: (nextOrder: string[]) => void;
   onPulledSession: (sessionId: string) => void;
+  onReportPanelCrash?: (pluginId: string, panelId: string, reason: string) => void;
+  onResetPanelQuarantine?: (pluginId: string, panelId: string) => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [section, setSection] = useState<'models' | 'devices' | 'automations' | 'eval'>('models');
+  const [section, setSection] = useState<SettingsSection>('models');
   const [mode, setMode] = useState<ProviderSidebarMode>(providers.length > 0 ? 'overview' : 'create');
   const [selectedId, setSelectedId] = useState<string | null>(providers[0]?.id ?? null);
 
@@ -59,67 +83,67 @@ export function SettingsPage({
   }, [providers, selectedId, mode]);
 
   const selectedProvider = providers.find((p) => p.id === selectedId) ?? null;
+  const activePluginSettingsPanel = section.startsWith('plugin:')
+    ? settingsPanels.find((p) => `plugin:${p.pluginId}:${p.panelId}` === section) ?? null
+    : null;
+
+  const navItems: Array<{ id: BuiltinSettingsSection; label: string; icon: typeof KeyRound }> = [
+    { id: 'models', label: '模型与供应商', icon: KeyRound },
+    { id: 'devices', label: '连接设备', icon: Server },
+    { id: 'automations', label: '定时自动化', icon: Clock },
+    { id: 'notifications', label: '通知与触发器', icon: Bell },
+    { id: 'ops', label: '运行监控', icon: Cpu },
+    { id: 'backup', label: '备份与迁移', icon: Archive },
+    { id: 'eval', label: '评测与健康', icon: Activity },
+  ];
 
   return (
     <div className="max-w-5xl w-full mx-auto px-6 py-7 space-y-6">
       {/* Header + Clean Section Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="space-y-3">
         <div>
-          <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">设置与设备</h1>
+          <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">设置与平台运维</h1>
           <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-0.5">
-            支持多 API 供应商独立拉取模型，在「全部已启用模型」中总览跨渠道模型并自由调整对话顺序。
+            管理多模型供应商、桌面/云端设备互联、飞书/Telegram/企业微信通知与入站触发器、实时费用监控以及一键备份轮换。
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-xs">
-          <button
-            type="button"
-            onClick={() => setSection('models')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
-              section === 'models'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-            }`}
-          >
-            <KeyRound className="w-3.5 h-3.5" />
-            模型与供应商
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection('devices')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
-              section === 'devices'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-            }`}
-          >
-            <Server className="w-3.5 h-3.5" />
-            连接设备
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection('automations')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
-              section === 'automations'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-            }`}
-          >
-            <Clock className="w-3.5 h-3.5" />
-            定时自动化
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection('eval')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
-              section === 'eval'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-            }`}
-          >
-            <Activity className="w-3.5 h-3.5" />
-            评测与健康
-          </button>
+        <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-xs w-fit max-w-full">
+          {navItems.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setSection(id)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
+                section === id
+                  ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                  : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {label}
+            </button>
+          ))}
+
+          {settingsPanels.map((panel) => {
+            const key: SettingsSection = `plugin:${panel.pluginId}:${panel.panelId}`;
+            const Icon = resolvePluginIcon(panel.icon);
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setSection(key)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
+                  section === key
+                    ? 'bg-indigo-600 text-white shadow-2xs'
+                    : 'text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/10'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {panel.title}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -188,6 +212,33 @@ export function SettingsPage({
         <AutomationsPane onOpenSession={onPulledSession} onToast={onToast} />
       )}
 
+      {/* Track 10: Feishu / Telegram / WeCom Notifications & Inbound Triggers */}
+      {section === 'notifications' && (
+        <TriggersNotificationsPane
+          contractMock={contractMock}
+          onToggleContractMock={onToggleContractMock}
+          onToast={onToast}
+        />
+      )}
+
+      {/* Track 10: Runtime Observability, Cost Ledger & Subprocess Hygiene */}
+      {section === 'ops' && (
+        <RuntimeOpsPane
+          contractMock={contractMock}
+          onToggleContractMock={onToggleContractMock}
+          onToast={onToast}
+        />
+      )}
+
+      {/* Track 10: Full Consistent Backup & Atomic Master Secret Rotation */}
+      {section === 'backup' && (
+        <BackupMigrationPane
+          contractMock={contractMock}
+          onToggleContractMock={onToggleContractMock}
+          onToast={onToast}
+        />
+      )}
+
       {/* E2E Benchmarks & Deployment Health (Track 7 Contract) */}
       {section === 'eval' && (
         <EvalHealthPane
@@ -195,6 +246,19 @@ export function SettingsPage({
           contractMock={contractMock}
           onToggleContractMock={onToggleContractMock}
         />
+      )}
+
+      {/* Track 8: Dynamic Mounted Settings Tab Plugin */}
+      {activePluginSettingsPanel && (
+        <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden min-h-[420px] flex flex-col">
+          <PluginSlotHost
+            panel={activePluginSettingsPanel}
+            dark={dark}
+            onToast={onToast}
+            onReportCrash={onReportPanelCrash}
+            onResetQuarantine={onResetPanelQuarantine}
+          />
+        </div>
       )}
     </div>
   );

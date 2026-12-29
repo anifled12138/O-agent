@@ -18,10 +18,12 @@ import {
   FileText,
   Image as ImageIcon,
 } from 'lucide-react';
+import type { MountedUiPanelView } from '@harness/api-contracts';
 import type { ChatMessageItem, StructuredDiff, ToolCallTrace, UiArtifactPayload } from '../api';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { DiffViewer } from './DiffViewer';
 import { UiArtifactCard } from './UiArtifactCard';
+import { PluginSlotHost } from './plugins/PluginSlotHost';
 
 function CodeFenceBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
@@ -126,10 +128,31 @@ function extractUiArtifact(output: unknown): UiArtifactPayload | null {
   return null;
 }
 
-function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
+export interface MessagePluginHostContext {
+  matchToolCards?: (toolName: string) => MountedUiPanelView[];
+  dark?: boolean;
+  sessionId?: string | null;
+  sessionTitle?: string | null;
+  workspaceName?: string | null;
+  onToast?: (msg: string, err?: boolean) => void;
+  onOpenWorkspaceFile?: (relPath: string) => void;
+  onRequestChatPrompt?: (prompt: string) => void;
+  onReportPanelCrash?: (pluginId: string, panelId: string, reason: string) => void;
+  onResetPanelQuarantine?: (pluginId: string, panelId: string) => void;
+}
+
+function ToolCallRow({
+  tool,
+  pluginCtx,
+}: {
+  tool: ToolCallTrace;
+  pluginCtx?: MessagePluginHostContext;
+}) {
   const diff = extractDiff(tool.output);
   const uiArtifact = extractUiArtifact(tool.output);
-  const hasRichCard = Boolean(diff || uiArtifact);
+  const matchedPanels =
+    tool.status === 'done' && pluginCtx?.matchToolCards ? pluginCtx.matchToolCards(tool.name) : [];
+  const hasRichCard = Boolean(diff || uiArtifact || matchedPanels.length > 0);
   const [open, setOpen] = useState(hasRichCard);
 
   // Auto-expand when diff or UI artifact arrives asynchronously on live `tool_result`
@@ -173,7 +196,28 @@ function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
         <div className="border-t border-zinc-200 dark:border-zinc-800 px-3 py-2.5 space-y-2.5 bg-white dark:bg-zinc-950/70">
           {diff && <DiffViewer diff={diff} />}
           {uiArtifact && <UiArtifactCard artifact={uiArtifact} />}
-          {!diff && !uiArtifact && (
+          {matchedPanels.map((panel) => (
+            <div
+              key={`${panel.pluginId}:${panel.panelId}`}
+              className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 overflow-hidden"
+            >
+              <PluginSlotHost
+                panel={panel}
+                dark={Boolean(pluginCtx?.dark)}
+                sessionId={pluginCtx?.sessionId}
+                sessionTitle={pluginCtx?.sessionTitle}
+                workspaceName={pluginCtx?.workspaceName}
+                inlineAutoHeight
+                toolPayload={tool.output}
+                onToast={pluginCtx?.onToast ?? (() => {})}
+                onOpenWorkspaceFile={pluginCtx?.onOpenWorkspaceFile}
+                onRequestChatPrompt={pluginCtx?.onRequestChatPrompt}
+                onReportCrash={pluginCtx?.onReportPanelCrash ?? (() => {})}
+                onResetQuarantine={pluginCtx?.onResetPanelQuarantine ?? (() => {})}
+              />
+            </div>
+          ))}
+          {!diff && !uiArtifact && matchedPanels.length === 0 && (
             <div>
               <div className="text-[11px] text-zinc-400 mb-1">参数</div>
               <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
@@ -184,7 +228,7 @@ function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
           {tool.error && (
             <div className="text-rose-600 dark:text-rose-400 text-[11px] font-mono">{tool.error}</div>
           )}
-          {!diff && !uiArtifact && tool.output !== undefined && (
+          {!diff && !uiArtifact && matchedPanels.length === 0 && tool.output !== undefined && (
             <div>
               <div className="text-[11px] text-zinc-400 mb-1">返回结果</div>
               <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-56 whitespace-pre-wrap">
@@ -201,6 +245,7 @@ function ToolCallRow({ tool }: { tool: ToolCallTrace }) {
 export const ChatMessageCard = memo(function ChatMessageCard({
   message,
   isStreaming,
+  pluginCtx,
   onEditResend,
   onRewind,
   onFork,
@@ -208,6 +253,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
 }: {
   message: ChatMessageItem;
   isStreaming?: boolean;
+  pluginCtx?: MessagePluginHostContext;
   onEditResend?: (messageId: string, newContent: string) => void;
   onRewind?: (messageId: string) => void;
   onFork?: (messageId: string) => void;
@@ -346,7 +392,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       {message.toolCalls.length > 0 && (
         <div className="space-y-1.5">
           {message.toolCalls.map((tc) => (
-            <ToolCallRow key={tc.id} tool={tc} />
+            <ToolCallRow key={tc.id} tool={tc} pluginCtx={pluginCtx} />
           ))}
         </div>
       )}

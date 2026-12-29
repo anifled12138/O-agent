@@ -6,9 +6,12 @@ import { TopBar } from './components/workbench/TopBar';
 import { ChatStage } from './components/workbench/ChatStage';
 import { CommandPalette } from './components/workbench/CommandPalette';
 import { OnboardingModal } from './components/workbench/OnboardingModal';
+import { PluginSlotHost } from './components/plugins/PluginSlotHost';
 import { useWorkbenchUI, type RightDrawerTab } from './state/useWorkbenchUI';
 import { useGlobalData } from './state/useGlobalData';
 import { useActiveSession } from './state/useActiveSession';
+import { useMountedUiPanels } from './state/useMountedUiPanels';
+import type { MountedUiPanelView } from '@harness/api-contracts';
 
 const ToolsPage = lazy(() => import('./views/ToolsPage').then((m) => ({ default: m.ToolsPage })));
 const NotesPage = lazy(() => import('./views/NotesPage').then((m) => ({ default: m.NotesPage })));
@@ -33,6 +36,7 @@ export default function App() {
 
   const ui = useWorkbenchUI();
   const data = useGlobalData(ui.maybePromptOnboarding);
+  const uiPanels = useMountedUiPanels(ui.contractMock);
   const sess = useActiveSession({
     health: data.health,
     nodes: data.nodes,
@@ -118,6 +122,44 @@ export default function App() {
   const runtimeKind = data.health?.runtime.kind ?? 'local';
   const currentPermission = sess.activeSession?.permissionProfile ?? sess.defaultPermission;
 
+  const sidebarPanels = uiPanels.bySlot('sidebar_nav');
+  const drawerPanels = uiPanels.bySlot('right_drawer_tab');
+  const settingsPanels = uiPanels.bySlot('settings_tab');
+  const topbarWidgets = uiPanels.bySlot('topbar_widget');
+
+  const activeSidebarPlugin =
+    ui.page === 'plugin' && ui.activePluginPage
+      ? sidebarPanels.find(
+          (p) =>
+            p.pluginId === ui.activePluginPage!.pluginId &&
+            p.panelId === ui.activePluginPage!.panelId,
+        ) ?? null
+      : null;
+
+  const activeWorkspaceName = sess.activeSession?.workspaceDir
+    ? sess.activeSession.workspaceDir.split(/[\\/]/).filter(Boolean).pop() ?? sess.activeSession.workspaceDir
+    : null;
+
+  function handlePluginRequestChatPrompt(prompt: string) {
+    ui.setPage('chat');
+    sess.setInput(prompt);
+    ui.showToast('插件已为你预填对话指令，请确认后发送');
+  }
+
+  function handleClickTopbarWidget(widget: MountedUiPanelView) {
+    const matchingDrawer = drawerPanels.find((p) => p.pluginId === widget.pluginId);
+    if (matchingDrawer) {
+      void ensureSessionAndOpenDrawer(`plugin:${matchingDrawer.pluginId}:${matchingDrawer.panelId}`);
+      return;
+    }
+    const matchingSidebar = sidebarPanels.find((p) => p.pluginId === widget.pluginId);
+    if (matchingSidebar) {
+      ui.openPluginPage(matchingSidebar.pluginId, matchingSidebar.panelId);
+      return;
+    }
+    ui.showToast(`${widget.pluginName}: ${widget.title}`);
+  }
+
   return (
     <>
       <WorkbenchShell
@@ -139,7 +181,10 @@ export default function App() {
             toolsCount={data.tools.length}
             notesCount={data.notes.length}
             dark={ui.dark}
+            sidebarPanels={sidebarPanels}
+            activePluginPage={ui.activePluginPage}
             onSelectPage={ui.setPage}
+            onSelectPluginPage={ui.openPluginPage}
             onSelectSession={(sid) => {
               sess.setActiveSessionId(sid);
               ui.setPage('chat');
@@ -169,6 +214,8 @@ export default function App() {
             rightTab={ui.rightTab}
             timelineOpen={ui.timelineOpen}
             contractMock={ui.contractMock}
+            topbarWidgets={topbarWidgets}
+            activePluginTitle={activeSidebarPlugin?.title ?? null}
             onToggleSidebar={() => ui.setSidebarOpen((v) => !v)}
             onOpenDrawerTab={ui.openDrawerTab}
             onOpenTimeline={() => ui.setTimelineOpen(true)}
@@ -176,6 +223,7 @@ export default function App() {
             onSwitchNode={sess.handleSwitchNode}
             onHandoff={sess.handleHandoff}
             onToggleContractMock={() => ui.toggleContractMock()}
+            onClickTopbarWidget={handleClickTopbarWidget}
           />
         }
         main={
@@ -185,11 +233,44 @@ export default function App() {
                 tools={data.tools}
                 plugins={data.plugins}
                 mcpServers={data.mcpServers}
+                mountedPanels={uiPanels.panels}
                 contractMock={ui.contractMock}
                 onToggleContractMock={() => ui.toggleContractMock()}
-                onRefresh={data.refreshGlobal}
+                onRefresh={async () => {
+                  await data.refreshGlobal();
+                  await uiPanels.refreshPanels();
+                }}
                 onToast={ui.showToast}
               />
+            )}
+            {ui.page === 'plugin' && (
+              activeSidebarPlugin ? (
+                <div className="flex-1 flex flex-col min-h-0">
+                  <PluginSlotHost
+                    panel={activeSidebarPlugin}
+                    dark={ui.dark}
+                    sessionId={sess.activeSession?.id ?? null}
+                    sessionTitle={sess.activeSession?.title ?? null}
+                    workspaceName={activeWorkspaceName}
+                    onToast={ui.showToast}
+                    onOpenWorkspaceFile={ui.openWorkspaceFile}
+                    onRequestChatPrompt={handlePluginRequestChatPrompt}
+                    onReportCrash={uiPanels.reportPanelCrash}
+                    onResetQuarantine={uiPanels.resetPanelQuarantine}
+                  />
+                </div>
+              ) : (
+                <div className="flex-1 flex flex-col items-center justify-center gap-3 text-xs text-zinc-400">
+                  <div>该动态扩展面板已卸载或停用</div>
+                  <button
+                    type="button"
+                    onClick={() => ui.setPage('chat')}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium"
+                  >
+                    返回任务工作台
+                  </button>
+                </div>
+              )
             )}
             {ui.page === 'notes' && (
               <NotesPage
@@ -208,6 +289,8 @@ export default function App() {
                 nodes={data.nodes}
                 runtimeKind={runtimeKind}
                 cloudLink={data.cloudLink}
+                dark={ui.dark}
+                settingsPanels={settingsPanels}
                 contractMock={ui.contractMock}
                 onToggleContractMock={() => ui.toggleContractMock()}
                 onOrderChanged={data.setModelOrder}
@@ -215,6 +298,8 @@ export default function App() {
                   sess.setActiveSessionId(sid);
                   ui.setPage('chat');
                 }}
+                onReportPanelCrash={uiPanels.reportPanelCrash}
+                onResetPanelQuarantine={uiPanels.resetPanelQuarantine}
                 onRefresh={data.refreshGlobal}
                 onToast={ui.showToast}
               />
@@ -266,6 +351,18 @@ export default function App() {
                 notes={data.notes}
                 runtimeKind={runtimeKind}
                 contractMock={ui.contractMock}
+                pluginCtx={{
+                  matchToolCards: uiPanels.matchToolCards,
+                  dark: ui.dark,
+                  sessionId: sess.activeSession?.id ?? null,
+                  sessionTitle: sess.activeSession?.title ?? null,
+                  workspaceName: activeWorkspaceName,
+                  onToast: ui.showToast,
+                  onOpenWorkspaceFile: ui.openWorkspaceFile,
+                  onRequestChatPrompt: handlePluginRequestChatPrompt,
+                  onReportPanelCrash: uiPanels.reportPanelCrash,
+                  onResetPanelQuarantine: uiPanels.resetPanelQuarantine,
+                }}
                 onGoSettings={() => ui.setPage('settings')}
                 onOpenOnboarding={() => ui.setOnboardingOpen(true)}
                 onRunSlashCommand={handleRunSlashCommand}
@@ -284,10 +381,15 @@ export default function App() {
                 fileToOpen={ui.fileToOpen}
                 lastRecoveryReport={sess.lastRecoveryReport}
                 contractMock={ui.contractMock}
+                dark={ui.dark}
+                drawerPanels={drawerPanels}
                 onToggleContractMock={() => ui.toggleContractMock()}
                 onRewriteStep={sess.handleRewriteStep}
                 onRollbackStep={sess.handleRollbackStep}
                 onOpenArtifactFile={ui.openWorkspaceFile}
+                onRequestChatPrompt={handlePluginRequestChatPrompt}
+                onReportPanelCrash={uiPanels.reportPanelCrash}
+                onResetPanelQuarantine={uiPanels.resetPanelQuarantine}
                 onSessionMutated={async () => {
                   await data.refreshGlobal();
                   if (sess.activeSession) await sess.loadSessionDetail(sess.activeSession.id);

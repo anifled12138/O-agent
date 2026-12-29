@@ -13,8 +13,10 @@ import {
   PanelLeft,
   Terminal,
 } from 'lucide-react';
+import type { MountedUiPanelView } from '@harness/api-contracts';
 import type { ChatSession, CloudLinkStatus, HealthInfo, RuntimeNodeInfo } from '../../api';
 import type { PageKey, RightDrawerTab } from '../../state/useWorkbenchUI';
+import { TopbarPluginWidgets } from '../plugins/PluginSlotHost';
 
 const SESSION_STATUS_BADGE: Partial<Record<ChatSession['status'], { label: string; className: string }>> = {
   running: { label: '执行中', className: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300' },
@@ -45,6 +47,8 @@ export function TopBar({
   rightTab,
   timelineOpen,
   contractMock,
+  topbarWidgets = [],
+  activePluginTitle = null,
   onToggleSidebar,
   onOpenDrawerTab,
   onOpenTimeline,
@@ -52,6 +56,7 @@ export function TopBar({
   onSwitchNode,
   onHandoff,
   onToggleContractMock,
+  onClickTopbarWidget,
 }: {
   page: PageKey;
   activeSession: ChatSession | null;
@@ -62,6 +67,8 @@ export function TopBar({
   rightTab: RightDrawerTab;
   timelineOpen: boolean;
   contractMock: boolean;
+  topbarWidgets?: MountedUiPanelView[];
+  activePluginTitle?: string | null;
   onToggleSidebar: () => void;
   onOpenDrawerTab: (tab: RightDrawerTab) => void;
   onOpenTimeline: () => void;
@@ -69,6 +76,7 @@ export function TopBar({
   onSwitchNode: (nodeId: string) => Promise<void>;
   onHandoff: () => Promise<void>;
   onToggleContractMock: () => void;
+  onClickTopbarWidget?: (panel: MountedUiPanelView) => void;
 }) {
   const [editingWs, setEditingWs] = useState(false);
   const [wsInput, setWsInput] = useState('');
@@ -100,6 +108,15 @@ export function TopBar({
         >
           <PanelLeft className="w-4 h-4" />
         </button>
+
+        {page === 'plugin' && activePluginTitle && (
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-[13px] font-semibold tracking-tight truncate">{activePluginTitle}</span>
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 font-medium">
+              动态扩展面板
+            </span>
+          </div>
+        )}
 
         {page === 'chat' && (
           <div className="flex items-center gap-2 min-w-0">
@@ -191,6 +208,10 @@ export function TopBar({
 
       {/* Right: Workbench Drawer Quick Tabs + Runtime Node */}
       <div className="flex items-center gap-1.5 shrink-0">
+        {onClickTopbarWidget && (
+          <TopbarPluginWidgets widgets={topbarWidgets} onClickWidget={onClickTopbarWidget} />
+        )}
+
         {contractMock && (
           <button
             type="button"

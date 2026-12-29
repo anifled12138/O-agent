@@ -14,7 +14,7 @@ import type {
 } from '../../api';
 import type { PendingEffect } from '../../state/useActiveSession';
 import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
-import { ChatMessageCard } from '../ChatMessageCard';
+import { ChatMessageCard, type MessagePluginHostContext } from '../ChatMessageCard';
 import { ApprovalCard } from '../ApprovalCard';
 import { AskUserCard } from '../AskUserCard';
 import { MinimalComposer } from './MinimalComposer';
@@ -78,6 +78,7 @@ export function ChatStage({
   notes,
   runtimeKind,
   contractMock,
+  pluginCtx,
   onGoSettings,
   onOpenOnboarding,
   onRunSlashCommand,
@@ -125,6 +126,7 @@ export function ChatStage({
   notes: ExperienceNote[];
   runtimeKind: 'cloud' | 'local';
   contractMock: boolean;
+  pluginCtx?: MessagePluginHostContext;
   onGoSettings: () => void;
   onOpenOnboarding: () => void;
   onRunSlashCommand: (commandId: string) => void;
@@ -233,13 +235,14 @@ export function ChatStage({
                 <ChatMessageCard
                   key={m.id}
                   message={m}
+                  pluginCtx={pluginCtx}
                   onEditResend={onEditResend}
                   onRewind={onRewind}
                   onFork={onFork}
                   onSaveNote={onSaveNote}
                 />
               ))}
-              {streamingMsg && <ChatMessageCard message={streamingMsg} isStreaming />}
+              {streamingMsg && <ChatMessageCard message={streamingMsg} isStreaming pluginCtx={pluginCtx} />}
               {pendingApprovals.map((appr) => (
                 <ApprovalCard key={appr.id} approval={appr} onResolve={onResolveApproval} />
               ))}
