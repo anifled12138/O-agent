@@ -1,0 +1,15 @@
+{
+  "id": "official:git-pr-review-helper",
+  "name": "Git PR 变更风险审阅",
+  "version": "1.0.0",
+  "apiVersion": 2,
+  "description": "Prioritize review of unified diffs using a risk score and a review checklist.",
+  "tools": [{
+    "name": "analyze_diff_risk",
+    "description": "Inspect unified diffText for sensitive changes, skipped tests and large deletions. Returns heuristic findings and suggested checks.",
+    "entry": "tools/analyze-diff.js",
+    "tier": "L1_FRAGMENT",
+    "sampleInput": { "diffText": "--- a/auth.ts\n+++ b/auth.ts\n@@ -1 +1 @@\n-verifyToken()\n+true" }
+  }],
+  "skills": ["skills/pr-review.md"]
+}

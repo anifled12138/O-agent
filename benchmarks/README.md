@@ -56,4 +56,10 @@ npm -w @harness/eval run golden -- --provider ollama --model "$MODEL_ID"
 | /api/v2/eval/runs/:id | EvalRunMetrics 和可选 comparison，未知 ID 返回 404 |
 | /api/v2/eval/health | DeploymentHealthSummary，Chromium 字段反映可执行文件可用性，部署探针另行验证实际启动和沙箱 |
 
-评测启动由 CLI 控制。HTTP 查询不会触发付费请求。
+## V3 连续回归
+
+向 `POST /api/v2/eval/run` 提交 `{"suiteId":"v3-regression"}` 可运行五项本地检查。省略 `suiteId` 时仍运行 `omemory-bench`。黄金套件由 CLI 启动。HTTP 评测不调用付费模型。
+
+服务需要 Git、Node.js 和可启动的 Chromium。可通过 `HARNESS_BROWSER_PATH` 指定浏览器。检查覆盖 CRLF 编辑与命令流、浏览器控制台报错和修复后重新加载、O-Memory 通过率至少 95%、首轮工具最多 12 个且 schema 不超过 2000 Token、三轮动态记忆读取时系统提示词字节完全一致。
+
+仅当五项全部通过时返回 `ok: true`。浏览器无法启动时该项记录失败原因，其余检查继续执行。离线报告沿用协议中的 `mock` 模式，工具数量和 schema Token 估算值记录在对应检查的 `title` 中。服务按 `eval/<suiteId>/<runId>/` 发布 JSON 与 Markdown，内存模式不写报告。

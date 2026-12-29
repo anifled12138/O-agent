@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Service health</title>
+  <link rel="stylesheet" href="/plugin-ui-sdk/theme.css">
+  <script src="/plugin-ui-sdk/bridge.js"></script>
+  <style>
+    main { padding: 16px }
+    label { font-weight: 600 }
+    textarea, pre { box-sizing: border-box; width: 100%; padding: 10px; background: var(--oa-surface);
+      color: inherit; border: 1px solid var(--oa-border); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere }
+    textarea { display: block; margin: 8px 0 12px; resize: vertical }
+    button { padding: 7px 14px; background: var(--oa-accent); color: var(--oa-bg); border: 0; border-radius: 6px }
+    pre:empty { display: none }
+  </style>
+</head>
+<body>
+  <main>
+    <label for="logs">Service logs</label>
+    <textarea id="logs" rows="6" spellcheck="false" placeholder="Paste redacted logs here">INFO boot ok
+ERROR 502 upstream timeout
+WARN retry 1</textarea>
+    <button id="inspect">Inspect logs</button>
+    <pre id="report" aria-live="polite"></pre>
+  </main>
+  <script>
+    const button = document.querySelector('#inspect');
+    const report = document.querySelector('#report');
+    button.onclick = async () => {
+      button.disabled = true;
+      report.textContent = 'Inspecting...';
+      try {
+        const logText = document.querySelector('#logs').value;
+        const { output } = await window.OAgentBridge.invokeTool('parse_service_log', { logText });
+        report.textContent = JSON.stringify(output, null, 2);
+      } catch (error) {
+        report.textContent = 'Inspection failed. ' + error.message;
+      } finally {
+        button.disabled = false;
+      }
+    };
+  </script>
+</body>
+</html>

@@ -101,7 +101,7 @@ export function markdown(r: Report) {
   return [
     '# ' + r.suiteId + ' / ' + cell(r.modelId) + ' (' + r.mode + ')',
     '',
-    r.createdAt + ' · ' + r.runId,
+    r.createdAt + ' | ' + r.runId,
     '',
     r.mode === 'mock'
       ? 'Offline replay. Token counts are runtime estimates.'
@@ -113,11 +113,11 @@ export function markdown(r: Report) {
       r.totalCases +
       ' (' +
       pct(r.passRate) +
-      ') · Tokens ' +
+      ') | Tokens ' +
       r.totalTokens +
-      ' · Prompt cache ' +
+      ' | Prompt cache ' +
       pct(r.cacheHitRate) +
-      ' · Mean ' +
+      ' | Mean ' +
       Math.round(r.avgDurationMs) +
       ' ms',
     '',
@@ -126,13 +126,13 @@ export function markdown(r: Report) {
         b.runId +
         ' (' +
         cell(b.modelId) +
-        ') · Δ pass ' +
+        ') | Δ pass ' +
         pct(b.passRateDelta) +
-        ' · Δ tokens ' +
+        ' | Δ tokens ' +
         b.tokenDelta +
-        ' · Δ cache ' +
+        ' | Δ cache ' +
         pct(b.cacheHitRateDelta) +
-        ' · Regressions ' +
+        ' | Regressions ' +
         (b.regressions.join(', ') || 'none')
       : 'No baseline supplied.',
     '',

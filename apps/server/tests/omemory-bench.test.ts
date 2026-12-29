@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  goldenSuite, listReports, omemoryBenchSuite, reportDir, saveReport, summarize, type EvalRunReport,
+  goldenSuite, listReports, omemoryBenchSuite, v3RegressionSuite, reportDir, saveReport, summarize, type EvalRunReport,
 } from '@harness/eval';
 import { HarnessServerApp } from '../src/app.js';
 import { runOMemoryBench } from '../src/eval/omemory-bench-runner.js';
@@ -55,9 +55,9 @@ describe('O-Memory evaluation API', () => {
     await rm(dir, { recursive: true, force: true, maxRetries: 3 });
   });
 
-  it('keeps both suites and their own latest reports across a restart and a failed republish', async () => {
+  it('keeps all suites and their own latest reports across a restart and a failed republish', async () => {
     await createApp(dir);
-    expect(await (await request('suites')).json()).toEqual({ suites: [goldenSuite, omemoryBenchSuite] });
+    expect(await (await request('suites')).json()).toEqual({ suites: [goldenSuite, omemoryBenchSuite, v3RegressionSuite] });
     const root = reportDir(dir);
     const golden = summarize('mock', 'replay-v1', [{
       caseId: 'invoice', title: 'Invoice', category: 'backend', passed: true, durationMs: 32,
@@ -77,7 +77,7 @@ describe('O-Memory evaluation API', () => {
     await server.shutdown();
     await createApp(dir);
     expect(await (await request('suites')).json()).toEqual({ suites: [
-      { ...goldenSuite, lastRun: golden }, { ...omemoryBenchSuite, lastRun: report },
+      { ...goldenSuite, lastRun: golden }, { ...omemoryBenchSuite, lastRun: report }, v3RegressionSuite,
     ] });
     expect(await (await request('runs')).json()).toEqual({ runs: [report, golden] });
     expect(await (await request('runs/' + report.runId)).json()).toEqual(report);

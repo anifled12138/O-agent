@@ -1,0 +1,18 @@
+{
+  "id": "official:vision-ocr-profile-helper",
+  "name": "OCR 文本清洗与视觉配置助手",
+  "version": "1.0.0",
+  "apiVersion": 2,
+  "description": "Clean OCR spacing and line breaks with a configurable text profile.",
+  "settingsSchema": [
+    { "key": "joinWrappedLines", "label": "Join wrapped lines within paragraphs", "type": "boolean", "default": false },
+    { "key": "normalizePunctuation", "label": "Normalize full-width punctuation to ASCII", "type": "boolean", "default": true }
+  ],
+  "tools": [{
+    "name": "normalize_ocr_text",
+    "description": "Clean OCR text, keeping paragraph breaks. Optional joinWrappedLines and normalizePunctuation booleans override profile defaults for one call.",
+    "entry": "tools/normalize-ocr.js",
+    "tier": "L1_FRAGMENT",
+    "sampleInput": { "text": "第 一 行 截 图 文 字\n\n\n第 二 行" }
+  }]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "official:service-health-monitor",
+  "name": "服务健康与日志巡检",
+  "version": "1.0.0",
+  "apiVersion": 2,
+  "description": "Inspect pasted service logs locally for errors, warnings and 5xx responses.",
+  "tools": [{
+    "name": "parse_service_log",
+    "description": "Count error, warning and 5xx lines in logText. Returns up to five error samples.",
+    "entry": "tools/parse-log.js",
+    "tier": "L1_FRAGMENT",
+    "sampleInput": { "logText": "INFO boot ok\nERROR 502 upstream timeout\nWARN retry 1" }
+  }],
+  "uiPanels": [{
+    "id": "health",
+    "title": "Service health",
+    "slot": "right_drawer_tab",
+    "renderMode": "sandbox_html",
+    "entry": "ui/panel.html",
+    "permissions": ["invoke_own_tools"]
+  }]
+}

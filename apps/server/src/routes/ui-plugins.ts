@@ -103,7 +103,8 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
     tickets.clear();
   });
 
-  app.get('/api/v2/ui-panels', (c) => c.json({ epoch: epoch(), panels: snapshot() }));
+  for (const url of ['/api/v2/ui-panels', '/api/v2/ui-plugins/panels'])
+    app.get(url, (c) => c.json({ epoch: epoch(), panels: snapshot() }));
   app.get('/api/v2/ui-panels/events', (c) => {
     let sink: ReadableStreamDefaultController<Uint8Array>;
     const stop = () => {

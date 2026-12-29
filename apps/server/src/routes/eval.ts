@@ -1,26 +1,30 @@
-import { probeBwrap, chromiumPath, goldenSuite, omemoryBenchSuite, listReports, reportDir, saveReport } from '@harness/eval';
+import {
+  probeBwrap, chromiumPath, goldenSuite, omemoryBenchSuite, v3RegressionSuite, listReports, reportDir, saveReport,
+} from '@harness/eval';
 import type { DeploymentHealthSummary } from '@harness/protocol';
 import { runOMemoryBench } from '../eval/omemory-bench-runner.js';
+import { runV3Regression } from '../eval/v3-regression-runner.js';
 import type { RouteRegistrar } from './context.js';
 
 export const registerEvalRoutes: RouteRegistrar = (app, ctx) => {
   const runs = () => (ctx.config.dataDir === ':memory:' ? [] : listReports(reportDir(ctx.config.dataDir)));
   app.get('/api/v2/eval/suites', async (c) => {
     const reports = await runs();
-    const suites = [goldenSuite, omemoryBenchSuite].map(suite => ({
+    const suites = [goldenSuite, omemoryBenchSuite, v3RegressionSuite].map(suite => ({
       ...suite, lastRun: reports.find(report => report.suiteId === suite.id),
     }));
     return c.json({ suites });
   });
-  // Only the local, model-free benchmark can be started through HTTP.
+  // Only local, model-free benchmarks can be started through HTTP.
   app.post('/api/v2/eval/run', async (c) => {
     const body: unknown = c.req.raw.body === null ? {} : await c.req.json().catch(() => null);
     if (!body || typeof body !== 'object' || Array.isArray(body))
       return c.json({ error: 'Expected a JSON object' }, 400);
-    if ('suiteId' in body && body.suiteId !== omemoryBenchSuite.id)
+    const suiteId = 'suiteId' in body ? body.suiteId : omemoryBenchSuite.id;
+    if (suiteId !== omemoryBenchSuite.id && suiteId !== v3RegressionSuite.id)
       return c.json({ error: 'Unknown or unsupported evaluation suite' }, 400);
     try {
-      const report = await runOMemoryBench();
+      const report = suiteId === v3RegressionSuite.id ? await runV3Regression() : await runOMemoryBench();
       if (ctx.config.dataDir !== ':memory:') await saveReport(reportDir(ctx.config.dataDir), report);
       return c.json({ ok: report.passedCases === report.totalCases, report });
     } catch (error) {
