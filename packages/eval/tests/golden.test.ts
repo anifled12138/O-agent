@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HarnessServerApp } from '../../../apps/server/src/app.js';
-import { goldenSuite, listReports, saveReport, summarize, type Trial } from '../src/index.js';
+import { goldenSuite, listReports, omemoryBenchSuite, saveReport, summarize, type Trial } from '../src/index.js';
 import { liveClient, session } from '../../../benchmarks/runtime.js';
 
 let dir: string;
@@ -109,7 +109,7 @@ describe('golden suite', () => {
       await mkdir(root);
       await saveReport(root, report);
       const res = await server.app.request('/api/v2/eval/suites', options);
-      expect(await res.json()).toEqual({ suites: [{ ...goldenSuite, lastRun: report }] });
+      expect(await res.json()).toEqual({ suites: [{ ...goldenSuite, lastRun: report }, omemoryBenchSuite] });
       const backupDir = path.join(dir, 'backups');
       const writer = new DatabaseSync(path.join(dir, 'harness.db'));
       try {
