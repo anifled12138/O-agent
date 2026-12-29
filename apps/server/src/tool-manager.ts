@@ -33,10 +33,48 @@ export interface ToolAssertion {
   expected: Record<string, unknown>;
 }
 const CORE_META_NAMES = new Set(
-  'list_files read_file write_file edit_file grep_search glob_files run_command start_background_command read_background_output stop_background_command update_plan ask_user spawn_subagent inspect_tool render_ui create_tool update_tool promote_tool save_skill register_automation cap_search cap_forge_l1 fs_write'.split(
+  'list_files read_file write_file edit_file grep_search glob_files run_command start_background_command read_background_output stop_background_command update_plan ask_user spawn_subagent inspect_tool render_ui create_tool update_tool promote_tool save_skill register_automation manage_plugin cap_search cap_forge_l1 fs_write'.split(
     ' ',
   ),
 );
+
+export function validateToolName(name: string) {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_-]{1,48}$/.test(name))
+    throw new Error('工具名仅支持字母、数字、下划线或连字符，且以字母或下划线开头（2~49字符）');
+  if (CORE_META_NAMES.has(name)) throw new Error(`工具名 "${name}" 为系统核心元工具保留名称，请换一个名称`);
+}
+
+export const legacyBundleKey = (id: string) => 'legacy_tool_bundle:' + id;
+export const toolBundleId = (name: string) => 'ext.tool.' + name.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+export function toolSecretKey(id: string, code: string, permissions: PermissionManifest, name: string) {
+  return 'toolSecret:' + computeDigest({ id, code, permissions, name });
+}
+
+// Boot migration precedes hydration. A live migration must also replace the
+// current hot-swap handler and retain it until the bundle selection commits.
+export async function replaceLegacyTool(kernel: Microkernel, tool: StoredCustomTool, select: () => Promise<void>) {
+  const lease = kernel.acquireLease();
+  try {
+    const old = lease.getCapability(tool.id);
+    if (!old) return await select();
+    if (old.contract.id !== tool.id || old.contract.digest !== tool.digest || old.contract.name !== tool.name)
+      throw new Error('旧工具已发生变化，无法迁移');
+    if (!await kernel.unregisterCapability(tool.id)) throw new Error('旧工具卸载失败');
+    try {
+      await select();
+    } catch (error) {
+      try {
+        await kernel.hotSwapCapability({ contract: old.contract, prepare: async () => ({ handler: old.handler }) });
+        if (!kernel.listActiveCapabilities().some(c => c.id === tool.id && c.digest === tool.digest))
+          throw new Error('旧工具恢复校验失败');
+      } catch (restore) {
+        throw new AggregateError([error, restore], '迁移失败且无法恢复旧工具 ' + tool.name);
+      }
+      throw error;
+    }
+  } finally { await lease.release(); }
+}
 
 export const DEFAULT_L1_PERMS: PermissionManifest = {
   fsReadPaths: [],
@@ -149,20 +187,16 @@ export class ToolWorkshopManager {
     const tool = this.store.getCustomTool(id);
     if (!tool || !this.vault || tool.tier !== 'L3_RELEASE' || !tool.permissions.secretNames.includes(name))
       throw new Error('Missing vault or secret grant');
-    const key = this.secretKey(tool.id, tool.sourceCode, tool.permissions, name);
+    const key = toolSecretKey(tool.id, tool.sourceCode, tool.permissions, name);
     this.store.setSetting(key, this.vault.encrypt(value));
     if (this.vault.decrypt(this.store.getSetting(key, '')) !== value)
       throw new Error('Secret verification failed');
   }
 
-  private secretKey(id: string, code: string, permissions: PermissionManifest, name: string) {
-    return 'toolSecret:' + computeDigest({ id, code, permissions, name });
-  }
-
   private secretsFor(id: string, code: string, permissions: PermissionManifest) {
     const secrets = new Map<string, string>();
     for (const name of permissions.secretNames) {
-      const encrypted = this.store.getSetting<string>(this.secretKey(id, code, permissions, name), '');
+      const encrypted = this.store.getSetting<string>(toolSecretKey(id, code, permissions, name), '');
       if (encrypted && this.vault) secrets.set(name, this.vault.decrypt(encrypted));
     }
     return secrets;
@@ -199,7 +233,13 @@ export class ToolWorkshopManager {
     };
   }
 
+  private assertLegacyWritable(id: string) {
+    const migrated = this.store.getSetting(legacyBundleKey(id), '');
+    if (migrated) throw new Error('工具已迁移，请通过插件包管理：' + migrated);
+  }
+
   private async persist(next: StoredCustomTool, prev?: StoredCustomTool | null, taskId?: string) {
+    this.assertLegacyWritable(next.id);
     const active = () => this.kernel.listActiveCapabilities().find((c) => c.id === next.id);
     if (this.store.getCustomTool(next.id)?.digest !== prev?.digest) throw new Error('Concurrent tool change');
     try {
@@ -227,6 +267,14 @@ export class ToolWorkshopManager {
     const saved = this.store.listCustomTools();
     for (const tool of saved) {
       if (!tool.enabled) continue;
+      // An independently imported bundle can predate the migration marker.
+      // Never replace its mounted handler with an older same-name SQLite row.
+      const owner = 'bundle.' + toolBundleId(tool.name) + '.' + tool.name;
+      if (this.kernel.listActiveCapabilities().some(c => c.id === owner && c.name === tool.name)) {
+        this.store.saveCustomTool({ ...tool, enabled: false });
+        if (this.store.getCustomTool(tool.id)?.enabled !== false) throw new Error('旧工具停用失败：' + tool.name);
+        continue;
+      }
       try {
         await this.mountToolIntoKernel(tool);
       } catch (error) {
@@ -281,12 +329,7 @@ export class ToolWorkshopManager {
 
   private prepareNewTool(params: NewToolInput): StoredCustomTool {
     const name = params.name.trim();
-    if (!/^[a-zA-Z_][a-zA-Z0-9_-]{1,48}$/.test(name)) {
-      throw new Error('工具名仅支持字母、数字、下划线或连字符，且以字母或下划线开头（2~49字符）');
-    }
-    if (CORE_META_NAMES.has(name)) {
-      throw new Error(`工具名 "${name}" 为系统核心元工具保留名称，请换一个名称`);
-    }
+    validateToolName(name);
     const activeBuiltIn = this.kernel
       .listActiveCapabilities()
       .find((c) => c.tier === 'BUILTIN' && c.name === name);
@@ -378,6 +421,7 @@ export class ToolWorkshopManager {
   ): Promise<{ tool: StoredCustomTool; sampleOutput: Record<string, unknown>; durationMs: number }> {
     const existing = this.store.getCustomTool(id);
     if (!existing) throw new Error('工具不存在');
+    this.assertLegacyWritable(existing.id);
 
     const nextSource = patch.sourceCode !== undefined ? patch.sourceCode : existing.sourceCode;
     const nextSample =
@@ -489,10 +533,11 @@ export class ToolWorkshopManager {
 
     let evidenceCount = existing.evidenceCount;
     if (!isDraft) {
-      evidenceCount += 1;
-      existing.evidenceCount = evidenceCount;
-      existing.updatedAt = new Date().toISOString();
-      this.store.saveCustomTool(existing);
+      const latest = this.store.getCustomTool(existing.id);
+      if (latest?.digest !== existing.digest) throw new Error('Concurrent tool change');
+      evidenceCount = ++latest.evidenceCount;
+      latest.updatedAt = new Date().toISOString();
+      this.store.saveCustomTool(latest);
     }
 
     return { ok: true, output: res.output, durationMs: res.durationMs, evidenceCount };
@@ -508,6 +553,7 @@ export class ToolWorkshopManager {
   ): Promise<{ tool: StoredCustomTool; replayPassed?: boolean }> {
     const existing = this.store.getCustomTool(id);
     if (!existing) throw new Error('工具不存在');
+    this.assertLegacyWritable(existing.id);
 
     if (existing.tier === 'L3_RELEASE') {
       throw new Error('该工具已经是最高等级（正式插件 L3）');
@@ -643,6 +689,7 @@ export class ToolWorkshopManager {
   async rollbackTool(id: string, targetVersion: string): Promise<StoredCustomTool> {
     const existing = this.store.getCustomTool(id);
     if (!existing) throw new Error('工具不存在');
+    this.assertLegacyWritable(existing.id);
     const target = existing.versions.find((v) => v.version === targetVersion);
     if (!target) throw new Error(`未找到历史版本 ${targetVersion}`);
 

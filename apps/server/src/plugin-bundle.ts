@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   canonicalJSON, computeDigest, sha256Hex,
@@ -20,7 +21,9 @@ import {
   runPureFragment,
 } from '@harness/sandbox';
 import type { SecretVault } from '@harness/provider';
-import type { HarnessStore } from './store.js';
+import type { HarnessStore, StoredCustomTool } from './store.js';
+import { legacyBundleKey, replaceLegacyTool, toolBundleId, toolSecretKey, validateToolName } from './tool-manager.js';
+import { bundleLimit, checkPath, fileLimit, scanUi, validPanel } from './plugins/ui-plugin-files.js';
 import type { WorkspacePresetScript } from './plugins/trace-crystallizer.js';
 import { DEFAULT_PLUGIN_KV_QUOTA_BYTES, type BundleVersion } from './store-plugins.js';
 import { dependency, effectivePermissions, permissionDiff, satisfiesVersion, validateField, validateManifest }
@@ -30,7 +33,7 @@ export interface PluginBundleToolSpec {
   name: string;
   description: string;
   entry: string;
-  tier?: 'L1_FRAGMENT' | 'L3_RELEASE';
+  tier?: StoredCustomTool['tier'];
   sampleInput?: Record<string, unknown>;
   permissions?: Partial<PermissionManifest>;
 }
@@ -99,6 +102,74 @@ interface InternalBundleRecord {
 
 type Files = Record<string, string | Buffer>;
 
+export const BUNDLE_MANAGER_SERVICE = 'plugins.bundles';
+
+export interface BundleDraft {
+  id?: string;
+  pluginId?: string;
+  version?: string;
+  name?: string;
+  description?: string;
+  sourceCode?: string;
+  tier?: PluginBundleToolSpec['tier'];
+  sampleInput?: Record<string, unknown>;
+  permissions?: Partial<PermissionManifest>;
+  manifest?: PluginBundleManifest;
+  files?: Record<string, string>;
+  bundle?: PortablePluginBundlePackage;
+}
+
+function singleToolBundle(input: BundleDraft, previous?: PortablePluginBundlePackage): PortablePluginBundlePackage {
+  const prior = previous?.manifest;
+  const tool = prior?.tools?.[0];
+  if (prior && (prior.tools?.length !== 1 || (input.name && input.name !== tool?.name)))
+    throw new Error('请使用 manifest 和 files 更新多工具插件或更名');
+  const name = (input.name ?? tool?.name ?? '').trim();
+  const description = input.description ?? tool?.description ?? name;
+  const entry = tool?.entry ?? 'tools/main.js';
+  if (!input.sourceCode?.trim()) throw new Error('缺少工具源码 sourceCode');
+  return {
+    format: 'o-agent-plugin-bundle/v2', exportedAt: new Date().toISOString(),
+    manifest: {
+      ...prior, id: input.pluginId ?? input.id ?? toolBundleId(name), name: prior?.name ?? name,
+      version: input.version ?? '1.0.0', description: prior?.description ?? description, apiVersion: 2,
+      tools: [{ name, description, entry, tier: input.tier ?? (tool?.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT'),
+        sampleInput: input.sampleInput ?? tool?.sampleInput ?? {}, permissions: input.permissions ?? tool?.permissions }],
+    },
+    files: { ...previous?.files, [entry]: input.sourceCode },
+  };
+}
+
+function nextVersion(current: string, versions: BundleVersion[]) {
+  const [major, minor, patch] = current.split(/[-+]/)[0].split('.');
+  let next = BigInt(patch);
+  let candidate: string;
+  do { candidate = `${major}.${minor}.${++next}`; }
+  while (versions.some(v => v.version === candidate));
+  return candidate;
+}
+
+// Validate author-supplied samples without granting access to live data,
+// credentials or the network, including while an upgrade awaits approval.
+async function probeTool(item: InternalBundleRecord['toolSources'][number]) {
+  const { spec, sourceCode, permissions } = item;
+  const { timeoutMs, maxMemoryMb } = permissions;
+  const input = spec.sampleInput ?? {};
+  if (typeof input !== 'object' || Array.isArray(input)) throw new Error('sampleInput 必须是对象');
+  if (timeoutMs < 500 || timeoutMs > 30000 || maxMemoryMb < 32 || maxMemoryMb > 256)
+    throw new Error('工具资源限制应为 500~30000 ms、32~256 MiB');
+  const params = { sourceCode, input, timeoutMs, maxMemoryMb };
+  if (spec.tier !== 'L3_RELEASE') return runPureFragment(params);
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'o-agent-probe-'));
+  try {
+    const broker = new HostResourceBroker('probe.' + spec.name, scratch,
+      { ...permissions, netHttpsHosts: [], secretNames: [] });
+    return await runBrokeredCapability({ ...params, broker });
+  } finally {
+    await fs.rm(scratch, { recursive: true, force: true });
+  }
+}
+
 function relativeFile(raw: string) {
   const rel = raw.replaceAll('\\', '/');
   if (rel.split('/').some(segment => !segment || /[ .]$|[<>:"|?*\x00-\x1f]/.test(segment) ||
@@ -151,10 +222,19 @@ function portableFiles(files: Files): Record<string, string> {
   return result;
 }
 
+// A replay-verified L2 capsule retains its tier, but its execution permissions
+// and static audit must be as strict as those of the L1 pure worker.
+function validateBundleManifest(manifest: PluginBundleManifest) {
+  if (!Array.isArray(manifest?.tools) || !manifest.tools.some(t => t?.tier === 'L2_CAPSULE'))
+    return validateManifest(manifest);
+  validateManifest({ ...manifest, tools: manifest.tools.map(t =>
+    t.tier === 'L2_CAPSULE' ? { ...t, tier: 'L1_FRAGMENT' } : t) });
+}
+
 function packageFiles(pkg: PortablePluginBundlePackage): Files {
   if (!pkg || !['o-agent-plugin-bundle/v1', 'o-agent-plugin-bundle/v2'].includes(pkg.format))
     throw new Error('无效的插件包格式');
-  validateManifest(pkg.manifest);
+  validateBundleManifest(pkg.manifest);
   const files: Files = Object.create(null);
   files['plugin.json'] = canonicalJSON(pkg.manifest) + '\n';
   const names = new Set(['plugin.json']);
@@ -171,7 +251,7 @@ function prepare(files: Files, sourceDir: string): InternalBundleRecord {
   const json = files['plugin.json'];
   if (typeof json !== 'string') throw new Error('缺少 UTF-8 plugin.json');
   const manifest: PluginBundleManifest = JSON.parse(json.replace(/^\uFEFF/, ''));
-  validateManifest(manifest);
+  validateBundleManifest(manifest);
   const file = (raw: string) => {
     const name = relativeFile(raw);
     const text = files[name];
@@ -180,7 +260,7 @@ function prepare(files: Files, sourceDir: string): InternalBundleRecord {
   };
   const toolSources = (manifest.tools ?? []).map(spec => {
     const sourceCode = file(spec.entry);
-    const audit = auditCapabilitySource(sourceCode, spec.tier ?? 'L1_FRAGMENT');
+    const audit = auditCapabilitySource(sourceCode, spec.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT');
     if (!audit.passed) throw new Error('插件安全审计未通过：' + audit.issues.map(i => i.message).join(', '));
     return { spec, sourceCode, permissions: effectivePermissions(spec) };
   });
@@ -206,7 +286,9 @@ export class PluginBundleManager {
     private readonly store: HarnessStore,
     public readonly pluginsRootDir: string,
     public readonly vault?: SecretVault,
-  ) {}
+  ) {
+    kernel.provideService(kernel.rootScope, BUNDLE_MANAGER_SERVICE, this);
+  }
 
   subscribe(listener: (event: PluginBundleChangeEvent) => void): () => void {
     this.listeners.add(listener);
@@ -219,8 +301,8 @@ export class PluginBundleManager {
     for (const listener of this.listeners) {
       try {
         listener(event);
-      } catch {
-        // Isolate observer errors
+      } catch (error) {
+        console.warn('插件变更监听器失败', event.pluginId, error);
       }
     }
   }
@@ -427,6 +509,54 @@ export class PluginBundleManager {
         break;
       }
     }
+    try {
+      await this.migrateLegacyCustomTools(this.store);
+    } catch (error) {
+      // Hydration will still load the enabled originals for any failed conversions.
+      console.warn('旧工具自动迁移未完成', error);
+    }
+  }
+
+  async migrateLegacyCustomTools(store: HarnessStore): Promise<{ migrated: number; skipped: number }> {
+    if (store !== this.store) throw new Error('迁移必须使用当前插件库');
+    return this.exclusive(async () => {
+      let migrated = 0, skipped = 0;
+      const failures: unknown[] = [];
+      for (const tool of store.listCustomTools()) {
+        const id = toolBundleId(tool.name);
+        const rows = this.dao.versions(id);
+        // Keep a per-row marker as well, so deleting a migrated bundle is durable.
+        if (store.getSetting(legacyBundleKey(tool.id), '') || rows.some(r => r.status !== 'quarantined')) {
+          skipped++;
+          continue;
+        }
+        try {
+          // The legacy tool already passed its sample. Do not repeat L3 side effects.
+          const pkg = singleToolBundle({ ...tool, id, version: tool.version || '1.0.0' });
+          const files = packageFiles(pkg);
+          const { manifest } = prepare(files, '');
+          // Resume an interrupted archive only when the bytes match exactly.
+          if (rows.length && (rows.length !== 1 || rows[0].digestSha256 !== digest(files) ||
+              Object.hasOwn(this.getEnabledOverrides(), id))) {
+            skipped++;
+            continue;
+          }
+          const row = await this.archive(files, manifest);
+          await replaceLegacyTool(this.kernel, tool, async () => {
+            await this.switchTo(row, false, tool);
+          });
+          migrated++;
+        } catch (error) {
+          failures.push(new Error(tool.name + '：' + String(error), { cause: error }));
+        }
+      }
+      const key = 'legacy_custom_tools_migrated';
+      const complete = failures.length === 0;
+      if (store.getSetting<boolean | null>(key, null) !== complete) store.setSetting(key, complete);
+      if (store.getSetting<boolean | null>(key, null) !== complete) throw new Error('迁移标记回读失败');
+      if (failures.length) throw new AggregateError(failures, '旧工具迁移失败：' + failures.join(', '));
+      return { migrated, skipped };
+    });
   }
 
   private incompatibility(m: PluginBundleManifest, restoring = false): string | undefined {
@@ -506,7 +636,7 @@ export class PluginBundleManager {
     return report.suspendedDependents;
   }
 
-  private async switchTo(row: BundleVersion, rollback = false): Promise<LoadedPluginBundleView> {
+  private async switchTo(row: BundleVersion, rollback = false, legacy?: StoredCustomTool): Promise<LoadedPluginBundleView> {
     const { pluginId: id, version } = row;
     const { rec } = await this.checked(row);
     const reason = this.incompatibility(rec.manifest);
@@ -517,12 +647,24 @@ export class PluginBundleManager {
     if (prior?.manifest.version === version && state === 'mounted') return this.toView(prior);
     try {
       const dependents = prior ? await this.unmount(id) : [];
-      await this.mountRecord(rec);
+      const enabled = legacy?.enabled ?? true;
+      if (enabled) await this.mountRecord(rec);
       if (dependents.some(dep => this.kernel.getPluginState(dep) !== 'mounted'))
         throw new Error('下游依赖恢复失败');
       this.dao.atomic(() => {
         this.dao.mark(id, version, 'active');
-        this.setEnabledOverride(id, true);
+        this.setEnabledOverride(id, enabled);
+        if (legacy) {
+          const latest = this.store.getCustomTool(legacy.id);
+          if (latest?.digest !== legacy.digest || latest.enabled !== legacy.enabled)
+            throw new Error('迁移期间旧工具已变化');
+          this.store.saveCustomTool({ ...latest, enabled: false });
+          this.store.setSetting(legacyBundleKey(legacy.id), id);
+          if (this.store.getCustomTool(legacy.id)?.enabled !== false ||
+              this.store.getSetting(legacyBundleKey(legacy.id), '') !== id ||
+              this.kernel.listActiveCapabilities().some(c => c.id === legacy.id))
+            throw new Error('旧工具未正确停用');
+        }
       });
     } catch (err) {
       try {
@@ -542,32 +684,81 @@ export class PluginBundleManager {
   async installVersion(pkg: PortablePluginBundlePackage, approveEscalation = false) {
     const files = packageFiles(pkg);
     const { manifest } = prepare(files, '');
+    return this.exclusive(() => this.installPrepared(files, manifest, approveEscalation));
+  }
+
+  /** Authoring path shared by manage_plugin and tools/create with asBundle. */
+  async publishDraft(action: 'create' | 'update', input: BundleDraft, signal?: AbortSignal) {
     return this.exclusive(async () => {
-      const { id, version } = manifest;
-      if (!this.bundles.has(id) && this.kernel.getPluginState(id) !== 'unmounted')
-        throw new Error('插件 ID 已被占用');
-      const preview = this.preview(manifest);
-      const row = await this.archive(files, manifest);
-      if (!preview.compatible) {
-        if (!row.isActive) this.dao.atomic(() => this.dao.mark(id, version, 'incompatible', preview.incompatibleReason));
-        await this.trim(id);
-        return { status: 'incompatible' as const, preview };
+      signal?.throwIfAborted();
+      const manifest = input.bundle?.manifest ?? input.manifest;
+      const id = input.pluginId ?? input.id ?? manifest?.id ?? toolBundleId(input.name?.trim() ?? '');
+      if (/^core:/i.test(id) || (manifest && manifest.id !== id)) throw new Error('保留或不匹配的插件 ID');
+      const versions = this.dao.versions(id);
+      if (action === 'create' && (versions.some(v => v.status !== 'quarantined') ||
+          Object.hasOwn(this.getEnabledOverrides(), id))) throw new Error('插件已存在，请使用 update');
+      const previous = action === 'update' ? await this.exportBundle(id) : undefined;
+      const version = input.version ?? manifest?.version ??
+        (previous ? nextVersion(previous.manifest.version, versions) : '1.0.0');
+      // After an interrupted first mount, archive() permits an exact byte-for-byte retry.
+      if (previous && versions.some(v => v.version === version)) throw new Error('请使用新版本号');
+      const patch = input.bundle?.files ?? input.files;
+      if (input.sourceCode !== undefined && (manifest || patch)) throw new Error('单脚本和多文件不能混用');
+      const pkg: PortablePluginBundlePackage = manifest || (previous && patch) ? {
+        format: 'o-agent-plugin-bundle/v2', exportedAt: new Date().toISOString(),
+        manifest: { ...(manifest ?? previous!.manifest), apiVersion: 2, version },
+        files: manifest ? patch ?? {} : { ...previous!.files, ...patch },
+      } : singleToolBundle({ ...input, id, version }, previous);
+      const files = packageFiles(pkg);
+      let total = 0;
+      for (const [file, content] of Object.entries(files)) {
+        checkPath(file);
+        const bytes = Buffer.byteLength(content);
+        total += bytes;
+        if (bytes > fileLimit || total > bundleLimit) throw new Error('单文件上限 512 KiB，插件包上限 2 MiB');
+        if (file.startsWith('ui/')) scanUi(file, String(content));
       }
-      if (preview.requiresApproval && approveEscalation !== true) {
-        this.dao.atomic(() => this.dao.mark(id, version, 'pending_approval'));
-        await this.trim(id);
-        return { status: 'pending_approval' as const, preview };
+      const rec = prepare(files, '');
+      if (rec.manifest.uiPanels?.some(p => !validPanel(p))) throw new Error('无效的 UI 面板');
+      const active = this.kernel.listActiveCapabilities();
+      for (const item of rec.toolSources) {
+        validateToolName(item.spec.name);
+        if (active.some(c => c.name === item.spec.name && c.id !== `bundle.${id}.${item.spec.name}`))
+          throw new Error('已挂载同名工具：' + item.spec.name);
+        if (item.spec.tier === 'L2_CAPSULE') throw new Error('新脚本请使用 L1_FRAGMENT，L2 需要独立回放验证');
+        signal?.throwIfAborted();
+        await probeTool(item);
       }
-      let bundle: LoadedPluginBundleView;
-      try { bundle = await this.switchTo(row); }
-      catch (err) {
-        if (row.status === 'quarantined') this.dao.mark(id, version, 'quarantined', String(err));
-        await this.trim(id);
-        throw err;
-      }
-      await this.trim(id);
-      return { status: 'active' as const, bundle, summary: this.lifecycle(id) };
+      signal?.throwIfAborted();
+      return this.installPrepared(files, rec.manifest, false);
     });
+  }
+
+  private async installPrepared(files: Files, manifest: PluginBundleManifest, approveEscalation: boolean) {
+    const { id, version } = manifest;
+    if (!this.bundles.has(id) && this.kernel.getPluginState(id) !== 'unmounted')
+      throw new Error('插件 ID 已被占用');
+    const preview = this.preview(manifest);
+    const row = await this.archive(files, manifest);
+    if (!preview.compatible) {
+      if (!row.isActive) this.dao.atomic(() => this.dao.mark(id, version, 'incompatible', preview.incompatibleReason));
+      await this.trim(id);
+      return { status: 'incompatible' as const, preview };
+    }
+    if (preview.requiresApproval && approveEscalation !== true) {
+      this.dao.atomic(() => this.dao.mark(id, version, 'pending_approval'));
+      await this.trim(id);
+      return { status: 'pending_approval' as const, preview };
+    }
+    let bundle: LoadedPluginBundleView;
+    try { bundle = await this.switchTo(row); }
+    catch (err) {
+      if (row.status === 'quarantined') this.dao.mark(id, version, 'quarantined', String(err));
+      await this.trim(id);
+      throw err;
+    }
+    await this.trim(id);
+    return { status: 'active' as const, bundle, summary: this.lifecycle(id) };
   }
 
   async approveUpgrade(id: string, version: string) {
@@ -670,6 +861,15 @@ export class PluginBundleManager {
       throw new Error('插件版本已失效');
     const { schema, values, secretHints } = this.getSettings(id);
     const secrets = new Map<string, string>();
+    const legacy = item.permissions.secretNames.length && this.store.getCustomTool(item.spec.name);
+    if (legacy && this.vault && this.store.getSetting(legacyBundleKey(legacy.id), '') === id) {
+      // Old credentials stay bound to the exact original code and authority.
+      for (const name of item.permissions.secretNames) {
+        const key = toolSecretKey(legacy.id, item.sourceCode, item.permissions, name);
+        const secret = this.store.getSetting(key, '');
+        if (secret) secrets.set(name, this.vault.decrypt(secret));
+      }
+    }
     const { encrypted } = this.dao.settings(id);
     for (const field of schema) {
       const key = field.key;
@@ -718,7 +918,13 @@ export class PluginBundleManager {
         for (const item of rec.toolSources) {
           const { spec, sourceCode, permissions } = item;
           const now = new Date().toISOString();
-          const tier = spec.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT';
+          const tier = spec.tier ?? 'L1_FRAGMENT';
+          if (tier === 'L2_CAPSULE') {
+            // A portable manifest alone cannot confer local replay verification.
+            const proof = computeDigest({ tier, name: spec.name, version: rec.manifest.version, sourceCode, permissions });
+            if (!this.store.getSetting('verified:' + proof, false) && this.store.getCustomTool(spec.name)?.digest !== proof)
+              throw new Error('L2 工具缺少本地回放验证记录');
+          }
           const contract: CapabilityContract = {
             id: `bundle.${rec.manifest.id}.${spec.name}`,
             name: spec.name,
@@ -762,7 +968,10 @@ export class PluginBundleManager {
     };
     await this.kernel.mountPlugin(plugin);
     const expected = suspended ? 'suspended' : 'mounted';
-    if (this.kernel.getPluginState(plugin.id) !== expected) {
+    const active = this.kernel.listActiveCapabilities();
+    if (this.kernel.getPluginState(plugin.id) !== expected || (!suspended && rec.toolSources.some(item =>
+        !active.some(c => c.id === `bundle.${plugin.id}.${item.spec.name}` && c.name === item.spec.name &&
+          c.version === rec.manifest.version && c.status === 'active' && c.sourceCode === item.sourceCode)))) {
       await this.unmount(plugin.id);
       throw new Error('内核挂载状态校验失败');
     }
