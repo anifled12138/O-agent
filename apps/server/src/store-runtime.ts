@@ -248,6 +248,10 @@ export class RuntimeStore implements RuntimePersistencePort {
       );
   }
 
+  hasHiddenTurns(sessionId: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM turns WHERE session_id = ? AND superseded_by IS NOT NULL LIMIT 1').get(sessionId);
+  }
+
   listTurnsBySession(
     sessionId: string,
     limit = 300,

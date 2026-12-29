@@ -1,3 +1,5 @@
+import { contextCompactorPlugin } from './plugins/context-compactor.js';
+import { bootstrapPlugin, interactionPlugin, planPlugin, subagentsPlugin, uiArtifactsPlugin } from './plugins/meta-tools.js';
 import type { VisionModels } from './plugins/vision-model.js';
 import type { ApprovalBroker } from './approval.js';
 import type { InteractionBroker } from './interaction.js';
@@ -196,35 +198,43 @@ export class PluginCenter {
     });
 
     this.registerSpec({
+      id: 'core:context-compactor',
+      name: '上下文压缩',
+      description: '按会话或模型阈值压缩早期对话，支持指定保留重点。预算受限时使用本地摘要，原始记录仍保留。',
+      category: 'runtime',
+      defaultEnabled: true,
+      tools: ['compact_context'],
+      factory: contextCompactorPlugin,
+    });
+
+    this.registerSpec({
+      id: 'core:plan',
+      name: '任务计划',
+      description: '维护任务步骤、依赖和进度，在本地完成步骤时保存工作区检查点。',
+      category: 'runtime',
+      defaultEnabled: true,
+      tools: ['update_plan'],
+      factory: planPlugin,
+    });
+
+    this.registerSpec({
       id: 'core:interaction',
       name: '结构化用户反问',
       description: '允许助手在需求不明确时通过选项卡片向你反问确认（ask_user），避免盲目猜测。',
       category: 'interaction',
       defaultEnabled: true,
       tools: ['ask_user'],
-      factory: () => ({
-        id: 'core:interaction',
-        name: '结构化用户反问',
-        setup() {
-          // Handled via InteractionBroker in agent-runner when plugin is active
-        },
-      }),
+      factory: interactionPlugin,
     });
 
     this.registerSpec({
-      id: 'core:subagent',
+      id: 'core:subagents',
       name: '轻量只读子代理',
       description: '允许主助手在调研大代码库或网页资料时派生独立子上下文代理（spawn_subagent），防止撑爆主对话窗口。',
       category: 'runtime',
       defaultEnabled: true,
-      tools: ['spawn_subagent'],
-      factory: () => ({
-        id: 'core:subagent',
-        name: '轻量只读子代理',
-        setup() {
-          // Handled via isolated subagent loop in agent-runner when plugin is active
-        },
-      }),
+      tools: ['spawn_subagent', 'message_subagent'],
+      factory: subagentsPlugin,
     });
 
     this.registerSpec({
@@ -235,13 +245,7 @@ export class PluginCenter {
       category: 'runtime',
       defaultEnabled: true,
       tools: ['create_tool', 'inspect_tool', 'update_tool', 'promote_tool', 'save_skill', 'register_automation'],
-      factory: () => ({
-        id: 'core:bootstrap',
-        name: '能力自举引擎',
-        setup() {
-          // Handled via bootstrap-tools meta-suite in agent-runner when plugin is active
-        },
-      }),
+      factory: bootstrapPlugin,
     });
 
     this.registerSpec({
@@ -252,13 +256,7 @@ export class PluginCenter {
       category: 'interaction',
       defaultEnabled: true,
       tools: ['render_ui'],
-      factory: () => ({
-        id: 'core:ui-artifacts',
-        name: '交互式视图自举',
-        setup() {
-          // Handled via render_ui in agent-runner when plugin is active
-        },
-      }),
+      factory: uiArtifactsPlugin,
     });
 
     if (this.runtimeHooks) {

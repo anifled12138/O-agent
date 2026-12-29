@@ -48,7 +48,7 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
   { id: 'browser', command: '/browser', label: '浏览器预览', description: '打开右侧实时浏览器与接管控制面板' },
   { id: 'tasks', command: '/tasks', label: '进程与代理', description: '查看后台异步命令、子代理与工作区预设' },
   { id: 'insights', command: '/insights', label: '契约与洞察', description: '查看任务验收契约、分支隔离与待审沉淀队列' },
-  { id: 'compact', command: '/compact', label: '压缩上下文', description: '立即摘要压缩早期对话释放上下文窗口' },
+  { id: 'compact', command: '/compact', label: '压缩上下文', description: '压缩早期对话，可在命令后加空格和保留重点' },
   { id: 'new', command: '/new', label: '新建任务', description: '开启一个干净的新对话工作台' },
   { id: 'mock', command: '/mock', label: '切换契约预览', description: '开启或关闭未合入后端模块的契约预览数据' },
   { id: 'onboarding', command: '/onboarding', label: '新手引导', description: '重新打开 3 步工作台快速上手向导' },
@@ -77,9 +77,12 @@ export function MinimalComposer({
   permissionProfile,
   onChangePermission,
   contextStats,
+  compressAt,
   canCompact,
   compacting,
   onCompact,
+  onCompressAt,
+  savingCompressAt,
   streaming,
   onSend,
   onStop,
@@ -108,9 +111,12 @@ export function MinimalComposer({
   permissionProfile: PermissionProfile;
   onChangePermission: (profile: PermissionProfile) => void;
   contextStats: ContextStats | null;
+  compressAt?: number | null;
   canCompact: boolean;
   compacting: boolean;
-  onCompact: () => void;
+  onCompact: (focus?: string) => void;
+  onCompressAt: (value: number | null) => void;
+  savingCompressAt: boolean;
   streaming: boolean;
   onSend: () => void;
   onStop: () => void;
@@ -132,6 +138,13 @@ export function MinimalComposer({
     [providers, modelOrder],
   );
   const currentModel = orderedModels.find((e) => e.key === `${selectedProviderId}::${selectedModel}`)?.model;
+  const modelThreshold = currentModel?.compressAt ?? 75;
+  const threshold = compressAt ?? modelThreshold;
+  const compactCommand = input.trim().match(/^\/compact(?:\s+([\s\S]+))?$/i);
+  function submitCompact() {
+    if (!streaming && !compacting) onInputChange('');
+    onCompact(compactCommand?.[1]?.trim());
+  }
   const efforts = currentModel?.supportsReasoning ? effortChoices(currentModel.limits?.efforts) : undefined;
 
   useEffect(() => {
@@ -244,6 +257,11 @@ export function MinimalComposer({
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (compactCommand && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      submitCompact();
+      return;
+    }
     if (popupMode && popupCount > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -478,7 +496,7 @@ export function MinimalComposer({
             <div className="flex items-center gap-1.5">
               {streaming ? (
                 <>
-                  {input.trim() && onSteer && (
+                  {input.trim() && !compactCommand && onSteer && (
                     <>
                       <button
                         type="button"
@@ -525,12 +543,12 @@ export function MinimalComposer({
               ) : (
                 <button
                   type="button"
-                  onClick={onSend}
-                  disabled={!input.trim() && attachments.length === 0}
+                  onClick={compactCommand ? submitCompact : onSend}
+                  disabled={compacting || (!input.trim() && attachments.length === 0)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 disabled:opacity-35 transition"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  发送
+                  {compactCommand ? '压缩' : '发送'}
                 </button>
               )}
             </div>
@@ -551,28 +569,43 @@ export function MinimalComposer({
 
           <div className="flex items-center gap-2.5 tabular-nums">
             {contextStats && (
-              <button
-                type="button"
-                disabled={!canCompact || compacting || streaming}
-                onClick={onCompact}
-                className="inline-flex items-center gap-1.5 hover:text-zinc-700 dark:hover:text-zinc-200 disabled:hover:text-zinc-400 transition"
-                title={canCompact ? '点击立即压缩早期对话上下文' : '上下文占用统计'}
-              >
-                <span className="w-12 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
-                  <span
-                    className={`block h-full rounded-full transition-all ${
-                      pct >= 80 ? 'bg-amber-500' : 'bg-indigo-500'
-                    }`}
-                    style={{ width: `${pct}%` }}
-                  />
-                </span>
-                <span>
+              <details className="relative" onKeyDown={e => {
+                if (e.key === 'Escape') e.currentTarget.open = false;
+              }} onBlur={e => {
+                if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false;
+              }}>
+                <summary className="inline-flex cursor-pointer select-none items-center gap-1.5 hover:text-zinc-700 dark:hover:text-zinc-200"
+                  title="查看上下文占用和压缩设置">
+                  <span className="w-12 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                    <span className={`block h-full rounded-full ${pct >= threshold ? 'bg-amber-500' : 'bg-indigo-500'}`}
+                      style={{ width: `${pct}%` }} />
+                  </span>
                   上下文 {formatK(contextStats.estimatedTokens)} / {formatK(contextStats.contextWindow)} ({pct}%)
-                </span>
-                {canCompact && (
                   <Minimize2 className={`w-3 h-3 ${compacting ? 'animate-spin' : ''}`} />
-                )}
-              </button>
+                </summary>
+                <div className="absolute bottom-full right-0 z-30 mb-2 w-64 rounded-xl border border-zinc-200 bg-white p-3 text-xs text-zinc-700 shadow-lg dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
+                  <label className="flex items-center justify-between gap-2">
+                    压缩阈值
+                    <select aria-label="当前会话压缩阈值" disabled={savingCompressAt}
+                      className="rounded-md bg-zinc-100 px-2 py-1.5 dark:bg-zinc-800"
+                      value={compressAt ?? ''}
+                      onChange={e => onCompressAt(e.target.value ? Number(e.target.value) : null)}>
+                      <option value="">跟随模型 ({modelThreshold}%)</option>
+                      {Array.from({ length: 41 }, (_, i) => i + 50).map(n => <option key={n} value={n}>{n}%</option>)}
+                    </select>
+                  </label>
+                  <p className="my-2 leading-5 text-zinc-500 dark:text-zinc-400">
+                    {contextStats.compactorEnabled
+                      ? '手动压缩保留最近 4 条消息。输入 /compact 加空格可指定保留重点。'
+                      : '压缩插件已停用，仅保留回合内应急压缩。'}
+                  </p>
+                  <button type="button" disabled={!canCompact || compacting || streaming}
+                    onClick={() => onCompact()}
+                    className="w-full rounded-lg bg-zinc-100 py-2 font-medium hover:bg-zinc-200 disabled:opacity-50 dark:bg-zinc-800 dark:hover:bg-zinc-700">
+                    {compacting ? '压缩中…' : '立即压缩'}
+                  </button>
+                </div>
+              </details>
             )}
           </div>
         </div>

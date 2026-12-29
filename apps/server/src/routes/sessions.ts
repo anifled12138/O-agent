@@ -11,9 +11,15 @@ import {
 } from '@harness/protocol';
 import { safeResolveReal } from '@harness/kernel';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
+<<<<<<< HEAD
 import { normalizeRunBudget } from '@harness/runtime';
 import type { ApprovalDecision } from '../approval.js';
 import { compactSessionContext, estimateSessionContextTokens } from '../compaction.js';
+=======
+import { normalizeRunBudget, resolveCompressAt, type ContextCompactorService } from '@harness/runtime';
+import type { ApprovalDecision, PermissionProfile } from '../approval.js';
+import { compactSessionContext, estimateSessionContextTokens, parseCompactionOptions } from '../compaction.js';
+>>>>>>> feat/p3-compact-plugins
 import {
   computeStepInvalidationClosure,
   prepareSurgicalStepRewrite,
@@ -79,7 +85,8 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
     const prov = session.providerId ? ctx.store.getProvider(session.providerId) : ctx.store.listProviders()[0];
     const activeModelOpt = prov?.models.find((m) => m.id === (session.model || prov.model));
     const contextWindow = activeModelOpt?.contextWindow ?? prov?.contextWindow ?? 128000;
-    const { estimatedTokens } = estimateSessionContextTokens(session, messages);
+    const compactor = ctx.kernel.getService<ContextCompactorService>('context.compactor');
+    const { estimatedTokens, activeMessages } = estimateSessionContextTokens(session, messages, compactor);
     return c.json({
       session,
       messages,
@@ -91,6 +98,9 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
       pendingQuestions: ctx.interactionBroker.listBySession(session.id),
       contextStats: {
         estimatedTokens,
+        compressAt: resolveCompressAt(session.compressAt, activeModelOpt?.compressAt),
+        activeMessageCount: activeMessages.length,
+        compactorEnabled: !!compactor,
         contextWindow,
         compacted: Boolean(session.compactedSummary),
       },
@@ -103,9 +113,16 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
     const body = (await c.req.json()) as Partial<
       Pick<
         ChatSession,
-        'title' | 'providerId' | 'model' | 'workspaceDir' | 'permissionProfile' | 'executionNodeId'
+        'title' | 'providerId' | 'model' | 'workspaceDir' | 'permissionProfile' | 'executionNodeId' | 'compressAt'
       >
     >;
+    if (body.compressAt !== undefined) {
+      const value = body.compressAt;
+      if (value !== null && (!Number.isInteger(value) || resolveCompressAt(value) !== value)) {
+        return c.json({ error: 'compressAt 须为 50–90 的整数或 null' }, 400);
+      }
+      session.compressAt = value;
+    }
     if (body.title !== undefined) session.title = body.title.trim() || session.title;
     if (body.providerId !== undefined) session.providerId = body.providerId;
     if (body.model !== undefined) session.model = body.model;
@@ -131,9 +148,18 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
       }
     }
     session.updatedAt = new Date().toISOString();
-    ctx.store.saveSession(session);
-    const saved = ctx.store.getSession(session.id);
-    if (saved?.permissionProfile !== session.permissionProfile) return c.json({ error: '权限保存验证失败' }, 500);
+    const saved = ctx.store.withSessionWrite(() => {
+      ctx.store.saveSession(session, body.compressAt !== undefined);
+      const verified = ctx.store.getSession(session.id);
+      if (
+        !verified ||
+        verified.permissionProfile !== session.permissionProfile ||
+        (body.compressAt !== undefined && verified.compressAt !== body.compressAt)
+      ) {
+        throw new Error('会话设置回读不一致');
+      }
+      return verified;
+    });
     return c.json({ session: saved });
   });
 
@@ -254,10 +280,6 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
           remoteToolExecutor: ctx.buildRemoteToolExecutor(session),
           approvalBroker: ctx.approvalBroker,
           interactionBroker: ctx.interactionBroker,
-          interactionEnabled: ctx.pluginCenter.isEnabled('core:interaction'),
-          subagentEnabled: ctx.pluginCenter.isEnabled('core:subagent'),
-          bootstrapEnabled: ctx.pluginCenter.isEnabled('core:bootstrap'),
-          uiArtifactsEnabled: ctx.pluginCenter.isEnabled('core:ui-artifacts'),
           globalDataDir: ctx.config.dataDir,
           steeringQueue: ctx.runManager.steeringQueue,
           hooks: ctx.runtimeHooks,
@@ -397,30 +419,43 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
     return c.json({ ok: true, attachment });
   });
 
-  // Manual 1-click context compaction
+  // Optional { focus, keepRecentCount }. Only the summary and its cursor change.
   app.post('/api/v2/sessions/:id/compact', async (c) => {
-    const session = ctx.store.getSession(c.req.param('id'));
+    const id = c.req.param('id');
+    let options;
+    try {
+      const raw = await c.req.text();
+      options = parseCompactionOptions(raw.trim() ? JSON.parse(raw) : {});
+    } catch (error) {
+      return c.json({ error: String(error) }, 400);
+    }
+    const session = ctx.store.getSession(id);
     if (!session) return c.json({ error: '会话不存在' }, 404);
-    const messages = ctx.store.listMessages(session.id);
+    const service = ctx.kernel.getService<ContextCompactorService>('context.compactor');
+    if (!service) return c.json({ error: '上下文压缩插件未启用' }, 409);
     let modelClient;
     try {
       modelClient = ctx.resolveModelClient(session.providerId, session.model);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
-    const res = await compactSessionContext({
-      session,
-      messages,
-      modelClient,
-      keepRecentCount: 4,
-    });
-    if (res.compacted) {
-      session.compactedSummary = res.summary;
-      session.compactedUpToMessageId = res.compactedUpToMessageId;
-      session.updatedAt = new Date().toISOString();
-      ctx.store.saveSession(session);
+    try {
+      const result = await ctx.runManager.withIdleSession(id, async () => {
+        ctx.store.workspace.assertNoRewrite(id);
+        ctx.store.runtime.assertReconciled(id);
+        if (ctx.store.runtime.getActiveLease(id)) throw new Error('会话正在运行');
+        if (session.activeBranchId || ctx.store.runtime.hasHiddenTurns(id)) {
+          throw new Error('分支隔离或隐藏历史期间不可压缩会话');
+        }
+        return compactSessionContext({
+          ...options, store: ctx.store, service, session, messages: ctx.store.listMessages(id),
+          modelClient, taskState: ctx.store.runtime.getLatestRun(id)?.taskState, signal: c.req.raw.signal,
+        });
+      });
+      return c.json({ ok: result.compacted, ...result });
+    } catch (error) {
+      return c.json({ error: String(error) }, 409);
     }
-    return c.json({ ok: true, ...res });
   });
 
   // Surgical step rollback to committed step checkpoint (preserving independent steps!)
@@ -663,10 +698,6 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
             remoteToolExecutor: ctx.buildRemoteToolExecutor(session),
             approvalBroker: ctx.approvalBroker,
             interactionBroker: ctx.interactionBroker,
-            interactionEnabled: ctx.pluginCenter.isEnabled('core:interaction'),
-            subagentEnabled: ctx.pluginCenter.isEnabled('core:subagent'),
-            bootstrapEnabled: ctx.pluginCenter.isEnabled('core:bootstrap'),
-            uiArtifactsEnabled: ctx.pluginCenter.isEnabled('core:ui-artifacts'),
             globalDataDir: ctx.config.dataDir,
             steeringQueue: ctx.runManager.steeringQueue,
             hooks: ctx.runtimeHooks,
@@ -814,8 +845,12 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
     }
 
     const now = new Date().toISOString();
+    const copies = keptMsgs.map(m => ({ ...m, id: newId('msg'), sessionId: newSessionId }));
+    const cutoff = copies[keptMsgs.findIndex(m => m.id === session.compactedUpToMessageId)];
     const forked: ChatSession = {
       ...session,
+      compactedSummary: cutoff ? session.compactedSummary : undefined,
+      compactedUpToMessageId: cutoff?.id,
       id: newSessionId,
       title: `${session.title}（分支）`,
       workspaceDir: newWsDir,
@@ -824,13 +859,18 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
       createdAt: now,
       updatedAt: now,
     };
-    ctx.store.saveSession(forked);
-    for (const m of keptMsgs) {
-      ctx.store.saveMessage({ ...m, id: newId('msg'), sessionId: newSessionId });
-    }
+    const saved = ctx.store.withSessionWrite(() => {
+      ctx.store.saveSession(forked);
+      for (const m of copies) ctx.store.saveMessage(m);
+      const verified = ctx.store.getSession(newSessionId);
+      if (!verified || verified.messageCount !== copies.length || verified.compactedUpToMessageId !== cutoff?.id) {
+        throw new Error('分支历史或压缩边界回读不一致');
+      }
+      return verified;
+    });
     return c.json({
       ok: true,
-      session: forked,
+      session: saved,
       messageCount: keptMsgs.length,
       restoredFromCheckpoint,
     });

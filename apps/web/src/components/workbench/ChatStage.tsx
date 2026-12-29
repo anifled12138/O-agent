@@ -62,6 +62,8 @@ export function ChatStage({
   contextStats,
   compacting,
   onCompact,
+  onCompressAt,
+  savingCompressAt,
   onSend,
   onStop,
   onSteer,
@@ -109,7 +111,9 @@ export function ChatStage({
   onChangePermission: (profile: PermissionProfile) => void;
   contextStats: ContextStats | null;
   compacting: boolean;
-  onCompact: () => void;
+  onCompact: (focus?: string) => void;
+  onCompressAt: (value: number | null) => void;
+  savingCompressAt: boolean;
   onSend: (overrideText?: string) => void;
   onStop: () => void;
   onSteer: (content: string, mode: 'steer' | 'follow_up') => Promise<void>;
@@ -364,7 +368,11 @@ export function ChatStage({
           permissionProfile={permissionProfile}
           onChangePermission={onChangePermission}
           contextStats={contextStats}
-          canCompact={messages.length >= 6}
+          key={activeSession?.id}
+          compressAt={activeSession?.compressAt}
+          onCompressAt={onCompressAt}
+          savingCompressAt={savingCompressAt}
+          canCompact={!!contextStats?.compactorEnabled && contextStats.activeMessageCount > 4 && !activeSession?.activeBranchId}
           compacting={compacting}
           onCompact={onCompact}
           streaming={streaming}

@@ -838,7 +838,7 @@ export async function probeCapabilities(client: ModelClient) {
 
 export function createModelClient(config: ProviderConfig): ModelClient {
   if (config.kind === 'mock') {
-    return new MockModelClient((req) => {
+    const mock = new MockModelClient((req) => {
       const last = req.messages[req.messages.length - 1]?.content ?? '';
       return {
         content: `[Test Mock] ${last.slice(0, 120)}`,
@@ -849,6 +849,9 @@ export function createModelClient(config: ProviderConfig): ModelClient {
         latencyMs: 5,
       };
     }, config.model);
+    // Exercise the same model limits and budgets as a live provider.
+    Object.assign(mock.config, config);
+    return mock;
   }
   return new HttpModelClient(config);
 }

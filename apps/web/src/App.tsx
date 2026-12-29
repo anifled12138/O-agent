@@ -330,7 +330,9 @@ export default function App() {
                 onChangePermission={(prof) => void sess.handleChangePermission(prof)}
                 contextStats={sess.contextStats}
                 compacting={sess.compacting}
-                onCompact={() => void sess.handleCompact()}
+                onCompact={sess.handleCompact}
+                onCompressAt={sess.handleCompressAt}
+                savingCompressAt={sess.savingCompressAt}
                 onSend={(override) => void sess.handleSend(override)}
                 onStop={() => void sess.handleStop()}
                 onSteer={sess.handleSteer}

@@ -84,6 +84,10 @@ export function resolveAutoEffort(limits: ModelLimits | undefined, target = 'low
   return levels.filter(e => rankedEfforts.indexOf(e) <= ceiling).at(-1) ?? levels[0];
 }
 
+export function resolveCompressAt(session?: number | null, model?: number): number {
+  return Math.min(90, Math.max(50, positive(session) ?? positive(model) ?? 75));
+}
+
 // Only server observations and the built-in catalog determine ceilings. Never trust submitted limits.
 export function constrain(m: ModelOption, kind: ProviderKind, base: string, remote: ModelLimits = {}): ModelOption {
   const known = catalog(kind, m.id);
@@ -106,7 +110,7 @@ export function constrain(m: ModelOption, kind: ProviderKind, base: string, remo
     supportsVision: limits.vision !== false && Boolean(m.supportsVision),
     supportsReasoning,
     effort: supportsReasoning && m.effort && allowsEffort(limits, m.effort) ? m.effort : undefined,
-    compressAt: Math.min(90, Math.max(50, positive(m.compressAt) ?? 75)),
+    compressAt: resolveCompressAt(null, m.compressAt),
     taskTokens: positive(m.taskTokens),
     rates: rates && [rates.input,rates.cached,rates.output,rates.budget].every(n => Number.isFinite(n) && n >= 0)
       && (rates.input || rates.output || rates.cached) ? {
