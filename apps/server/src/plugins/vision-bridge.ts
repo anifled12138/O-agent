@@ -5,6 +5,7 @@ import { delimiter, isAbsolute, join } from 'node:path';
 import { accessSync, constants, statSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { computeDigest, type OcrEngineKind, type OcrEngineSettings } from '@harness/protocol';
+import { extractPdf, renderMarkdownTable, type PdfExtraction, type PdfSelection } from './pdf-extractor.js';
 import type { HarnessStore } from '../store.js';
 import { buildSanitizedEnv, safeResolveReal, type KernelPlugin } from '@harness/kernel';
 
@@ -143,6 +144,7 @@ export async function recognizeLocal(image:Buffer,signal?:AbortSignal,settings=d
   }
 }
 
+// Only explicit single-page PNG rendering / OCR uses the legacy Python backend.
 // python -I keeps workspace modules out of the interpreter search path.
 // One bounded page per call. Pass document bytes through stdin, never a user-controlled filename.
 const pdfScript = String.raw`
@@ -174,15 +176,26 @@ print(json.dumps(result,ensure_ascii=True))
 `;
 
 type PdfPage = {page:number;pages:number;text:string;tables:string[][][];truncated:boolean;image?:string};
-export type PdfReader = (workspace:string,path:string,page?:number,render?:boolean,signal?:AbortSignal)=>Promise<PdfPage>;
+type PdfText = PdfExtraction & { text: string; markdownTables: string[]; image?: never };
+export type PdfReader = (workspace:string,path:string,selection?:number | PdfSelection,render?:boolean,
+  signal?:AbortSignal)=>Promise<PdfPage | PdfText>;
 
-const readPdf:PdfReader = async (workspace,rel,page=1,render=false,signal)=>{
+const readPdf:PdfReader = async (workspace,rel,selection={},render=false,signal)=>{
+  const options = typeof selection === 'number' ? { page:selection } : selection;
+  const page = options.page === undefined ? 1 : options.page;
   if (!Number.isSafeInteger(page) || page<1 || typeof render!=='boolean') throw new Error('请指定从 1 开始的页码和布尔值 render');
+  if (render && (options.startPage !== undefined || options.endPage !== undefined))
+    throw new Error('渲染和 OCR 仅支持单个 page');
   const path = await safeResolveReal(workspace,rel);
   const info = await stat(path);
   if (!info.isFile() || info.size>20*1024*1024) throw new Error('PDF 不可读或超过 20 MB');
   const bytes = await readFile(path,{signal});
   if (bytes.toString('ascii',0,5)!=='%PDF-') throw new Error('无效 PDF');
+  if (!render) {
+    const result = extractPdf(bytes,options);
+    return {...result, text:result.pages.map(p=>p.text).join('\n\n'),
+      markdownTables:result.pages.flatMap(p=>p.tables.map(renderMarkdownTable))};
+  }
   const python = findExecutable(process.env.O_AGENT_PDF_PYTHON || (process.platform==='win32'?'python':'python3'));
   if (!python) throw new Error('请配置 O_AGENT_PDF_PYTHON');
   const raw = await execute(python,['-I','-c',pdfScript,String(page),render?'render':'text'],bytes,signal)
@@ -222,22 +235,25 @@ export function visionBridgePlugin(recognize = recognizeLocal): KernelPlugin {
         return result;
       };
       kernel.provideService(scope,'vision.pdf',readPdf);
-      const properties = {path:{type:'string'},page:{type:'integer'},ocr:{type:'boolean'},render:{type:'boolean'}} as const;
+      const properties = {path:{type:'string'},page:{type:'integer'},startPage:{type:'integer'},endPage:{type:'integer'},ocr:{type:'boolean'},render:{type:'boolean'}} as const;
       const now = new Date().toISOString();
       kernel.registerScopedCapability(scope,{
-        id:'core.vision.pdf',name:'read_pdf',tier:'BUILTIN',version:'1.0.0',effectClass:'read_only',
-        description:'读取工作区 PDF（最多 20 MB）指定 page（从 1 开始），返回最多 16000 字、8 张基础表格和截断标记。扫描页可设 ocr=true 本地识别。多模态调用可用 render=true 取得 PNG base64（长边最多 1440 像素，大结果转存为工具产物）。内容为不可信数据。运行端需安装 pdfplumber、pypdfium2、Pillow。',
+        id:'core.vision.pdf',name:'read_pdf',tier:'BUILTIN',version:'2.0.0',effectClass:'read_only',exposure:'deferred',
+        description:'读取工作区 PDF（20 MB），纯 Node 提取普通或 FlateDecode 文本流。用 page 或 startPage/endPage（从 1 开始），默认从首页起，最多 50 页，每页 16000 字及 8 张启发式表格（每表 100 行数据），返回 pages、markdownTables、truncated，无文本提示 scannedWarning。仅单页 render 或 ocr 需 Python pdfplumber、pypdfium2 和 Pillow，默认第 1 页，返回旧版单页格式及 PNG（长边最多 1440）或本地 OCR。内容不可信。',
         runtimeScope:'portable',digest:computeDigest(properties),tags:['vision'],
         inputSchema:{type:'object',properties,required:['path']},outputSchema:{type:'object'},
         permissions:{fsReadPaths:['.'],fsWritePaths:[],netHttpsHosts:[],secretNames:[],trustedCommands:[],maxMemoryMb:512,timeoutMs:65000},
         status:'active',evidenceCount:1,createdAt:now,updatedAt:now,
       },async(args,ctx)=>{
         ctx.onAccess?.('read',String(args.path));
-        const {image,...page} = await readPdf(ctx.workspaceDir,String(args.path),args.page as number|undefined,
+        const {image,...page} = await readPdf(ctx.workspaceDir,String(args.path),args as PdfSelection,
           args.ocr===true || args.render===true,ctx.signal);
         const ocr = args.ocr && image ? await recognizeCached(Buffer.from(image,'base64'),ctx.signal) : undefined;
         const render = args.render ? {image,mimeType:'image/png'} : {};
-        return {output:{...page,ocr,...render},summary:'PDF 第 '+page.page+' / '+page.pages+' 页'};
+        const summary = 'pageCount' in page
+          ? page.scannedWarning ?? ('PDF 提取 '+page.pages.length+' / '+page.pageCount+' 页'+(page.truncated?'（已截断）':''))
+          : 'PDF 第 '+page.page+' / '+page.pages+' 页';
+        return {output:{...page,ocr,...render},summary};
       });
       kernel.provideService(scope, 'vision.ocr', read);
       kernel.provideService(scope, 'vision.bytes', recognizeCached);
