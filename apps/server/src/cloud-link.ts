@@ -1,4 +1,7 @@
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { browserPanel, browserRelay, type BrowserCommand } from './plugins/browser-relay.js';
+import { runRelayedAgent, type BrowserSessions } from './plugins/browser.js';
 import { promises as fs } from 'node:fs';
 import WebSocket from 'ws';
 import type { RuntimeNodeInfo, WsControlMessage } from '@harness/protocol';
@@ -172,6 +175,7 @@ export class CloudLinkClient {
       return;
     }
     const socketAbort = new AbortController();
+    const browserScope = randomUUID();
     this.connection = { socket, socketAbort };
     let awaitingPong = false;
     socket.on('pong', () => { awaitingPong = false; });
@@ -225,7 +229,7 @@ export class CloudLinkClient {
         return;
       }
       if (!msg || (msg.type !== 'node.registered' && this.state !== 'connected')) return;
-      void this.handleMessage(socket, msg, socketAbort.signal).catch(err => {
+      void this.handleMessage(socket, msg, socketAbort.signal, browserScope).catch(err => {
         if (socketAbort.signal.aborted) return;
         this.state = 'error';
         this.lastError = err instanceof Error ? err.message : String(err);
@@ -257,7 +261,45 @@ export class CloudLinkClient {
     });
   }
 
-  private async handleMessage(socket: WebSocket, msg: WsControlMessage, signal: AbortSignal): Promise<void> {
+  private async relayBrowser(msg: Extract<WsControlMessage, { type: 'remote.exec_tool' }>,
+    signal: AbortSignal, scope: string) {
+    // Normal tool calls carry a workspace. Only the server's authenticated panel
+    // and approved run-bound dispatcher use this out-of-band envelope.
+    if (!this.config.token.trim() || msg.workspaceDir !== undefined || !msg.sessionId)
+      throw new Error('Unauthorized browser relay');
+    const browser = this.kernel.getService<BrowserSessions>('browser.sessions');
+    if (!browser || browser.cloud) throw new Error('请先在本地节点启用浏览器插件');
+    const { command, agent } = msg.args;
+    if (!command || typeof command !== 'object' || Array.isArray(command) || typeof agent !== 'boolean')
+      throw new Error('Invalid browser command');
+    const args = command as BrowserCommand;
+    if ((args.profileMode !== undefined && args.profileMode !== 'ephemeral') || args.action === 'clear_profile')
+      throw new Error('浏览器中继仅支持临时会话');
+    if (args.action === 'grant' && args.visionId) throw new Error('中继不支持绑定桌面视觉模型');
+    const id = 'relay:' + scope + ':' + msg.sessionId;
+    const output = agent
+      ? await runRelayedAgent(browser, id, msg.requestId, args, signal)
+      : await browserPanel(browser, id, args, signal, true);
+    return { output };
+  }
+
+  private async executeTool(msg: Extract<WsControlMessage, { type: 'remote.exec_tool' }>, signal: AbortSignal) {
+    if (msg.toolName === 'browser_control') throw new Error('请通过已认证的浏览器中继执行');
+    const wsDir = msg.workspaceDir?.trim()
+      ? path.resolve(msg.workspaceDir.trim())
+      : path.join(this.defaultWorkspacesRoot, `remote_${msg.sessionId}`);
+    await fs.mkdir(wsDir, { recursive: true });
+    signal.throwIfAborted();
+    const lease = this.kernel.acquireLease();
+    try {
+      return await lease.invoke(msg.toolName, msg.args, {
+        taskId: msg.sessionId, sessionId: msg.sessionId, signal, nodeId: this.getSelfNodeInfo().nodeId,
+        toolCallId: msg.requestId, workspaceDir: wsDir, runtimeId: this.kernel.runtimeId,
+      });
+    } finally { await lease.release(); }
+  }
+
+  private async handleMessage(socket: WebSocket, msg: WsControlMessage, signal: AbortSignal, browserScope: string): Promise<void> {
     if (msg.type === 'node.registered') {
       if (!msg.ok) {
         this.state = 'error';
@@ -274,23 +316,11 @@ export class CloudLinkClient {
     }
 
     if (msg.type === 'remote.exec_tool') {
-      const wsDir = msg.workspaceDir?.trim()
-        ? path.resolve(msg.workspaceDir.trim())
-        : path.join(this.defaultWorkspacesRoot, `remote_${msg.sessionId}`);
       try {
-        await fs.mkdir(wsDir, { recursive: true });
+        const res = msg.toolName === browserRelay
+          ? await this.relayBrowser(msg, signal, browserScope)
+          : await this.executeTool(msg, signal);
         signal.throwIfAborted();
-        const nodeId = this.getSelfNodeInfo().nodeId;
-        const lease = this.kernel.acquireLease();
-        const res = await lease.invoke(msg.toolName, msg.args, {
-          taskId: msg.sessionId,
-          sessionId: msg.sessionId,
-          signal,
-          nodeId,
-          toolCallId: msg.requestId,
-          workspaceDir: wsDir,
-          runtimeId: this.kernel.runtimeId,
-        }).finally(() => lease.release());
         const ack: WsControlMessage = {
           type: 'remote.ack',
           requestId: msg.requestId,

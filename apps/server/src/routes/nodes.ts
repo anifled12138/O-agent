@@ -1,10 +1,54 @@
 import type { Hono } from 'hono';
 import { normalizeCloudHttpUrl } from '../cloud-link.js';
+import { browserRelay, type RelayDispatch } from '../plugins/browser-relay.js';
 import type { ChatSession } from '../store.js';
 import type { SessionTransferBundle } from '../app.js';
-import type { ServerRouteContext, StoredCloudLinkSetting } from './context.js';
+import type { ConnectedLocalNode, ServerRouteContext, StoredCloudLinkSetting } from './context.js';
+
+// Keep cleanup obligations tied to the connection that owns the ephemeral
+// desktop views. A replacement socket cannot inherit or control those views.
+const cleanupOnDelete = new WeakMap<ConnectedLocalNode, Set<string>>();
+
+// Resolve the execution node from the stored session on each dispatch. Never trust
+// a nodeId, workspace or tool name supplied in browser command JSON.
+export function remoteBrowser(ctx: ServerRouteContext, id: string): RelayDispatch | undefined {
+  const nodeId = ctx.store.getSession(id)?.executionNodeId;
+  if (!nodeId || nodeId === ctx.config.runtimeId) return;
+  if (ctx.config.runtimeKind !== 'cloud' || !ctx.config.authToken?.trim())
+    throw new Error('浏览器中继需要已认证的云端连接');
+  const node = ctx.localNodes.get(nodeId);
+  if (node?.info.kind !== 'local') throw new Error('本地浏览器节点未连接');
+  return async (command, agent) => {
+    if (ctx.localNodes.get(nodeId) !== node) throw new Error('本地浏览器节点已更换');
+    const result = await ctx.dispatchToLocalNode<{ output: Record<string, unknown> }>(nodeId, {
+      type: 'remote.exec_tool', toolName: browserRelay, sessionId: id, args: { command, agent },
+    }, 35_000);
+    if (!result?.output || typeof result.output !== 'object') throw new Error('无效的浏览器中继响应');
+    if (result.output.open === true) {
+      const ids = cleanupOnDelete.get(node) ?? new Set<string>();
+      ids.add(id);
+      cleanupOnDelete.set(node, ids);
+    } else if (result.output.open === false) cleanupOnDelete.get(node)?.delete(id);
+    return result.output;
+  };
+}
 
 export function registerNodeRoutes(app: Hono, ctx: ServerRouteContext): void {
+  app.use('/api/v2/sessions/:id', async (c,next) => {
+    if (c.req.method === 'DELETE') {
+      const id = c.req.param('id');
+      const session = ctx.store.getSession(id);
+      const node = session && ctx.localNodes.get(session.executionNodeId);
+      if (node && node.info.status !== 'offline' && cleanupOnDelete.get(node)?.has(id)) {
+        try {
+          const result = await remoteBrowser(ctx,id)?.({action:'close'},false);
+          if (result?.open !== false) throw new Error('无法确认本地浏览器已关闭');
+        } catch (error) { return c.json({error:String(error).slice(0,350)},409); }
+      }
+    }
+    await next();
+  });
+
   // 2. Runtime Nodes & Built-in Cloud Link (Desktop <-> Cloud Tunnel)
   app.get('/api/v2/nodes', (c) => {
     return c.json({
