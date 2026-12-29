@@ -429,6 +429,17 @@ export const pluginLifecycleApi = {
     await apiFetch(`/api/v2/plugin-bundles/${encodeURIComponent(pluginId)}/data`, { method: 'DELETE' });
   },
 
+  async uninstall(pluginId: string): Promise<void> {
+    if (isContractMockEnabled()) {
+      platformPreviewStore.kv.delete(pluginId);
+      platformPreviewStore.settings.delete(pluginId);
+      const idx = platformPreviewStore.lifecycles.findIndex((b) => b.id === pluginId);
+      if (idx >= 0) platformPreviewStore.lifecycles.splice(idx, 1);
+      return;
+    }
+    await apiFetch(`/api/v2/plugin-bundles/${encodeURIComponent(pluginId)}`, { method: 'DELETE' });
+  },
+
   async migrateLegacyTools(): Promise<{ ok: boolean; migrated: number; skipped: number }> {
     return apiFetch<{ ok: boolean; migrated: number; skipped: number }>(
       '/api/v2/plugin-bundles/migrate-legacy-tools',

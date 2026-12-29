@@ -190,6 +190,23 @@ export function PluginBundlesPane({
     }
   }
 
+  async function handleUninstall(pluginId: string, pluginName: string) {
+    if (!window.confirm(`确认卸载插件 ${pluginName}（${pluginId}）？其注册的工具、技能与动态 UI 面板将立即移除。`)) {
+      return;
+    }
+    setBusyAction(true);
+    try {
+      await pluginLifecycleApi.uninstall(pluginId);
+      onToast(`已卸载插件 ${pluginName}`);
+      await loadAll();
+      await onRefreshGlobal();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
   if (source === 'unavailable') {
     return (
       <div className="max-w-3xl mx-auto px-6 py-10">
@@ -360,42 +377,53 @@ export function PluginBundlesPane({
                 </div>
               </div>
 
-              <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setDetailTab('versions')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 ${
+                      detailTab === 'versions'
+                        ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                        : 'text-zinc-500'
+                    }`}
+                  >
+                    <History className="w-3.5 h-3.5 shrink-0" />
+                    版本与回滚
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDetailTab('settings')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 ${
+                      detailTab === 'settings'
+                        ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                        : 'text-zinc-500'
+                    }`}
+                  >
+                    <Settings2 className="w-3.5 h-3.5 shrink-0" />
+                    配置与存储
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDetailTab('ui')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 ${
+                      detailTab === 'ui'
+                        ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                        : 'text-zinc-500'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5 shrink-0" />
+                    UI 挂载点 ({selectedPanels.length})
+                  </button>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setDetailTab('versions')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 ${
-                    detailTab === 'versions'
-                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                      : 'text-zinc-500'
-                  }`}
+                  disabled={busyAction}
+                  onClick={() => void handleUninstall(selected.id, selected.name)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800/80 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-40"
                 >
-                  <History className="w-3.5 h-3.5 shrink-0" />
-                  版本与回滚
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailTab('settings')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 ${
-                    detailTab === 'settings'
-                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                      : 'text-zinc-500'
-                  }`}
-                >
-                  <Settings2 className="w-3.5 h-3.5 shrink-0" />
-                  配置与存储
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailTab('ui')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 ${
-                    detailTab === 'ui'
-                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
-                      : 'text-zinc-500'
-                  }`}
-                >
-                  <Layers className="w-3.5 h-3.5 shrink-0" />
-                  UI 挂载点 ({selectedPanels.length})
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  卸载插件
                 </button>
               </div>
             </div>

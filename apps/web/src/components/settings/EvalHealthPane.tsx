@@ -145,7 +145,7 @@ export function EvalHealthPane({
                   </span>
                 </>
               )}
-              {suite.id === 'omemory-bench' && source === 'live' && (
+              {(suite.id === 'omemory-bench' || suite.id === 'v3-regression') && source === 'live' && (
                 <button
                   type="button"
                   disabled={runningSuiteId === suite.id}
