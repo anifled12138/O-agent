@@ -1,3 +1,4 @@
+import { BlockList } from 'node:net';
 import { nativeCompletion } from './native.js';
 import { catalog, applyGeneration, type ModelPolicy, type ModelLimits, positive } from './policy.js';
 import type { CapabilityContract, ChatMessage, ModelUsage, ToolCallRequest } from '@harness/protocol';
@@ -266,6 +267,31 @@ function parseJsonArgs(raw: string): Record<string, unknown> {
   }
 }
 
+interface OpenAIUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  prompt_cache_hit_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number };
+}
+
+function openAIUsage(raw: OpenAIUsage = {}, previous?: ModelUsage): ModelUsage {
+  const promptTokens = raw.prompt_tokens ?? previous?.promptTokens ?? 0;
+  const completionTokens = raw.completion_tokens ?? previous?.completionTokens ?? 0;
+  return {
+    promptTokens, completionTokens,
+    cachedPromptTokens: raw.prompt_cache_hit_tokens ?? raw.prompt_tokens_details?.cached_tokens
+      ?? previous?.cachedPromptTokens ?? 0,
+    totalTokens: raw.total_tokens ?? promptTokens + completionTokens,
+  };
+}
+
+class ProviderHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 const RETRYABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 
 async function fetchWithRetry(
@@ -318,13 +344,22 @@ async function fetchWithRetry(
  */
 export class HttpModelClient implements ModelClient {
   constructor(public readonly config: ProviderConfig) {}
+  private fetchCompletion = async (url: string, init: RequestInit, signal?: AbortSignal) => {
+    const res = await fetchWithRetry(url, init, signal);
+    if (!res.ok) {
+      const detail = (await res.text()).slice(0, 400);
+      throw new ProviderHttpError(res.status, `Provider ${this.config.name} HTTP ${res.status}: ${detail}`);
+    }
+    return res;
+  };
+
   private get native() {
     return this.config.kind === 'ollama' ||
       (this.config.kind === 'gemini' && !/\/openai\/?$/.test(this.config.baseUrl));
   }
 
   async complete(request: CompletionRequest): Promise<CompletionResponse> {
-    if (this.native) return nativeCompletion(this.config, request, fetchWithRetry);
+    if (this.native) return nativeCompletion(this.config, request, this.fetchCompletion);
     if (this.config.kind === 'anthropic') {
       return this.completeAnthropic(request);
     }
@@ -405,12 +440,7 @@ export class HttpModelClient implements ModelClient {
     let terminal = false;
     let finishReason: 'stop' | 'tool_calls' | 'length' = 'stop';
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
-    let usage: ModelUsage = {
-      promptTokens: 0,
-      completionTokens: 0,
-      cachedPromptTokens: 0,
-      totalTokens: 0,
-    };
+    let usage = openAIUsage();
 
     const processSseLine = (rawLine: string) => {
       const line = rawLine.trim();
@@ -432,13 +462,7 @@ export class HttpModelClient implements ModelClient {
             }>;
           };
         }>;
-        usage?: {
-          prompt_tokens?: number;
-          completion_tokens?: number;
-          total_tokens?: number;
-          prompt_cache_hit_tokens?: number;
-          prompt_tokens_details?: { cached_tokens?: number };
-        };
+        usage?: OpenAIUsage;
       };
       try {
         chunk = JSON.parse(payload);
@@ -447,17 +471,7 @@ export class HttpModelClient implements ModelClient {
       }
 
       if (chunk.model) modelName = chunk.model;
-      if (chunk.usage) {
-        const promptTokens = chunk.usage.prompt_tokens ?? 0;
-        const completionTokens = chunk.usage.completion_tokens ?? 0;
-        usage = {
-          promptTokens,
-          completionTokens,
-          cachedPromptTokens:
-            chunk.usage.prompt_cache_hit_tokens ?? chunk.usage.prompt_tokens_details?.cached_tokens ?? 0,
-          totalTokens: chunk.usage.total_tokens ?? promptTokens + completionTokens,
-        };
-      }
+      if (chunk.usage) usage = openAIUsage(chunk.usage, usage);
 
       const choice = chunk.choices?.[0];
       if (!choice) return;
@@ -549,7 +563,7 @@ export class HttpModelClient implements ModelClient {
     if (tools) body.tools = tools;
     applyGeneration(body, this.config, request.maxTokens, request.effort);
 
-    const res = await fetchWithRetry(
+    const res = await this.fetchCompletion(
       url,
       {
         method: 'POST',
@@ -561,10 +575,6 @@ export class HttpModelClient implements ModelClient {
       },
       request.signal,
     );
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`Provider ${this.config.name} HTTP ${res.status}: ${errText.slice(0, 400)}`);
-    }
     const data = (await res.json()) as Record<string, unknown>;
     return this.parseOpenAIJson(data, started);
   }
@@ -583,17 +593,14 @@ export class HttpModelClient implements ModelClient {
           }>;
         };
       }>;
-      usage?: {
-        prompt_tokens?: number;
-        completion_tokens?: number;
-        total_tokens?: number;
-        prompt_cache_hit_tokens?: number;
-        prompt_tokens_details?: { cached_tokens?: number };
-      };
+      usage?: OpenAIUsage;
     };
 
     const choice = data.choices?.[0];
     const msg = choice?.message;
+    if (raw.error || !msg || (choice?.finish_reason && !['stop', 'length', 'tool_calls'].includes(choice.finish_reason))) {
+      throw new Error('Incomplete OpenAI completion');
+    }
     const toolCalls: ToolCallRequest[] = (
       choice?.finish_reason === 'length' ? [] : (msg?.tool_calls ?? [])
     ).map((tc) => ({
@@ -602,21 +609,11 @@ export class HttpModelClient implements ModelClient {
       arguments: parseJsonArgs(tc.function.arguments),
     }));
 
-    const promptTokens = data.usage?.prompt_tokens ?? 0;
-    const completionTokens = data.usage?.completion_tokens ?? 0;
-    const cachedPromptTokens =
-      data.usage?.prompt_cache_hit_tokens ?? data.usage?.prompt_tokens_details?.cached_tokens ?? 0;
-
     return {
       content: msg?.content ?? '',
       reasoning: msg?.reasoning_content ?? undefined,
       toolCalls,
-      usage: {
-        promptTokens,
-        completionTokens,
-        cachedPromptTokens,
-        totalTokens: data.usage?.total_tokens ?? promptTokens + completionTokens,
-      },
+      usage: openAIUsage(data.usage ?? undefined),
       finishReason: choice?.finish_reason === 'length' ? 'length' : toolCalls.length ? 'tool_calls' : 'stop',
       model: data.model ?? this.config.model,
       latencyMs: Math.round(performance.now() - started),
@@ -715,7 +712,7 @@ export class HttpModelClient implements ModelClient {
     };
     applyGeneration(body, this.config, request.maxTokens, request.effort);
 
-    const res = await fetchWithRetry(
+    const res = await this.fetchCompletion(
       url,
       {
         method: 'POST',
@@ -728,10 +725,6 @@ export class HttpModelClient implements ModelClient {
       },
       request.signal,
     );
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`Anthropic ${this.config.name} HTTP ${res.status}: ${errText.slice(0, 400)}`);
-    }
     const streamed = res.headers.get('content-type')?.includes('text/event-stream');
     const data: AnthropicMessage = streamed
       ? await consumeAnthropic(res, callbacks ?? {})
@@ -814,8 +807,34 @@ export class MockModelClient implements ModelClient {
   }
 }
 
+async function probeImageInput(client: ModelClient) {
+  // Force serialization of this synthetic pixel only. Normal turns still use the saved vision policy.
+  const visionClient = client instanceof HttpModelClient
+    ? new HttpModelClient({ ...client.config, supportsVision: true })
+    : client;
+  const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=';
+  try {
+    const result = await visionClient.complete({
+      messages: [{
+        role: 'user', content: 'Reply with OK only.',
+        attachments: [{
+          kind: 'image', id: 'probe', name: 'pixel.png', relPath: 'pixel.png', mimeType: 'image/png',
+          size: 68, dataUrl: 'data:image/png;base64,' + pixel,
+        }],
+      }],
+      maxTokens: 32, signal: AbortSignal.timeout(30000),
+    });
+    if (result.finishReason !== 'stop' || !result.content.trim()) throw new Error('Incomplete vision probe');
+    return true;
+  } catch (error) {
+    if (error instanceof ProviderHttpError && (error.status === 400 || error.status === 422)) return false;
+    throw error;
+  }
+}
+
 // Deliberately never register or dispatch the synthetic tool. No workspace data is sent.
-export async function probeCapabilities(client: ModelClient) {
+// Cache, reasoning and latency observations refer to the tool request only.
+export async function probeCapabilities(client: ModelClient, options?: { probeVision?: boolean }) {
   const now = new Date().toISOString();
   const probe: CapabilityContract = {
     id:'probe.echo', name:'probe_echo', version:'1.0.0', tier:'BUILTIN', runtimeScope:'portable',
@@ -828,9 +847,16 @@ export async function probeCapabilities(client: ModelClient) {
     messages:[{role:'user',content:'Call probe_echo once with code "OK42". Do not answer with text.'}],
     tools:[probe], maxTokens:256, signal:AbortSignal.timeout(30000),
   });
+  if (!result.toolCalls.length && !result.content.trim() && result.finishReason !== 'length') {
+    throw new Error('Empty capability probe response');
+  }
+  const cachedPromptTokens = result.usage?.cachedPromptTokens ?? 0;
   return {
     toolCall:result.toolCalls.some(c=>c.name===probe.name && c.arguments.code === 'OK42'),
     reasoningReturned:Boolean(result.reasoning?.trim()),
+    ...(options?.probeVision ? { visionSupported: await probeImageInput(client) } : {}),
+    promptCacheObserved: cachedPromptTokens > 0,
+    cachedPromptTokens,
     truncated:result.finishReason === 'length',
     latencyMs:result.latencyMs,
   };
@@ -856,6 +882,53 @@ export function createModelClient(config: ProviderConfig): ModelClient {
   return new HttpModelClient(config);
 }
 
+const localNetworks = new BlockList();
+localNetworks.addSubnet('127.0.0.0', 8);
+localNetworks.addSubnet('10.0.0.0', 8);
+localNetworks.addSubnet('172.16.0.0', 12);
+localNetworks.addSubnet('192.168.0.0', 16);
+localNetworks.addAddress('::1', 'ipv6');
+localNetworks.addSubnet('fc00::', 7, 'ipv6');
+localNetworks.addSubnet('fe80::', 10, 'ipv6');
+
+interface LMStudioModel {
+  key?: string;
+  id?: string;
+  type?: string;
+  max_context_length?: number;
+  loaded_context_length?: number;
+  loaded_instances?: Array<{ id: string; config?: { context_length?: number } }>;
+  capabilities?: string[] | { vision?: boolean; tool_use?: boolean; trained_for_tool_use?: boolean; reasoning?: unknown };
+}
+
+async function lmStudioMetadata(base: URL, apiKey?: string): Promise<LMStudioModel[]> {
+  const host = base.hostname.replace(/^\[|\]$/g, '');
+  if (base.port !== '1234' && host !== 'localhost' && !localNetworks.check(host, host.includes(':') ? 'ipv6' : 'ipv4')) {
+    return [];
+  }
+  const init: RequestInit = {
+    headers: apiKey ? { Authorization: 'Bearer ' + apiKey } : {},
+    redirect: 'error', signal: AbortSignal.timeout(2500),
+  };
+  try {
+    let response = await fetch(new URL('/api/v1/models', base), init);
+    if (response.status === 404) {
+      await response.body?.cancel();
+      response = await fetch(new URL('/api/v0/models', base), init);
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      return [];
+    }
+    const { models, data } = await response.json() as { models?: LMStudioModel[]; data?: LMStudioModel[] };
+    const rows = models ?? data;
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    // Auxiliary metadata is optional. Preserve the compatible endpoint's own observations.
+    return [];
+  }
+}
+
 /**
  * Queries the provider's live model-listing endpoint across OpenAI / DeepSeek /
  * OpenAI-compatible relays (with automatic /v1/models fallback), Ollama (/api/tags),
@@ -863,6 +936,8 @@ export function createModelClient(config: ProviderConfig): ModelClient {
  */
 export async function fetchProviderModels(params: {
   discovered?: Map<string, ModelLimits>;
+  /** IDs reporting max_model_len, distinct from generic input token ceilings. */
+  maxModelLenIds?: Set<string>;
   kind: ProviderKind;
   baseUrl: string;
   apiKey?: string;
@@ -876,10 +951,12 @@ export async function fetchProviderModels(params: {
       const limits = params.discovered?.get(id) ?? {};
       if (params.kind === 'ollama' && m.model_info && typeof m.model_info === 'object') {
         const metadata = m.model_info as Record<string, unknown>;
-        const native = positive(metadata[String(metadata['general.architecture']) + '.context_length']);
+        const native = positive(metadata[String(metadata['general.architecture']) + '.context_length'])
+          ?? positive(metadata.context_length);
         if (native) limits.native = native;
       }
       const context = positive(m.max_model_len ?? m.context_length ?? m.max_input_tokens ?? m.inputTokenLimit);
+      if (positive(m.max_model_len)) params.maxModelLenIds?.add(id);
       const output = positive(m.max_output_tokens ?? m.max_tokens ?? m.outputTokenLimit);
       if (context) limits.deployed = context;
       for (const [field, key] of [['supports_vision','vision'],['supports_reasoning','reasoning'],['supports_tools','tools']] as const) {
@@ -1041,34 +1118,28 @@ export async function fetchProviderModels(params: {
       const rawIds = json.data?.map(m => String(m.id ?? '').trim()) ??
         json.models?.map(m => String(m.id ?? m.name ?? '').trim()) ?? [];
       observe(json.data ?? json.models);
-      if (params.kind === 'openai-compatible' && params.discovered &&
-          /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]):1234\/v1$/i.test(cleanedBase)) {
-        // LM Studio exposes live instance limits separately from its OpenAI-compatible list.
-        try {
-          const response = await fetch(new URL('/api/v1/models',cleanedBase), {
-            headers:params.apiKey ? { Authorization:'Bearer ' + params.apiKey } : {},
-            redirect:'error', signal:AbortSignal.timeout(3000),
-          });
-          if (response.ok) {
-            const {models} = await response.json() as {models?: Array<{
-              key:string; max_context_length?:number; loaded_instances?:Array<{id:string;config?:{context_length?:number}}>;
-              capabilities?:{vision?:boolean;trained_for_tool_use?:boolean;reasoning?:unknown};
-            }>};
-            for (const m of models ?? []) {
-              const instances = m.loaded_instances ?? [];
-              for (const id of new Set([m.key,...instances.map(i=>i.id)])) {
-                if (!rawIds.includes(id)) continue;
-                const slots = instances.filter(i=>id===m.key || i.id===id)
-                  .map(i=>positive(i.config?.context_length)).filter((n):n is number=>!!n);
-                observe([{id, context_length:slots.length ? Math.min(...slots):undefined,
-                  supports_vision:m.capabilities?.vision, supports_tools:m.capabilities?.trained_for_tool_use,
-                  supports_reasoning:m.capabilities?.reasoning ? true : undefined}]);
-                const native = positive(m.max_context_length);
-                if (native) params.discovered.set(id,{...params.discovered.get(id),native});
-              }
-            }
+      if (params.kind === 'openai-compatible' && params.discovered) {
+        const listed = new Set(rawIds);
+        for (const m of await lmStudioMetadata(new URL(cleanedBase), params.apiKey)) {
+          const key = m?.key ?? m?.id;
+          if (!key) continue;
+          const instances = Array.isArray(m.loaded_instances) ? m.loaded_instances.filter(Boolean) : [];
+          const caps = Array.isArray(m.capabilities) ? undefined : m.capabilities;
+          const tools = Array.isArray(m.capabilities) ? m.capabilities.includes('tool_use')
+            : caps?.trained_for_tool_use ?? caps?.tool_use;
+          for (const id of new Set([key, ...instances.map(i => i.id)])) {
+            if (!listed.has(id)) continue;
+            const slots = instances.filter(i => id === key || i.id === id)
+              .map(i => positive(i.config?.context_length)).filter((n): n is number => !!n);
+            observe([{
+              id, context_length: slots.length ? Math.min(...slots) : m.loaded_context_length,
+              supports_vision: m.type === 'vlm' ? true : caps?.vision, supports_tools: tools,
+              supports_reasoning: caps?.reasoning ? true : undefined,
+            }]);
+            const native = positive(m.max_context_length);
+            if (native) params.discovered.set(id, { ...params.discovered.get(id), native });
           }
-        } catch { /* Compatibility-only endpoints keep their /models observations. */ }
+        }
       }
       if (params.kind === 'ollama' && params.discovered) {
         // Query only running instances. Never load a model just to measure its capacity.

@@ -451,7 +451,7 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
     return c.json({ ok: true, attachment });
   });
 
-  // Optional { focus, keepRecentCount }. Only the summary and its cursor change.
+  // Optional { focus, keepRecentCount }. Savings compare estimated active context before and after.
   app.post('/api/v2/sessions/:id/compact', async (c) => {
     const id = c.req.param('id');
     let options;
@@ -484,7 +484,13 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
           modelClient, taskState: ctx.store.runtime.getLatestRun(id)?.taskState, signal: c.req.raw.signal,
         });
       });
-      return c.json({ ok: result.compacted, ...result });
+      if (result.compacted && ctx.store.getSession(id)?.compactedSummary !== result.summary) {
+        throw new Error('压缩摘要回读不一致');
+      }
+      const before = result.beforeTokens ?? 0;
+      const savedTokens = Math.max(0, before - (result.afterTokens ?? 0));
+      const savedPercent = before > 0 ? Math.min(100, Math.round(100 * savedTokens / before)) : 0;
+      return c.json({ ok: result.compacted, ...result, savedTokens, savedPercent });
     } catch (error) {
       return c.json({ error: String(error) }, 409);
     }

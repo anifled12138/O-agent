@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Hono } from 'hono';
 import { newId } from '@harness/protocol';
 import {
@@ -13,6 +14,46 @@ import {
   type ProviderConfig,
 } from '@harness/provider';
 import type { ServerRouteContext } from './context.js';
+import type { StoredProvider } from '../store.js';
+
+function matchesEndpoint(provider: StoredProvider, kind: ProviderConfig['kind'], baseUrl: string) {
+  return provider.kind === kind && provider.baseUrl.trim().replace(/\/+$/, '') === baseUrl.trim().replace(/\/+$/, '');
+}
+
+function applyProbe(ctx: ServerRouteContext, provider: StoredProvider, option: ModelOption,
+  probe: Awaited<ReturnType<typeof probeCapabilities>>) {
+  const { kind, baseUrl } = provider;
+  const limits = {
+    ...option.limits, tools: probe.toolCall,
+    ...(probe.reasoningReturned ? { reasoning: true } : {}),
+    ...(probe.visionSupported !== undefined ? { vision: probe.visionSupported } : {}),
+  };
+  try {
+    return ctx.store.withSessionWrite(() => {
+      const updated = ctx.store.modelPolicy(kind, baseUrl, {
+        ...option,
+        supportsReasoning: probe.reasoningReturned || option.supportsReasoning,
+        supportsVision: probe.visionSupported ?? option.supportsVision,
+      }, limits);
+      const models = provider.models.map(m => m.id === option.id ? updated : m);
+      ctx.store.saveProvider({ ...provider, models }, null);
+      const saved = ctx.store.getProvider(provider.id);
+      const verified = saved?.models.find(m => m.id === option.id);
+      if (!saved || verified?.limits?.tools !== probe.toolCall ||
+          (probe.reasoningReturned && !verified.supportsReasoning) ||
+          (probe.visionSupported !== undefined &&
+            (verified.supportsVision !== probe.visionSupported || verified.limits.vision !== probe.visionSupported))) {
+        throw new Error('模型能力回读不一致');
+      }
+      const { encryptedApiKey: _hidden, ...publicProvider } = saved;
+      return publicProvider;
+    });
+  } catch (error) {
+    // The SQLite savepoint rolls back the write. Restore the in-memory observations as well.
+    ctx.store.modelPolicy(kind, baseUrl, option, option.limits ?? {});
+    throw error;
+  }
+}
 
 /**
  * Provider & Model management routes (Track 3 territory).
@@ -57,9 +98,7 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
         kind = kind ?? existing.kind;
         baseUrl = baseUrl || existing.baseUrl;
         // Only attach stored secret when baseUrl matches the saved provider endpoint (prevents key exfiltration)
-        const sameBase =
-          baseUrl.trim().replace(/\/+$/, '') === existing.baseUrl.trim().replace(/\/+$/, '');
-        if (!apiKey && sameBase && existing.encryptedApiKey) {
+        if (!apiKey && matchesEndpoint(existing, kind, baseUrl) && existing.encryptedApiKey) {
           apiKey = ctx.vault.decrypt(existing.encryptedApiKey);
         }
       }
@@ -69,14 +108,20 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
       }
 
       const discovered = new Map<string, ModelLimits>();
-      const fetchedIds = await fetchProviderModels({ kind, baseUrl, apiKey, discovered });
+      const maxModelLenIds = new Set<string>();
+      const fetchedIds = await fetchProviderModels({ kind, baseUrl, apiKey, discovered, maxModelLenIds });
+      const sameEndpoint = existing && matchesEndpoint(existing, kind, baseUrl);
+      const persist = Boolean(sameEndpoint && !body.apiKey?.trim() && body.persist !== false);
+      if (existing && persist && !isDeepStrictEqual(existing, ctx.store.getProvider(existing.id))) {
+        return c.json({ error: '供应商配置已变更，请重新拉取模型列表' }, 409);
+      }
       const policy = (m: ModelOption) =>
         ctx.store.modelPolicy(
           kind!,
           baseUrl!,
           m,
           discovered.get(m.id),
-          existing?.baseUrl === baseUrl && existing.kind === kind ? m.limits : undefined,
+          sameEndpoint ? m.limits : undefined,
         );
       const fetchedSet = new Set(fetchedIds);
 
@@ -101,27 +146,30 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
             origin: 'remote',
             missingUpstream: false,
             ...defaults,
-            contextWindow: defaultWindow(kind, baseUrl),
+            contextWindow: maxModelLenIds.has(id) && limits.deployed
+              ? Math.min(limits.deployed, limits.native ?? Infinity)
+              : defaultWindow(kind, baseUrl),
             supportsVision: limits?.vision ?? defaults.supportsVision,
             supportsReasoning: limits?.reasoning ?? defaults.supportsReasoning,
           }),
         );
       }
 
-      // Only auto-persist to DB if caller didn't alter baseUrl/apiKey in-memory without saving
-      const sameEndpoint =
-        existing &&
-        existing.kind === kind &&
-        existing.baseUrl.replace(/\/+$/, '') === baseUrl.replace(/\/+$/, '') &&
-        !body.apiKey?.trim();
-      if (existing && sameEndpoint && body.persist !== false) {
-        ctx.store.saveProvider({ ...existing, models: mergedOptions }, null, existing.isDefault);
+      if (existing && persist) {
+        ctx.store.withSessionWrite(() => {
+          ctx.store.saveProvider({ ...existing, models: mergedOptions }, null);
+          const saved = ctx.store.getProvider(existing.id);
+          if (!saved || mergedOptions.some((m, i) => saved.models[i]?.id !== m.id ||
+              saved.models[i].contextWindow !== m.contextWindow)) {
+            throw new Error('模型列表回读不一致');
+          }
+        });
       }
       return c.json({
         ok: true,
         models: fetchedIds,
         modelOptions: mergedOptions,
-        persisted: Boolean(existing && sameEndpoint && body.persist !== false),
+        persisted: persist,
       });
     } catch (err) {
       return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
@@ -233,25 +281,27 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
     return c.json({ ok: true });
   });
 
+  // probe sends a synthetic tool request, probeVision adds a PNG. Only apply writes verified findings.
   app.post('/api/v2/providers/test', async (c) => {
     try {
-      const body = (await c.req.json()) as Partial<ProviderConfig> & { providerId?: string; probe?: boolean };
+      const body = (await c.req.json()) as Partial<ProviderConfig> & {
+        providerId?: string; probe?: boolean; probeVision?: boolean; apply?: boolean;
+      };
+      const existing = body.providerId ? ctx.store.getProvider(body.providerId) : undefined;
+      if (body.providerId && !existing) return c.json({ error: '供应商配置不存在' }, 404);
       let client;
-      if (body.providerId && !body.apiKey?.trim() && !body.baseUrl?.trim()) {
+      if (existing && (!body.kind || body.kind === existing.kind) && !body.apiKey?.trim() && !body.baseUrl?.trim()) {
         client = ctx.resolveModelClient(body.providerId, body.model);
       } else {
-        const existing = body.providerId ? ctx.store.getProvider(body.providerId) : undefined;
         const kind = body.kind ?? existing?.kind;
-        const baseUrl = body.baseUrl || existing?.baseUrl || 'https://api.deepseek.com/v1';
+        const baseUrl = body.baseUrl?.trim() || existing?.baseUrl || 'https://api.deepseek.com/v1';
         const model = body.model?.trim() || existing?.model;
-        const sameBase =
-          existing &&
-          baseUrl.trim().replace(/\/+$/, '') === existing.baseUrl.trim().replace(/\/+$/, '');
+        if (!kind || !model) return c.json({ error: '请选择或填写要测试的模型名称' }, 400);
+        const sameBase = existing && matchesEndpoint(existing, kind, baseUrl);
         const apiKey =
           body.apiKey?.trim() ||
           (sameBase && existing?.encryptedApiKey ? ctx.vault.decrypt(existing.encryptedApiKey) : undefined);
-        if (!kind || !model) return c.json({ error: '请选择或填写要测试的模型名称' }, 400);
-        const option = sameBase && existing?.kind === kind ? existing.models.find((m) => m.id === model) : undefined;
+        const option = sameBase ? existing.models.find((m) => m.id === model) : undefined;
         client = createModelClient({
           id: 'test_conn',
           name: body.name ?? existing?.name ?? 'Test',
@@ -265,7 +315,20 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
           maxTokens: option?.maxTokens,
         });
       }
-      if (body.probe === true) return c.json({ probe: await probeCapabilities(client) });
+      if (body.probe === true) {
+        const probe = await probeCapabilities(client, { probeVision: Boolean(body.probeVision) });
+        if (body.apply !== true) return c.json({ probe });
+        // Recheck after both network calls. Never overwrite edits made while the probe was in flight.
+        const { model, kind, baseUrl, apiKey } = client.config;
+        const option = existing?.models.find(m => m.id === model);
+        if (probe.truncated || !existing || !option || !matchesEndpoint(existing, kind, baseUrl) ||
+            !isDeepStrictEqual(existing, ctx.store.getProvider(existing.id)) ||
+            (body.apiKey?.trim() && (!existing.encryptedApiKey || apiKey !== ctx.vault.decrypt(existing.encryptedApiKey)))) {
+          return c.json({ probe, applied: false });
+        }
+        const provider = applyProbe(ctx, existing, option, probe);
+        return c.json({ probe, applied: true, provider });
+      }
       const res = await client.complete({
         messages: [{ role: 'user', content: 'Reply with OK only.' }],
         maxTokens: 16,

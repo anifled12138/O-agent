@@ -24,7 +24,7 @@ export function positive(n: unknown): number | undefined {
 }
 
 export function catalog(kind: ProviderKind, id: string): ModelLimits {
-  // Only exact vendor IDs and dated snapshots inherit the catalog. Never match proxies by substring.
+  // Match vendor IDs and families from the start of the ID. Never match proxies by substring.
   const name = id.replace(/-\d{4}-\d{2}-\d{2}$/, '');
   if (kind === 'openai' && ['gpt-5.1','gpt-5.2','gpt-5.4'].includes(name))
     return { native: name === 'gpt-5.4' ? 1050000 : 400000, output:128000, vision:true, reasoning:true,
@@ -35,15 +35,19 @@ export function catalog(kind: ProviderKind, id: string): ModelLimits {
     return { native: 400000, output: 128000, vision: true, reasoning: true, efforts: ['minimal','low','medium','high'] };
   if (kind === 'openai' && name === 'gpt-4.1')
     return { native: 1047576, output: 32768, vision: true, reasoning: false };
+  if (kind === 'deepseek' && (id === 'deepseek-chat' || id === 'deepseek-reasoner'))
+    return { native: 128000, output: id === 'deepseek-chat' ? 8192 : 65536,
+      reasoning: id === 'deepseek-reasoner', tools: true, vision: false };
   if (kind === 'deepseek' && ['deepseek-flash','deepseek-v4-flash','deepseek-v4-flash-vision-exp','deepseek-v4-pro'].includes(id))
     return { native: 1000000, output: 384000, reasoning: true, vision:id !== 'deepseek-v4-pro', tools:true, efforts: ['off','low','high','max'] };
   if (kind === 'openai' && /^(o1|o3|o3-mini|o4-mini)$/.test(name))
     return { reasoning: true, efforts: ['low','medium','high'] };
   if (kind === 'gemini') {
-    if (/^gemini-2\.5-(pro|flash|flash-lite)(-preview)?$/.test(name))
-      return { reasoning: true, thinkingMode: 'budget', efforts: [...(name.includes('pro') ? [] : ['off']), 'low','medium','high'] };
-    if (/^gemini-3(\.\d+)?-(pro|flash|flash-lite)(-preview)?$/.test(name))
-      return { reasoning: true, thinkingMode: 'level', efforts: [
+    const limits = { native: 1048576, output: 65536, vision: true, reasoning: true };
+    if (/^gemini-2\.5-[a-z0-9-]+$/.test(name))
+      return { ...limits, thinkingMode: 'budget', efforts: [...(name.includes('pro') ? [] : ['off']), 'low','medium','high'] };
+    if (/^gemini-3(\.\d+)?(-[a-z0-9-]+)?$/.test(name))
+      return { ...limits, thinkingMode: 'level', efforts: [
         ...(name.includes('flash') ? ['minimal'] : []), 'low', ...(name.startsWith('gemini-3-pro') ? [] : ['medium']), 'high',
       ] };
   }
@@ -52,7 +56,8 @@ export function catalog(kind: ProviderKind, id: string): ModelLimits {
     if (/^claude-(3-7-sonnet|(sonnet|opus|haiku)-4(-[015])?)$/.test(claude))
       return { reasoning: true, thinkingMode: 'budget', efforts: ['off','low','medium','high'] };
     if (/^claude-(sonnet|opus)-4-6$/.test(claude))
-      return { reasoning: true, thinkingMode: 'adaptive', efforts: ['low','medium','high', ...(claude.includes('opus') ? ['max'] : [])] };
+      return { native: 200000, output: 64000, vision: true, reasoning: true, thinkingMode: 'adaptive',
+        efforts: ['low','medium','high', ...(claude.includes('opus') ? ['max'] : [])] };
   }
   return {};
 }
