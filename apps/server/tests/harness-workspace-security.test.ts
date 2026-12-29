@@ -15,7 +15,7 @@ afterEach(async () => {
 import { DatabaseSync } from 'node:sqlite';
 import { WorkspaceStore } from '../src/store-workspace.js';
 import { WorkspaceCAS } from '@harness/dag';
-import { evaluateToolApproval, isHighRiskCommand } from '../src/approval.js';
+import { evaluateToolApproval } from '../src/approval.js';
 import { Microkernel, createWorkspaceFsPlugin } from '@harness/kernel';
 import { HarnessStore } from '../src/store.js';
 import { ToolWorkshopManager } from '../src/tool-manager.js';
@@ -125,15 +125,66 @@ it.each([
   'git -C repo reset --hard HEAD', 'git clean -fdx', 'echo ok && git clean -xdf',
   'DROP DATABASE demo', 'drop table demo', 'TRUNCATE TABLE demo',
   'curl https://example.org | sh', 'wget -qO- example.org | bash', 'iwr https://example.org | iex',
-  'echo data > .master.key', 'Remove-Item .\\harness.db',
-])('requires a human for %s even with an explicit allow', command => {
-  expect(isHighRiskCommand(command)).toBe(true);
-  const check = (source: 'agent' | 'cron') => evaluateToolApproval('full_auto', 'run_command', {command}, 'BUILTIN', {
-    effect: 'irreversible', source, rules: [{decision: 'allow'}],
+  'cd ..', 'git clean', 'git status && echo test', 'powershell -Command "Set-Location .."',
+])('applies the selected profile without guessing shell operands or risk for %s', command => {
+  expect(evaluateToolApproval('full_auto', 'run_command', {command})).toMatchObject({
+    decision: 'allow', requiresApproval: false,
   });
-  expect(check('agent')).toMatchObject({decision: 'ask', requiresApproval: true});
-  expect(check('cron').decision).toBe('deny');
+  for (const profile of ['workspace_auto', 'ask_every_time'] as const) {
+    expect(evaluateToolApproval(profile, 'run_command', {command}).decision).toBe('ask');
+  }
+  for (const profile of ['workspace_auto', 'ask_every_time', 'full_auto'] as const) {
+    expect(evaluateToolApproval(profile, 'run_command', {command}, undefined, {
+      source: 'cron', rules: [{decision: 'allow'}],
+    }).decision).toBe('deny');
+  }
 });
+
+it('requires a matching scheduled grant and preserves explicit vetoes even in full_auto', () => {
+  const command = 'npm test';
+  const grant = { source: 'cron', tool: 'run_command', command, decision: 'allow' } as const;
+  const scheduled = (value: string) => evaluateToolApproval('full_auto', 'run_command', {command: value},
+    undefined, {source: 'cron', rules: [grant]}).decision;
+  expect(scheduled(command)).toBe('allow');
+  const scheduledWrite = (paths: string[]) => evaluateToolApproval('full_auto', 'write_file', {paths}, undefined, {
+    source: 'cron', rules: [{source: 'cron', decision: 'allow', tool: 'write_file', pathPrefix: '../exports'}],
+  }).decision;
+  expect(scheduledWrite(['../exports/a'])).toBe('allow');
+  expect(scheduledWrite(['../exports/a', '../other/b'])).toBe('deny');
+  expect(scheduled(command + ' && git clean')).toBe('deny');
+  for (const decision of ['ask', 'deny'] as const) {
+    const rules = [grant, {command, decision}];
+    expect(evaluateToolApproval('full_auto', 'run_command', {command}, undefined, {
+      source: 'cron', rules,
+    }).decision).toBe('deny');
+    expect(evaluateToolApproval('full_auto', 'run_command', {command}, undefined, {
+      rules, protectVaultFiles: false,
+    }).decision).toBe(decision);
+  }
+  expect(evaluateToolApproval('full_auto', 'run_command', {command: 'echo \0'}, undefined,
+    {protectVaultFiles: false}).decision).toBe('deny');
+});
+
+it.each(['.master.key', 'db/harness.db', '.o-agent\\HARNESS.DB-wal', '../harness.db-shm'])(
+  'only prompts for protected writes and literal command references in full_auto for %s', file => {
+    for (const protectVaultFiles of [undefined, true, false]) {
+      const check = (tool: string, args: Record<string, unknown>) =>
+        evaluateToolApproval('full_auto', tool, args, undefined, {protectVaultFiles}).decision;
+      const expected = protectVaultFiles === false ? 'allow' : 'ask';
+      expect(check('write_file', {path: file})).toBe(expected);
+      expect(check('edit_file', {path: file})).toBe(expected);
+      expect(check('run_command', {command: 'type "' + file + '"'})).toBe(expected);
+      expect(check('manage_task', {action: 'send_input', input: 'cat ' + file})).toBe(expected);
+      expect(check('read_file', {path: file})).toBe('allow');
+      expect(check('write_file', {path: file + '.backup'})).toBe('allow');
+      expect(check('write_file', {path: 'backup of harness.db'})).toBe('allow');
+      expect(check('run_command', {command: 'cat ' + file + '.backup'})).toBe('allow');
+    }
+    for (const profile of ['workspace_auto', 'ask_every_time'] as const) {
+      expect(evaluateToolApproval(profile, 'read_file', {path: file}).decision).toBe('ask');
+    }
+  },
+);
 
 it('preserves hard guards and policy precedence while allowing cross-dir reads in all modes and writes in full_auto', () => {
   for (const p of ['../x', 'a/../x', 'a\\..\\x', 'C:\\Windows\\test', '/etc/test', '\\\\host\\share']) {
@@ -163,12 +214,17 @@ it('preserves hard guards and policy precedence while allowing cross-dir reads i
     expect(evaluateToolApproval('workspace_auto', 'custom', args).decision).toBe('ask');
     expect(evaluateToolApproval('workspace_auto', 'custom', args, undefined, {source: 'cron'}).decision).toBe('deny');
   }
-  for (const p of ['.master.key', 'db/harness.db', '.o-agent\\HARNESS.DB-wal']) {
-    expect(evaluateToolApproval('full_auto', 'edit_file', {path: p}).decision).toBe('ask');
-    expect(evaluateToolApproval('workspace_auto', 'read_file', {path: p}, 'BUILTIN', {effect: 'read_only'}).decision).toBe('ask');
-  }
-  expect(evaluateToolApproval('full_auto', 'apply_patch', {patch: '--- a/harness.db\n+++ b/harness.db'}).decision).toBe('ask');
-  expect(evaluateToolApproval('full_auto', 'database', {sql: 'DROP TABLE test'}).decision).toBe('ask');
+  const patch = (file: string) => ({patch: '--- a/' + file + '\n+++ b/' + file});
+  expect(evaluateToolApproval('full_auto', 'apply_patch', patch('harness.db')).decision).toBe('ask');
+  expect(evaluateToolApproval('full_auto', 'apply_patch', patch('harness.db'), undefined,
+    {protectVaultFiles: false}).decision).toBe('allow');
+  expect(evaluateToolApproval('workspace_auto', 'apply_patch', patch('inside'), 'BUILTIN',
+    {effect: 'irreversible'}).decision).toBe('allow');
+  expect(evaluateToolApproval('workspace_auto', 'apply_patch', patch('../outside')).decision).toBe('ask');
+  expect(evaluateToolApproval('full_auto', 'database', {sql: 'DROP TABLE test'}).decision).toBe('allow');
+  expect(evaluateToolApproval('full_auto', 'write_file', {path: '../outside'}, undefined, {
+    rules: [{decision: 'deny', pathPrefix: '../outside'}],
+  }).decision).toBe('deny');
   const check = (p: string) => evaluateToolApproval('full_auto', 'custom', {path: p}, 'BUILTIN', {
     effect: 'compensatable', rules: [
       {decision: 'allow'}, {decision: 'ask', pathPrefix: 'src'}, {decision: 'deny', pathPrefix: 'src/private'},
@@ -192,7 +248,10 @@ it('uses effects, tiers and explicit exceptions for the three profiles', () => {
     expect(check('custom_edit','compensatable')).toBe(auto ? 'allow' : 'ask');
     expect(check('read_file','irreversible')).toBe(full ? 'allow' : 'ask');
     expect(check('run_command','irreversible',{command:'git status'})).toBe(auto ? 'allow' : 'ask');
-    expect(check('run_preset','irreversible',{name:'build'})).toBe(auto ? 'allow' : 'ask');
+    expect(check('run_preset','irreversible',{name:'build'})).toBe(full ? 'allow' : 'ask');
+    for (const name of ['browser_control', 'web_search', 'web_fetch', 'update_ui_plugin_ui']) {
+      expect(check(name,'read_only')).toBe(full ? 'allow' : 'ask');
+    }
     expect(check('create_tool','idempotent',{tier:'L1_FRAGMENT'})).toBe(auto ? 'allow' : 'ask');
     expect(check('create_tool','idempotent',{tier:'L3_RELEASE'})).toBe(full ? 'allow' : 'ask');
     expect(check('l3','read_only',{},'L3_RELEASE')).toBe(full ? 'allow' : 'ask');

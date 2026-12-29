@@ -12,7 +12,7 @@ import {
 import { safeResolveReal } from '@harness/kernel';
 import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
 import { normalizeRunBudget, resolveCompressAt, type ContextCompactorService } from '@harness/runtime';
-import type { ApprovalDecision } from '../approval.js';
+import { approvalContext, bindApprovalSettings, type ApprovalDecision } from '../approval.js';
 import { compactSessionContext, estimateSessionContextTokens, parseCompactionOptions } from '../compaction.js';
 import {
   computeStepInvalidationClosure,
@@ -29,6 +29,37 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
   function invalidProfile(value: unknown) {
     return { error: value === 'readonly' ? 'readonly 权限档位已移除，请使用 ask_every_time' : '无效的 permissionProfile' };
   }
+
+  const vaultSetting = 'approval_protect_vault';
+  const approvalSettings = () => ({
+    protectVaultFiles: ctx.store.getSetting<boolean>(vaultSetting, true) !== false,
+  });
+  app.use('/api/v2/*', (_, next) => approvalContext.run(approvalSettings, next));
+  ctx.runtimeHooks.register({
+    id: 'approval-settings',
+    priority: Number.MAX_SAFE_INTEGER,
+    beforeToolCall({ toolCall }) {
+      if (approvalContext.getStore()) return;
+      return { action: 'modify', modifiedArgs: bindApprovalSettings(toolCall.arguments, approvalSettings) };
+    },
+  }, ctx.kernel.rootScope);
+
+  app.get('/api/v2/settings/approval', (c) => c.json(approvalSettings()));
+
+  app.put('/api/v2/settings/approval', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (typeof body?.protectVaultFiles !== 'boolean') {
+      return c.json({ error: 'protectVaultFiles 必须是布尔值' }, 400);
+    }
+    const saved = ctx.store.withSessionWrite(() => {
+      ctx.store.setSetting(vaultSetting, body.protectVaultFiles);
+      // Absence or malformed JSON must fail verification even when saving the default.
+      const protectVaultFiles = ctx.store.getSetting<boolean | null>(vaultSetting, null);
+      if (protectVaultFiles !== body.protectVaultFiles) throw new Error('审批设置回读不一致');
+      return { protectVaultFiles };
+    });
+    return c.json(saved);
+  });
 
   // 4. Sessions CRUD
   app.get('/api/v2/sessions', (c) => {
@@ -81,10 +112,16 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
     const contextWindow = activeModelOpt?.contextWindow ?? prov?.contextWindow ?? 128000;
     const compactor = ctx.kernel.getService<ContextCompactorService>('context.compactor');
     const { estimatedTokens, activeMessages } = estimateSessionContextTokens(session, messages, compactor);
+    const latest = ctx.store.runtime.getLatestRun(session.id);
+    const error = latest && 'error' in latest && typeof latest.error === 'string' ? latest.error : undefined;
+    const lastPauseReason = latest && !['created', 'queued', 'running', 'verifying', 'completed'].includes(latest.status)
+      ? latest.stopReason || error || latest.budgetExhaustionReason
+      : undefined;
     return c.json({
       session,
       messages,
       isRunning: ctx.runManager.isRunning(session.id),
+      lastPauseReason,
       pendingApprovals: ctx.approvalBroker.listBySession(session.id),
       pendingEffects: ctx.store.runtime
         .pendingEffects(session.id)

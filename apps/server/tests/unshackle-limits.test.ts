@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { createTerminalPlugin, createWorkspaceFsPlugin, Microkernel } from '@harness/kernel';
 import { MockModelClient, type CompletionResponse } from '@harness/provider';
-import { runAgentRuntime, spillToolOutputIfNeeded } from '@harness/runtime';
+import { BudgetTracker, normalizeRunBudget, runAgentRuntime, spillToolOutputIfNeeded } from '@harness/runtime';
 import { registerPromptContributor, runRealAgentTurn } from '../src/agent-runner.js';
 import { HarnessServerApp } from '../src/app.js';
 import { cronContext, evaluateToolApproval } from '../src/approval.js';
@@ -180,10 +180,38 @@ it('allows cross-dir reads in all interactive modes, writes/commands in full_aut
   expect(checkFull(join(workspaceDir, 'notes.txt')).decision).toBe('allow');
   expect(checkFull(outside).decision).toBe('allow');
   expect(checkFull('../notes.txt').decision).toBe('allow');
-  expect(checkWs(outside)).toMatchObject({ decision: 'ask', requiresApproval: true, reason: expect.stringContaining('工作区外') });
+  expect(checkWs(outside)).toMatchObject({ decision: 'ask', requiresApproval: true, reason: expect.stringContaining('执行命令') });
+  for (const tool of ['read_file', 'glob_files', 'grep_search', 'list_files']) {
+    expect(evaluateToolApproval('workspace_auto', tool, {path: '../notes.txt'}).decision).toBe('allow');
+    expect(evaluateToolApproval('workspace_auto', tool, {path: outside}, undefined, {workspaceDir}).decision).toBe('allow');
+    expect(evaluateToolApproval('workspace_auto', tool, {path: outside}, undefined,
+      {workspaceDir, source: 'cron'}).decision).toBe('deny');
+  }
   expect(checkWs('../notes.txt').decision).toBe('ask');
   expect(cronContext.run(true, () => checkFull(outside)).decision).toBe('deny');
   expect(cronContext.run(true, () => checkWs(outside)).decision).toBe('deny');
+});
+
+it('keeps interactive limits opt-in and distinguishes failed calls from repeated steps', () => {
+  expect(normalizeRunBudget(undefined, true)).toEqual({maxConsecutiveFailures: 20, maxNoProgressSteps: 10});
+  const explicit = {maxSteps: 7, maxModelRequests: 8, maxWallClockMs: 9000};
+  expect(normalizeRunBudget(explicit, true)).toMatchObject(explicit);
+  const failures = new BudgetTracker(undefined, undefined, true);
+  const repeated = new BudgetTracker(undefined, undefined, true);
+  for (let i = 0; i < 20; i++) {
+    expect(failures.checkBeforeStep().exhausted).toBe(false);
+    failures.recordStep({allToolsFailed: true, madeProgress: true});
+  }
+  for (let i = 0; i < 10; i++) {
+    expect(repeated.checkBeforeStep().exhausted).toBe(false);
+    repeated.recordStep({allToolsFailed: false, madeProgress: false});
+  }
+  expect(failures.checkBeforeStep()).toMatchObject({
+    exhausted: true, reason: 'max_consecutive_failures', message: expect.stringMatching(/连续 20 步.*调用均失败/),
+  });
+  expect(repeated.checkBeforeStep()).toMatchObject({
+    exhausted: true, reason: 'max_no_progress', message: expect.stringMatching(/连续 10 步完全重复.*无进展/),
+  });
 });
 
 it('injects a dynamic contributor into real turns only while its scope is active', async () => {
