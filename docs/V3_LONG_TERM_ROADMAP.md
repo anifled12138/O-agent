@@ -129,7 +129,7 @@
 | Milestone | Status | Target Tag / Commit | Verification Summary | Cloud / Desktop Release |
 |---|---|---|---|---|
 | **Baseline (V3.0)** | Done | `v3.0-thin-harness` (`de0e5ea`) | 430 passed / 0 failed, 0 TS errors, 16/16 build, live browser E2E PASS, O-Memory-Bench 10/10 | Cloud `1.15.153.41` active (`index-BagTgFO9.js`), Desktop `de0e5ea` packaged & smoke-verified |
-| **M1** | Pending | - | - | Pending |
+| **M1** | Done | `v3.1-m1-coding-polish` (`29545b8`) | 445 passed / 0 failed, 0 TS errors, 16/16 build, 3-task real git dogfooding PASS, live browser Diff Review E2E PASS (0 errors) | Cloud `1.15.153.41` active (`index-T6o6KCR4.js`, backup verified), Desktop `29545b8` packaged & smoke-verified |
 | **M2** | Pending | - | - | Pending |
 | **M3** | Pending | - | - | Optional |
 | **M4** | Pending | - | - | Optional |
