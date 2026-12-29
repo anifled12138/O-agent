@@ -1,20 +1,17 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { writeFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 
 const desktopDir = path.resolve(import.meta.dirname, '..');
 const repoRoot = path.resolve(desktopDir, '../..');
 const unpackedDir = path.join(repoRoot, 'release', 'desktop', 'win-unpacked');
 
-// 1. Generate icons
-execFileSync(process.execPath, [path.join(desktopDir, 'scripts', 'gen-icon.mjs')], {
-  stdio: 'inherit',
-  cwd: desktopDir,
-});
-
-// 2. Find cached electron zip locally so packaging is instant & 100% offline
+const pkg = JSON.parse(readFileSync(path.join(desktopDir, 'package.json'), 'utf8'));
+const electronZip = 'electron-v' + pkg.devDependencies.electron + '-win32-x64.zip';
+// Use only an archive matching the installed Electron package checksum.
 function findCachedElectronZip() {
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const cacheRoot = path.join(localAppData, 'electron', 'Cache');
@@ -22,18 +19,18 @@ function findCachedElectronZip() {
 
   for (const entry of readdirSync(cacheRoot, { withFileTypes: true })) {
     const full = path.join(cacheRoot, entry.name);
-    if (entry.isFile() && /^electron-v44\.3\.0-win32-x64\.zip$/i.test(entry.name)) {
+    if (entry.isFile() && entry.name === electronZip) {
       return full;
     }
     if (entry.isDirectory()) {
-      const nested = path.join(full, 'electron-v44.3.0-win32-x64.zip');
+      const nested = path.join(full, electronZip);
       if (existsSync(nested)) return nested;
     }
   }
   return null;
 }
 
-// 3. Resolve full transitive runtime npm dependencies of apps/server + packages/*
+// Resolve full transitive runtime npm dependencies of apps/server + packages/*
 function resolveTransitiveRuntimeDeps() {
   const seen = new Set();
   const queue = [];
@@ -54,7 +51,7 @@ function resolveTransitiveRuntimeDeps() {
     if (seen.has(dep)) continue;
     seen.add(dep);
     const pkgFile = path.join(repoRoot, 'node_modules', dep, 'package.json');
-    if (!existsSync(pkgFile)) continue;
+    if (!existsSync(pkgFile)) throw Error('Missing dependency ' + dep);
     const pkg = JSON.parse(readFileSync(pkgFile, 'utf8'));
     for (const sub of Object.keys(pkg.dependencies || {})) {
       if (!seen.has(sub)) queue.push(sub);
@@ -63,24 +60,29 @@ function resolveTransitiveRuntimeDeps() {
   return Array.from(seen).sort();
 }
 
-const args = ['electron-builder', '--win', '--x64', '--dir'];
+const cli = createRequire(import.meta.url).resolve('electron-builder/cli.js');
+const output = path.dirname(unpackedDir);
+function build(...targets) {
+  execFileSync(process.execPath, [cli, '--win', ...targets, '--x64', '--publish', 'never'], {
+    cwd: desktopDir,
+    stdio: 'inherit',
+  });
+}
+const args = ['dir'];
 const cachedZip = findCachedElectronZip();
 if (cachedZip) {
+  const expected = JSON.parse(readFileSync(path.join(repoRoot, 'node_modules/electron/checksums.json'), 'utf8'))[
+    electronZip
+  ];
+  if (createHash('sha256').update(readFileSync(cachedZip)).digest('hex') !== expected)
+    throw Error('Cached Electron checksum mismatch');
   console.log('[package] Using cached Electron zip (offline):', cachedZip);
   args.push(`--config.electronDist=${path.dirname(cachedZip)}`);
 }
 
-const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-const res = spawnSync(npxCmd, args, {
-  cwd: desktopDir,
-  stdio: 'inherit',
-  shell: process.platform === 'win32',
-});
-if ((res.status ?? 1) !== 0) {
-  process.exit(res.status ?? 1);
-}
+build(...args);
 
-// 4. Sync any missing transitive runtime dependencies into packaged runtime/node_modules
+// Sync any missing transitive runtime dependencies into packaged runtime/node_modules
 const runtimeNodeModules = path.join(unpackedDir, 'resources', 'runtime', 'node_modules');
 const runtimeDeps = resolveTransitiveRuntimeDeps();
 for (const dep of runtimeDeps) {
@@ -93,22 +95,36 @@ for (const dep of runtimeDeps) {
   }
 }
 
-// 5. Post-package smoke check: verify bundled O-Agent.exe can load HarnessServerApp with ELECTRON_RUN_AS_NODE=1
-const exePath = path.join(unpackedDir, 'O-Agent.exe');
-const appModuleUrl = pathToFileURL(
-  path.join(unpackedDir, 'resources', 'runtime', 'apps', 'server', 'dist', 'app.js'),
-).href;
-const smoke = spawnSync(
-  exePath,
-  ['--no-warnings', '-e', `import(${JSON.stringify(appModuleUrl)}).then((m)=>{ if(!m.HarnessServerApp) process.exit(2); console.log('[package] Smoke check OK: HarnessServerApp loaded'); })`],
-  {
-    cwd: path.join(unpackedDir, 'resources', 'runtime'),
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-    stdio: 'inherit',
-  },
-);
-if ((smoke.status ?? 1) !== 0) {
-  console.error('[package] Post-package smoke check FAILED!');
-  process.exit(smoke.status ?? 1);
+const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+const commit = head + (dirty ? '-dirty' : '');
+writeFileSync(path.join(unpackedDir, 'BUILD-INFO'), 'source_commit=' + commit);
+const zip = 'O-Agent-Windows-x64.zip';
+const setup = 'O-Agent-Setup-x64.exe';
+function checksum(name) {
+  const digest = createHash('sha256')
+    .update(readFileSync(path.join(output, name)))
+    .digest('hex');
+  writeFileSync(path.join(output, name + '.sha256'), digest + '  ' + name + '\n');
+  return digest;
 }
-console.log('[package] Windows desktop bundle ready:', exePath);
+// Archive the exact dependency-complete directory, then launch from an independent extraction.
+execFileSync('tar.exe', ['-a', '-cf', path.join(output, zip), ...readdirSync(unpackedDir)], { cwd: unpackedDir });
+checksum(zip);
+execFileSync(process.execPath, [path.join(desktopDir, 'scripts/smoke.mjs')], { stdio: 'inherit' });
+if (!process.argv.includes('--zip-only')) {
+  build('nsis', '--prepackaged', unpackedDir);
+  const { version } = pkg;
+  writeFileSync(
+    path.join(output, 'windows-update.json'),
+    JSON.stringify(
+      {
+        version,
+        sha256: checksum(setup),
+        commit,
+      },
+      null,
+      2,
+    ),
+  );
+}

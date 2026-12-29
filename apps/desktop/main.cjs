@@ -6,12 +6,14 @@ const net = require('node:net');
 const os = require('node:os');
 const { spawn, execFile } = require('node:child_process');
 
-// Avoid Chromium GPU/AppContainer sandbox crashes on restricted Windows environments
-app.disableHardwareAcceleration();
-app.commandLine.appendSwitch('disable-gpu');
-app.commandLine.appendSwitch('disable-gpu-sandbox');
-app.commandLine.appendSwitch('no-sandbox');
-app.commandLine.appendSwitch('enable-smooth-scrolling');
+const { checkForUpdate } = require('./update.cjs');
+const smoke = process.env.O_AGENT_SMOKE === '1';
+const silent = process.argv.includes('--silent');
+let diagnosticWindow;
+let starting = false;
+let restartTimer;
+let updatePending = false;
+const loginArgs = { path: process.execPath, args: ['--silent'] };
 
 let mainWindow = null;
 let tray = null;
@@ -21,13 +23,18 @@ const backendToken = crypto.randomBytes(32).toString('hex');
 let isQuitting = false;
 let restartAttempts = 0;
 let lastHealthyAt = 0;
+let startupError = '';
+let showOnReady = !silent;
 
 // Enforce single desktop instance — exit immediately if another instance holds the lock
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.exit(0);
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_, args) => {
+    if (args.includes('--silent')) return;
+    showOnReady = true;
+    if (diagnosticWindow) return diagnosticWindow.focus();
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
@@ -84,12 +91,18 @@ async function pickAvailablePort(preferred = 8787) {
 
 async function waitForHealth(port, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  while (backendChild && !isQuitting && Date.now() < deadline) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/api/v2/health`, {
         signal: AbortSignal.timeout(1000),
       });
-      if (res.ok) return true;
+      if (res.ok) {
+        const data = await res.json();
+        if (data.ok && data.authRequired && data.runtime?.kind === 'local') {
+          const health = await backendHealth(port);
+          if (health.authEnabled && health.eventChainValid && health.runtimeKind === 'desktop') return true;
+        }
+      }
     } catch {
       // retry
     }
@@ -98,12 +111,22 @@ async function waitForHealth(port, timeoutMs = 15000) {
   return false;
 }
 
+async function backendHealth(port) {
+  const res = await fetch('http://127.0.0.1:' + port + '/api/v2/eval/health', {
+    headers: { Authorization: 'Bearer ' + backendToken },
+    signal: AbortSignal.timeout(3000),
+  });
+  if (!res.ok) throw Error('服务鉴权失败 ' + res.status);
+  return res.json();
+}
+
 function startManagedBackend(port) {
   const { cwd, serverEntry, webDistDir } = resolveRuntimePaths();
   if (!fs.existsSync(serverEntry)) {
     throw new Error(`找不到本地服务入口：${serverEntry}\n请先运行 npm run build`);
   }
 
+  if (!fs.existsSync(path.join(webDistDir, 'index.html'))) throw Error('缺少工作台页面文件，请重新安装应用。');
   const dataDir = getDataDir();
   fs.mkdirSync(dataDir, { recursive: true });
 
@@ -119,7 +142,10 @@ function startManagedBackend(port) {
       HARNESS_DATA_DIR: dataDir,
       HARNESS_WEB_DIST: webDistDir,
       HARNESS_RUNTIME_KIND: 'local',
-      HARNESS_RUNTIME_ID: `local_${os.hostname().toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
+      HARNESS_RUNTIME_ID: `local_${os
+        .hostname()
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '_')}`,
       HARNESS_RUNTIME_NAME: `${os.hostname()} (桌面端)`,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -130,38 +156,25 @@ function startManagedBackend(port) {
     process.stdout.write(`[O-Agent Server] ${chunk}`);
   });
   child.stderr?.on('data', (chunk) => {
+    const code = String(chunk).match(/\b(?:EADDRINUSE|EACCES|EPERM|ENOSPC|SQLITE_[A-Z_]+|ERR_[A-Z_]+)\b/);
+    if (code) startupError = code[0];
     process.stderr.write(`[O-Agent Server] ${chunk}`);
   });
 
-  child.on('exit', (code) => {
+  child.once('error', (err) => console.error('[backend]', err));
+  child.once('close', (code) => {
+    if (backendChild !== child) return;
     backendChild = null;
-    if (!isQuitting) {
-      if (Date.now() - lastHealthyAt > 60_000) {
-        restartAttempts = 0;
-      }
-      restartAttempts++;
-      if (restartAttempts > 5) {
-        dialog.showErrorBox(
-          'O-Agent 后台服务异常',
-          `本地后台服务连续重启失败（退出码 ${code}），请检查数据目录或重新启动应用。`,
-        );
-        return;
-      }
-      const delay = Math.min(1000 * restartAttempts, 8000);
-      console.error(`[O-Agent Desktop] 后台服务意外退出 (code=${code})，${delay}ms 后自动重启...`);
-      setTimeout(() => {
-        if (!isQuitting) {
-          try {
-            backendChild = startManagedBackend(port);
-            void waitForHealth(port, 10000).then((ok) => {
-              if (ok) lastHealthyAt = Date.now();
-            });
-          } catch (err) {
-            console.error('[O-Agent Desktop] 重启失败:', err);
-          }
-        }
-      }, delay);
+    session.defaultSession.webRequest.onBeforeSendHeaders(null);
+    if (isQuitting) return;
+    if (starting) {
+      startupError ||= '进程退出码 ' + code;
+      return;
     }
+    if (lastHealthyAt && Date.now() - lastHealthyAt > 60000) restartAttempts = 0;
+    lastHealthyAt = 0;
+    if (++restartAttempts > 5) return diagnose(Error('本地服务多次退出，退出码 ' + code));
+    restartTimer = setTimeout(start, 1000 * restartAttempts);
   });
 
   return child;
@@ -173,29 +186,63 @@ function stopManagedBackend() {
   backendChild = null;
   try {
     if (process.platform === 'win32' && child.pid) {
-      execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], () => {});
+      execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true }, (err) => {
+        if (err && child.exitCode === null) child.kill();
+      });
     } else {
       child.kill('SIGTERM');
     }
-  } catch {
-    // ignore
+  } catch (error) {
+    console.error('服务停止失败', error);
   }
 }
 
 function createTray() {
   const trayPath = path.join(__dirname, 'assets', 'tray.png');
-  const icon = fs.existsSync(trayPath)
-    ? nativeImage.createFromPath(trayPath)
-    : nativeImage.createEmpty();
+  const icon = fs.existsSync(trayPath) ? nativeImage.createFromPath(trayPath) : nativeImage.createEmpty();
 
   tray = new Tray(icon);
   tray.setToolTip('O-Agent · 智能助手');
 
   const menu = Menu.buildFromTemplate([
     {
+      label: '登录 Windows 时静默启动',
+      type: 'checkbox',
+      enabled: app.isPackaged && process.platform === 'win32',
+      checked: app.getLoginItemSettings(loginArgs).openAtLogin,
+      click(item) {
+        app.setLoginItemSettings({ ...loginArgs, openAtLogin: item.checked });
+        const actual = app.getLoginItemSettings(loginArgs).openAtLogin;
+        if (item.checked !== actual) dialog.showErrorBox('登录启动', '系统未保存该设置，请检查启动应用权限。');
+        item.checked = actual;
+      },
+    },
+    {
+      label: '检查更新 · ' + app.getVersion(),
+      async click() {
+        if (updatePending) return;
+        updatePending = true;
+        try {
+          await checkForUpdate(app, dialog, async () => {
+            const r = await fetch('http://127.0.0.1:' + backendPort + '/api/v2/health', {
+              signal: AbortSignal.timeout(3000),
+            });
+            const health = await r.json();
+            return health.ok && health.runtime?.status === 'online' && health.runtime.activeTaskIds?.length === 0;
+          });
+        } catch (err) {
+          dialog.showErrorBox('更新未完成', String(err));
+        } finally {
+          updatePending = false;
+        }
+      },
+    },
+    {
       label: '打开 O-Agent',
       click: () => {
+        if (diagnosticWindow) return diagnosticWindow.show();
         if (mainWindow) {
+          showOnReady = true;
           mainWindow.show();
           mainWindow.focus();
         }
@@ -220,10 +267,12 @@ function createTray() {
 
   tray.setContextMenu(menu);
   tray.on('click', () => {
+    if (diagnosticWindow) return diagnosticWindow.show();
     if (mainWindow) {
       if (mainWindow.isVisible()) {
         mainWindow.focus();
       } else {
+        showOnReady = true;
         mainWindow.show();
         mainWindow.focus();
       }
@@ -231,7 +280,7 @@ function createTray() {
   });
 }
 
-function createWindow(port) {
+async function createWindow(port) {
   const iconPath = path.join(__dirname, 'assets', 'icon.png');
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -247,7 +296,7 @@ function createWindow(port) {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
@@ -260,6 +309,7 @@ function createWindow(port) {
   });
 
   mainWindow.once('ready-to-show', () => {
+    if (!showOnReady) return;
     mainWindow?.show();
     mainWindow?.focus();
   });
@@ -267,6 +317,7 @@ function createWindow(port) {
   mainWindow.on('close', (event) => {
     if (!isQuitting) {
       event.preventDefault();
+      showOnReady = false;
       mainWindow?.hide();
     }
   });
@@ -281,7 +332,7 @@ function createWindow(port) {
   });
 
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (url.startsWith(localOrigin)) return;
+    if (new URL(url).origin === localOrigin) return;
     event.preventDefault();
     if (/^https?:\/\//i.test(url)) {
       void shell.openExternal(url);
@@ -297,12 +348,15 @@ function createWindow(port) {
     },
   );
 
-  void mainWindow.loadURL(localOrigin);
+  await mainWindow.loadURL(localOrigin);
 }
 
 function isTrustedIpcSender(event) {
   const senderUrl = event?.senderFrame?.url || '';
-  return senderUrl.startsWith(`http://127.0.0.1:${backendPort}`);
+  return (
+    event.senderFrame === mainWindow?.webContents.mainFrame &&
+    senderUrl.startsWith(`http://127.0.0.1:${backendPort}/`)
+  );
 }
 
 function registerIpcHandlers() {
@@ -352,36 +406,91 @@ function registerIpcHandlers() {
   });
 }
 
-if (gotLock) {
-  app.whenReady().then(async () => {
-    try {
-      registerIpcHandlers();
-      backendPort = await pickAvailablePort(8787);
-      backendChild = startManagedBackend(backendPort);
-      const healthy = await waitForHealth(backendPort, 15000);
-      if (!healthy) {
-        throw new Error(`本地服务在 15 秒内未就绪 (port ${backendPort})`);
-      }
-      lastHealthyAt = Date.now();
-      createTray();
-      createWindow(backendPort);
-    } catch (err) {
-      dialog.showErrorBox(
-        'O-Agent 启动失败',
-        err instanceof Error ? err.message : String(err),
-      );
-      isQuitting = true;
-      stopManagedBackend();
-      app.quit();
+function diagnose(error) {
+  session.defaultSession.webRequest.onBeforeSendHeaders(null);
+  stopManagedBackend();
+  mainWindow?.destroy();
+  mainWindow = null;
+  console.error(error);
+  if (smoke) return app.exit(1);
+  const reason = String(error).replaceAll('&', '&amp;').replaceAll('<', '&lt;');
+  diagnosticWindow = new BrowserWindow({
+    width: 660,
+    height: 430,
+    autoHideMenuBar: true,
+    title: 'O-Agent 启动诊断',
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  const page = `<!doctype html><meta charset="utf-8"><style>
+    body{font:16px/1.7 "Microsoft YaHei";padding:28px;color:#182735}
+    pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f4f8;padding:16px}
+    a{color:#175f95;margin-right:24px}</style><h2>本地服务未就绪</h2>
+    <pre>${reason}</pre>请检查数据目录写入权限、磁盘空间及安装文件完整性。端口 ${backendPort}
+    <p><a href="action:retry">重试</a><a href="action:data">打开数据目录</a><a href="action:quit">退出</a>`;
+  diagnosticWindow.webContents.on('will-navigate', (e, url) => {
+    e.preventDefault();
+    if (url === 'action:data') void shell.openPath(getDataDir());
+    if (url === 'action:quit') app.quit();
+    if (url === 'action:retry') {
+      diagnosticWindow.destroy();
+      diagnosticWindow = null;
+      restartAttempts = 0;
+      void start();
     }
   });
+  diagnosticWindow.on('close', () => {
+    if (!isQuitting) app.quit();
+  });
+  void diagnosticWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(page));
 }
+
+async function start() {
+  if (starting || isQuitting) return;
+  starting = true;
+  try {
+    backendPort = await pickAvailablePort(backendPort);
+    if (isQuitting) return;
+    startupError = '';
+    backendChild = startManagedBackend(backendPort);
+    if (!(await waitForHealth(backendPort)) || !backendChild)
+      throw Error(startupError || '服务启动或鉴权检查超时，请检查本地数据库和事件链。');
+    lastHealthyAt = Date.now();
+    if (!tray) createTray();
+    if (mainWindow && !mainWindow.isDestroyed()) showOnReady = mainWindow.isVisible();
+    mainWindow?.destroy();
+    await createWindow(backendPort);
+    if (!backendChild) throw Error(startupError || '本地服务在工作台加载时退出');
+    if (smoke) {
+      const verified = await mainWindow.webContents.executeJavaScript(`(async () => {
+        for (let i=0; i<80 && !document.querySelector('#root > *'); i++)
+          await new Promise(r => setTimeout(r,100));
+        const health = await (await fetch('/api/v2/eval/health')).json();
+        return !!document.querySelector('#root > *') && health.authEnabled && health.eventChainValid &&
+          health.runtimeKind === 'desktop' && (await window.oDesktop.getInfo())?.isDesktop;
+      })()`);
+      if (!verified || mainWindow.isVisible()) throw Error('UI, auth or silent startup failed');
+      fs.writeFileSync(path.join(app.getPath('userData'), 'smoke.passed'), app.getVersion());
+      app.quit();
+    }
+  } catch (error) {
+    if (!isQuitting) diagnose(error);
+  } finally {
+    starting = false;
+  }
+}
+
+if (gotLock)
+  app.whenReady().then(() => {
+    registerIpcHandlers();
+    return start();
+  });
 
 app.on('before-quit', () => {
   isQuitting = true;
+  clearTimeout(restartTimer);
   stopManagedBackend();
 });
 
 app.on('window-all-closed', () => {
-  // Stay alive in tray until explicit quit
+  // Keep serving until explicit tray exit.
 });

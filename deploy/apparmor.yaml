@@ -1,0 +1,4 @@
+services:
+  runtime:
+    security_opt:
+      - apparmor=o-agent-container

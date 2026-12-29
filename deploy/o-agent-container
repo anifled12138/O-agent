@@ -1,0 +1,17 @@
+# Ubuntu 24.04+ AppArmor. Docker drops host capabilities, nested tools need user namespaces.
+#include <tunables/global>
+profile o-agent-container flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  file,
+  network,
+  signal,
+  unix,
+  userns,
+  mount,
+  umount,
+  pivot_root,
+  capability,
+  deny /proc/sys/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+}

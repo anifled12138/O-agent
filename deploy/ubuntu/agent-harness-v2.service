@@ -1,0 +1,32 @@
+[Unit]
+Description=O-Agent cloud runtime
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+User=o-agent
+Group=o-agent
+WorkingDirectory=/opt/agent-harness-v2
+EnvironmentFile=/etc/agent-harness-v2.env
+Environment=HOME=/var/lib/agent-harness-v2
+Environment=LANG=C.UTF-8
+Environment=PATH=/opt/agent-harness-v2:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/opt/agent-harness-v2/node deploy/probe.mjs preflight
+ExecStart=/opt/agent-harness-v2/node apps/server/dist/index.js
+ExecStartPost=/bin/bash deploy/ubuntu/smoke.sh
+Restart=always
+RestartSec=5
+TimeoutStartSec=100
+TimeoutStopSec=12
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=agent-harness-v2
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

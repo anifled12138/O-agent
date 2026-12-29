@@ -1,3 +1,7 @@
+# 工程验收基准
+
+在仓库根目录运行 `npm -w @harness/eval run golden`。场景、模型配置、费用口径、报告与 API 见 [benchmarks](../../benchmarks/README.md)。原有 Wiki 配对诊断仍可单独使用。
+
 # Headless 评测（M1）
 
 在仓库根目录运行 `npm run eval:headless`。可用 `npm run eval:headless -- D:/agent-harness/.cache/my-run` 指定报告父目录。无需 API Key。每次创建新的 paired-* 目录，任一任务未通过则 CLI 以非零状态退出。
