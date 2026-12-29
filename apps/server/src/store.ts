@@ -58,6 +58,7 @@ export interface ChatSession {
   executionNodeId: string;
   workspaceDir: string;
   permissionProfile: PermissionProfile;
+  compressAt?: number | null;
   compactedSummary?: string;
   compactedUpToMessageId?: string;
   status:
@@ -315,6 +316,7 @@ export class HarnessStore {
 
     this.ensureColumn('sessions', 'model', 'TEXT');
     this.ensureColumn('sessions', 'permission_profile', "TEXT NOT NULL DEFAULT 'workspace_auto'");
+    this.ensureColumn('sessions', 'compress_at', 'INTEGER');
     this.ensureColumn('sessions', 'compacted_summary', 'TEXT');
     this.ensureColumn('sessions', 'compacted_up_to_msg_id', 'TEXT');
     this.ensureColumn('sessions', 'active_branch_id', 'TEXT');
@@ -369,11 +371,43 @@ export class HarnessStore {
     }
   }
 
-  saveSession(s: ChatSession): void {
+  /** Verify related session writes together, even inside an existing transaction. */
+  withSessionWrite<T>(write: () => T): T {
+    this.db.exec('SAVEPOINT session_write');
+    try {
+      const value = write();
+      this.db.exec('RELEASE session_write');
+      return value;
+    } catch (error) {
+      this.db.exec('ROLLBACK TO session_write; RELEASE session_write');
+      throw error;
+    }
+  }
+
+  saveCompaction(sessionId: string, summary: string, cutoffId: string): void {
+    const result = this.db.prepare(`
+      UPDATE sessions SET compacted_summary = ?, compacted_up_to_msg_id = ?, updated_at = ?
+      WHERE id = ? AND EXISTS (SELECT 1 FROM messages WHERE session_id = ? AND id = ?)
+    `).run(summary, cutoffId, new Date().toISOString(), sessionId, sessionId, cutoffId);
+    if (!result.changes) throw new Error('压缩边界已失效');
+  }
+
+  getSessionCompressAt(id: string): number | null {
+    const row = this.db.prepare('SELECT compress_at FROM sessions WHERE id = ?').get(id);
+    return row?.compress_at == null ? null : Number(row.compress_at);
+  }
+
+  // A running turn saves status using its own snapshot. Do not overwrite
+  // a concurrent threshold PATCH when persisting those updates.
+  saveRunSession(session: ChatSession): void {
+    this.saveSession(session, false);
+  }
+
+  saveSession(s: ChatSession, updateCompressAt = s.compressAt !== undefined): void {
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, provider_id, model, execution_node_id, workspace_dir, permission_profile, compacted_summary, compacted_up_to_msg_id, status, plan_steps_json, active_branch_id, last_manifest_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO sessions (id, title, provider_id, model, execution_node_id, workspace_dir, permission_profile, compress_at, compacted_summary, compacted_up_to_msg_id, status, plan_steps_json, active_branch_id, last_manifest_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            title = excluded.title,
            provider_id = excluded.provider_id,
@@ -381,6 +415,7 @@ export class HarnessStore {
            execution_node_id = excluded.execution_node_id,
            workspace_dir = excluded.workspace_dir,
            permission_profile = excluded.permission_profile,
+           ${updateCompressAt ? 'compress_at = excluded.compress_at,' : ''}
            compacted_summary = excluded.compacted_summary,
            compacted_up_to_msg_id = excluded.compacted_up_to_msg_id,
            status = excluded.status,
@@ -397,6 +432,7 @@ export class HarnessStore {
         s.executionNodeId,
         s.workspaceDir,
         s.permissionProfile ?? 'workspace_auto',
+        s.compressAt ?? null,
         s.compactedSummary ?? null,
         s.compactedUpToMessageId ?? null,
         s.status,
@@ -449,6 +485,7 @@ export class HarnessStore {
       executionNodeId: String(r.execution_node_id),
       workspaceDir: String(r.workspace_dir),
       permissionProfile,
+      compressAt: r.compress_at == null ? null : Number(r.compress_at),
       compactedSummary: r.compacted_summary ? String(r.compacted_summary) : undefined,
       compactedUpToMessageId: r.compacted_up_to_msg_id ? String(r.compacted_up_to_msg_id) : undefined,
       status: String(r.status) as ChatSession['status'],

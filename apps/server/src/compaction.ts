@@ -1,118 +1,107 @@
-import type { TaskState } from '@harness/protocol';
+import type { ChatMessage, TaskState } from '@harness/protocol';
 import type { ModelClient } from '@harness/provider';
-import { estimateTextTokens, formatTaskStateBlock } from '@harness/runtime';
-import type { ChatSession, StoredMessage } from './store.js';
+import {
+  defaultContextCompactor, needsLocalCompaction, resolveCompressAt,
+  type CompactionOptions, type ContextCompactorService,
+} from '@harness/runtime';
+import type { ChatSession, HarnessStore, StoredMessage } from './store.js';
 
-export { estimateTextTokens };
+export { estimateTextTokens } from '@harness/runtime';
+
+export function parseCompactionOptions(input: unknown): CompactionOptions {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('请提供 JSON 对象');
+  const { focus, keepRecentCount } = input as CompactionOptions;
+  if (focus !== undefined && (typeof focus !== 'string' || focus.length > 1000)) {
+    throw new Error('focus 须为不超过 1000 字符的文本');
+  }
+  if (keepRecentCount !== undefined && (!Number.isSafeInteger(keepRecentCount) || keepRecentCount < 0)) {
+    throw new Error('keepRecentCount 须为非负整数');
+  }
+  return { focus: focus?.trim() || undefined, keepRecentCount: keepRecentCount ?? 4 };
+}
+
+function project(messages: StoredMessage[]): ChatMessage[] {
+  return messages.map(m => ({
+    role: m.role,
+    content: [m.content, ...m.toolCalls.map(t =>
+      `[${t.name} ${t.status}] ${t.error ?? t.summary ?? ''}`)].join('\n'),
+    attachments: m.attachments,
+  }));
+}
 
 export function estimateSessionContextTokens(
   session: ChatSession,
   messages: StoredMessage[],
-): { estimatedTokens: number; activeMessages: StoredMessage[] } {
-  let startIdx = 0;
-  if (session.compactedUpToMessageId) {
-    const idx = messages.findIndex((m) => m.id === session.compactedUpToMessageId);
-    if (idx >= 0) startIdx = idx + 1;
-  }
-  const activeMessages = messages.slice(startIdx);
-  let total = 350; // base system prompt
-  if (session.compactedSummary) {
-    total += estimateTextTokens(session.compactedSummary) + 60;
-  }
-  for (const m of activeMessages) {
-    total += estimateTextTokens(m.content) + 16;
-    for (const tc of m.toolCalls ?? []) {
-      total += estimateTextTokens(tc.summary ?? tc.name) + 20;
-    }
-    // Count image tokens conservatively (~850 tokens per attached image)
-    for (const att of m.attachments ?? []) {
-      total += att.kind === 'image' ? 850 : 40;
-    }
-  }
-  return { estimatedTokens: total, activeMessages };
+  service: ContextCompactorService = defaultContextCompactor,
+) {
+  const start = session.compactedUpToMessageId
+    ? messages.findIndex(m => m.id === session.compactedUpToMessageId) + 1 : 0;
+  const activeMessages = messages.slice(start);
+  const prompt = project(activeMessages);
+  if (session.compactedSummary) prompt.unshift({ role: 'system', content: session.compactedSummary });
+  return { estimatedTokens: 350 + service.estimate(prompt), activeMessages };
 }
 
-/**
- * Compacts older conversation turns into a crisp structured summary (preserving TaskState)
- * while retaining the most recent turns verbatim, preventing context_length_exceeded on long tasks.
- */
-export async function compactSessionContext(params: {
+export async function compactSessionContext(params: CompactionOptions & {
+  service: ContextCompactorService;
   session: ChatSession;
+  store: HarnessStore;
   messages: StoredMessage[];
   modelClient: ModelClient;
-  keepRecentCount?: number;
   taskState?: TaskState;
   signal?: AbortSignal;
-}): Promise<{
-  compacted: boolean;
-  summary: string;
-  compactedUpToMessageId: string;
-  beforeTokens: number;
-  afterTokens: number;
-}> {
-  const keepRecent = params.keepRecentCount ?? 6;
+  /** For automatic pre-turn checks, count the incoming request but never summarize it. */
+  incoming?: StoredMessage;
+}) {
+  const { session, store, service, modelClient, messages, incoming } = params;
+  const config = modelClient.config;
+  const contextWindow = config.contextWindow || 128_000;
+  const percent = resolveCompressAt(session.compressAt, config.compressAt);
   const { estimatedTokens: beforeTokens, activeMessages } = estimateSessionContextTokens(
-    params.session,
-    params.messages,
+    session, incoming ? [...messages, incoming] : messages, service,
   );
-
-  if (activeMessages.length <= keepRecent) {
-    return {
-      compacted: false,
-      summary: params.session.compactedSummary ?? '',
-      compactedUpToMessageId: params.session.compactedUpToMessageId ?? '',
-      beforeTokens,
-      afterTokens: beforeTokens,
-    };
-  }
-
-  const toSummarize = activeMessages.slice(0, activeMessages.length - keepRecent);
-  const cutoffMsg = toSummarize[toSummarize.length - 1];
-
-  const transcript = toSummarize
-    .map((m) => {
-      const toolBrief =
-        m.toolCalls.length > 0
-          ? ` [调用工具: ${m.toolCalls.map((t) => `${t.name}(${t.status})`).join(', ')}]`
-          : '';
-      return `${m.role === 'user' ? '用户' : '助手'}${toolBrief}: ${m.content.slice(0, 1200)}`;
-    })
-    .join('\n\n');
-
-  const priorBlock = params.session.compactedSummary
-    ? `已有历史摘要：\n${params.session.compactedSummary}\n\n`
-    : '';
-  const stateBlock = params.taskState ? `${formatTaskStateBlock(params.taskState)}\n\n` : '';
-
-  const completion = await params.modelClient.complete({
-    messages: [
-      {
-        role: 'system',
-        content:
-          '你是上下文压缩助手。请将较早的对话记录压缩为简洁、高保真的结构化中文摘要（保留用户目标、验收条件、不可违反约束、已修改的关键文件路径、已失败方案与下一步，控制在 450 字以内）。',
-      },
-      {
-        role: 'user',
-        content: `${priorBlock}${stateBlock}需要合并压缩的新增早期对话：\n${transcript}`,
-      },
-    ],
-    maxTokens: 700,
-    signal: params.signal,
+  const unchanged = { compacted: false as const, beforeTokens, afterTokens: beforeTokens };
+  if (incoming && !service.shouldCompact(beforeTokens, contextWindow, percent)) return unchanged;
+  if (incoming) activeMessages.pop();
+  // A short history can still contain very large messages. Keep a recent pair
+  // where possible, without leaving an over-threshold prefix untouched.
+  const keep = params.keepRecentCount ?? Math.min(6, Math.max(0, activeMessages.length - 2));
+  const cutoff = activeMessages[activeMessages.length - keep - 1];
+  if (!cutoff) return unchanged;
+  const assertEligible = () => {
+    const current = store.getSession(session.id);
+    if (!current || current.activeBranchId || store.runtime.hasHiddenTurns(session.id)
+      || current.compactedUpToMessageId !== session.compactedUpToMessageId
+      || current.compactedSummary !== session.compactedSummary) {
+      throw new Error('会话历史已变更或处于分支隔离状态，无法压缩');
+    }
+    return current;
+  };
+  assertEligible();
+  const result = await service.compact({
+    messages: project(activeMessages), modelClient, contextWindow, compressAt: percent,
+    force: true, keepRecentCount: keep, priorSummary: session.compactedSummary,
+    taskState: params.taskState, focus: params.focus, signal: params.signal,
+    localOnly: params.localOnly || needsLocalCompaction(config),
   });
-
-  const summary = completion.content.trim();
-  const nextSession: ChatSession = {
-    ...params.session,
-    compactedSummary: summary,
-    compactedUpToMessageId: cutoffMsg.id,
-  };
-  const { estimatedTokens: afterTokens } = estimateSessionContextTokens(nextSession, params.messages);
-
-  return {
-    compacted: true,
-    summary,
-    compactedUpToMessageId: cutoffMsg.id,
-    beforeTokens,
-    afterTokens,
-  };
+  if (!result.compacted) return unchanged;
+  const summary = result.summary?.trim();
+  if (!summary) throw new Error('压缩器未生成有效摘要');
+  params.signal?.throwIfAborted();
+  const saved = store.withSessionWrite(() => {
+    const current = assertEligible();
+    store.saveCompaction(current.id, summary, cutoff.id);
+    const verified = store.getSession(session.id);
+    if (verified?.compactedSummary !== summary || verified.compactedUpToMessageId !== cutoff.id) {
+      throw new Error('压缩摘要或边界回读不一致');
+    }
+    return verified;
+  });
+  session.compactedSummary = saved.compactedSummary;
+  session.compactedUpToMessageId = saved.compactedUpToMessageId;
+  session.updatedAt = saved.updatedAt;
+  const { estimatedTokens: afterTokens } = estimateSessionContextTokens(
+    saved, incoming ? [...messages, incoming] : messages, service,
+  );
+  return { compacted: true as const, summary, compactedUpToMessageId: cutoff.id, beforeTokens, afterTokens, method: result.method };
 }

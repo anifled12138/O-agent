@@ -23,7 +23,7 @@ import type { ModelClient } from '@harness/provider';
 import { estimatedCost, requestBudget } from './request-budget.js';
 import { BudgetTracker, RunStateMachine } from './state-machine.js';
 import {
-  compactInTurnMessages, estimateTextTokens, estimateChatMessagesTokens,
+  defaultContextCompactor, needsLocalCompaction, resolveCompressAt, estimateTextTokens, estimateChatMessagesTokens,
   createInitialTaskState,
   hydrateTurnsToMessages,
   spillToolOutputIfNeeded,
@@ -37,7 +37,7 @@ import {
 import { createProgressAdvisor, StepMonitor, type StepGuidance } from './step-monitor.js';
 import { HookTimeoutError, RuntimeHookRegistry } from './hooks.js';
 import type { SteeringQueue } from './steering.js';
-import type { RuntimePersistencePort } from './ports.js';
+import type { CompactionOptions, CompactionResult, ContextCompactorService, RuntimePersistencePort } from './ports.js';
 
 export type RuntimeEvent =
   | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
@@ -74,6 +74,8 @@ export interface RunAgentParams {
   knowledge?: KnowledgeUse[];
   priorMessages?: ChatMessage[];
   initialTaskState?: TaskState;
+  resolveSessionCompressAt?: () => number | null | undefined;
+  onContextReady?: (compact: (options: CompactionOptions) => Promise<CompactionResult>) => void;
   modelClient: ModelClient;
   kernel: Microkernel;
   /** Only interactive hosts opt out of default step, request and elapsed-time limits. */
@@ -107,6 +109,7 @@ export interface RunAgentParams {
       workspaceDir: string;
       stepIndex: number;
       signal?: AbortSignal;
+      contract?: CapabilityContract;
       invokeKernel: (name: string, args: Record<string, unknown>) => Promise<RuntimeToolExecResult>;
     },
   ) => Promise<RuntimeToolExecResult>;
@@ -320,6 +323,49 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
       params.userMessage ?? { role: 'user', content: params.userPrompt },
     ];
 
+    const compactContext = async (options?: CompactionOptions): Promise<CompactionResult> => {
+      const service = params.kernel.getService<ContextCompactorService>('context.compactor') ?? defaultContextCompactor;
+      const percent = resolveCompressAt(params.resolveSessionCompressAt?.(), policy.compressAt);
+      const compactRes = await service.compact({
+        ...options,
+        messages: llmMessages,
+        modelClient: params.modelClient,
+        contextWindow,
+        compressAt: percent,
+        force: !!options,
+        localOnly: options?.localOnly || needsLocalCompaction(policy, budgetTracker.budget.maxTotalTokens),
+        // A tool-triggered compaction must keep the outstanding assistant tool-call batch.
+        keepRecentCount: Math.max(1, options?.keepRecentCount ?? (contextWindow <= 8192 ? 2 : 6)),
+        beforeCompaction: (estimatedTokens) => params.hooks?.emit('beforeCompaction', {
+          runId, sessionId: params.sessionId, workspaceDir: params.workspaceDir,
+          stepIndex, branchId, estimatedTokens, contextWindow,
+        }),
+        taskState,
+        signal: params.signal,
+      });
+      if (compactRes.compacted) {
+        llmMessages = compactRes.messages;
+        params.emit?.({
+          type: 'context_compacted',
+          runId,
+          beforeTokens: compactRes.beforeTokens,
+          afterTokens: compactRes.afterTokens,
+          summary: compactRes.summary ?? '',
+        });
+        params.kernel.events.append({
+          taskId: params.sessionId,
+          kind: 'context.compacted',
+          payload: {
+            runId,
+            beforeTokens: compactRes.beforeTokens,
+            afterTokens: compactRes.afterTokens,
+          },
+        });
+      }
+      return compactRes;
+    };
+    params.onContextReady?.(compactContext);
+
     while (!sm.isTerminal) {
       if (params.signal?.aborted) {
         transitionTo('cancelled', '用户主动取消运行');
@@ -372,40 +418,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         break;
       }
 
-      // 3. Dynamic in-turn context compaction when approaching model context window
-      const compactRes = await compactInTurnMessages({
-        messages: llmMessages,
-        modelClient: params.modelClient,
-        contextWindow,
-        thresholdRatio: Math.min((policy.compressAt ?? 78) / 100, 1 - (policy.maxTokens ?? Math.floor(contextWindow / 4)) / contextWindow, contextWindow <= 8192 ? 0.6 : 1),
-        localOnly: Boolean(policy.rates || budgetTracker.budget.maxTotalTokens),
-        keepTailCount: contextWindow <= 8192 ? 2 : 6,
-        beforeCompaction: (estimatedTokens) => params.hooks?.emit('beforeCompaction', {
-          runId, sessionId: params.sessionId, workspaceDir: params.workspaceDir,
-          stepIndex, branchId, estimatedTokens, contextWindow,
-        }),
-        taskState,
-        signal: params.signal,
-      });
-      if (compactRes.compacted) {
-        llmMessages = compactRes.messages;
-        params.emit?.({
-          type: 'context_compacted',
-          runId,
-          beforeTokens: compactRes.beforeTokens,
-          afterTokens: compactRes.afterTokens,
-          summary: compactRes.summary ?? '',
-        });
-        params.kernel.events.append({
-          taskId: params.sessionId,
-          kind: 'context.compacted',
-          payload: {
-            runId,
-            beforeTokens: compactRes.beforeTokens,
-            afterTokens: compactRes.afterTokens,
-          },
-        });
-      }
+      await compactContext();
 
       const currentStepId = getActiveStepId();
       const lease = params.kernel.acquireLease({
@@ -900,6 +913,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           ): Promise<RuntimeToolExecResult> => {
             const res = await lease.invoke(name, args, {
               onAccess: access.onAccess,
+              runId,
               taskId: params.sessionId,
               sessionId: params.sessionId,
               nodeId: params.kernel.runtimeId,
@@ -908,7 +922,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
               runtimeId: params.kernel.runtimeId,
               signal: params.signal,
             });
-            return { output: res.output, summary: res.summary };
+            return { output: res.output, summary: res.summary, llmOverrideOutput: res.llmOverrideOutput };
           };
 
           let dispatched = false;
@@ -923,6 +937,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
                     workspaceDir: params.workspaceDir,
                     stepIndex,
                     signal: params.signal,
+                    contract: cap,
                     invokeKernel,
                   },
                 )

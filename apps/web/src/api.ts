@@ -547,6 +547,9 @@ export interface ScheduledJob {
 }
 
 export interface ContextStats {
+  compressAt: number;
+  activeMessageCount: number;
+  compactorEnabled: boolean;
   estimatedTokens: number;
   contextWindow: number;
   compacted: boolean;
@@ -560,7 +563,9 @@ export interface ChatSession {
   executionNodeId: string;
   workspaceDir: string;
   permissionProfile: PermissionProfile;
+  compressAt?: number | null;
   compactedSummary?: string;
+  compactedUpToMessageId?: string;
   activeBranchId?: string | null;
   status:
     | 'idle'

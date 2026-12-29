@@ -33,6 +33,7 @@ export interface CapabilityExecutionContext {
   runtimeId: string;
   signal?: AbortSignal;
   sessionId?: string;
+  runId?: string;
   source?: 'agent' | 'cron' | 'subagent';
   onOutput?: (stream: 'stdout' | 'stderr', text: string) => void;
   onAccess?: (kind: 'read' | 'write', path: string) => void;
@@ -41,6 +42,8 @@ export interface CapabilityExecutionContext {
 
 export interface CapabilityExecutionResult {
   output: Record<string, unknown>;
+  /** Optional smaller projection for the model, leaving the full result for the host. */
+  llmOverrideOutput?: unknown;
   compensation?: CompensationSpec;
   summary?: string;
 }

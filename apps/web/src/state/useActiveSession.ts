@@ -746,26 +746,52 @@ export function useActiveSession(params: {
     [activeSession, streaming, providers.length, handleSend, setPage, showToast],
   );
 
-  const handleCompact = useCallback(async () => {
-    if (!activeSessionId || compacting) return;
+  const [savingCompressAt, setSavingCompressAt] = useState(false);
+  const handleCompressAt = useCallback(async (compressAt: number | null) => {
+    if (!activeSessionId || savingCompressAt) return;
+    setSavingCompressAt(true);
+    try {
+      const { session } = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${activeSessionId}`, {
+        method: 'PATCH', body: JSON.stringify({ compressAt }),
+      });
+      if (session.compressAt !== compressAt) throw new Error('压缩阈值未生效');
+      setSessions(prev => prev.map(s => s.id === session.id ? { ...s, compressAt: session.compressAt } : s));
+      if (activeSessionIdRef.current === session.id) {
+        showToast(compressAt === null ? '已恢复跟随模型' : `当前会话将在 ${compressAt}% 时自动压缩`);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setSavingCompressAt(false);
+    }
+  }, [activeSessionId, savingCompressAt, setSessions, showToast]);
+
+  const handleCompact = useCallback(async (focus?: string) => {
+    if (compacting) return;
+    if (!activeSessionId || streaming) {
+      showToast(streaming ? '请等待本轮结束后再压缩' : '请先打开有历史消息的会话');
+      return;
+    }
     setCompacting(true);
     try {
-      const res = await apiFetch<{ compacted: boolean; beforeTokens: number; afterTokens: number }>(
+      const res = await apiFetch<{ compacted: boolean; beforeTokens: number; afterTokens: number; method?: string }>(
         `/api/v2/sessions/${activeSessionId}/compact`,
-        { method: 'POST' },
+        { method: 'POST', body: JSON.stringify({ focus }) },
       );
+      if (activeSessionIdRef.current !== activeSessionId) return;
       await loadSessionDetail(activeSessionId);
       if (res.compacted) {
-        showToast(`已压缩早期对话（${res.beforeTokens} → ${res.afterTokens} tokens）`);
+        const label = res.method === 'model' ? '已压缩早期对话' : '已使用本地摘要';
+        showToast(`${label}（${res.beforeTokens} → ${res.afterTokens} tokens）`);
       } else {
-        showToast('当前对话较短，暂无需压缩');
+        showToast('暂无可压缩的早期对话，默认保留最近 4 条消息');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
       setCompacting(false);
     }
-  }, [activeSessionId, compacting, loadSessionDetail, showToast]);
+  }, [activeSessionId, streaming, compacting, loadSessionDetail, showToast]);
 
   const handleChangePermission = useCallback(
     async (profile: PermissionProfile) => {
@@ -951,6 +977,8 @@ export function useActiveSession(params: {
     handleRewind,
     handleEditResend,
     handleCompact,
+    handleCompressAt,
+    savingCompressAt,
     handleChangePermission,
     handleSummarizeNote,
     handleSwitchNode,
