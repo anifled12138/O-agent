@@ -157,8 +157,8 @@
 | Milestone | Status | Target Tag / Commit | Verification Summary | Cloud / Desktop Release |
 |---|---|---|---|---|
 | **Baseline (V3.6)** | Done | `v3.6-m6-regression-bundles` (`34d2b11`) | 490 passed / 0 failed, 0 TS errors, 16/16 build, Windows + Linux cloud `v3-regression` 5/5 PASS | Cloud `1.15.153.41` active (`index-7Qf_K0Zj.js`), Desktop `d9cc8ce` smoke-verified |
-| **V4-01** | Pending | - | - | - |
-| **V4-02** | Pending | - | - | - |
+| **V4-01** | Done | `v4.1-hygiene-demock` (`7b76971`) | Pruned 19 stale worktrees & 28 merged branches; deleted `RightPanel.tsx`, `ChatComposer.tsx`, `contractMock.ts`, `platformMock.ts`; unified `httpClient.ts` with honest live error/retry UI; net **-2,636 lines** removed; web main chunk shrunk 415 kB -> 378 kB; live browser E2E across all 4 primary views PASS (0 errors, 0 mock banners) | - |
+| **V4-02** | Done | `v4.2-runtime-pipeline` (`55a8027`) | `runner.ts` 1,384 -> 262 lines (9 pipeline modules), `agent-runner.ts` 776 -> 359 lines, `routes/sessions.ts` 917 -> 14 lines (5 route modules); 519 passed / 0 failed (+29 tests), 0 TS errors, 16/16 build; live `v3-regression` 5/5 PASS (`coreToolCount=11`, `schemaTokens=1493`, L1 prefix 100% identical) | - |
 | **V4-03** | Pending | - | - | - |
 | **V4-04** | Pending | - | - | Required (Act 1 Release) |
 | **V4-05** | Pending | - | - | - |
