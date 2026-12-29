@@ -11,7 +11,7 @@ const now = () => new Date().toISOString();
 
 // Only the parent owns and renews the session lease. Each node keeps its own
 // turns private and journals tool intents under the parent before dispatch.
-function nodePersistence(parent: RuntimePersistencePort, runId: string, nodeId: string) {
+function nodePersistence(parent: RuntimePersistencePort, runId: string, nodeId: string, paths: Set<string>) {
   let record: RunRecord | undefined;
   const turns: ReturnType<RuntimePersistencePort['listTurnsByRun']> = [];
   const local: RuntimePersistencePort = {
@@ -30,7 +30,10 @@ function nodePersistence(parent: RuntimePersistencePort, runId: string, nodeId: 
     listToolInvocationsByRun: () => parent.listToolInvocationsByRun(runId),
     confirmedEffect: parent.confirmedEffect?.bind(parent),
     findArtifactId: parent.findArtifactId?.bind(parent),
-    saveArtifact: artifact => parent.saveArtifact({ ...artifact, runId }),
+    saveArtifact(artifact) {
+      parent.saveArtifact({ ...artifact, runId });
+      paths.add(artifact.relPath);
+    },
     listArtifactsBySession: id => parent.listArtifactsBySession(id),
     saveVerification: report => parent.saveVerification({ ...report, runId }),
     listVerificationsByRun: () => parent.listVerificationsByRun(runId),
@@ -73,6 +76,8 @@ export interface DagExecution {
   runId: string;
   tracker: BudgetTracker;
   signal: AbortSignal;
+  /** Includes artifacts durably written before a provider failure. */
+  artifactPaths(nodeRunId: string): string[];
   runNode(id: string, stepId: string, prompt: string, budget: RunBudget): Promise<RunAgentResult>;
 }
 
@@ -149,8 +154,11 @@ export async function runDagTurn(
     await previous;
     try { return await invoke(); } finally { release(); }
   };
+  const nodeArtifacts = new Map<string, Set<string>>();
   const runNode: DagExecution['runNode'] = async (id, stepId, userPrompt, budget) => {
-    const local = nodePersistence(persistence, runId, id);
+    const paths = new Set<string>();
+    nodeArtifacts.set(id, paths);
+    const local = nodePersistence(persistence, runId, id, paths);
     // A rejected request still consumes a request slot. A late provider reply
     // after cancellation must never enter the tool dispatch phase.
     let requests = 0;
@@ -228,7 +236,8 @@ export async function runDagTurn(
       params.onInboxAccepted?.();
     } else appendUser();
 
-    const outcome = await execute({ runId, tracker, signal, runNode });
+    const outcome = await execute({ runId, tracker, signal, runNode,
+      artifactPaths: id => [...(nodeArtifacts.get(id) ?? [])] });
     run.budgetExhaustionReason ??= outcome.budgetExhaustionReason;
     let { status, reason, finalText } = outcome;
     taskState.completedSteps = outcome.completedSteps;

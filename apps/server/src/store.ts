@@ -5,6 +5,7 @@ import { workspaceCAS } from '@harness/dag';
 import type { EventEnvelope } from '@harness/protocol';
 import type { ModelOption, ModelLimits, ProviderConfig } from '@harness/provider';
 import { RuntimeStore } from './store-runtime.js';
+import { DagStore } from './store-dag.js';
 import { WorkspaceStore } from './store-workspace.js';
 import { EvolutionStore } from './store-evolution.js';
 import { AsyncTaskStore } from './store-async.js';
@@ -31,6 +32,7 @@ export class HarnessStore {
   private readonly records: RecordsStore;
   private readonly events: EventsStore;
   public readonly runtime: RuntimeStore;
+  public readonly dag: DagStore;
   public readonly workspace: WorkspaceStore;
   public readonly evolution: EvolutionStore;
   public readonly async: AsyncTaskStore;
@@ -49,7 +51,8 @@ export class HarnessStore {
     try {
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
       applyMigrations(this.db);
-      this.runtime = new RuntimeStore(this.db);
+      this.dag = new DagStore(this.db, this);
+      this.runtime = new RuntimeStore(this.db, this.dag);
       this.workspace = new WorkspaceStore(this.db, workspaceCAS(), intent => {
         const session = this.getSession(intent.session);
         if (!session) throw new Error('Missing rewrite session');
@@ -112,11 +115,30 @@ export class HarnessStore {
   }
 
   saveRunSession(s: ChatSession) {
-    this.sessions.saveRunSession(s);
+    this.writeSession(s, true, () => this.sessions.saveRunSession(s));
   }
 
   saveSession(s: ChatSession, updateCompressAt?: boolean) {
-    this.sessions.saveSession(s, updateCompressAt);
+    this.writeSession(s, false, () => this.sessions.saveSession(s, updateCompressAt));
+  }
+
+  private writeSession(session: ChatSession, fromTurn: boolean, save: () => void) {
+    this.withSessionWrite(() => {
+      const existing = this.db.prepare(`SELECT plan_steps_json FROM sessions WHERE id = ?
+        AND EXISTS (SELECT 1 FROM dag_node_runs WHERE session_id = sessions.id)`).get(session.id);
+      if (existing && existing.plan_steps_json !== JSON.stringify(session.planSteps)) {
+        // Outside the lease the turn may still hold the plan from before a restart
+        // or a manual edit. Only a non-DAG strategy can own update_plan.
+        const lease = fromTurn && this.runtime.getActiveLease(session.id);
+        if (fromTurn && (!lease || this.runtime.getRun(lease.runId)?.generation?.runtimeStrategyId === 'react-dag')) {
+          session.planSteps = JSON.parse(String(existing.plan_steps_json));
+        } else {
+          // A plan replacement, rollback or branch switch retires the previous graph.
+          this.db.prepare('DELETE FROM dag_node_runs WHERE session_id = ?').run(session.id);
+        }
+      }
+      save();
+    });
   }
 
   getSession(id: string) {

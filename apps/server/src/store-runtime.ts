@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { DagStore } from './store-dag.js';
 import { BUDGET_EXHAUSTION_REASONS } from '@harness/protocol';
 import type {
   EffectClass,
@@ -43,7 +44,7 @@ export interface OrphanRecoverySummary {
  * Separated from `store.ts` to preserve clean module boundaries during multi-agent development.
  */
 export class RuntimeStore implements RuntimePersistencePort {
-  constructor(private readonly db: DatabaseSync) {
+  constructor(private readonly db: DatabaseSync, private readonly dag: DagStore) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY,
@@ -658,8 +659,10 @@ export class RuntimeStore implements RuntimePersistencePort {
     }
 
     // A crash may also occur after the terminal run write and before lease release.
-    const terminalLeases = this.db.prepare(`SELECT l.* FROM run_leases l JOIN runs r ON r.id=l.run_id
-      WHERE r.status='needs_reconciliation'`).all();
+    const terminalLeases = this.db.prepare(`SELECT l.* FROM run_leases l LEFT JOIN runs r ON r.id=l.run_id
+      WHERE r.status='needs_reconciliation' OR EXISTS (
+        SELECT 1 FROM dag_node_runs WHERE session_id=l.session_id AND status='running'
+      )`).all();
     for (const lease of terminalLeases) {
       if (!isLocalPidAlive(Number(lease.owner_pid))) {
         this.releaseRunLease(String(lease.run_id), String(lease.owner_runtime_id));
@@ -669,6 +672,7 @@ export class RuntimeStore implements RuntimePersistencePort {
       SELECT session_id FROM tool_invocations WHERE effect_class='irreversible' AND resolution_json IS NULL
       AND (status='interrupted' OR (status='error' AND json_extract(evidence_json,'$.outcome')='unknown'))
     ) AND id NOT IN (SELECT session_id FROM run_leases)`);
+    this.dag.recoverInterruptedDagNodes();
     return {
       recoveredRunIds,
       interruptedSessionIds: Array.from(interruptedSessionIds),
