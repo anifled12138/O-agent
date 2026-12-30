@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { ToolCallRequest } from '@harness/protocol';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './client.js';
-import { applyGeneration } from './policy.js';
+import { ProviderHttpError } from './adapters/retry-policy.js';
+import { applyGeneration, positive } from './policy.js';
 
 type SignedCall = ToolCallRequest & { thoughtSignature?: string };
 
 function geminiBody(config: ProviderConfig, request: CompletionRequest) {
-  const system = request.messages.filter(m => m.role === 'system').map(m => ({ text: m.content }));
+  const system = request.messages.filter(m => m.role === 'system' && m.content).map(m => ({ text: m.content }));
   const contents: Array<{ role: string; parts: unknown[] }> = [];
   for (const m of request.messages) {
     if (m.role === 'system') continue;
@@ -26,8 +27,13 @@ function geminiBody(config: ProviderConfig, request: CompletionRequest) {
     for (const tc of m.toolCalls ?? []) parts.push({
       functionCall: { name: tc.name, args: tc.arguments }, thoughtSignature: (tc as SignedCall).thoughtSignature,
     });
-    contents.push({ role: m.role === 'assistant' ? 'model' : 'user', parts });
+    if (!parts.length) continue;
+    const role = m.role === 'assistant' ? 'model' : 'user';
+    const last = contents.at(-1);
+    if (role === 'user' && last?.role === role) last.parts.push(...parts);
+    else contents.push({ role, parts });
   }
+  if (!contents.length) throw new Error('Gemini requires at least one non-empty content part');
   return {
     contents, systemInstruction: system.length ? { parts: system } : undefined,
     generationConfig: { temperature: request.temperature ?? config.temperature },
@@ -40,7 +46,7 @@ function geminiBody(config: ProviderConfig, request: CompletionRequest) {
 function ollamaBody(config: ProviderConfig, request: CompletionRequest, stream: boolean) {
   return {
     model: config.model, stream,
-    options: { temperature: request.temperature ?? config.temperature },
+    options: { num_ctx: positive(config.contextWindow), temperature: request.temperature ?? config.temperature },
     messages: request.messages.map(m => ({
       role: m.role, content: m.content, tool_name: m.toolName, thinking: m.reasoning,
       images: config.supportsVision ? m.attachments?.filter(a => a.kind === 'image' && a.dataUrl)
@@ -113,7 +119,7 @@ export async function nativeCompletion(config: ProviderConfig, request: Completi
   const headers = new Headers({ 'Content-Type': 'application/json' });
   if (config.apiKey) headers.set(gemini ? 'x-goog-api-key' : 'Authorization', (gemini ? '' : 'Bearer ') + config.apiKey);
   const response = await send(url, { method: 'POST', headers, body: JSON.stringify(body) }, request.signal);
-  if (!response.ok) throw new Error(config.kind + ' HTTP ' + response.status + ': ' + (await response.text()).slice(0, 400));
+  if (!response.ok) throw await ProviderHttpError.fromResponse(response);
   let content = '', reasoning = '', finish = '';
   let promptTokens = 0, completionTokens = 0, cachedPromptTokens = 0;
   const calls: SignedCall[] = [];
@@ -124,7 +130,7 @@ export async function nativeCompletion(config: ProviderConfig, request: Completi
   }
   for await (const frame of frames(response)) {
     request.signal?.throwIfAborted();
-    if (frame.error) throw new Error(JSON.stringify(frame.error).slice(0, 400));
+    if (frame.error) throw new Error(JSON.stringify(frame.error));
     if (gemini) {
       const candidate = frame.candidates?.[0];
       for (const p of candidate?.content?.parts ?? []) {
@@ -150,9 +156,12 @@ export async function nativeCompletion(config: ProviderConfig, request: Completi
       completionTokens = frame.eval_count ?? completionTokens;
     }
   }
-  const truncated = finish === 'MAX_TOKENS' || finish === 'length';
+  // A malformed call needs regeneration. Never dispatch a partial batch.
+  const malformed = gemini && finish === 'MALFORMED_FUNCTION_CALL';
+  const truncated = malformed || finish === 'MAX_TOKENS' || finish === 'length';
   if (!truncated && finish.toLowerCase() !== 'stop') throw new Error('Incomplete ' + (gemini ? 'Gemini' : 'Ollama') + ' response: ' + finish);
   return { content, reasoning: reasoning || undefined, toolCalls: truncated ? [] : calls,
+    ...(malformed && { providerFinishReason: finish }),
     finishReason: truncated ? 'length' : calls.length ? 'tool_calls' : 'stop',
     usage: { promptTokens, completionTokens, cachedPromptTokens, totalTokens: promptTokens + completionTokens },
     model: config.model, latencyMs: Math.round(performance.now() - start) };

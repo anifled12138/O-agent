@@ -21,7 +21,7 @@ it('maps advertised levels for OpenAI, DeepSeek, adaptive and budget-based Claud
   expect(body(cfg('deepseek','deepseek-v4-pro','off'))).toEqual({ max_tokens:2048, thinking:{type:'disabled'} });
   expect(body(cfg('anthropic','claude-sonnet-4-6'))).toEqual({ max_tokens:2048, thinking:{type:'adaptive'}, output_config:{effort:'high'} });
   const old = cfg('anthropic','claude-3-7-sonnet-20250219');
-  expect(body(old)).toEqual({ max_tokens:2048, thinking:{ type:'enabled', budget_tokens:2047 } });
+  expect(body(old)).toEqual({ max_tokens:2048, thinking:{ type:'enabled', budget_tokens:1536 } });
   expect(body(old,1024)).toEqual({ max_tokens:1024 });
   expect(body({ ...old, effort:'off' })).toMatchObject({ thinking: { type: 'disabled' } });
   expect(body(cfg('openai','proxy-gpt-5'))).toEqual({ max_tokens:2048 });
@@ -29,7 +29,7 @@ it('maps advertised levels for OpenAI, DeepSeek, adaptive and budget-based Claud
 
 it('maps Gemini budgets, levels and compatibility endpoints separately', () => {
   const g = cfg('gemini','gemini-2.5-flash','low');
-  expect(body(g)).toEqual({ generationConfig: { maxOutputTokens:2048, thinkingConfig: { thinkingBudget:1024 } } });
+  expect(body(g)).toEqual({ generationConfig: { maxOutputTokens:2048, thinkingConfig: { thinkingBudget:512 } } });
   expect(body({ ...g, effort:'off' })).toMatchObject({ generationConfig: { thinkingConfig: { thinkingBudget:0 } } });
   expect(body(cfg('gemini','gemini-3-pro-preview'))).toEqual({ generationConfig: { maxOutputTokens:2048, thinkingConfig: { thinkingLevel:'HIGH' } } });
   expect(body({ ...g, baseUrl: 'https://example.test/v1beta/openai' })).toEqual({ max_tokens:2048, reasoning_effort:'low' });

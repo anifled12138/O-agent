@@ -35,13 +35,13 @@ export class HttpModelClient implements ModelClient {
   }
 }
 
-export function probeCapabilities(client: ModelClient, options?: { probeVision?: boolean }) {
+export function probeCapabilities(client: ModelClient, options?: { probeVision?: boolean; signal?: AbortSignal }) {
   // Only the isolated synthetic image request may override the saved vision policy.
-  if (!options?.probeVision) return runProbe(client);
+  if (!options?.probeVision) return runProbe(client, undefined, options?.signal);
   const visionClient = client instanceof HttpModelClient
     ? new HttpModelClient({ ...client.config, supportsVision: true })
     : client;
-  return runProbe(client, visionClient);
+  return runProbe(client, visionClient, options.signal);
 }
 
 export function createModelClient(config: ProviderConfig): ModelClient {

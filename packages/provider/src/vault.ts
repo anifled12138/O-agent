@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 export const LEGACY_DEV_MASTER_SECRET = 'dev-harness-v2-master-secret-change-in-prod';
@@ -33,18 +33,24 @@ export function loadOrCreateMasterSecret(
   }
   const keyPath = path.join(dataDir, '.master.key');
   try {
-    if (existsSync(keyPath)) {
-      const existing = readFileSync(keyPath, 'utf8').trim();
-      if (existing.length >= 32) {
-        return withFallbacks(existing, [LEGACY_DEV_MASTER_SECRET]);
-      }
-    }
     mkdirSync(dataDir, { recursive: true });
     const generated = randomBytes(32).toString('hex');
-    writeFileSync(keyPath, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
-    return withFallbacks(generated, [LEGACY_DEV_MASTER_SECRET]);
-  } catch {
-    return withFallbacks(LEGACY_DEV_MASTER_SECRET, []);
+    let created = false;
+    try {
+      // Exclusive creation protects an existing key, including concurrent first starts.
+      writeFileSync(keyPath, generated + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx', flush: true });
+      created = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    const stored = readFileSync(keyPath, 'utf8').trim();
+    // Retain the legacy key length check. Never replace a damaged key on startup.
+    if (stored.length < 32 || (created && stored !== generated)) {
+      throw new Error('Invalid or unverified master key');
+    }
+    return withFallbacks(stored, [LEGACY_DEV_MASTER_SECRET]);
+  } catch (cause) {
+    throw new Error(`Unable to persist or read master key at ${keyPath}`, { cause });
   }
 }
 

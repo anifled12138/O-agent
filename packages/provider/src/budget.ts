@@ -1,24 +1,31 @@
-import { resolveAutoEffort, type ModelLimits } from './policy.js';
+import { catalog, resolveAutoEffort, resolveCompressAt, type ModelLimits } from './policy.js';
 import type { ProviderConfig } from './client.js';
 import type { ReasoningStage, ReasoningStageDecision, RunBudgetUsage } from '@harness/protocol';
 
 // Token estimates are approximate. Do not assume a cache hit on the next request.
 export function requestBudget(config: ProviderConfig, usage: RunBudgetUsage, input: number, taskLimit?: number,
   task?: { prompt: string; retry: boolean; stage?: ReasoningStage }) {
-  let remaining = config.contextWindow - input;
-  let tight = remaining <= config.contextWindow * 0.2;
-  if (remaining < 1) return { reason: 'context_limit', message: '压缩后预计输入仍超过上下文预算，请缩短输入或提高预算' } as const;
-  if (taskLimit) {
-    const taskRemaining = taskLimit - usage.totalTokens - input;
-    tight ||= taskRemaining <= taskLimit * 0.2;
-    remaining = Math.min(remaining, taskRemaining);
-    if (remaining < 1) return { reason: 'max_total_tokens', message: '预计本次请求会超过任务 Token 预算' } as const;
+  const remaining = config.contextWindow - input;
+  const taskRemaining = taskLimit === undefined ? Infinity : taskLimit - usage.totalTokens - input;
+  if (taskRemaining < 1) {
+    return { reason: 'max_total_tokens', message: '预计本次请求会超过任务 Token 预算' } as const;
   }
-  const maxTokens = Math.min(config.maxTokens ?? remaining, remaining);
+  // Never turn a context estimate into an implicit generation limit. A task
+  // budget only needs a wire parameter when it can bind before native output.
+  const output = config.limits?.output ?? catalog(config.kind, config.model).output;
+  const ceiling = config.maxTokens === undefined
+    ? (taskRemaining < (output ?? config.contextWindow) ? taskRemaining : undefined)
+    : Math.min(config.maxTokens, taskRemaining);
+  // Only fit an explicit ceiling to the estimated space if the visible-output
+  // reserve still fits. Otherwise ask for compaction before generation.
+  const needsRoom = ceiling !== undefined && remaining < Math.ceil(ceiling / 4);
+  const needsCompaction = needsRoom || input >= config.contextWindow * resolveCompressAt(null, config.compressAt) / 100;
+  const maxTokens = ceiling === undefined || needsRoom ? ceiling : Math.min(ceiling, remaining);
+  const tight = remaining <= config.contextWindow * 0.2 || (taskLimit !== undefined && taskRemaining <= taskLimit * 0.2);
   const decision = config.effort === 'auto' && task
-    ? chooseReasoning(config, task, usage, tight || maxTokens < 1024)
+    ? chooseReasoning(config, task, usage, tight || (maxTokens !== undefined && maxTokens < 1024))
     : undefined;
-  return { maxTokens, decision } as const;
+  return { maxTokens, needsCompaction, decision } as const;
 }
 
 function chooseReasoning(config: ProviderConfig, task: {prompt: string; retry: boolean; stage?: ReasoningStage},

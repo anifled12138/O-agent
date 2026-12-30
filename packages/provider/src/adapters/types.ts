@@ -29,45 +29,7 @@ export interface ModelOption extends ModelPolicy {
   missingUpstream?: boolean;
 }
 
-export function inferModelDefaults(modelId: string): Omit<ModelOption, 'id' | 'enabled'> {
-  const lower = modelId.toLowerCase();
-  if (lower.includes('claude')) {
-    return {
-      contextWindow: 200000,
-      supportsVision: true,
-      supportsReasoning: lower.includes('3-7') || lower.includes('sonnet-4') || lower.includes('opus-4'),
-    };
-  }
-  if (lower.includes('gemini')) {
-    return {
-      contextWindow: 1000000,
-      supportsVision: true,
-      supportsReasoning:
-        lower.includes('2.5') || lower.includes('3') || lower.includes('4') || lower.includes('think'),
-    };
-  }
-  if (lower.includes('deepseek')) {
-    return {
-      contextWindow: 128000,
-      supportsVision: lower.includes('vl'),
-      supportsReasoning: lower.includes('reasoner') || lower.includes('r1'),
-    };
-  }
-  if (lower.includes('gpt-4.1') || lower.includes('gpt-5')) {
-    return { contextWindow: 1000000, supportsVision: true, supportsReasoning: lower.includes('gpt-5') };
-  }
-  if (lower.includes('gpt-4o') || lower.includes('gpt-4-vision') || lower.includes('qwen-vl')) {
-    return { contextWindow: 128000, supportsVision: true, supportsReasoning: false };
-  }
-  if (/^(o1|o3|o4)\b/.test(lower) || lower.includes('qwq') || lower.includes('thinking')) {
-    return {
-      contextWindow: 200000,
-      supportsVision: lower.includes('o3') || lower.includes('o4'),
-      supportsReasoning: true,
-    };
-  }
-  return { contextWindow: 128000, supportsVision: false, supportsReasoning: false };
-}
+export { inferModelDefaults } from '../policy.js';
 
 export interface ProviderConfig extends ModelPolicy {
   id: string;
@@ -84,6 +46,8 @@ export interface ProviderConfig extends ModelPolicy {
 }
 
 export interface CompletionRequest {
+  /** Stable routing key for OpenAI requests sharing a prompt prefix. */
+  promptCacheKey?: string;
   effort?: string;
   messages: ChatMessage[];
   tools?: CapabilityContract[];
@@ -102,7 +66,10 @@ export interface CompletionResponse {
   reasoning?: string;
   toolCalls: ToolCallRequest[];
   usage: ModelUsage;
-  finishReason: 'stop' | 'tool_calls' | 'length';
+  /** Only stop and tool_calls indicate a complete turn. */
+  finishReason: 'stop' | 'tool_calls' | 'length' | 'context_overflow';
+  /** Original provider diagnostic for a filtered or otherwise incomplete response. */
+  providerFinishReason?: string;
   model: string;
   latencyMs: number;
 }

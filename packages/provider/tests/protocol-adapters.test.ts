@@ -7,7 +7,7 @@ import {
   HttpModelClient, fetchProviderModels, probeCapabilities,
   type CompletionRequest, type ModelLimits, type ProviderConfig,
 } from '../src/index.js';
-import { retryDelayMs } from '../src/adapters/retry-policy.js';
+import { fetchWithRetry, retryDelayMs } from '../src/adapters/retry-policy.js';
 
 interface RequestLog {
   path: string;
@@ -109,11 +109,11 @@ describe('OpenAI Chat Completions', () => {
     expect(result.toolCalls).toEqual([{ id: 'call-0', name: 'echo', arguments: { x: '茶' } }]);
   });
 
-  it('preserves malformed argument diagnostics with a bounded raw fragment', async () => {
+  it('preserves malformed argument diagnostics without truncating raw arguments', async () => {
     const raw = '{' + 'x'.repeat(3000);
     const { client } = await serve(res => sse(res, chunk({ tool_calls: [call(0, raw, 'echo')] }, 'tool_calls')));
     expect((await client().streamComplete(input, {})).toolCalls[0].arguments)
-      .toEqual({ _parseError: expect.any(String), _raw: raw.slice(0, 2000) });
+      .toEqual({ _parseError: expect.any(String), _raw: raw });
   });
 
   it('orders interleaved calls by index and keeps arguments independent', async () => {
@@ -144,7 +144,7 @@ describe('OpenAI Chat Completions', () => {
   });
 
   it('delivers JSON proxy fallback callbacks and DeepSeek cache hits', async () => {
-    const { client } = await serve(res => json(res, { choices: [{ message: { content: 'ok', reasoning: 'thought' } }],
+    const { client } = await serve(res => json(res, { choices: [{ message: { content: 'ok', reasoning: 'thought' }, finish_reason: 'stop' }],
       usage: { prompt_cache_hit_tokens: 8 } }));
     const seen: string[] = [];
     const result = await client().streamComplete(input, { onReasoningDelta: d => seen.push(d), onTextDelta: d => seen.push(d) });
@@ -156,12 +156,25 @@ describe('OpenAI Chat Completions', () => {
     ['error object', [chunk({ content: 'start' }), { error: { message: 'overloaded' } }, '[DONE]'], /overloaded/],
     ['missing terminal', [chunk({ content: 'partial' })], /Interrupted/],
     ['empty stream', [], /Interrupted/],
-    ['empty terminal', ['[DONE]'], /Empty/],
+    ['empty terminal', ['[DONE]'], /finish_reason/],
+    ['premature DONE', [chunk({ content: 'partial' }), '[DONE]'], /finish_reason/],
     ['invalid frame', ['{oops', '[DONE]'], /Invalid/],
-    ['content filter', [chunk({ content: 'partial' }, 'content_filter')], /content_filter/],
   ] as const)('rejects %s', async (_, frames, reason) => {
     const { client } = await serve(res => sse(res, ...frames));
     await expect(client().streamComplete(input, {})).rejects.toThrow(reason);
+  });
+
+  it('requires a finish reason even for JSON fallback', async () => {
+    const { client } = await serve(res => json(res, { choices: [{ message: { content: 'partial' } }] }));
+    await expect(client().complete(input)).rejects.toThrow(/finish_reason/);
+  });
+
+  it.each(['content_filter', 'safety'])('reports %s without dispatching partial calls', async finish => {
+    const { client } = await serve(res => sse(res,
+      chunk({ content: 'partial', tool_calls: [call(0, '{}', 'echo')] }, finish), '[DONE]'));
+    expect(await client().streamComplete(input, {})).toMatchObject({
+      finishReason: 'length', providerFinishReason: finish, content: 'partial', toolCalls: [],
+    });
   });
 
   it('rejects an event-only error even after a stop frame', async () => {
@@ -203,6 +216,64 @@ describe('OpenAI Responses', () => {
   const item = { id: 'fc1', type: 'function_call', call_id: 'id1', name: 'echo', arguments: '' };
   const added = { type: 'response.output_item.added', output_index: 1, item };
   const args = (delta: string) => ({ type: 'response.function_call_arguments.delta', item_id: 'fc1', delta });
+
+  it('routes matching Chat and Responses prefixes without manufacturing output limits', async () => {
+    const { client, responses, requests } = await serve((res, _, count) => count === 1
+      ? json(res, chat) : sse(res, text, done()));
+    const request = { ...input, promptCacheKey: 'session-prefix' };
+    await client().complete(request);
+    await responses.streamComplete(request, {});
+    for (const { body } of requests) {
+      expect(body.prompt_cache_key).toBe(request.promptCacheKey);
+      expect(body).not.toHaveProperty('max_output_tokens');
+      expect(body).not.toHaveProperty('max_tokens');
+      expect(body).not.toHaveProperty('max_completion_tokens');
+    }
+    await responses.streamComplete(input, {});
+    expect(requests.at(-1)?.body).not.toHaveProperty('prompt_cache_key');
+  });
+
+  it('retains all deltas and malformed arguments on an incomplete stream', async () => {
+    const { responses } = await serve(res => sse(res, text,
+      { type: 'response.reasoning_summary_text.delta', delta: 'thought' }, added, args('{"x":'),
+      { type: 'response.output_item.done', output_index: 1, item: { ...item, status: 'incomplete' } },
+      { type: 'response.incomplete', response: { status: 'incomplete',
+        incomplete_details: { reason: 'max_output_tokens' }, usage: { output_tokens: 50 } } }));
+    await expect(responses.streamComplete(input, {})).resolves.toMatchObject({
+      finishReason: 'length', content: 'answer', reasoning: 'thought', usage: { completionTokens: 50 },
+      toolCalls: [{ id: 'id1', name: 'echo', arguments: { _raw: '{"x":', _parseError: expect.any(String) } }],
+    });
+  });
+
+  it('uses an incomplete item snapshot when no text delta or final output array arrives', async () => {
+    const { responses } = await serve(res => sse(res, {
+      type: 'response.output_item.done', output_index: 0,
+      item: { type: 'message', status: 'incomplete', content: [{ type: 'output_text', text: 'draft' }] },
+    }, { type: 'response.incomplete', response: { incomplete_details: { reason: 'max_output_tokens' } } }));
+    const seen: string[] = [];
+    expect(await responses.streamComplete(input, { onTextDelta: d => seen.push(d) }))
+      .toMatchObject({ content: 'draft', finishReason: 'length' });
+    expect(seen).toEqual(['draft']);
+  });
+
+  it('returns incomplete JSON snapshots including reasoning-only output and partial items', async () => {
+    const { responses } = await serve((res, _, count) => json(res, {
+      status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+      output: count === 1 ? [{ type: 'reasoning', summary: [{ text: 'checking' }] }] : [
+        { type: 'message', status: 'incomplete', content: [{ type: 'output_text', text: 'start' }] },
+        { ...item, arguments: '{"x":1}' },
+      ],
+    }));
+    expect(await responses.complete(input)).toMatchObject({ finishReason: 'length', content: '', reasoning: 'checking' });
+    expect(await responses.complete(input)).toMatchObject({ finishReason: 'length', content: 'start',
+      toolCalls: [{ name: 'echo', arguments: { x: 1 } }] });
+  });
+
+  it('retains malformed JSON in completed function calls for correction', async () => {
+    const { responses } = await serve(res => sse(res, added, done({ output: [{ ...item, arguments: '{' }] })));
+    expect((await responses.streamComplete(input, {})).toolCalls[0].arguments)
+      .toEqual({ _raw: '{', _parseError: expect.any(String) });
+  });
 
   it('streams reasoning and text once and maps final usage and model', async () => {
     const { responses } = await serve(res => sse(res,
@@ -256,14 +327,12 @@ describe('OpenAI Responses', () => {
 
   it.each([
     ['failed', { type: 'response.failed', response: { error: { message: 'broken' } } }, /broken/],
-    ['incomplete', { type: 'response.incomplete', response: { incomplete_details: { reason: 'max_output_tokens' } } }, /max_output_tokens/],
     ['bad final status', done({ status: 'incomplete' }), /incomplete/],
     ['SSE error', { type: 'error', message: 'backend unavailable' }, /unavailable/],
     ['premature DONE', '[DONE]', /Interrupted/],
     ['EOF', args('{"x":'), /Interrupted/],
     ['missing arguments', done(), /Incomplete OpenAI function_call/],
     ['conflicting final output', done({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'other' }] }] }), /conflicts/],
-    ['malformed tool', done({ output: [{ ...item, arguments: '{' }] }), /arguments/],
   ] as const)('rejects %s even after output', async (_, terminal, reason) => {
     const { responses } = await serve(res => sse(res, text, added, terminal));
     await expect(responses.streamComplete(input, {})).rejects.toThrow(reason);
@@ -287,10 +356,51 @@ describe('Anthropic Messages', () => {
     });
     const cache_control = { type: 'ephemeral' };
     expect(requests[0]).toMatchObject({ path: '/v1/messages', headers: { 'x-api-key': 'test' }, body: {
-      system: [{ type: 'text', text: 'rules', cache_control }], messages: input.messages,
+      system: [{ type: 'text', text: 'rules', cache_control }], messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
       tools: [{ name: 'echo' }, { name: 'second', cache_control }],
     } });
     expect(requests[0].body).not.toHaveProperty('tools.0.cache_control');
+  });
+
+  it('moves the history breakpoint as turns commit and merges adjacent text, results and images', async () => {
+    const { client, requests } = await serve(res => json(res, answer));
+    const api = client({ ...config, supportsVision: true });
+    const messages: CompletionRequest['messages'] = [
+      { role: 'system', content: 'rules' }, ...input.messages, { role: 'user', content: 'again' },
+      { role: 'assistant', content: 'checking', toolCalls: [{ id: 'a', name: 'echo', arguments: {} }] },
+      { role: 'tool', toolCallId: 'a', content: 'ok' }, ...imageInput.messages,
+    ];
+    const original = structuredClone(messages);
+    await api.complete({ messages, tools: [tool] });
+    await api.complete({ messages: [...messages, { role: 'assistant', content: 'done' }, ...input.messages], tools: [tool] });
+    const cache_control = { type: 'ephemeral' };
+    expect(requests[0].body.messages).toMatchObject([
+      { role: 'user', content: [{ text: 'hello' }, { text: 'again' }] },
+      { role: 'assistant', content: [{ text: 'checking' }, { type: 'tool_use', cache_control }] },
+      { role: 'user', content: [{ type: 'tool_result' }, { type: 'image' }, { text: 'describe' }] },
+    ]);
+    expect(requests[1].body).not.toHaveProperty('messages.1.content.1.cache_control');
+    expect(requests[1].body).toHaveProperty('messages.3.content.0.cache_control', cache_control);
+    for (const req of requests) expect(JSON.stringify(req.body).match(/cache_control/g)).toHaveLength(3);
+    expect(messages).toEqual(original);
+  });
+
+  it('uses the required Anthropic output ceiling in request, config, metadata and catalog order', async () => {
+    const { client, requests } = await serve(res => json(res, answer));
+    const limits = { output: 32000 };
+    await client({ ...config, maxTokens: 12000, limits }).complete({ ...input, maxTokens: 10000 });
+    await client({ ...config, maxTokens: 12000, limits }).complete(input);
+    await client({ ...config, limits }).complete(input);
+    await client({ ...config, model: 'claude-sonnet-4-5' }).complete(input);
+    await client(config).complete(input);
+    expect(requests.map(r => r.body.max_tokens)).toEqual([10000, 12000, 32000, 64000, 64000]);
+  });
+
+  it('retains malformed streamed Anthropic input when the tool use finished', async () => {
+    const { client } = await serve(res => sse(res, start, block(0, { type: 'tool_use', name: 'x', id: 'tc' }),
+      delta(0, { type: 'input_json_delta', partial_json: '{"broken"' }), finish('tool_use'), stop));
+    expect((await client(config).streamComplete(input, {})).toolCalls[0].arguments)
+      .toEqual({ _raw: '{"broken"', _parseError: expect.any(String) });
   });
 
   it('joins thinking, signed blocks, text and tool JSON and replays the signature', async () => {
@@ -308,7 +418,7 @@ describe('Anthropic Messages', () => {
     expect(seen).toEqual(['thought', 'check']);
     expect(result).toMatchObject({ content: 'check', reasoning: 'thought', finishReason: 'tool_calls',
       toolCalls: [{ id: 'tc', name: 'echo', arguments: { x: 1 } }],
-      usage: { promptTokens: 15, completionTokens: 7, cachedPromptTokens: 8, totalTokens: 22 } });
+      usage: { promptTokens: 15, completionTokens: 7, cachedPromptTokens: 8, cacheCreationPromptTokens: 4, totalTokens: 22 } });
     await api.complete({ messages: [{ role: 'assistant', content: result.content, toolCalls: result.toolCalls },
       { role: 'tool', toolCallId: 'tc', content: 'ok' }] });
     expect(requests[1].body).toHaveProperty('messages.0.content.0.signature', 'sig');
@@ -317,7 +427,7 @@ describe('Anthropic Messages', () => {
 
   it('counts cache creation separately from read hits for JSON', async () => {
     const { client } = await serve(res => json(res, { ...answer, usage: start.message.usage }));
-    expect((await client(config).complete(input)).usage).toMatchObject({ promptTokens: 15, cachedPromptTokens: 8 });
+    expect((await client(config).complete(input)).usage).toMatchObject({ promptTokens: 15, cachedPromptTokens: 8, cacheCreationPromptTokens: 4 });
   });
 
   it('accepts JSON text without stop_reason but rejects empty JSON output', async () => {
@@ -347,11 +457,17 @@ describe('Anthropic Messages', () => {
   it('drops incomplete tool JSON on context exhaustion', async () => {
     const { client } = await serve(res => sse(res, start, block(0, { type: 'tool_use', name: 'x', id: 'tc' }),
       delta(0, { type: 'input_json_delta', partial_json: '{' }), finish('model_context_window_exceeded'), stop));
-    await expect(client(config).streamComplete(input, {})).resolves.toMatchObject({ finishReason: 'length', toolCalls: [] });
+    await expect(client(config).streamComplete(input, {})).resolves.toMatchObject({ finishReason: 'context_overflow', toolCalls: [] });
   });
 });
 
 describe('HTTP retry policy', () => {
+  it('retries beyond three attempts unless the caller sets a budget', async () => {
+    const { client, requests } = await serve((res, _, count) => count <= 3 ? json(res, {}, 503, '0') : json(res, chat));
+    expect((await client().complete(input)).content).toBe('ok');
+    expect(requests).toHaveLength(4);
+  });
+
   it('honors numeric Retry-After on 429', async () => {
     const { client, requests } = await serve((res, _, count) => count === 1
       ? json(res, {}, 429, '1') : json(res, chat));
@@ -372,14 +488,14 @@ describe('HTTP retry policy', () => {
     expect(requests[1].time).toBeGreaterThanOrEqual(deadline - 20);
   });
 
-  it('backs off exponentially for 503 without Retry-After and caps jitter', async () => {
+  it('backs off exponentially for 503 without Retry-After and respects long server deadlines', async () => {
     const { client, requests } = await serve((res, _, count) => count < 3 ? json(res, {}, 503) : json(res, chat));
     expect((await client().complete(input)).content).toBe('ok');
     expect(requests[1].time - requests[0].time).toBeGreaterThanOrEqual(780);
     expect(requests[2].time - requests[1].time).toBeGreaterThanOrEqual(1580);
     expect(retryDelayMs(1, 'invalid')).toBeLessThan(1900);
-    expect(retryDelayMs(9, null)).toBe(10_000);
-    expect(retryDelayMs(0, '86400')).toBe(15_000);
+    expect(retryDelayMs(9, null)).toBeGreaterThanOrEqual(800 * 2 ** 9);
+    expect(retryDelayMs(0, '86400')).toBe(86_400_000);
   });
 
   it.each([408, 500, 502, 504])('retries HTTP %i', async status => {
@@ -422,8 +538,8 @@ describe('HTTP retry policy', () => {
   });
 
   it('reports the last status, attempt count and upstream detail on exhaustion', async () => {
-    const { client, requests } = await serve((res, _, count) => json(res, { message: 'busy-' + count }, 503, '0'));
-    await expect(client().complete(input)).rejects.toThrow(/503.*3 attempts.*busy-3/);
+    const { baseUrl, requests } = await serve((res, _, count) => json(res, { message: 'busy-' + count }, 503, '0'));
+    await expect(fetchWithRetry(baseUrl, {}, undefined, 3)).rejects.toThrow(/503.*3 attempts.*busy-3/);
     expect(requests).toHaveLength(3);
   });
 });
@@ -467,6 +583,21 @@ describe('Local model discovery', () => {
     expect([...maxModelLenIds]).toEqual(['q']);
     expect(discovered.get('q')?.deployed).toBe(32768);
     expect(discovered.get('a')?.deployed).toBe(8000);
+  });
+
+  it('probes every Ollama model once even when only one model is running', async () => {
+    const models = Array.from({ length: 9 }, (_, i) => ({ name: 'q' + i }));
+    const { baseUrl, requests } = await serve((res, req) => {
+      if (req.path === '/api/tags') return json(res, { models });
+      if (req.path === '/api/ps') return json(res, { models: [{ name: 'q7', context_length: 12000 }] });
+      json(res, { capabilities: ['vision'], model_info: { context_length: 65536 } });
+    });
+    const discovered = new Map<string, ModelLimits>();
+    const listed = await fetchProviderModels({ kind: 'ollama', baseUrl, discovered });
+    const probed = requests.filter(req => req.path === '/api/show').map(req => req.body.model);
+    expect(probed.sort()).toEqual(listed);
+    for (const id of listed) expect(discovered.get(id)).toMatchObject({ native: 65536, vision: true });
+    expect(discovered.get('q7')?.deployed).toBe(12000);
   });
 
   it('uses Ollama tags and show even if ps is unavailable', async () => {
@@ -534,7 +665,10 @@ describe('Capability probes', () => {
     expect(url).toMatch(/^data:image\/png;base64,/);
     const png = Buffer.from(url.split(',')[1], 'base64');
     expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1, 1]);
-    expect(requests[1].body.max_tokens).toBe(32);
+    for (const req of requests) {
+      expect(req.body).not.toHaveProperty('max_tokens');
+      expect(req.body).not.toHaveProperty('max_completion_tokens');
+    }
     expect(api.config.supportsVision).toBe(false);
   });
 
