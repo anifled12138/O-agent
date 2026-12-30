@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { buildSanitizedEnv, safeResolveReal } from '@harness/kernel';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { dirname } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import {
   newId,
   type RunArtifactRecord,
@@ -158,7 +158,13 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
     const started = performance.now();
     try {
       if (spec.kind === 'file_exists' && spec.relPath) {
-        const abs = await safeResolveReal(input.workspaceDir, spec.relPath);
+        let abs: string;
+        if (isAbsolute(spec.relPath) && !spec.relPath.startsWith('\\\\') && !spec.relPath.startsWith('//')) {
+          const resolved = resolve(spec.relPath);
+          abs = await fs.realpath(resolved).catch(() => resolved);
+        } else {
+          abs = await safeResolveReal(input.workspaceDir, spec.relPath);
+        }
         const st = await fs.stat(abs).catch(() => null);
         const digest = input.expectedDigests?.get(spec.relPath);
         const passed = Boolean(st?.isFile() && (!digest || 'sha256:' + sha256Hex(await fs.readFile(abs)) === digest));

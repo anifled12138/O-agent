@@ -88,7 +88,12 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
             showToast(ev.reason || '任务已按预算或中断边界暂停，可随时一键恢复');
           }
         } else if (ev.type === 'run_guidance') {
-          if (ev.message?.trim()) {
+          // Only show genuinely user-facing operational notices as toasts;
+          // internal LLM coaching prompts ('plugin', 'repetition', 'cycle', etc.) stay for the model only.
+          if (
+            ev.message?.trim() &&
+            (ev.reason === 'transient_retry' || ev.reason === 'workspace_degraded')
+          ) {
             showToast(ev.message.trim());
           }
         } else if (ev.type === 'steering_injected') {
@@ -97,11 +102,9 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
         } else if (ev.type === 'verification_completed') {
           if (ev.report.status === 'passed') {
             showToast(`交付验证通过：${ev.report.summary}`);
-          } else if (ev.report.status === 'failed') {
-            showToast(`交付验证未通过：${ev.report.summary}`, true);
-          } else {
-            showToast(`验证状态：${ev.report.summary}`);
           }
+          // Intermediate verification failures are fed back to the Agent automatically for self-repair;
+          // avoid spamming user error toasts mid-run.
         } else if (ev.type === 'recovery_applied') {
           setLastRecoveryReport(ev.report);
           showToast(

@@ -92,7 +92,7 @@ export async function requestTurn(
         type: 'run_guidance',
         runId: runRecord.id,
         stepIndex: step.stepIndex,
-        reason: 'plugin',
+        reason: 'transient_retry',
         message: `模型连接波动，${Math.max(1, Math.round(waitMs / 1000))} 秒后进行第 ${attempt}/${MAX_TRANSIENT_RETRIES} 次重试...`,
       });
       await sleep(waitMs, undefined, { signal: params.signal });

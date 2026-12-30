@@ -1,7 +1,10 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { expect, it } from 'vitest';
 import { Microkernel } from '@harness/kernel';
 import { MockModelClient } from '@harness/provider';
-import { normalizeRunBudget, runAgentRuntime, RuntimeHookRegistry } from '../src/index.js';
+import { normalizeRunBudget, runAgentRuntime, runVerificationGate, RuntimeHookRegistry } from '../src/index.js';
 
 it.each(['length', 'tool_calls'] as const)('stops truncated or stagnant batches (%s)', async (finishReason) => {
   const kernel = new Microkernel('rt_limits');
@@ -94,4 +97,37 @@ it.each([true,false])('distinguishes background acceptance from unknown command 
     expect(result.invocations[0].evidence?.outcome).toBe(backgrounded?'accepted':'unknown');
     if (!backgrounded) expect(result.run.status).toBe('needs_reconciliation');
   } finally { await kernel.shutdown(); }
+});
+
+it('verifies legitimate absolute file paths outside workspaceDir while rejecting relative traversal', async () => {
+  const wsDir = await mkdtemp(path.join(os.tmpdir(), 'oagent-vg-ws-'));
+  const extDir = await mkdtemp(path.join(os.tmpdir(), 'oagent-vg-ext-'));
+  try {
+    const outsideFile = path.join(extDir, 'entry.mjs');
+    await writeFile(outsideFile, 'export function activate() {}\n', 'utf8');
+
+    const okReport = await runVerificationGate({
+      runId: 'run-abs-ok',
+      sessionId: 'sess-abs-ok',
+      attempt: 1,
+      workspaceDir: wsDir,
+      mutatedPaths: [outsideFile],
+      hasMutations: true,
+    });
+    expect(okReport.status).toBe('passed');
+    expect(okReport.checks[0]?.passed).toBe(true);
+
+    const badTraversal = await runVerificationGate({
+      runId: 'run-rel-bad',
+      sessionId: 'sess-rel-bad',
+      attempt: 1,
+      workspaceDir: wsDir,
+      mutatedPaths: ['../escaped.txt'],
+      hasMutations: true,
+    });
+    expect(badTraversal.status).toBe('failed');
+  } finally {
+    await rm(wsDir, { recursive: true, force: true });
+    await rm(extDir, { recursive: true, force: true });
+  }
 });

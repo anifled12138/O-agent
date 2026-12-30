@@ -2,7 +2,7 @@ import type { RuntimeLifecycleHook } from './hooks.js';
 import { computeDigest } from '@harness/protocol';
 
 export interface StepGuidance {
-  reason: 'repetition' | 'long_run' | 'cycle' | 'plugin';
+  reason: 'repetition' | 'long_run' | 'cycle' | 'plugin' | 'transient_retry';
   message: string;
 }
 
