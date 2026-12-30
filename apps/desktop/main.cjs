@@ -8,6 +8,12 @@ const { spawn, execFile } = require('node:child_process');
 
 const { createTray } = require('./tray.cjs');
 const { createSupervisor, createQuitGuard, readRuntime } = require('./supervisor.cjs');
+const {
+  checkForUpdate,
+  readActiveRuntimePointer,
+  clearOrRollbackRuntimePointer,
+  pruneOldRuntimeBundles,
+} = require('./update.cjs');
 const smoke = process.env.O_AGENT_SMOKE === '1';
 const silent = process.argv.includes('--silent');
 let diagnosticWindow;
@@ -20,6 +26,11 @@ const backendToken = crypto.randomBytes(32).toString('hex');
 let isQuitting = false;
 let startupError = '';
 let showOnReady = !silent;
+let activeRuntimeVersion = app.getVersion();
+let hotReloadInFlight = false;
+let deferredHotStaged = null;
+let autoUpdateTimer = null;
+let hotTriggerWatcher = null;
 
 // Enforce single desktop instance — exit immediately if another instance holds the lock
 if (process.platform === 'win32') {
@@ -92,19 +103,180 @@ function removeDesktopEndpoint() {
 
 function resolveRuntimePaths() {
   if (app.isPackaged) {
+    const pointer = readActiveRuntimePointer(app.getPath('userData'));
+    if (pointer) {
+      activeRuntimeVersion = pointer.version || app.getVersion();
+      return {
+        cwd: pointer.runtimeDir,
+        serverEntry: path.join(pointer.runtimeDir, 'apps', 'server', 'dist', 'index.js'),
+        webDistDir: path.join(pointer.runtimeDir, 'apps', 'web', 'dist'),
+        isHotBundle: true,
+        runtimeVersion: activeRuntimeVersion,
+      };
+    }
+    activeRuntimeVersion = app.getVersion();
     const runtimeRoot = path.join(process.resourcesPath, 'runtime');
     return {
       cwd: runtimeRoot,
       serverEntry: path.join(runtimeRoot, 'apps', 'server', 'dist', 'index.js'),
       webDistDir: path.join(runtimeRoot, 'apps', 'web', 'dist'),
+      isHotBundle: false,
+      runtimeVersion: activeRuntimeVersion,
     };
   }
+  activeRuntimeVersion = app.getVersion();
   const repoRoot = path.resolve(__dirname, '../..');
   return {
     cwd: repoRoot,
     serverEntry: path.join(repoRoot, 'apps', 'server', 'dist', 'index.js'),
     webDistDir: path.join(repoRoot, 'apps', 'web', 'dist'),
+    isHotBundle: false,
+    runtimeVersion: activeRuntimeVersion,
   };
+}
+
+function getHotReloadTriggerPath() {
+  return path.join(app.getPath('userData'), 'hot-reload-trigger.json');
+}
+
+function showDesktopNotice(title, body) {
+  try {
+    if (!Notification.isSupported()) return;
+    const iconPath = path.join(__dirname, 'assets', 'icon.png');
+    new Notification({
+      title,
+      body,
+      icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    }).show();
+  } catch {
+    // Ignore OS notification errors
+  }
+}
+
+async function hotReloadRuntime(stagedMeta) {
+  if (hotReloadInFlight || isQuitting) return false;
+  hotReloadInFlight = true;
+  try {
+    console.log('[O-Agent Desktop] Hot-reloading runtime:', stagedMeta?.version || 'latest');
+    await stopManagedBackend();
+    backendChild = startManagedBackend(backendPort);
+    const healthy = await waitForHealth(backendPort, 15000);
+    if (!healthy || !backendChild) {
+      console.error('[O-Agent Desktop] New hot runtime failed health check, rolling back...');
+      await stopManagedBackend();
+      const rolled = await clearOrRollbackRuntimePointer(app.getPath('userData'));
+      backendChild = startManagedBackend(backendPort);
+      const recovered = await waitForHealth(backendPort, 15000);
+      if (!recovered) throw Error('热更新回滚后服务仍未就绪');
+      showDesktopNotice(
+        'O-Agent 热更新已自动回滚',
+        `新版本启动异常，已自动恢复至 ${rolled?.version || app.getVersion()}`,
+      );
+      return false;
+    }
+    writeDesktopEndpoint(backendPort);
+    const localOrigin = `http://127.0.0.1:${backendPort}`;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.loadURL(localOrigin);
+    }
+    console.log('[O-Agent Desktop] Hot runtime active:', activeRuntimeVersion);
+    return true;
+  } finally {
+    hotReloadInFlight = false;
+  }
+}
+
+async function isRuntimeIdle() {
+  try {
+    const info = await read();
+    return Array.isArray(info?.activeTaskIds) ? info.activeTaskIds.length === 0 : true;
+  } catch {
+    return false;
+  }
+}
+
+function startBackgroundUpdater() {
+  if (smoke) return;
+
+  // Watch local hot-reload trigger file (used by `npm run desktop:hot-push` for 2s local updates)
+  const userDataDir = app.getPath('userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  let triggerDebounce = null;
+  try {
+    hotTriggerWatcher = fs.watch(userDataDir, (_event, filename) => {
+      if (filename !== 'hot-reload-trigger.json') return;
+      clearTimeout(triggerDebounce);
+      triggerDebounce = setTimeout(async () => {
+        const triggerPath = getHotReloadTriggerPath();
+        if (!fs.existsSync(triggerPath)) return;
+        try {
+          const payload = JSON.parse(fs.readFileSync(triggerPath, 'utf8'));
+          fs.rmSync(triggerPath, { force: true });
+          const ok = await hotReloadRuntime(payload);
+          if (ok) {
+            const ptr = readActiveRuntimePointer(userDataDir);
+            await pruneOldRuntimeBundles(userDataDir, [ptr?.runtimeDir, ptr?.previousRuntimeDir]);
+            showDesktopNotice('O-Agent 已热切换本地构建', `当前版本 ${activeRuntimeVersion}`);
+          }
+        } catch (err) {
+          console.error('[O-Agent Desktop] Local hot-reload trigger failed:', err);
+        }
+      }, 150);
+    });
+  } catch (err) {
+    console.warn('[O-Agent Desktop] Could not watch userData for hot-reload trigger:', err);
+  }
+
+  // Automatic silent GitHub Releases update polling (packaged builds only)
+  if (!app.isPackaged) return;
+  const runSilentCheck = async () => {
+    if (isQuitting || hotReloadInFlight) return;
+    try {
+      if (deferredHotStaged && (await isRuntimeIdle())) {
+        const staged = deferredHotStaged;
+        deferredHotStaged = null;
+        const prev = readActiveRuntimePointer(userDataDir);
+        const { writeActiveRuntimePointer } = require('./update.cjs');
+        await writeActiveRuntimePointer(userDataDir, {
+          version: staged.version,
+          runtimeDir: staged.runtimeDir,
+          sha256: staged.sha256,
+          commit: staged.commit,
+          previousVersion: prev?.version || app.getVersion(),
+          previousRuntimeDir: prev?.runtimeDir || null,
+          updatedAt: new Date().toISOString(),
+        });
+        await hotReloadRuntime(staged);
+        await pruneOldRuntimeBundles(userDataDir, [staged.runtimeDir, prev?.runtimeDir]);
+        showDesktopNotice('O-Agent 已完成热更新', `已无感切换至 v${staged.version}`);
+        return;
+      }
+      const res = await checkForUpdate({
+        app,
+        dialog,
+        idle: isRuntimeIdle,
+        prepareQuit: async () => {
+          isQuitting = true;
+          supervisor.stop();
+          await stopManagedBackend();
+        },
+        getActiveRuntimeVersion: () => activeRuntimeVersion,
+        applyHotRuntime: hotReloadRuntime,
+        notify: showDesktopNotice,
+        silent: true,
+      });
+      if (res?.deferred && res.staged) {
+        deferredHotStaged = res.staged;
+      }
+    } catch (err) {
+      // Quietly log offline/network errors during background poll
+      console.warn('[O-Agent AutoUpdate]', err?.message || err);
+    }
+  };
+
+  setTimeout(() => { void runSilentCheck(); }, 20_000).unref?.();
+  autoUpdateTimer = setInterval(() => { void runSilentCheck(); }, 30 * 60_000);
+  autoUpdateTimer.unref?.();
 }
 
 function checkPortFree(port) {
@@ -543,8 +715,21 @@ async function launch() {
     if (isQuitting) return;
     startupError = '';
     backendChild = startManagedBackend(backendPort);
-    if (!(await waitForHealth(backendPort)) || !backendChild)
-      throw Error(startupError || '服务启动或鉴权检查超时，请检查本地数据库和事件链。');
+    if (!(await waitForHealth(backendPort)) || !backendChild) {
+      // If a hot runtime bundle failed on boot, automatically roll back to previous/bundled runtime!
+      const pointer = app.isPackaged ? readActiveRuntimePointer(app.getPath('userData')) : null;
+      if (pointer) {
+        console.error('[O-Agent Desktop] Active hot runtime failed startup, rolling back:', pointer.version);
+        await stopManagedBackend();
+        await clearOrRollbackRuntimePointer(app.getPath('userData'));
+        backendChild = startManagedBackend(backendPort);
+        if (!(await waitForHealth(backendPort)) || !backendChild) {
+          throw Error(startupError || '回滚内置运行时后服务仍未就绪，请检查本地数据库和事件链。');
+        }
+      } else {
+        throw Error(startupError || '服务启动或鉴权检查超时，请检查本地数据库和事件链。');
+      }
+    }
     writeDesktopEndpoint(backendPort);
     if (mainWindow && !mainWindow.isDestroyed()) showOnReady = mainWindow.isVisible();
     mainWindow?.destroy();
@@ -587,6 +772,14 @@ if (gotLock) {
         open: openWorkbench,
         dataDir: getDataDir(),
         read,
+        getActiveRuntimeVersion: () => activeRuntimeVersion,
+        applyHotRuntime: hotReloadRuntime,
+        prepareQuit: async () => {
+          isQuitting = true;
+          supervisor.stop();
+          await stopManagedBackend();
+        },
+        notify: showDesktopNotice,
         chooseWorkspace() {
           openWorkbench();
           if (supervisor.phase === 'online' && mainWindow && !mainWindow.isDestroyed()) {
@@ -594,6 +787,7 @@ if (gotLock) {
           }
         },
       });
+      startBackgroundUpdater();
     }
     return supervisor.start();
   }).catch(diagnose);
@@ -612,6 +806,8 @@ app.on('before-quit', createQuitGuard({
   },
   async shutdown() {
     isQuitting = true;
+    clearInterval(autoUpdateTimer);
+    hotTriggerWatcher?.close();
     supervisor.stop();
     await stopManagedBackend();
   },

@@ -4,7 +4,16 @@ const path = require('node:path');
 const { checkForUpdate, checkOfflineUpdate } = require('./update.cjs');
 const { runtimeStatus } = require('./supervisor.cjs');
 
-function createTray({ open, chooseWorkspace, dataDir, read }) {
+function createTray({
+  open,
+  chooseWorkspace,
+  dataDir,
+  read,
+  getActiveRuntimeVersion,
+  applyHotRuntime,
+  prepareQuit,
+  notify,
+}) {
   const loginArgs = { path: process.execPath, args: ['--silent'] };
   let updatePending = false;
   const trayPath = path.join(__dirname, 'assets', 'tray.png');
@@ -18,7 +27,18 @@ function createTray({ open, chooseWorkspace, dataDir, read }) {
     updatePending = true;
     try {
       if (offline) await checkOfflineUpdate(app, dialog);
-      else await checkForUpdate(app, dialog, async () => runtimeStatus(await read()) === 'Online');
+      else {
+        await checkForUpdate({
+          app,
+          dialog,
+          idle: async () => runtimeStatus(await read()) === 'Online',
+          prepareQuit,
+          getActiveRuntimeVersion,
+          applyHotRuntime,
+          notify,
+          silent: false,
+        });
+      }
     } catch (error) {
       dialog.showErrorBox('更新未完成', String(error));
     } finally {
@@ -52,7 +72,12 @@ function createTray({ open, chooseWorkspace, dataDir, read }) {
           item.checked = actual;
         },
       },
-      { label: '检查更新 / ' + app.getVersion(), click: () => check(false) },
+      {
+        label:
+          '检查更新 / v' +
+          (typeof getActiveRuntimeVersion === 'function' ? getActiveRuntimeVersion() : app.getVersion()),
+        click: () => check(false),
+      },
       { label: '检查离线更新校验', click: () => check(true) },
       { type: 'separator' },
       { label: '退出并停止后台服务', click: () => app.quit() },

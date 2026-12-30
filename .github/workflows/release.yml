@@ -84,9 +84,11 @@ jobs:
           test -f o-agent-cloud-runtime.tar.gz.sha256
           sha256sum -c o-agent-cloud-runtime.tar.gz.sha256
           sha256sum -c O-Agent-Windows-x64.zip.sha256
+          sha256sum -c o-agent-runtime-bundle.zip.sha256
           sha256sum -c O-Agent-Setup-x64.exe.sha256
           test "$(jq -r .commit windows-update.json)" = "$EXPECTED_SOURCE_SHA"
           test "$(jq -r .sha256 windows-update.json)" = "$(cut -d ' ' -f1 O-Agent-Setup-x64.exe.sha256)"
+          test "$(jq -r .runtimeBundle.sha256 windows-update.json)" = "$(cut -d ' ' -f1 o-agent-runtime-bundle.zip.sha256)"
           test "$(tar -xOzf o-agent-cloud-runtime.tar.gz ./BUILD-INFO)" = "source_commit=$EXPECTED_SOURCE_SHA"
           test "$(unzip -p O-Agent-Windows-x64.zip BUILD-INFO)" = "source_commit=$EXPECTED_SOURCE_SHA"
           unzip -tq O-Agent-Windows-x64.zip
@@ -107,6 +109,8 @@ jobs:
             release-files/o-agent-cloud-runtime.tar.gz.sha256
             release-files/O-Agent-Windows-x64.zip
             release-files/O-Agent-Windows-x64.zip.sha256
+            release-files/o-agent-runtime-bundle.zip
+            release-files/o-agent-runtime-bundle.zip.sha256
             release-files/O-Agent-Setup-x64.exe
             release-files/O-Agent-Setup-x64.exe.sha256
             release-files/windows-update.json

@@ -223,6 +223,7 @@ jobs:
           name: o-agent-windows-desktop
           path: |
             release/desktop/O-Agent-Windows-x64.zip*
+            release/desktop/o-agent-runtime-bundle.zip*
             release/desktop/O-Agent-Setup-x64.exe
             release/desktop/O-Agent-Setup-x64.exe.sha256
             release/desktop/windows-update.json

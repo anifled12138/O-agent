@@ -99,8 +99,11 @@ const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encodin
 const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8' }).trim();
 const commit = head + (dirty ? '-dirty' : '');
 writeFileSync(path.join(unpackedDir, 'BUILD-INFO'), 'source_commit=' + commit);
+const runtimeDir = path.join(unpackedDir, 'resources', 'runtime');
+writeFileSync(path.join(runtimeDir, 'BUILD-INFO'), 'source_commit=' + commit);
 const zip = 'O-Agent-Windows-x64.zip';
 const setup = 'O-Agent-Setup-x64.exe';
+const runtimeBundleZip = 'o-agent-runtime-bundle.zip';
 function checksum(name) {
   const digest = createHash('sha256')
     .update(readFileSync(path.join(output, name)))
@@ -108,19 +111,33 @@ function checksum(name) {
   writeFileSync(path.join(output, name + '.sha256'), digest + '  ' + name + '\n');
   return digest;
 }
+// Archive lightweight hot-update runtime bundle (server + web + workspace packages + runtime deps)
+execFileSync('tar.exe', ['-a', '-cf', path.join(output, runtimeBundleZip), ...readdirSync(runtimeDir)], { cwd: runtimeDir });
+const runtimeBundleSha = checksum(runtimeBundleZip);
+
 // Archive the exact dependency-complete directory, then launch from an independent extraction.
 execFileSync('tar.exe', ['-a', '-cf', path.join(output, zip), ...readdirSync(unpackedDir)], { cwd: unpackedDir });
 checksum(zip);
 execFileSync(process.execPath, [path.join(desktopDir, 'scripts/smoke.mjs')], { stdio: 'inherit' });
 if (!process.argv.includes('--zip-only')) {
   build('nsis', '--prepackaged', unpackedDir);
-  const { version } = pkg;
+  const { version, shellVersion } = pkg;
+  const minShellVersion = typeof shellVersion === 'string' && shellVersion ? shellVersion : version;
   writeFileSync(
     path.join(output, 'windows-update.json'),
     JSON.stringify(
       {
         version,
+        shellVersion: minShellVersion,
+        minShellVersion,
         sha256: checksum(setup),
+        runtimeBundle: {
+          file: runtimeBundleZip,
+          version,
+          sha256: runtimeBundleSha,
+          minShellVersion,
+          commit,
+        },
         commit,
       },
       null,
