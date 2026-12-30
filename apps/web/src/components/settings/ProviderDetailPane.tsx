@@ -291,11 +291,15 @@ export function ProviderDetailPane({
       const refreshed = new Map(res.modelOptions?.map(m => [m.id, m.limits]));
       const refresh = (m: ModelOption) => {
         const limits = refreshed.get(m.id) ?? m.limits;
-        const contextWindow = Math.min(m.contextWindow, limits?.native ?? Infinity, limits?.deployed ?? Infinity);
-        return { ...m, limits, contextWindow,
-          maxTokens: Math.min(m.maxTokens ?? Math.min(8192, Math.floor(contextWindow / 4)), limits?.output ?? Infinity, contextWindow - 1),
+        const contextWindow = m.contextWindow || limits?.deployed || limits?.native || 128000;
+        return {
+          ...m,
+          limits,
+          contextWindow,
+          maxTokens: m.maxTokens != null ? Math.min(m.maxTokens, limits?.output ?? Infinity, contextWindow - 1) : undefined,
           supportsVision: limits?.vision === false ? false : m.supportsVision,
-          supportsReasoning: limits?.reasoning === false ? false : m.supportsReasoning };
+          supportsReasoning: limits?.reasoning === false ? false : m.supportsReasoning,
+        };
       };
       let merged: ModelOption[];
       if (isCreatingNew) {
@@ -476,9 +480,13 @@ export function ProviderDetailPane({
 
   async function handleDeleteProvider() {
     if (!provider || isCreatingNew) return;
-    await apiFetch(`/api/v2/providers/${provider.id}`, { method: 'DELETE' });
-    onToast(`已删除供应商 "${provider.name}"`);
-    await onDeleted();
+    try {
+      await apiFetch(`/api/v2/providers/${provider.id}`, { method: 'DELETE' });
+      onToast(`已删除供应商 "${provider.name}"`);
+      await onDeleted();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    }
   }
 
   return (

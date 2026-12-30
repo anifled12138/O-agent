@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { Activity, GitCompareArrows, Globe, Terminal, X } from 'lucide-react';
 import type { MountedUiPanelView } from '@harness/api-contracts';
 import type { ChatSession, ContextRecoveryReport } from '../../api';
@@ -60,6 +60,12 @@ export function RightDrawer({
   const activePluginPanel = activeTab.startsWith('plugin:')
     ? drawerPanels.find((p) => `plugin:${p.pluginId}:${p.panelId}` === activeTab) ?? null
     : null;
+
+  useEffect(() => {
+    if (activeTab.startsWith('plugin:') && !activePluginPanel) {
+      onSelectTab('changes');
+    }
+  }, [activeTab, activePluginPanel, onSelectTab]);
 
   const workspaceName = session.workspaceDir.split(/[\\/]/).filter(Boolean).pop() ?? session.workspaceDir;
 

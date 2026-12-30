@@ -290,6 +290,8 @@ export function AutomationsPane({
                   <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800/70 flex items-start gap-1.5 text-[11px] text-zinc-500">
                     {job.lastStatus === 'error' ? (
                       <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0 mt-0.5" />
+                    ) : job.lastStatus === 'budget_exhausted' || job.lastStatus === 'interrupted' ? (
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
                     ) : (
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
                     )}

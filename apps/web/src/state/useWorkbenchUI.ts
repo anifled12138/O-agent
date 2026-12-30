@@ -15,6 +15,8 @@ export function useWorkbenchUI() {
   );
   const [rightOpen, setRightOpen] = useState(false);
   const [rightTab, setRightTab] = useState<RightDrawerTab>('changes');
+  const rightStateRef = useRef<{ open: boolean; tab: RightDrawerTab }>({ open: false, tab: 'changes' });
+  rightStateRef.current = { open: rightOpen, tab: rightTab };
   const [fileToOpen, setFileToOpen] = useState<string | null>(null);
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -38,10 +40,11 @@ export function useWorkbenchUI() {
 
   const openDrawerTab = useCallback((tab: RightDrawerTab) => {
     setPage('chat');
-    setRightTab((prevTab) => {
-      setRightOpen((prevOpen) => (prevOpen && prevTab === tab ? false : true));
-      return tab;
-    });
+    const current = rightStateRef.current;
+    const nextOpen = current.open && current.tab === tab ? false : true;
+    rightStateRef.current = { open: nextOpen, tab };
+    setRightTab(tab);
+    setRightOpen(nextOpen);
   }, []);
 
   const forceOpenDrawerTab = useCallback((tab: RightDrawerTab) => {

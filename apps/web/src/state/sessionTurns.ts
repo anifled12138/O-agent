@@ -25,7 +25,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     setPendingApprovals, pendingQuestions, setPendingQuestions, setResolvingEffect, input,
     setInput, attachments, setAttachments, setUploadingFiles, selectedProviderId, selectedModel,
     turnEffort, setTurnEffort, defaultPermission, streaming, setStreaming, setStreamingMsg,
-    setPendingSteerCount, abortRef, activeSessionIdRef, creatingSessionRef, activeSession,
+    setPendingSteerCount, abortRef, activeSessionIdRef, skipResetForSessionRef, creatingSessionRef, activeSession,
   } = state;
 
   const handleNewChat = useCallback(() => {
@@ -51,7 +51,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
   }, [streaming, sessions, setPage, setRightOpen, showToast]);
 
   const createNewSession = useCallback(
-    async (initialTitle?: string): Promise<ChatSession> => {
+    async (initialTitle?: string, options?: { skipResetEffect?: boolean }): Promise<ChatSession> => {
       if (creatingSessionRef.current) return creatingSessionRef.current;
       const task = (async () => {
         const cleanTitle = initialTitle?.replace(/\s+/g, ' ').trim().slice(0, 32) || undefined;
@@ -66,6 +66,9 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
         });
         const created = res.session;
         if (created.permissionProfile !== defaultPermission) throw new Error('新会话权限与所选档位不一致');
+        if (options?.skipResetEffect) {
+          skipResetForSessionRef.current = created.id;
+        }
         setSessions((prev) => [created, ...prev]);
         setActiveSessionId(created.id);
         setMessages([]);
@@ -117,7 +120,11 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
   );
 
   const handleSend = useCallback(
-    async (overrideText?: string, overrideSession?: ChatSession) => {
+    async (
+      overrideText?: string,
+      overrideSession?: ChatSession,
+      options?: { taskMode?: 'continue' | 'new' },
+    ) => {
       const text = (overrideText ?? input).trim();
       const sendAttachments = overrideText ? [] : attachments;
       if ((!text && sendAttachments.length === 0) || streaming) return;
@@ -140,7 +147,8 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
       let targetSessionId = overrideSession?.id ?? activeSession?.id ?? '';
 
       try {
-        const session = overrideSession ?? activeSession ?? (await createNewSession(text));
+        const session =
+          overrideSession ?? activeSession ?? (await createNewSession(text, { skipResetEffect: true }));
         targetSessionId = session.id;
         activeSessionIdRef.current = session.id;
         ctrl = new AbortController();
@@ -161,6 +169,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
             attachments: sendAttachments.length > 0 ? sendAttachments : undefined,
             providerId: selectedProviderId || undefined,
             model: selectedModel || undefined,
+            taskMode: options?.taskMode,
           },
           onEvent,
           ctrl.signal,
@@ -209,13 +218,14 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
         setPage('settings');
         return;
       }
+      const targetSessionId = activeSession.id;
+      const ctrl = new AbortController();
       setStreaming(true);
+      abortRef.current = ctrl;
       try {
-        const ctrl = new AbortController();
-        abortRef.current = ctrl;
-        const onEvent = createStreamDispatcher(activeSession.id);
+        const onEvent = createStreamDispatcher(targetSessionId);
         await streamStepRewrite(
-          activeSession.id,
+          targetSessionId,
           stepId,
           { instruction, restoreCheckpoint },
           onEvent,
@@ -226,11 +236,15 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
           showToast(err instanceof Error ? err.message : String(err), true);
         }
       } finally {
-        setStreaming(false);
-        setStreamingMsg(null);
-        setPendingApprovals([]);
-        setPendingQuestions([]);
-        abortRef.current = null;
+        if (abortRef.current === ctrl) {
+          abortRef.current = null;
+          if (activeSessionIdRef.current === targetSessionId) {
+            setStreaming(false);
+            setStreamingMsg(null);
+            setPendingApprovals([]);
+            setPendingQuestions([]);
+          }
+        }
       }
     },
     [activeSession, streaming, providers.length, createStreamDispatcher, setPage, showToast],

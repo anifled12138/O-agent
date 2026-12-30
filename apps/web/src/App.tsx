@@ -278,7 +278,7 @@ export default function App() {
                 onCompact={sess.handleCompact}
                 onCompressAt={sess.handleCompressAt}
                 savingCompressAt={sess.savingCompressAt}
-                onSend={(override) => void sess.handleSend(override)}
+                onSend={(override, opts) => void sess.handleSend(override, undefined, opts)}
                 onStop={() => void sess.handleStop()}
                 onSteer={sess.handleSteer}
                 pendingSteerCount={sess.pendingSteerCount}

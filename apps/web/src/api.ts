@@ -760,7 +760,14 @@ export type ChatStreamEvent =
 
 export async function streamChatTurn(
   sessionId: string,
-  payload: { content: string; attachments?: MessageAttachment[]; providerId?: string; model?: string; effort?: string },
+  payload: {
+    content: string;
+    attachments?: MessageAttachment[];
+    providerId?: string;
+    model?: string;
+    effort?: string;
+    taskMode?: 'continue' | 'new';
+  },
   onEvent: (ev: ChatStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {

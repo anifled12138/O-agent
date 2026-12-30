@@ -194,7 +194,7 @@ export function TrajectoryTimeline({
         getDomain<{ tasks: AsyncTaskView[] }>(
           `/api/v2/sessions/${session.id}/async-tasks`,
         ),
-        getDomain<{ events: KernelEventRecord[] }>(
+        getDomain<{ events: KernelEventRecord[]; nextAfterId?: string }>(
           `/api/v2/events?afterId=start&taskId=${encodeURIComponent(session.id)}&limit=500`,
         ),
       ]);
@@ -205,7 +205,20 @@ export function TrajectoryTimeline({
       setArtifacts(runRes.data?.artifacts ?? []);
       setBranches(branchRes.data?.branches ?? []);
       setAsyncTasks(asyncRes.data?.tasks ?? []);
-      setEvents(evRes.data?.events ?? []);
+      const allEvents: KernelEventRecord[] = [...(evRes.data?.events ?? [])];
+      let cursor = evRes.data?.nextAfterId;
+      while (cursor && evRes.source === 'live') {
+        const nextPage = await getDomain<{ events: KernelEventRecord[]; nextAfterId?: string }>(
+          `/api/v2/events?afterId=${encodeURIComponent(cursor)}&taskId=${encodeURIComponent(session.id)}&limit=500`,
+        );
+        const batch = nextPage.data?.events ?? [];
+        if (batch.length === 0) break;
+        allEvents.push(...batch);
+        cursor = nextPage.data?.nextAfterId && nextPage.data.nextAfterId !== cursor
+          ? nextPage.data.nextAfterId
+          : undefined;
+      }
+      setEvents(allEvents);
     } finally {
       setLoading(false);
     }

@@ -11,7 +11,7 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
     health, nodes, cloudLink, setSessions, refreshGlobal, forceOpenDrawerTab, showToast,
   } = params;
   const {
-    activeSessionId, setActiveSessionId, setMessages, compacting, setCompacting,
+    activeSessionId, setActiveSessionId, setMessages, setContextStats, compacting, setCompacting,
     setSelectedProviderId, setSelectedModel, setDefaultPermission, streaming, setLastCompactSavings,
     activeSessionIdRef, activeSession,
   } = state;
@@ -71,6 +71,11 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
       if (session.compressAt !== compressAt) throw new Error('压缩阈值未生效');
       setSessions(prev => prev.map(s => s.id === session.id ? { ...s, compressAt: session.compressAt } : s));
       if (activeSessionIdRef.current === session.id) {
+        if (session.compressAt != null) {
+          setContextStats(prev => prev ? { ...prev, compressAt: session.compressAt! } : prev);
+        } else {
+          void loadSessionDetail(session.id);
+        }
         showToast(compressAt === null ? '已恢复跟随模型' : `当前会话将在 ${compressAt}% 时自动压缩`);
       }
     } catch (err) {
@@ -111,10 +116,14 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
           savedTokens,
           savedPercent,
         });
-        const label = res.method === 'model' ? '已压缩早期对话' : '已使用本地摘要';
+        const label = res.method === 'observation_masking'
+          ? '已批量折叠旧工具输出'
+          : res.method === 'model'
+            ? '已压缩早期对话'
+            : '已完成上下文整理';
         showToast(`${label}（${res.beforeTokens} -> ${res.afterTokens} tokens，节省 ${savedPercent}%）`);
       } else {
-        showToast('暂无可压缩的早期对话，默认保留最近 4 条消息');
+        showToast('当前上下文无需压缩，暂无可整理的早期对话');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
@@ -233,16 +242,22 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
       setSelectedProviderId(provId);
       setSelectedModel(modelId);
       if (activeSession) {
-        void apiFetch(`/api/v2/sessions/${activeSession.id}`, {
+        const targetId = activeSession.id;
+        void apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${targetId}`, {
           method: 'PATCH',
           body: JSON.stringify({ providerId: provId, model: modelId }),
-        }).catch((error) => {
-          showToast(String(error), true);
-          if (activeSessionIdRef.current === activeSession.id) void loadSessionDetail(activeSession.id);
-        });
+        })
+          .then((res) => {
+            setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+            if (activeSessionIdRef.current === targetId) void loadSessionDetail(targetId);
+          })
+          .catch((error) => {
+            showToast(String(error), true);
+            if (activeSessionIdRef.current === targetId) void loadSessionDetail(targetId);
+          });
       }
     },
-    [activeSession, loadSessionDetail, showToast],
+    [activeSession, setSessions, loadSessionDetail, showToast],
   );
 
   const handleDeleteSession = useCallback(

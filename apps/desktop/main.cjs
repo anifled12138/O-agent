@@ -176,20 +176,45 @@ function startManagedBackend(port) {
 }
 
 function stopManagedBackend() {
-  if (!backendChild) return;
+  if (!backendChild) return Promise.resolve();
   const child = backendChild;
   backendChild = null;
-  try {
-    if (process.platform === 'win32' && child.pid) {
-      execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true }, (err) => {
-        if (err && child.exitCode === null) child.kill();
-      });
-    } else {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      clearTimeout(giveUpTimer);
+      resolve();
+    };
+    child.once('exit', finish);
+    child.once('close', finish);
+    // Allow graceful SIGTERM / WAL checkpoint first, then escalate to process-tree kill
+    try {
       child.kill('SIGTERM');
+    } catch {
+      // ignore if already dead
     }
-  } catch (error) {
-    console.error('服务停止失败', error);
-  }
+    const hardTimer = setTimeout(() => {
+      if (settled) return;
+      try {
+        if (process.platform === 'win32' && child.pid) {
+          execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true }, (err) => {
+            if (err && child.exitCode === null) {
+              try { child.kill('SIGKILL'); } catch { /* ignore */ }
+            }
+          });
+        } else {
+          child.kill('SIGKILL');
+        }
+      } catch (error) {
+        console.error('服务停止失败', error);
+      }
+    }, 2500);
+    const giveUpTimer = setTimeout(finish, 5000);
+  });
 }
 
 async function createWindow(port) {
@@ -212,8 +237,19 @@ async function createWindow(port) {
     },
   });
 
+  const localOrigin = `http://127.0.0.1:${port}`;
+  let rendererCrashTimestamps = [];
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     console.error('[O-Agent Desktop] Renderer gone:', details);
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
+    const now = Date.now();
+    rendererCrashTimestamps = rendererCrashTimestamps.filter((ts) => now - ts < 60_000);
+    rendererCrashTimestamps.push(now);
+    if (rendererCrashTimestamps.length <= 3) {
+      void mainWindow.loadURL(localOrigin).catch((err) => diagnose(err));
+    } else {
+      diagnose(Error('界面渲染进程连续崩溃 (' + (details?.reason || 'unknown') + ')，请重启应用。'));
+    }
   });
 
   mainWindow.webContents.on('did-finish-load', () => {
@@ -235,7 +271,6 @@ async function createWindow(port) {
   });
 
   // Open external links in system browser instead of navigating inside Electron
-  const localOrigin = `http://127.0.0.1:${port}`;
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {
       void shell.openExternal(url);
@@ -244,18 +279,35 @@ async function createWindow(port) {
   });
 
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (new URL(url).origin === localOrigin) return;
+    try {
+      if (new URL(url).origin === localOrigin) return;
+    } catch {
+      event.preventDefault();
+      return;
+    }
     event.preventDefault();
     if (/^https?:\/\//i.test(url)) {
       void shell.openExternal(url);
     }
   });
 
-  // Transparently attach per-launch Bearer token to local backend requests (100% seamless UX)
+  // Strictly attach per-launch Bearer token ONLY to trusted mainFrame API calls;
+  // NEVER inject Authorization into sandboxed plugin iframes (/plugin-ui/:ticket/*).
   session.defaultSession.webRequest.onBeforeSendHeaders(
-    { urls: [`http://127.0.0.1:${port}/*`] },
+    { urls: [`http://127.0.0.1:${port}/api/v2/*`, `http://127.0.0.1:${port}/.well-known/*`] },
     (details, callback) => {
-      details.requestHeaders.Authorization = `Bearer ${backendToken}`;
+      try {
+        const target = new URL(details.url);
+        const isMainFrame =
+          mainWindow &&
+          !mainWindow.isDestroyed() &&
+          details.frame === mainWindow.webContents.mainFrame;
+        if (isMainFrame && !target.pathname.startsWith('/plugin-ui/')) {
+          details.requestHeaders.Authorization = `Bearer ${backendToken}`;
+        }
+      } catch {
+        // Invalid URL: do not attach Authorization header
+      }
       callback({ requestHeaders: details.requestHeaders });
     },
   );
@@ -381,7 +433,7 @@ async function launch() {
     }
   } catch (error) {
     session.defaultSession.webRequest.onBeforeSendHeaders(null);
-    stopManagedBackend();
+    await stopManagedBackend();
     console.error('[startup]', error);
     throw error;
   }
@@ -427,10 +479,10 @@ app.on('before-quit', createQuitGuard({
     });
     return response === 1;
   },
-  shutdown() {
+  async shutdown() {
     isQuitting = true;
     supervisor.stop();
-    stopManagedBackend();
+    await stopManagedBackend();
   },
   quit: () => app.quit(),
   report: error => dialog.showErrorBox('无法确认退出', String(error)),

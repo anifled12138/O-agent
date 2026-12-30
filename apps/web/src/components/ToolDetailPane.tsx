@@ -515,7 +515,6 @@ export function ToolDetailPane({
                 <input
                   type="number"
                   min={500}
-                  max={30000}
                   value={timeoutMs}
                   onChange={(e) => setTimeoutMs(Number(e.target.value))}
                   className="w-36 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono"

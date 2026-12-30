@@ -137,16 +137,41 @@ export function MinimalComposer({
 }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const compactMenuRef = useRef<HTMLDivElement | null>(null);
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [compactFocus, setCompactFocus] = useState('');
+  const [compactOpen, setCompactOpen] = useState(false);
 
   const orderedModels = useMemo(
     () => buildOrderedEnabledModels(providers, modelOrder),
     [providers, modelOrder],
   );
   const currentModel = orderedModels.find((e) => e.key === `${selectedProviderId}::${selectedModel}`)?.model;
-  const modelThreshold = currentModel?.compressAt ?? 75;
-  const threshold = compressAt ?? modelThreshold;
+  const modelThreshold = currentModel?.compressAt ?? contextStats?.compressAt ?? 85;
+  const threshold = compressAt ?? contextStats?.compressAt ?? modelThreshold;
+  const [draftThreshold, setDraftThreshold] = useState<number>(threshold);
+
+  useEffect(() => {
+    setDraftThreshold(threshold);
+  }, [threshold]);
+
+  useEffect(() => {
+    if (!compactOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (compactMenuRef.current && !compactMenuRef.current.contains(e.target as Node)) {
+        setCompactOpen(false);
+      }
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setCompactOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [compactOpen]);
   const compactCommand = input.trim().match(/^\/compact(?:\s+([\s\S]+))?$/i);
   function submitCompact() {
     if (!streaming && !compacting) onInputChange('');
@@ -563,20 +588,22 @@ export function MinimalComposer({
 
           <div className="flex items-center gap-2.5 tabular-nums">
             {contextStats && (
-              <details className="relative" onKeyDown={e => {
-                if (e.key === 'Escape') e.currentTarget.open = false;
-              }} onBlur={e => {
-                if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false;
-              }}>
-                <summary className="inline-flex cursor-pointer select-none items-center gap-1.5 hover:text-zinc-700 dark:hover:text-zinc-200"
-                  title="查看上下文占用和压缩设置">
+              <div ref={compactMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setCompactOpen((v) => !v)}
+                  aria-expanded={compactOpen}
+                  className="inline-flex cursor-pointer select-none items-center gap-1.5 hover:text-zinc-700 dark:hover:text-zinc-200"
+                  title="查看上下文占用和压缩设置"
+                >
                   <span className="w-12 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
                     <span className={`block h-full rounded-full ${pct >= threshold ? 'bg-amber-500' : 'bg-indigo-500'}`}
                       style={{ width: `${pct}%` }} />
                   </span>
                   上下文 {formatK(contextStats.estimatedTokens)} / {formatK(contextStats.contextWindow)} ({pct}%)
                   <Minimize2 className={`w-3 h-3 ${compacting ? 'animate-spin' : ''}`} />
-                </summary>
+                </button>
+                {compactOpen && (
                 <div className="absolute bottom-full right-0 z-30 mb-2 w-72 rounded-2xl border border-zinc-200/90 bg-white p-3.5 text-xs text-zinc-700 shadow-2xl dark:border-zinc-700/80 dark:bg-[#18181d] dark:text-zinc-200 space-y-3">
                   {/* 3-Tier Context Budget Presets */}
                   <div className="space-y-1.5">
@@ -595,7 +622,7 @@ export function MinimalComposer({
                     </div>
                     <div className="grid grid-cols-3 gap-1.5">
                       {BUDGET_PRESETS.map((preset) => {
-                        const active = threshold === preset.ratio;
+                        const active = draftThreshold === preset.ratio;
                         return (
                           <button
                             key={preset.id}
@@ -603,7 +630,10 @@ export function MinimalComposer({
                             disabled={savingCompressAt}
                             aria-pressed={active}
                             title={preset.title}
-                            onClick={() => onCompressAt(preset.ratio)}
+                            onClick={() => {
+                              setDraftThreshold(preset.ratio);
+                              onCompressAt(preset.ratio);
+                            }}
                             className={`rounded-xl py-1.5 px-2 text-center font-medium transition border ${
                               active
                                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
@@ -620,29 +650,32 @@ export function MinimalComposer({
                     </div>
                   </div>
 
-                  {/* Fine-grained Slider */}
+                  {/* Fine-grained Slider (commits on release to avoid PATCH spam) */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-zinc-500 dark:text-zinc-400">精细压缩阈值</span>
                       <span className="font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
-                        {threshold}%
+                        {draftThreshold}%
                       </span>
                     </div>
                     <input
                       type="range"
                       aria-label="当前会话压缩阈值"
-                      min={50}
-                      max={90}
-                      step={5}
+                      min={10}
+                      max={99}
+                      step={1}
                       disabled={savingCompressAt}
-                      value={threshold}
-                      onChange={e => onCompressAt(Number(e.target.value))}
+                      value={draftThreshold}
+                      onChange={e => setDraftThreshold(Number(e.target.value))}
+                      onPointerUp={() => { if (draftThreshold !== threshold) onCompressAt(draftThreshold); }}
+                      onKeyUp={() => { if (draftThreshold !== threshold) onCompressAt(draftThreshold); }}
+                      onBlur={() => { if (draftThreshold !== threshold) onCompressAt(draftThreshold); }}
                       className="w-full accent-indigo-600 cursor-pointer"
                     />
                     <div className="flex justify-between text-[10px] text-zinc-400 tabular-nums">
-                      <span>50%</span>
-                      <span>模型默认 {modelThreshold}%</span>
-                      <span>90%</span>
+                      <span>10%</span>
+                      <span>默认 {modelThreshold}%</span>
+                      <span>99%</span>
                     </div>
                   </div>
 
@@ -666,6 +699,7 @@ export function MinimalComposer({
                       onClick={() => {
                         const f = compactFocus.trim() || undefined;
                         setCompactFocus('');
+                        setCompactOpen(false);
                         onCompact(f);
                       }}
                       className="w-full rounded-xl bg-zinc-100 py-2 font-medium hover:bg-zinc-200 disabled:opacity-50 dark:bg-zinc-800 dark:hover:bg-zinc-700 transition"
@@ -674,7 +708,8 @@ export function MinimalComposer({
                     </button>
                   </div>
                 </div>
-              </details>
+                )}
+              </div>
             )}
           </div>
         </div>

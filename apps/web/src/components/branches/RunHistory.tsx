@@ -161,7 +161,7 @@ export function RunHistory({
                     交付验证：{latestVerification.summary}
                   </span>
                 </div>
-                {latestVerification.checks.slice(0, 4).map((chk, idx) => (
+                {latestVerification.checks.map((chk, idx) => (
                   <div
                     key={`${chk.id || chk.name}-${idx}`}
                     className="flex items-center justify-between gap-2 text-[10px] text-zinc-600 dark:text-zinc-400 pl-5"
@@ -178,9 +178,10 @@ export function RunHistory({
             {artifacts.length > 0 && (
               <div className="pt-1.5 border-t border-zinc-100 dark:border-zinc-800 space-y-1">
                 <div className="text-[10px] font-medium text-zinc-400">
-                  溢写产物（.o-artifacts，点击预览）
+                  溢写产物（.o-artifacts，共 {artifacts.length} 个，点击预览）
                 </div>
-                {artifacts.slice(0, 5).map((art) => (
+                <div className="max-h-44 overflow-y-auto space-y-1">
+                {artifacts.map((art) => (
                   <button
                     key={art.id}
                     type="button"
@@ -196,6 +197,7 @@ export function RunHistory({
                     </span>
                   </button>
                 ))}
+                </div>
               </div>
             )}
           </div>

@@ -90,6 +90,9 @@ export function SubstratePluginPane({
     networkIsolated?: boolean;
     failClosed?: boolean;
   }) {
+    const prevMode = termMode;
+    const prevNet = termNetIso;
+    const prevFc = termFailClosed;
     const nextMode = patch.sandboxMode ?? termMode;
     const nextNet = patch.networkIsolated ?? termNetIso;
     const nextFc = patch.failClosed ?? termFailClosed;
@@ -105,6 +108,9 @@ export function SubstratePluginPane({
       await onRefresh();
       onToast('已更新终端 OS 级沙箱安全策略');
     } catch (err) {
+      setTermMode(prevMode);
+      setTermNetIso(prevNet);
+      setTermFailClosed(prevFc);
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
       setBusy(false);
@@ -112,6 +118,7 @@ export function SubstratePluginPane({
   }
 
   async function handleSaveWebFetch(nextMode: 'auto' | 'deepseek' | 'direct') {
+    const prevMode = fetchMode;
     setFetchMode(nextMode);
     setBusy(true);
     try {
@@ -122,6 +129,7 @@ export function SubstratePluginPane({
       await onRefresh();
       onToast('已更新网页抓取驱动模式');
     } catch (err) {
+      setFetchMode(prevMode);
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
       setBusy(false);

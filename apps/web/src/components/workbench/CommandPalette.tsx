@@ -73,7 +73,18 @@ export function CommandPalette({
       { id: 'onboarding', group: '外观与引导', label: '打开快速上手引导', icon: Compass, run: onOpenOnboarding },
     ];
 
-    const sessionItems: PaletteAction[] = sessions.slice(0, 12).map((s) => ({
+    const q = query.trim().toLowerCase();
+    const matchedSessions = (q
+      ? sessions.filter(
+          (s) =>
+            s.title.toLowerCase().includes(q) ||
+            s.workspaceDir.toLowerCase().includes(q) ||
+            '切换会话'.includes(q),
+        )
+      : sessions
+    ).slice(0, q ? 40 : 12);
+
+    const sessionItems: PaletteAction[] = matchedSessions.map((s) => ({
       id: `sess-${s.id}`,
       group: '切换会话',
       label: s.title,
@@ -82,15 +93,15 @@ export function CommandPalette({
       run: () => onSelectSession(s.id),
     }));
 
-    const all = [...base, ...sessionItems];
-    const q = query.trim().toLowerCase();
-    if (!q) return all;
-    return all.filter(
-      (a) =>
-        a.label.toLowerCase().includes(q) ||
-        a.group.toLowerCase().includes(q) ||
-        (a.hint ?? '').toLowerCase().includes(q),
-    );
+    const matchedBase = !q
+      ? base
+      : base.filter(
+          (a) =>
+            a.label.toLowerCase().includes(q) ||
+            a.group.toLowerCase().includes(q) ||
+            (a.hint ?? '').toLowerCase().includes(q),
+        );
+    return [...matchedBase, ...sessionItems];
   }, [
     query,
     sessions,

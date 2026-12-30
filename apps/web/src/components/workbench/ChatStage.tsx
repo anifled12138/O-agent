@@ -1,5 +1,6 @@
 import { MessageHistory } from './MessageHistory';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { ConversationRail } from './ConversationRail';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, Compass, KeyRound, Play, Sparkles } from 'lucide-react';
 import type {
   ChatMessageItem,
@@ -116,7 +117,7 @@ export function ChatStage({
   onCompact: (focus?: string) => void;
   onCompressAt: (value: number | null) => void;
   savingCompressAt: boolean;
-  onSend: (overrideText?: string) => void;
+  onSend: (overrideText?: string, options?: { taskMode?: 'continue' | 'new' }) => void;
   onStop: () => void;
   onSteer: (content: string, mode: 'steer' | 'follow_up') => Promise<void>;
   pendingSteerCount: number;
@@ -140,10 +141,17 @@ export function ChatStage({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const [showCompactedSummary, setShowCompactedSummary] = useState(false);
+  const [jumpTarget, setJumpTarget] = useState<{ id: string; nonce: number } | null>(null);
+
+  const handleJumpToMessage = useCallback((messageId: string) => {
+    stickToBottomRef.current = false;
+    setJumpTarget((prev) => ({ id: messageId, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
 
   useLayoutEffect(() => {
     stickToBottomRef.current = true;
     setShowCompactedSummary(false);
+    setJumpTarget(null);
   }, [activeSession?.id]);
 
   useLayoutEffect(() => {
@@ -162,14 +170,20 @@ export function ChatStage({
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      <div
-        ref={scrollRef}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-        }}
-        className="flex-1 overflow-y-auto px-4 py-6"
-      >
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <ConversationRail
+          messages={messages}
+          scrollRef={scrollRef}
+          onJumpToMessage={handleJumpToMessage}
+        />
+        <div
+          ref={scrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
+          className="flex-1 overflow-y-auto px-4 md:pl-11 py-6"
+        >
         <div className="max-w-3xl mx-auto space-y-6">
           {activeSession?.compactedSummary && (
             <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 text-xs text-zinc-500 dark:text-zinc-400 overflow-hidden">
@@ -267,6 +281,7 @@ export function ChatStage({
                 key={activeSession?.id}
                 scrollRef={scrollRef}
                 messages={messages}
+                jumpTarget={jumpTarget}
                 pluginCtx={pluginCtx}
                 onEditResend={onEditResend}
                 onRewind={onRewind}
@@ -283,6 +298,7 @@ export function ChatStage({
             </>
           )}
           <div ref={bottomRef} />
+        </div>
         </div>
       </div>
 
@@ -303,7 +319,9 @@ export function ChatStage({
               <button
                 type="button"
                 onClick={() =>
-                  onSend('请基于已有执行轨迹、工作区现状和检查点，从中断处继续完成剩余任务。')
+                  onSend('请基于已有执行轨迹、工作区现状和检查点，从中断处继续完成剩余任务。', {
+                    taskMode: 'continue',
+                  })
                 }
                 className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium transition"
               >
@@ -400,7 +418,7 @@ export function ChatStage({
           compressAt={activeSession?.compressAt}
           onCompressAt={onCompressAt}
           savingCompressAt={savingCompressAt}
-          canCompact={!!contextStats?.compactorEnabled && contextStats.activeMessageCount > 4 && !activeSession?.activeBranchId}
+          canCompact={!!contextStats?.compactorEnabled && contextStats.activeMessageCount > 0 && !activeSession?.activeBranchId}
           compacting={compacting}
           onCompact={onCompact}
           streaming={streaming}

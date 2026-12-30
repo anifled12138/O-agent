@@ -66,6 +66,7 @@ export function useSessionState({ sessions, providers, modelOrder }: SessionPara
   const abortRef = useRef<AbortController | null>(null);
   const reconnectAbortRef = useRef<AbortController | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
+  const skipResetForSessionRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
   const creatingSessionRef = useRef<Promise<ChatSession> | null>(null);
   const selectedModelRef = useRef<{ providerId: string; model: string }>({ providerId: '', model: '' });
@@ -104,6 +105,6 @@ export function useSessionState({ sessions, providers, modelOrder }: SessionPara
     setPendingSteerCount, lastRecoveryReport, setLastRecoveryReport, lastCompactSavings,
     setLastCompactSavings, sessionFailure, setSessionFailure, workspaceFiles, setWorkspaceFiles,
     workspaceContext, setWorkspaceContext, abortRef, reconnectAbortRef, activeSessionIdRef,
-    loadSeqRef, creatingSessionRef, selectedModelRef, activeSession,
+    skipResetForSessionRef, loadSeqRef, creatingSessionRef, selectedModelRef, activeSession,
   };
 }

@@ -62,20 +62,21 @@ export function ModelRowEditor({
   const [policy, setPolicy] = useState(model);
   const limits = draftId.trim() === model.id ? model.limits : undefined;
   const ceiling = Math.min(limits?.native ?? Infinity, limits?.deployed ?? Infinity);
-  const outputCeiling = Math.min(limits?.output ?? Infinity, Number(draftCtx) - 1);
-  const output = policy.maxTokens ?? Math.min(8192, Math.floor(Number(draftCtx) / 4));
-  const ratio = policy.compressAt ?? 75;
+  const parsedCtx = Number(draftCtx);
+  const ctxAboveCatalog = Number.isFinite(ceiling) && parsedCtx > ceiling;
+  const output = policy.maxTokens;
+  const ratio = policy.compressAt;
   const presets = [
-    { label:'经济', context:local ? 4096 : 32768, output:local ? 1024 : 4096, ratio:65 },
-    { label:'均衡', context:local ? 8192 : 65536, output:local ? 2048 : 8192, ratio:75 },
-    { label:'性能', context:local ? 16384 : 128000, output:local ? 4096 : 16384, ratio:85 },
+    { label:'经济', context:local ? 4096 : 32768, ratio:65 },
+    { label:'均衡', context:local ? 8192 : 65536, ratio:75 },
+    { label:'性能', context:local ? 16384 : 128000, ratio:85 },
   ].map(p => {
-    const context = Math.min(ceiling,p.context);
-    return { ...p, context, output:Math.min(p.output,limits?.output ?? Infinity,Math.floor(context/4)) };
+    const context = Math.min(ceiling, p.context);
+    return { ...p, context };
   });
-  const invalid = !Number.isSafeInteger(Number(draftCtx)) || Number(draftCtx) > ceiling ||
-    !Number.isSafeInteger(output) || output < 1 || output > outputCeiling ||
-    !Number.isInteger(ratio) || ratio < 50 || ratio > 90 ||
+  const invalid = !Number.isSafeInteger(parsedCtx) || parsedCtx < 2 ||
+    (output != null && (!Number.isSafeInteger(output) || output < 1 || output >= parsedCtx)) ||
+    (ratio != null && (!Number.isInteger(ratio) || ratio < 10 || ratio > 99)) ||
     (policy.taskTokens != null && (!Number.isSafeInteger(policy.taskTokens) || policy.taskTokens < 1));
   const field = 'w-full rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-xs';
   function openEditor() {
@@ -91,9 +92,11 @@ export function ModelRowEditor({
   function applyEdit() {
     const cleanId = draftId.trim();
     if (!cleanId || invalid) return;
-    const parsedCtx = Number(draftCtx);
     onUpdate(model.id, {
-      ...policy, limits, maxTokens: output,
+      ...policy,
+      limits,
+      maxTokens: output,
+      compressAt: ratio,
       effort: draftReasoning && effortChoices(limits?.efforts)?.includes(policy.effort ?? '') ? policy.effort : undefined,
       id: cleanId,
       displayName: draftAlias.trim() || undefined,
@@ -283,10 +286,10 @@ export function ModelRowEditor({
               <div className="w-full flex items-center gap-1.5 text-xs text-zinc-500">
                 {local ? '本地预算' : '预算预设'}
                 {presets.map(p => <button key={p.label} type="button"
-                  aria-pressed={Number(draftCtx) === p.context && output === p.output && ratio === p.ratio}
+                  aria-pressed={Number(draftCtx) === p.context && output == null && ratio === p.ratio}
                   className="px-2 py-1 rounded-md bg-zinc-100 dark:bg-zinc-800 aria-pressed:bg-indigo-600 aria-pressed:text-white"
-                  title={'窗口 ' + p.context + ' / 输出 ' + p.output + ' / 压缩 ' + p.ratio + '%'}
-                  onClick={()=>{ setDraftCtx(String(p.context)); setPolicy({...policy,maxTokens:p.output,compressAt:p.ratio}); }}>
+                  title={'窗口 ' + p.context + ' / 原生输出上限 / 压缩 ' + p.ratio + '%'}
+                  onClick={()=>{ setDraftCtx(String(p.context)); setPolicy({...policy, maxTokens: undefined, compressAt: p.ratio}); }}>
                   {p.label}
                 </button>)}
               </div>
@@ -295,11 +298,11 @@ export function ModelRowEditor({
                 <button
                   key={p.label}
                   type="button"
-                  disabled={p.value > ceiling}
-                  style={{ opacity: p.value > ceiling ? 0.35 : 1 }}
                   onClick={() => {
                     setDraftCtx(String(p.value));
-                    setPolicy({ ...policy, maxTokens: Math.min(output, p.value / 4) });
+                    if (policy.maxTokens != null && policy.maxTokens >= p.value) {
+                      setPolicy({ ...policy, maxTokens: undefined });
+                    }
                   }}
                   className={`px-2 py-0.5 rounded-md text-[11px] font-mono border transition ${
                     Number(draftCtx) === p.value
@@ -312,7 +315,7 @@ export function ModelRowEditor({
               ))}
               <input
                 type="number"
-                min={2} max={Number.isFinite(ceiling) ? ceiling : undefined}
+                min={2}
                 step={1}
                 value={draftCtx}
                 onChange={(e) => setDraftCtx(e.target.value)}
@@ -323,17 +326,22 @@ export function ModelRowEditor({
 
           <div className="space-y-2 text-xs text-zinc-500 dark:text-zinc-400">
             <p>模型上限 {limits?.native ?? '未知'} | 服务上限 {limits?.deployed ?? '未知'} | 输出上限 {limits?.output ?? '未知'} | 工具调用 {limits?.tools == null ? '未确认' : limits.tools ? '支持' : '不支持'}</p>
+            {ctxAboveCatalog && (
+              <p className="text-amber-600 dark:text-amber-400">
+                提示：当前填写的上下文窗口高于已知目录记录（{ceiling}），若使用升级模型或中转代理可继续保存。
+              </p>
+            )}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              <label>单次输出上限<input className={field} type="number" min={1} max={outputCeiling} value={output} onChange={e => setPolicy({...policy,maxTokens:Number(e.target.value)})}/></label>
-              <label>压缩阈值 (%)<input className={field} type="number" min={50} max={90} value={ratio} onChange={e => setPolicy({...policy,compressAt:Number(e.target.value)})}/></label>
+              <label>单次输出上限<input className={field} type="number" min={1} value={output ?? ''} placeholder="模型原生上限" onChange={e => setPolicy({...policy, maxTokens: e.target.value ? Number(e.target.value) : undefined})}/></label>
+              <label>压缩阈值 (%)<input className={field} type="number" min={10} max={99} value={ratio ?? ''} placeholder="系统默认 (85%)" onChange={e => setPolicy({...policy, compressAt: e.target.value ? Number(e.target.value) : undefined})}/></label>
               <label>任务 Token 预算<input className={field} type="number" min={1} value={policy.taskTokens ?? ''} placeholder="不限" onChange={e => setPolicy({...policy,taskTokens:e.target.value ? Number(e.target.value) : undefined})}/></label>
               <label>思考强度<select className={field} disabled={!draftReasoning || !limits?.efforts?.length} value={draftReasoning ? policy.effort ?? '' : ''} onChange={e => setPolicy({...policy, effort:e.target.value})}>
                 <option value="">厂商默认</option>
                 {effortChoices(limits?.efforts)?.map(e => <option key={e} value={e}>{effortNames[e] ?? e}</option>)}
               </select></label>
             </div>
-            {draftReasoning && policy.effort === 'auto' && <p>自动模式按任务和重试情况选档。上下文或任务预算剩余不超过 20%，或可用输出不足 1024 Token 时，优先低档。</p>}
-            {!invalid && <p>预留输出空间、工具和小窗口可能让压缩提前触发。预设不会改变任务 Token 预算。</p>}
+            {draftReasoning && policy.effort === 'auto' && <p>自动模式按任务复杂度与重试情况动态选择思考强度。</p>}
+            {!invalid && <p>留空单次输出上限时将由模型按自身原生能力输出，不会人为截断。</p>}
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="rounded-md border px-2 py-1 text-indigo-600 dark:text-indigo-300 disabled:opacity-40"
                 disabled={testState?.status === 'testing' || draftId !== model.id} onClick={() => onProbe({ probeVision: false, apply: false })}>
@@ -343,9 +351,9 @@ export function ModelRowEditor({
                 disabled={testState?.status === 'testing' || draftId !== model.id} onClick={() => onProbe({ probeVision: true, apply: true })}>
                 全量探测并同步能力
               </button>
-              <span>发送小体积探测请求（含 1x1 视觉校验，最多 256 Token），可自动同步验证结果。</span>
+              <span>发送小体积探测请求（含 1x1 视觉校验），可自动同步验证结果。</span>
             </div>
-            {invalid && <p role="alert" className="text-amber-600">请检查上下文和输出上限、50–90% 压缩阈值和任务 Token 预算。</p>}
+            {invalid && <p role="alert" className="text-amber-600">请检查上下文窗口、输出上限、10–99% 压缩阈值或任务 Token 预算。</p>}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex items-center gap-4 text-xs text-zinc-600 dark:text-zinc-300">

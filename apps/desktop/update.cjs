@@ -47,12 +47,12 @@ async function checkOfflineUpdate(app, dialog) {
 }
 
 async function download(response, file, expected) {
-  if (!response.ok || !response.body || !/^[a-f0-9]{64}$/.test(expected)) throw Error('安装包信息无效');
+  if (!response.ok || !response.body || !/^[a-f0-9]{64}$/i.test(expected)) throw Error('安装包信息无效');
   await pipeline(response.body, createWriteStream(file, { flags: 'wx' }));
   await verifyDigest(file, expected);
 }
 
-async function checkForUpdate(app, dialog, idle) {
+async function checkForUpdate(app, dialog, idle, prepareQuit) {
   const manifest = await fetch(releases + 'windows-update.json', { signal: AbortSignal.timeout(12000) });
   if (!manifest.ok) throw Error('版本清单不可用 HTTP ' + manifest.status);
   const { version, sha256 } = await manifest.json();
@@ -76,6 +76,7 @@ async function checkForUpdate(app, dialog, idle) {
       sha256,
     );
     if (!(await idle())) throw Error('仍有运行中的任务，请在完成后重试。');
+    if (typeof prepareQuit === 'function') await prepareQuit();
     const child = spawn(file, [], { detached: true, stdio: 'ignore' });
     await new Promise((resolve, reject) => child.once('spawn', resolve).once('error', reject));
     child.unref();

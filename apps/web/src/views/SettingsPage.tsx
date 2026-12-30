@@ -83,6 +83,12 @@ export function SettingsPage({
     ? settingsPanels.find((p) => `plugin:${p.pluginId}:${p.panelId}` === section) ?? null
     : null;
 
+  useEffect(() => {
+    if (section.startsWith('plugin:') && !activePluginSettingsPanel) {
+      setSection('models');
+    }
+  }, [section, activePluginSettingsPanel]);
+
   const navItems: Array<{ id: BuiltinSettingsSection; label: string; icon: typeof KeyRound }> = [
     { id: 'models', label: '模型与供应商', icon: KeyRound },
     { id: 'devices', label: '连接设备', icon: Server },

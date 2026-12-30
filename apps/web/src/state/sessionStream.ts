@@ -19,7 +19,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
     setSelectedProviderId, setSelectedModel, streaming, setStreaming, setStreamingMsg,
     setPendingSteerCount, setLastRecoveryReport, setLastCompactSavings, setSessionFailure,
     setWorkspaceFiles, setWorkspaceContext, abortRef, reconnectAbortRef, activeSessionIdRef,
-    loadSeqRef, activeSession,
+    skipResetForSessionRef, loadSeqRef, activeSession,
   } = state;
 
   const loadSessionDetailRef = useRef<(id: string) => Promise<void>>(async () => {});
@@ -132,14 +132,18 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
           setStreamingMsg(draft);
         } else if (ev.type === 'tool_output_delta') {
           const MAX_LIVE_STREAM_CHARS = 12_000;
+          const trimBanner = '…[较早实时输出已折叠，工具结束后可查看完整输出]\n';
           draft = {
             ...draft,
             toolCalls: draft.toolCalls.map((t) => {
               if (t.id !== ev.toolCallId) return t;
-              const combined = `${t.streamOutput ?? ''}${ev.chunk}`;
+              const base = (t.streamOutput ?? '').startsWith(trimBanner)
+                ? (t.streamOutput ?? '').slice(trimBanner.length)
+                : (t.streamOutput ?? '');
+              const combined = `${base}${ev.chunk}`;
               const trimmed =
                 combined.length > MAX_LIVE_STREAM_CHARS
-                  ? combined.slice(-MAX_LIVE_STREAM_CHARS)
+                  ? `${trimBanner}${combined.slice(-MAX_LIVE_STREAM_CHARS)}`
                   : combined;
               return { ...t, streamOutput: trimmed };
             }),
@@ -254,6 +258,10 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
   loadSessionDetailRef.current = loadSessionDetail;
 
   useEffect(() => {
+    if (activeSessionId && skipResetForSessionRef.current === activeSessionId) {
+      skipResetForSessionRef.current = null;
+      return;
+    }
     abortRef.current?.abort();
     abortRef.current = null;
     reconnectAbortRef.current?.abort();

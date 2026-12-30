@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   apiFetch,
   getAuthToken,
@@ -17,6 +17,7 @@ import { domainFailure, getDomain, onAuthExpired, type DomainState } from '../se
 export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void) {
   const [failure, setFailure] = useState<DomainState>();
   const [initialLoaded, setInitialLoaded] = useState(false);
+  const initialLoadedRef = useRef(false);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [authLocked, setAuthLocked] = useState(false);
   const [nodes, setNodes] = useState<RuntimeNodeInfo[]>([]);
@@ -65,7 +66,8 @@ export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void)
       setMcpServers(mcps.data?.servers ?? []);
       setTools(t.tools);
       setNotes(no.notes);
-      if (!initialLoaded) {
+      if (!initialLoadedRef.current) {
+        initialLoadedRef.current = true;
         onInitialLoaded?.(p.providers.length > 0);
       }
     } catch (err) {
@@ -73,7 +75,7 @@ export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void)
     } finally {
       setInitialLoaded(true);
     }
-  }, [initialLoaded, onInitialLoaded]);
+  }, [onInitialLoaded]);
 
   useEffect(() => {
     void refreshGlobal();
