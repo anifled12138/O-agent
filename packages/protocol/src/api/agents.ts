@@ -36,7 +36,7 @@ export interface SubagentTaskView {
   roleId?: string;
   roleName: string;
   mode: SubagentMode;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'queued' | 'running' | 'completed' | 'budget_exhausted' | 'failed' | 'cancelled';
   prompt: string;
   worktreePath?: string;
   branchName?: string;

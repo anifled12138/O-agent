@@ -16,7 +16,9 @@ export type EventKind =
   | 'run.status_changed'
   | 'run.step_reviewed'
   | 'run.guidance'
+  | 'context.observation_masked'
   | 'context.compacted'
+  | 'turn.continuation'
   | 'verification.completed'
   | 'dag.planned'
   | 'dag.node_started'
@@ -92,12 +94,14 @@ export interface ChatMessage {
   toolCallId?: string;
   toolName?: string;
   toolCalls?: ToolCallRequest[];
+  providerMetadata?: Record<string, unknown>;
 }
 
 export interface ToolCallRequest {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  providerMetadata?: Record<string, unknown>;
 }
 
 export interface ModelUsage {
@@ -105,4 +109,7 @@ export interface ModelUsage {
   completionTokens: number;
   cachedPromptTokens: number;
   totalTokens: number;
+  cacheCreationPromptTokens?: number;
+  reasoningTokens?: number;
+  estimated?: boolean;
 }

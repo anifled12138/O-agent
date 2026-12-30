@@ -6,8 +6,15 @@ These instructions apply to the whole repository (branch `v2/harness` and derive
 
 - Never equate an HTTP 2xx, a non-nil object, an in-memory assignment, or an LLM stopping tool calls with successful completion. Success means the user-visible effect is durable and the runtime that consumes it has observed/verified the new state.
 - Do not return `ok`, `completed`, `enabled`, `installed`, `saved`, or similar labels until the final authoritative state has been read back or otherwise verified.
-- If work stops because of a budget limit (steps, tokens, wall-clock, consecutive failures, no-progress) or recoverable boundary (interrupted process, waiting approval/user), report an explicit non-complete terminal/suspended state (`budget_exhausted`, `interrupted`, `waiting_approval`, `waiting_user`, `cancelled`, `failed`). Never emit `task.completed` or CLI `ok: true` for partial work.
+- If work stops because of an explicit user-configured budget limit (steps, tokens, wall-clock, consecutive failures, no-progress) or recoverable boundary (interrupted process, waiting approval/user), report an explicit non-complete terminal/suspended state (`budget_exhausted`, `interrupted`, `waiting_approval`, `waiting_user`, `cancelled`, `failed`). Never emit `task.completed` or CLI `ok: true` for partial work.
 - Never swallow an error on a state-changing path (`catch {}`). Roll back, return the error, or record an explicit degraded/error state.
+
+## Anti-Fantasy & Zero Arbitrary Limits (Permanent Engineering Standard)
+
+- **No Invented Limits**: Every numeric ceiling in code (`maxTokens`, `contextWindow`, step/retry/batch/length/depth/count/timeout caps, `.slice()` truncations) MUST be justified by an actual physical, OS, security, or vendor-API syntax invariant and documented in a comment. Never invent magic constants (`8192`, `1024`, `400`, `2000`, `16`, `3`, `450 字`), and never "fix" a small arbitrary cap by swapping it for a larger arbitrary cap. When unbounded or large inputs occur, omit `max_tokens` (unless vendor syntax requires it), stream/paginate, or spill 100% losslessly to `.o-artifacts/` with exact file-path references.
+- **Never Kill Runs on Recoverable Boundaries**: `finishReason === 'length'`, provider HTTP 400/413 context overflow, transient mid-stream drops, single tool failures, verification failures, or interactive retries MUST NOT hard-abort a run as `budget_exhausted` or `failed`. Handle via seamless continuation, reactive compaction + retry, evidence feedback, or advisory guidance; in interactive sessions, the user owns the Stop button unless they explicitly configured a run budget.
+- **Literature & Production Reference First**: Before designing or changing core agent mechanics (context compaction, memory, scheduling, permissions, tools, evaluation), verify against published papers and mature production agents (Claude Code, OpenAI Codex, Manus, Factory.ai, JetBrains Research). Never design from guesswork.
+- **KV-Cache-First Context Engineering**: Keep `system` prompts, tool declarations, and committed message prefixes strictly append-only during normal turns. Never inject per-turn dynamic lookups (wiki, mutable task state, dynamic scores) into message 0. Compaction must preserve cache locality (Dry-Run Stage 1 Observation Masking to avoid double cache invalidation; Prefix-Sharing Fork Compaction for Stage 2; calibrated from real provider `usage.promptTokens` + delta; anti-thrashing hysteresis).
 
 ## One source of truth
 
@@ -42,17 +49,20 @@ These instructions apply to the whole repository (branch `v2/harness` and derive
 Both **Windows Desktop** and **Linux Cloud unattended server** are co-equal P0 deployment targets.
 All parallel work runs in isolated `git worktree` checkouts branched from `v2/harness` (never share a single dirty checkout).
 
-### Phase 7 Active Parallel Tracks (V3 Thin-Harness 5-Track Ownership Matrix)
+### V4.1 Active Parallel Tracks (6-Track Full-Repo Hardening & Zero-Limit Matrix)
+
+See `docs/V4_1_AUDIT_AND_PLAN.md` for line-verified issues and acceptance criteria.
 
 | Track | Owner | Branch / Worktree | Exclusive Writable Paths |
 |---|---|---|---|
-| **Track R1 (Tool Diet)** | **Codex #1** | `feat/v3-tool-diet` (`D:\o-agent-wt\v3-tool-diet`) | `packages/kernel/src/plugins/{terminal,workspace-fs,workspace-search}.ts`, `apps/server/src/plugins/tool-search.ts`, `apps/server/src/plugins/extensions/track2-code-intel.ts`, `apps/server/src/plugin-center.ts`, `packages/runtime/src/runner.ts`, `apps/server/tests/v3-tool-diet.test.ts` |
-| **Track R2 (Permissions)** | **Codex #2** | `feat/v3-permissions-sandbox` (`D:\o-agent-wt\v3-permissions`) | `apps/server/src/approval.ts`, `packages/runtime/src/state-machine.ts`, `apps/server/src/routes/sessions.ts`, `apps/server/tests/{permission-profiles,harness-workspace-security,unshackle-limits}.test.ts` |
-| **Track R3 (Unified Plugins)** | **Codex #3** | `feat/v3-unified-plugins` (`D:\o-agent-wt\v3-unified-plugins`) | `apps/server/src/plugin-bundle.ts`, `apps/server/src/tool-manager.ts`, `apps/server/src/plugins/meta-tools.ts`, `apps/server/src/routes/{tools,plugin-lifecycle}.ts`, `apps/server/tests/v3-unified-plugins.test.ts` |
-| **Track R4 (Unified Memory)** | **Codex #4** | `feat/v3-unified-memory` (`D:\o-agent-wt\v3-unified-memory`) | `apps/server/src/store-memory.ts`, `apps/server/src/plugins/{memory,domain-wiki,failure-immunity,context-compactor}.ts`, `apps/server/src/routes/memory.ts`, `apps/server/tests/v3-unified-memory.test.ts` |
-| **Track R5 (Unified UI)** | **Antigravity** | `v2/harness` (frontend exclusive) | `apps/web/**` |
+| **Track A (Provider, KV Cache & Resilience)** | **Codex #1** | `feat/v41-provider-kv` (`D:\o-agent-wt\v41-provider-kv`) | `packages/provider/**` |
+| **Track B (Runtime, 3-Stage Compaction & Continuation)** | **Codex #2** | `feat/v41-runtime-compact` (`D:\o-agent-wt\v41-runtime-compact`) | `packages/runtime/**` |
+| **Track C (Kernel, Sandbox Security & Code-Intel)** | **Codex #3** | `feat/v41-kernel-sandbox-intel` (`D:\o-agent-wt\v41-kernel-sandbox-intel`) | `packages/kernel/**`, `packages/sandbox/**`, `packages/code-intel/**` |
+| **Track D (Agents, DAG, Wiki & Memory)** | **Codex #4** | `feat/v41-agents-dag-memory` (`D:\o-agent-wt\v41-agents-dag-memory`) | `packages/agents/**`, `packages/dag/**`, `packages/wiki/**`, `apps/server/src/store-memory*.ts`, `apps/server/src/plugins/{memory,domain-wiki,failure-immunity}.ts`, `apps/server/tests/v3-unified-memory.test.ts` |
+| **Track E (Server Control Plane, Permissions, Plugins & Routes)** | **Codex #5** | `feat/v41-server-control-plane` (`D:\o-agent-wt\v41-server-control-plane`) | `apps/server/src/{agent-runner*,approval.ts,compaction.ts,plugin-bundle.ts,tool-manager.ts}`, `apps/server/src/plugins/{context-compactor,meta-tools,vision-model,vision-bridge,browser,async-tasks,dag-runtime,acceptance-contract,worker-codex-cli,workspace-attribution,trace-crystallizer,branch-staging}.ts`, `apps/server/src/plugins/extensions/**`, `apps/server/src/routes/**`, `apps/server/tests/**` (except Track D memory tests) |
+| **Track F (Web Workbench UI & Desktop Electron)** | **Antigravity** | `v2/harness` (frontend & desktop exclusive) | `apps/web/**`, `apps/desktop/**` |
 
-> **Previous Phases (Merged into `v2/harness` @ `v2.7-p6-product-ready`)**: Phase 1–6 (Tracks 1–10B, O-Memory V2 M1–M6, Pluggable Runtime, AST Sandbox, Codex CLI Worker, Unshackle).
+> **Previous Phases (Merged into `v2/harness` @ `v4.0-production-ready`)**: Phase 1–7, V3 M1–M6, V4-01–V4-16.
 
 ### Strict Parallel Rules
 1. **Frozen Shared Files** (do NOT edit inside parallel track branches; if a contract change is needed, merge a tiny dedicated PR on `v2/harness` first and rebase):

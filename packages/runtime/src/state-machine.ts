@@ -74,13 +74,14 @@ export function normalizeRunBudget(partial?: Partial<RunBudget>, interactive = f
   if (partial !== undefined && (!partial || typeof partial !== 'object' || Array.isArray(partial))) {
     throw new Error('budget must be an object');
   }
-  // Interactive sessions opt out of hard step/time ceilings and relax consecutive-failure fuse.
+  // Interactive sessions opt out of hard step/time/failure/no-progress ceilings unless explicitly requested.
   const budget = { ...DEFAULT_RUN_BUDGET };
   if (interactive) {
     delete budget.maxSteps;
     delete budget.maxModelRequests;
     delete budget.maxWallClockMs;
-    budget.maxConsecutiveFailures = Math.max(budget.maxConsecutiveFailures, 20);
+    delete budget.maxConsecutiveFailures;
+    delete budget.maxNoProgressSteps;
   }
   for (const [key, value] of Object.entries(partial ?? {})) {
     if (key !== 'maxTotalTokens' && !Object.hasOwn(DEFAULT_RUN_BUDGET, key)) {
@@ -193,14 +194,20 @@ export class BudgetTracker {
         message: `本次运行已达到设定的 ${this.budget.maxWallClockMs / 1000} 秒时限`,
       };
     }
-    if (this.usage.consecutiveFailures >= this.budget.maxConsecutiveFailures) {
+    if (
+      this.budget.maxConsecutiveFailures !== undefined &&
+      this.usage.consecutiveFailures >= this.budget.maxConsecutiveFailures
+    ) {
       return {
         exhausted: true,
         reason: 'max_consecutive_failures',
         message: `连续 ${this.usage.consecutiveFailures} 步的工具调用均失败，已停止重试`,
       };
     }
-    if (this.usage.noProgressSteps >= this.budget.maxNoProgressSteps) {
+    if (
+      this.budget.maxNoProgressSteps !== undefined &&
+      this.usage.noProgressSteps >= this.budget.maxNoProgressSteps
+    ) {
       return {
         exhausted: true,
         reason: 'max_no_progress',

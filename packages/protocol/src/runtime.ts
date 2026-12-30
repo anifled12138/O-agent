@@ -55,8 +55,8 @@ export interface RunBudget {
   maxModelRequests?: number;
   maxTotalTokens?: number;
   maxWallClockMs?: number;
-  maxConsecutiveFailures: number;
-  maxNoProgressSteps: number;
+  maxConsecutiveFailures?: number;
+  maxNoProgressSteps?: number;
 }
 
 export interface RunBudgetUsage extends ModelUsage {
@@ -150,8 +150,10 @@ export interface TurnRecord {
   toolCalls?: ToolCallRequest[];
   toolCallId?: string;
   toolName?: string;
+  attachments?: import('./events.js').MessageAttachment[];
+  providerMetadata?: Record<string, unknown>;
   usage?: ModelUsage;
-  finishReason?: 'stop' | 'tool_calls' | 'length';
+  finishReason?: 'stop' | 'tool_calls' | 'length' | 'context_overflow';
   createdAt: string;
 }
 

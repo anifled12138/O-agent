@@ -177,7 +177,12 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
           const results = await Promise.all(jobs.map(j => run(parent, j.role, j.prompt, j.id)));
           const tasks = results.map(r => r.task);
           const usage: ModelUsage = { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, totalTokens: 0 };
-          for (const t of tasks) for (const k of Object.keys(usage) as (keyof ModelUsage)[]) usage[k] += t.usage[k];
+          for (const t of tasks) {
+            usage.promptTokens += t.usage.promptTokens;
+            usage.completionTokens += t.usage.completionTokens;
+            usage.cachedPromptTokens += t.usage.cachedPromptTokens;
+            usage.totalTokens += t.usage.totalTokens;
+          }
           return { output: args.tasks ? { tasks } : tasks[0], usage, effectClass,
             summary: tasks.map(t => t.roleName + ' ' + (t.error ?? t.summary)).join('\n').slice(0, 2000) };
         };
