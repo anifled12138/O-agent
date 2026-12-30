@@ -271,4 +271,100 @@ describe('V4.2 context bloat, local resilience & notification settings', () => {
       notifySound: false,
     });
   });
+
+  it('recovers autonomously from thinking-only length truncation, mid-stream SSE errors, background workspace churn, and formatter rewrites', async () => {
+    const { app, dataDir } = await boot();
+    const ws = path.join(dataDir, 'ws-auto');
+    await fs.mkdir(ws, { recursive: true });
+    const now = new Date().toISOString();
+    const session: ChatSession = {
+      id: 'sess_v42_autonomous',
+      title: 'autonomous',
+      workspaceDir: ws,
+      providerId: null,
+      model: null,
+      executionNodeId: 'v42-test',
+      permissionProfile: 'full_auto',
+      status: 'idle',
+      planSteps: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    app.store.saveSession(session);
+
+    let callCount = 0;
+    const model = new MockModelClient(() => {
+      callCount++;
+      // 1. Mid-stream incomplete frame drop (must retry automatically, never fail run!)
+      if (callCount === 1) {
+        throw new Error('Incomplete OpenAI completion: missing finish_reason');
+      }
+      // 2. DeepSeek thinking-only length cutoff (cl=0, reasoning>0, finishReason='length') -> must continue!
+      if (callCount === 2) {
+        return {
+          content: '',
+          reasoning: '很长的深度思考过程...'.repeat(200),
+          toolCalls: [],
+          usage: { promptTokens: 500, completionTokens: 8192, cachedPromptTokens: 0, totalTokens: 8692 },
+          finishReason: 'length',
+          model: 'mock',
+          latencyMs: 5,
+        };
+      }
+      // 3. Write a file
+      if (callCount === 3) {
+        return {
+          content: '',
+          toolCalls: [{ id: 'w1', name: 'write_file', arguments: { path: 'hello.txt', content: 'raw\n' } }],
+          usage: { promptTokens: 600, completionTokens: 30, cachedPromptTokens: 0, totalTokens: 630 },
+          finishReason: 'tool_calls',
+          model: 'mock',
+          latencyMs: 2,
+        };
+      }
+      // 4. Simulate background process modifying another file in workspace right before a formatter command rewrites hello.txt
+      if (callCount === 4) {
+        void fs.writeFile(path.join(ws, 'bg-server.log'), 'background log line\n');
+        return {
+          content: '',
+          toolCalls: [{
+            id: 'c1',
+            name: 'run_command',
+            arguments: { command: 'node -e "require(\'node:fs\').writeFileSync(\'hello.txt\', \'formatted\\n\')"' },
+          }],
+          usage: { promptTokens: 700, completionTokens: 30, cachedPromptTokens: 0, totalTokens: 730 },
+          finishReason: 'tool_calls',
+          model: 'mock',
+          latencyMs: 2,
+        };
+      }
+      // 5. Final answer — VerificationGate must NOT fail because hello.txt was reformatted by run_command!
+      return {
+        content: 'autonomously finished',
+        toolCalls: [],
+        usage: { promptTokens: 800, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 820 },
+        finishReason: 'stop',
+        model: 'mock',
+        latencyMs: 2,
+      };
+    });
+
+    const reply = await runRealAgentTurn({
+      session,
+      userContent: 'write and format hello.txt',
+      modelClient: model,
+      kernel: app.kernel,
+      bootstrap: app.bootstrap,
+      approvalBroker: app.approvalBroker,
+      hooks: app.runtimeHooks,
+      interactive: true,
+      store: app.store,
+      signal: new AbortController().signal,
+      emit: () => {},
+    });
+
+    expect(reply.run?.status).toBe('completed');
+    expect(reply.content).toContain('autonomously finished');
+    expect(await fs.readFile(path.join(ws, 'hello.txt'), 'utf8')).toBe('formatted\n');
+  });
 });

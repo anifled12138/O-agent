@@ -15,6 +15,7 @@ export function acquireRunLease({ params, runRecord }: Pick<RunContext, 'params'
     throw new Error(`无法获取会话 ${params.sessionId} 的执行租约（已有活跃运行实例）`);
   }
 
+  let validUntilMs = Date.now() + 60_000;
   const timer = setInterval(() => {
     try {
       const expiry = expiresAt();
@@ -24,7 +25,13 @@ export function acquireRunLease({ params, runRecord }: Pick<RunContext, 'params'
         if (lease?.runId !== runId || lease.ownerRuntimeId !== kernel.runtimeId || lease.expiresAt !== expiry)
           throw new Error('Lease renewal readback failed');
       }
+      validUntilMs = Date.parse(expiry);
     } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      // Tolerate brief SQLite WAL lock contention as long as our lease still has comfortable margin.
+      if (/SQLITE_BUSY|database is locked/i.test(msg) && Date.now() < validUntilMs - 5_000) {
+        return;
+      }
       clearInterval(timer);
       stop.abort(new LeaseLost('运行租约续期失败：' + String(error), { cause: error }));
     }

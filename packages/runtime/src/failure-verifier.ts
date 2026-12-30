@@ -40,7 +40,7 @@ export function classifyToolFailure(errorMsg: string, _toolName?: string): Runti
   if (/timeout|timed out|超时|etimedout|aborted/.test(lower)) {
     return 'timeout';
   }
-  if (/econnreset|econnrefused|enotfound|eai_again|enetunreach|ehostunreach|fetch failed|http\s*(?:408|429|5\d\d)\b|und_err_socket|epipe|overloaded|socket hang up|interrupted .*stream|stream (?:dropped|interrupted)|network error|terminated/.test(lower)) {
+  if (/econnreset|econnrefused|econnaborted|enotfound|eai_again|enetunreach|ehostunreach|fetch failed|http\s*(?:408|429|5\d\d)\b|und_err_socket|epipe|overloaded|socket hang up|interrupted .*stream|stream (?:dropped|interrupted)|incomplete .*(?:completion|tool call)|missing finish_reason|invalid .*stream frame|empty sse stream|sse error|rate[_ -]?limit|resource_exhausted|bad_gateway|service_unavailable|server_error|network error|terminated/.test(lower)) {
     return 'transient_network';
   }
   if (/enoent|not found|不存在|未找到/.test(lower)) {

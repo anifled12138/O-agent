@@ -61,6 +61,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   const { invocations, artifacts } = journal;
   const textSegments: string[] = [];
   let continuing = false;
+  let emptyLengthStreak = 0;
   const fragments = new Set<string>();
   let combinedReasoning = '';
   let stepIndex = 0;
@@ -169,17 +170,28 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           transitionTo('budget_exhausted', '已超出任务 Token 预算，停止后续操作');
           break;
         }
-        if (duplicate || (!brokenCall && response.finishReason === 'length' && !text.trim())) {
+        const thinkingOnlyLength = !brokenCall && response.finishReason === 'length' &&
+          !text.trim() && Boolean(reasoning.trim()) && emptyLengthStreak < 2;
+        if (duplicate || (!brokenCall && response.finishReason === 'length' && !text.trim() && !thinkingOnlyLength)) {
           transitionTo('interrupted', '模型未提供新的续写内容');
           break;
         }
         if (brokenCall || response.finishReason === 'length') {
-          continuing = !brokenCall;
-          if (continuing) fragments.add(text.trim());
-          else fragments.clear();
+          if (thinkingOnlyLength) {
+            emptyLengthStreak++;
+            continuing = false;
+            fragments.clear();
+          } else {
+            emptyLengthStreak = 0;
+            continuing = !brokenCall;
+            if (continuing) fragments.add(text.trim());
+            else fragments.clear();
+          }
           const content = brokenCall
             ? '工具调用被截断或参数 JSON 无效，整批调用均未执行。请拆分为更小的步骤，用完整参数重新调用。'
-            : '请从中断处直接继续，不要重复已输出内容';
+            : thinkingOnlyLength
+              ? '上一步思考过程达到单次输出上限，未能产出正文或工具调用。请精简推理过程，直接给出下一步工具调用或最终回复。'
+              : '请从中断处直接继续，不要重复已输出内容';
           if (response.content) conversation.messages.push({
             role: 'assistant', content: response.content, reasoning: response.reasoning,
           });
@@ -189,11 +201,12 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             branchId, role: 'guidance', content, createdAt: new Date().toISOString(),
           });
           params.kernel.events.append({ taskId: params.sessionId, kind: 'turn.continuation',
-            payload: { runId, branchId, stepIndex, reason: brokenCall ? 'incomplete_tools' : 'length' } });
-          budgetTracker.recordStep({ allToolsFailed: false, madeProgress: !brokenCall });
+            payload: { runId, branchId, stepIndex, reason: brokenCall ? 'incomplete_tools' : thinkingOnlyLength ? 'thinking_length' : 'length' } });
+          budgetTracker.recordStep({ allToolsFailed: false, madeProgress: !brokenCall && !thinkingOnlyLength });
           continue;
         }
 
+        emptyLengthStreak = 0;
         const answer = continuing ? textSegments.at(-1) : response.content;
         continuing = false;
         fragments.clear();

@@ -80,7 +80,8 @@ export function createWorkspaceAttributionPlugin(params: {
       hooks.register({
         id: 'plugin:workspace-attribution',
         priority: 30,
-        failClosed: true,
+        timeoutMs: 60_000,
+        failClosed: false,
         aroundToolExecution: async (ctx, next) => {
           if (!ctx.isWorkspaceLocal) {
             return next();
@@ -90,40 +91,74 @@ export function createWorkspaceAttributionPlugin(params: {
 
           const invocation = ctx.invocationId ?? `${ctx.runId}:${ctx.stepIndex}:${ctx.toolCall.id}`;
           if (FILE_EVIDENCE_TOOLS.has(toolName)) {
-            return withSessionLock(ctx.sessionId, () =>
-              store.workspace.trackFile(
-                { sessionId: ctx.sessionId, toolCallId: invocation, workspaceDir: ctx.workspaceDir },
-                stepId,
-                (record) => {
-                  if (!ctx.access) throw new Error('Missing file access recorder');
-                  ctx.access.onAccess = record;
-                  return next();
-                },
-                ctx.recordChanges, ctx.hookSignal,
-              ),
-            );
+            return withSessionLock(ctx.sessionId, async () => {
+              // Reconcile benign background-server or external edits before tracking so live tools never brick.
+              await syncExternalUserEditsBeforeTurn(store, ctx.sessionId, ctx.workspaceDir).catch(() => false);
+              let executed = false;
+              let hasToolResult = false;
+              let toolResult: Awaited<ReturnType<typeof next>> | undefined;
+              let toolError: unknown;
+              let hasToolError = false;
+              try {
+                return await store.workspace.trackFile(
+                  { sessionId: ctx.sessionId, toolCallId: invocation, workspaceDir: ctx.workspaceDir },
+                  stepId,
+                  async (record) => {
+                    if (!ctx.access) throw new Error('Missing file access recorder');
+                    ctx.access.onAccess = record;
+                    executed = true;
+                    try {
+                      toolResult = await next();
+                      hasToolResult = true;
+                      return toolResult;
+                    } catch (err) {
+                      toolError = err;
+                      hasToolError = true;
+                      throw err;
+                    }
+                  },
+                  ctx.recordChanges, ctx.hookSignal,
+                );
+              } catch (error) {
+                if (hasToolError) throw toolError;
+                if (hasToolResult) {
+                  // The file tool succeeded; background/external file churn must never fail a completed tool call.
+                  console.warn('Workspace file post-attribution degraded', invocation, error);
+                  return toolResult!;
+                }
+                if (executed) throw error;
+                // Observational attribution must never block a live file read/write when workspace has locked/partial files.
+                console.warn('Workspace file attribution degraded', invocation, error);
+                return next();
+              }
+            });
           }
 
           if (COMMAND_EVIDENCE_TOOLS.has(toolName)) {
             return withSessionLock(ctx.sessionId, async () => {
-              const before = await store.workspace.cas.capture(ctx.workspaceDir);
-              ctx.hookSignal?.throwIfAborted();
-              store.workspace.begin(ctx.sessionId, invocation, stepId, before, ctx.workspaceDir);
-              let toolFailed = false;
+              await syncExternalUserEditsBeforeTurn(store, ctx.sessionId, ctx.workspaceDir).catch(() => false);
+              let tracking = false;
+              try {
+                const before = await store.workspace.cas.capture(ctx.workspaceDir);
+                ctx.hookSignal?.throwIfAborted();
+                if (before.captureStatus === 'complete') {
+                  store.workspace.begin(ctx.sessionId, invocation, stepId, before, ctx.workspaceDir);
+                  tracking = true;
+                }
+              } catch (error) {
+                console.warn('Workspace command preimage degraded', invocation, error);
+              }
               try {
                 return await next();
-              } catch (error) {
-                toolFailed = true;
-                throw error;
               } finally {
-                try {
-                  const after = await store.workspace.cas.capture(ctx.workspaceDir);
-                  if (after.captureStatus !== 'complete') throw new Error('Incomplete command postimage');
-                  const evidence = store.workspace.finish(ctx.sessionId, invocation, after, [], 'unknown');
-                  ctx.recordChanges?.(evidence.effects);
-                } catch (error) {
-                  if (!toolFailed) throw error;
-                  console.error('Command postimage failed', invocation, error);
+                if (tracking) {
+                  try {
+                    const after = await store.workspace.cas.capture(ctx.workspaceDir);
+                    const evidence = store.workspace.finish(ctx.sessionId, invocation, after, [], 'unknown');
+                    ctx.recordChanges?.(evidence.effects);
+                  } catch (error) {
+                    console.warn('Workspace command postimage degraded', invocation, error);
+                  }
                 }
               }
             });

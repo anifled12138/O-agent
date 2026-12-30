@@ -222,7 +222,11 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
           if (result?.timedOut) throw new Error(execRes.summary ?? 'Command timed out');
           throw new Error(`Command failed (exitCode=${result?.exitCode ?? 'unknown'}): ${detail}`);
         }
-        if (!acceptedInBackground) commandFailures.clear();
+        if (!acceptedInBackground) {
+          commandFailures.clear();
+          // Shell commands (formatters, linters, builds) can legitimately rewrite previously edited files.
+          expectedDigests.clear();
+        }
       }
       if (tc.name === 'read_file' && typeof effectiveArgs.path === 'string') {
         const digest = (execRes.output as { digest?: string } | null)?.digest;

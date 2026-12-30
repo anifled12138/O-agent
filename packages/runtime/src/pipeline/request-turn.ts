@@ -48,7 +48,11 @@ export async function requestTurn(
       if (error.overflow) {
         const { calibration, units } = prompt;
         calibration.overflow(units, contextWindow, error.message, prompt.omitOutputLimit ? undefined : allowance.maxTokens);
-        const result = await compact({}, true);
+        let result = await compact({}, true);
+        if (!result.compacted) {
+          // Emergency fallback: if keeping the latest group couldn't shrink below window, fold everything locally.
+          result = await compact({ keepRecentCount: 0, localOnly: true }, true);
+        }
         if (result.compacted) {
           prompt = refresh();
           unchangedOverflow = false;
