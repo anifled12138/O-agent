@@ -47,6 +47,49 @@ function getDataDir() {
   return path.join(app.getPath('userData'), 'data');
 }
 
+function getDesktopEndpointPath() {
+  return path.join(getDataDir(), 'desktop-endpoint.json');
+}
+
+function writeDesktopEndpoint(port) {
+  if (smoke) return;
+  try {
+    const dataDir = getDataDir();
+    fs.mkdirSync(dataDir, { recursive: true });
+    const endpointPath = getDesktopEndpointPath();
+    const tmpPath = `${endpointPath}.${process.pid}.tmp`;
+    const payload = JSON.stringify(
+      {
+        pid: process.pid,
+        backendPid: backendChild?.pid ?? null,
+        port,
+        url: `http://127.0.0.1:${port}`,
+        token: backendToken,
+        dataDir,
+        startedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    );
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, endpointPath);
+  } catch (err) {
+    console.warn('[O-Agent Desktop] Failed to write desktop-endpoint.json:', err);
+  }
+}
+
+function removeDesktopEndpoint() {
+  try {
+    const endpointPath = getDesktopEndpointPath();
+    if (!fs.existsSync(endpointPath)) return;
+    const raw = JSON.parse(fs.readFileSync(endpointPath, 'utf8'));
+    if (raw && raw.pid && raw.pid !== process.pid) return;
+    fs.rmSync(endpointPath, { force: true });
+  } catch {
+    // Ignore cleanup errors on shutdown
+  }
+}
+
 function resolveRuntimePaths() {
   if (app.isPackaged) {
     const runtimeRoot = path.join(process.resourcesPath, 'runtime');
@@ -168,6 +211,7 @@ function startManagedBackend(port) {
   child.once('close', (code, signal) => {
     if (backendChild !== child) return;
     backendChild = null;
+    removeDesktopEndpoint();
     session.defaultSession.webRequest.onBeforeSendHeaders(null);
     if (isQuitting) return;
     startupError ||= '本地服务意外退出 / ' + (signal ?? code);
@@ -179,6 +223,7 @@ function startManagedBackend(port) {
 }
 
 function stopManagedBackend() {
+  removeDesktopEndpoint();
   if (!backendChild) return Promise.resolve();
   const child = backendChild;
   backendChild = null;
@@ -500,6 +545,7 @@ async function launch() {
     backendChild = startManagedBackend(backendPort);
     if (!(await waitForHealth(backendPort)) || !backendChild)
       throw Error(startupError || '服务启动或鉴权检查超时，请检查本地数据库和事件链。');
+    writeDesktopEndpoint(backendPort);
     if (mainWindow && !mainWindow.isDestroyed()) showOnReady = mainWindow.isVisible();
     mainWindow?.destroy();
     await createWindow(backendPort);

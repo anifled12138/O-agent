@@ -9,34 +9,44 @@ import { chat } from './cli/chat.js';
 import { doctor } from './cli/doctor.js';
 import { evaluate } from './cli/eval.js';
 import { ecosystem } from './cli/ecosystem.js';
+import {
+  discoverLiveEndpoint,
+  dispatchLiveCommand,
+  LIVE_ONLY_COMMANDS,
+  LiveDesktopClient,
+} from './cli/attach.js';
 
 export { exitCodeForRunStatus } from './cli/run.js';
 
 const help = [
-  'O-Agent terminal and headless CLI',
+  'O-Agent terminal, live-attach Desktop/Cloud control & headless CLI',
+  '  Auto-attaches to running O-Agent Desktop (via desktop-endpoint.json) or --url <url> [--token <tok>];',
+  '  pass --standalone to force isolated local headless mode.',
+  '',
+  '  o-agent status [--json]',
+  '  o-agent sessions [list|show <id>|new|delete <id>] [--json]',
   '  o-agent run [--prompt "<task>"] [--session <id>|--resume <id>] [--json|--jsonl] [--allow-all]',
   '  o-agent resume <sessionId> [--prompt "<task>"] [--json|--jsonl] [--allow-all]',
+  '  o-agent steer <sessionId> --prompt "<text>" [--mode steer|follow_up] [--json]',
+  '  o-agent stop <sessionId> [--json]',
+  '  o-agent compact <sessionId> [--focus "<text>"] [--json]',
+  '  o-agent slash <sessionId> <compact|status|diff|new> [--json]',
+  '  o-agent ext [list|status <id>|fork-dev <id>|scaffold <id> --name "<n>"|set <id> --enable/--disable/--dev-on/--dev-off/--trust/--untrust|publish <id>|delete-dev <id>] [--json]',
+  '  o-agent tools [list] [--json]',
+  '  o-agent appearance [get|set --body \'{...}\'] [--json]',
+  '  o-agent settings [get] [--json]',
+  '  o-agent api <GET|POST|PUT|PATCH|DELETE> <path> [--body \'{...}\']',
   '  o-agent chat [--session <id>|--resume <id>]',
-  '    --workspace <dir> --provider <id> --model <name> --effort <level>',
-  '    --max-steps <n> --max-tokens <n> --max-model-requests <n> --max-wall-ms <n>',
-  '    Pipe a task or additional context on stdin. A pipe idle for 10s fails without dispatch.',
-  '    --allow-all applies full_auto policy to headless approvals. Remaining asks are denied.',
-  '    JSONL streams runtime events ending in done with runStatus. Chat accepts /status /compact /exit /quit.',
-  '    Run exit codes are 0 completed, 2 budget exhausted, 3 awaiting input, 1 otherwise.',
   '  o-agent doctor [--json]',
   '  o-agent eval [--suite v3-regression|omemory-bench] [--json]',
-  '  o-agent plugins list [--json]',
-  '  o-agent plugins import <bundle.json> [--approve] [--json]',
-  '  o-agent plugins rollback <pluginId> <version> [--json]',
-  '  o-agent plugins uninstall <pluginId> [--json]',
+  '  o-agent plugins [list|import <bundle.json>|rollback <id> <ver>|uninstall <id>] [--json]',
   '  o-agent mcp list [--json]',
-  '  o-agent memory list [--scope user|project|workspace|session] [--json]',
-  '  o-agent memory search <query> [--limit 10] [--json] (all card states and scopes)',
+  '  o-agent memory [list|search <query>] [--json]',
   '  o-agent events [--verify] [--limit 20]',
   '  o-agent runs --session <id> [--limit 20]',
   '  o-agent profile-export [--out <file.json>]',
   '  o-agent profile-import --in <file.json>',
-  'All commands accept --data-dir <dir> or HARNESS_DATA_DIR.',
+  'All commands accept --data-dir <dir>, --url <url>, --token <tok>, or --standalone.',
 ].join('\n');
 
 async function dispatch(app: CliApp, args: Args) {
@@ -100,6 +110,19 @@ async function main() {
     return 0;
   }
   if (args.jsonl && command !== 'run' && command !== 'resume') throw Error('--jsonl requires run or resume');
+
+  // Auto-attach to a running Desktop or Cloud O-Agent daemon when available (unless --standalone)
+  const liveEndpoint = await discoverLiveEndpoint(args);
+  if (liveEndpoint) {
+    const client = new LiveDesktopClient(liveEndpoint);
+    const liveExit = await dispatchLiveCommand(client, args);
+    if (liveExit !== null) return liveExit;
+  } else if (LIVE_ONLY_COMMANDS.has(command)) {
+    throw Error(
+      `Command "${command}" requires a running O-Agent Desktop or --url <http://host:port> endpoint (no active desktop-endpoint.json found).`,
+    );
+  }
+
   const dataDir = path.resolve(flags['data-dir'] || process.env.HARNESS_DATA_DIR || 'data-v2');
   if (command === 'doctor') return doctor(dataDir, args);
   if (command === 'eval') return evaluate(dataDir, args);

@@ -4,8 +4,12 @@ const toggle = { type: 'boolean' } as const;
 const value = { type: 'string' } as const;
 const options = {
   json: toggle, jsonl: toggle, 'allow-all': toggle, verify: toggle, approve: toggle, help: toggle,
-  'data-dir': value, session: value, resume: value, prompt: value, workspace: value,
+  standalone: toggle, enable: toggle, disable: toggle, 'dev-on': toggle, 'dev-off': toggle,
+  trust: toggle, untrust: toggle,
+  'data-dir': value, url: value, token: value, session: value, resume: value, prompt: value, workspace: value,
   provider: value, model: value, effort: value, limit: value, scope: value, suite: value, in: value, out: value,
+  body: value, mode: value, focus: value, name: value, description: value, version: value,
+  title: value, permission: value, args: value,
   'max-steps': value, 'max-tokens': value, 'max-model-requests': value, 'max-wall-ms': value,
 };
 
