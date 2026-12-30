@@ -23,7 +23,7 @@ let showOnReady = !silent;
 
 // Enforce single desktop instance — exit immediately if another instance holds the lock
 if (process.platform === 'win32') {
-  app.setAppUserModelId('com.oagent.desktop');
+  app.setAppUserModelId('dev.oagent.harness');
 }
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
