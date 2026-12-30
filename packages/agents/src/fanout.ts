@@ -1,7 +1,8 @@
+import { availableParallelism } from 'node:os';
 import { newId } from '@harness/protocol';
-import { createAgentTask, executeTask, type AgentTask, type Execution } from './runner.js';
+import { BudgetExceeded, deadlineSignal, createAgentTask, executeTask, type AgentTask, type Execution } from './runner.js';
 import { TaskWorktree, type MergePolicy, type WorktreeMergeResult } from './worktree.js';
-import type { Role } from './roles.js';
+import { allowance, type Role } from './roles.js';
 
 export type FanOutBudget = Pick<Role, 'maxSteps' | 'maxTokens' | 'timeoutMs'>;
 export interface FanOutTask {
@@ -35,15 +36,56 @@ export interface FanOutResult {
 
 export type FanOutService = (options: Omit<FanOutOptions, 'kernel' | 'hooks'>) => Promise<FanOutResult>;
 
-function validateBudget(budget: FanOutBudget) {
-  for (const value of [budget.maxSteps, budget.maxTokens, budget.timeoutMs])
-    if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid subagent budget');
-  if (budget.timeoutMs > 2 ** 31 - 1) throw new Error('Invalid timeoutMs');
-}
+// Reserve only the next request. Return the unused part immediately on settlement.
+// Keep one first turn for each unstarted job while the parent has enough steps.
+class LiveBudget {
+  private steps: number;
+  private tokens: number;
+  private pending: number;
+  private inFlight = 0;
+  private readonly waiters = new Set<() => void>();
 
-// Reserve disjoint shares up front, so workers cannot spend the same allowance.
-function share(remaining: number, count: number, index: number) {
-  return Math.floor(remaining / count) + Number(index < remaining % count);
+  constructor(parent: FanOutBudget, jobs: number) {
+    this.steps = parent.maxSteps ?? Infinity;
+    this.tokens = parent.maxTokens ?? Infinity;
+    this.pending = jobs;
+  }
+
+  private readonly started = new Set<AgentTask>();
+
+  finish(task: AgentTask) {
+    if (!this.started.delete(task)) this.pending--;
+  }
+
+  async reserve(task: FanOutTaskResult, input: number, signal: AbortSignal) {
+    while (this.tokens <= input && this.inFlight) {
+      signal.throwIfAborted();
+      await new Promise<void>(resolve => {
+        const wake = () => {
+          this.waiters.delete(wake);
+          signal.removeEventListener('abort', wake);
+          resolve();
+        };
+        this.waiters.add(wake);
+        signal.addEventListener('abort', wake, { once: true });
+      });
+    }
+    signal.throwIfAborted();
+    if (this.steps <= (task.steps ? this.pending : 0)) throw new BudgetExceeded('max_steps');
+    if (this.tokens <= input) throw new BudgetExceeded('max_total_tokens');
+    const contenders = Math.max(1, this.pending + Number(task.steps > 0));
+    const grant = Number.isFinite(this.tokens)
+      ? Math.max(input + 1, Math.floor(this.tokens / contenders)) : undefined;
+    if (!task.steps) { this.pending--; this.started.add(task); }
+    this.steps--;
+    this.tokens -= grant ?? 0;
+    this.inFlight++;
+    return { tokens: grant, settle: (used: number) => {
+      this.tokens += (grant ?? 0) - used;
+      this.inFlight--;
+      for (const wake of this.waiters) wake();
+    } };
+  }
 }
 
 function fail(task: AgentTask, error: string, cancelled = false) {
@@ -53,42 +95,32 @@ function fail(task: AgentTask, error: string, cancelled = false) {
 }
 
 export async function runFanOutSubagents(options: FanOutOptions): Promise<FanOutResult> {
-  const { parentBudget, maxConcurrency = 3, mergePolicy = 'atomic_all', tasks: jobs } = options;
+  const { parentBudget, maxConcurrency = availableParallelism(), mergePolicy = 'atomic_all', tasks: jobs } = options;
   if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1 || !jobs.length)
     throw new Error('Expected tasks and positive maxConcurrency');
   if (mergePolicy !== 'atomic_all' && mergePolicy !== 'skip_conflicting') throw new Error('Invalid merge policy');
-  validateBudget(parentBudget);
-  const deadline = performance.now() + parentBudget.timeoutMs;
-  const timeout = AbortSignal.timeout(parentBudget.timeoutMs);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-  const tasks: FanOutTaskResult[] = jobs.map(({ role, prompt }, i) => {
-    validateBudget(role);
+  const tasks: FanOutTaskResult[] = jobs.map(({ role, prompt }) => {
+    // Report an initial fair share for the host. This is advisory only, the live
+    // pool can lend the entire remainder to a worker after its peers finish.
+    const fair = (key: 'maxSteps' | 'maxTokens') => allowance(key, role[key], parentBudget[key] === undefined
+      ? undefined : Math.ceil(parentBudget[key] / jobs.length));
     return {
       ...createAgentTask(newId('sub'), options.sessionId, role, prompt),
-      budget: {
-        maxSteps: Math.min(role.maxSteps, share(parentBudget.maxSteps, jobs.length, i)),
-        maxTokens: Math.min(role.maxTokens, share(parentBudget.maxTokens, jobs.length, i)),
-        timeoutMs: Math.min(role.timeoutMs, parentBudget.timeoutMs),
-      },
+      budget: { maxSteps: fair('maxSteps'), maxTokens: fair('maxTokens'),
+        timeoutMs: allowance('timeoutMs', role.timeoutMs, parentBudget.timeoutMs) },
     };
   });
+  for (const key of ['maxSteps', 'maxTokens', 'timeoutMs'] as const) allowance(key, parentBudget[key]);
+  const pool = new LiveBudget(parentBudget, jobs.length);
+  const timeout = deadlineSignal(parentBudget.timeoutMs);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
   const trees = new Map<FanOutTaskResult, TaskWorktree>();
   let next = 0;
   async function worker() {
     while (next < jobs.length) {
       const i = next++;
       const task = tasks[i];
-      const { budget } = task;
-      budget.timeoutMs = Math.max(0, Math.min(budget.timeoutMs, Math.floor(deadline - performance.now())));
-      if (options.signal?.aborted) {
-        fail(task, 'cancelled', true);
-        continue;
-      }
-      if (!budget.maxSteps || !budget.maxTokens || !budget.timeoutMs || timeout.aborted) {
-        fail(task, 'budget_exhausted: parent allowance');
-        continue;
-      }
-      const role = { ...jobs[i].role, ...budget };
+      const role = jobs[i].role;
       const worktree = role.mode === 'writable_worktree' ? new TaskWorktree(options.workspaceDir) : undefined;
       if (worktree) trees.set(task, worktree);
       try {
@@ -97,11 +129,15 @@ export async function runFanOutSubagents(options: FanOutOptions): Promise<FanOut
         await executeTask({
           task, role, worktree, signal, model: jobs[i].model, kernel: options.kernel, hooks: options.hooks,
           workspaceDir: options.workspaceDir, nodeId: options.nodeId,
+          pool: { reserve: (input, signal) => pool.reserve(task, input, signal) },
           authorize: (...args) => options.authorize(...args, task),
         });
-        if (timeout.aborted) fail(task, 'budget_exhausted: parent timeout');
       } catch (error) {
         fail(task, String(error));
+      } finally {
+        pool.finish(task);
+        if (task.budget.maxSteps !== undefined) task.budget.maxSteps = Math.max(task.budget.maxSteps, task.steps);
+        if (task.budget.maxTokens !== undefined) task.budget.maxTokens = Math.max(task.budget.maxTokens, task.usage.totalTokens);
       }
     }
   }
@@ -109,17 +145,21 @@ export async function runFanOutSubagents(options: FanOutOptions): Promise<FanOut
   try {
     await Promise.all(Array.from({ length: Math.min(maxConcurrency, jobs.length) }, worker));
     const ready = tasks.filter(t => trees.has(t) && t.status === 'completed');
-    if (mergePolicy === 'atomic_all' && tasks.some(t => t.status !== 'completed')) {
+    if (mergePolicy === 'atomic_all' && tasks.some(t => t.mode === 'writable_worktree' && t.status !== 'completed')) {
       for (const task of ready) fail(task, 'Atomic merge blocked by failed subagent', signal.aborted);
     } else {
       const merges = await TaskWorktree.mergeBatch(ready.map(t => trees.get(t)!), mergePolicy, { signal });
       for (const [i, merge] of merges.entries()) {
         const task = ready[i];
         task.merge = merge;
-        if (!merge.applied) fail(task, merge.error ?? merge.conflicts[0]?.reason ?? 'Merge failed', signal.aborted);
+        if (!merge.applied) {
+          fail(task, merge.error ?? merge.conflicts[0]?.reason ?? 'Merge failed', signal.aborted);
+          if (signal.reason instanceof BudgetExceeded) task.status = 'budget_exhausted';
+        }
       }
     }
   } finally {
+    timeout.dispose();
     // Never interrupt cleanup with the parent deadline. Drain every tree even
     // if another cleanup fails; retain paths only for actionable diagnostics.
     for (const [task, tree] of trees) {
@@ -135,6 +175,6 @@ export async function runFanOutSubagents(options: FanOutOptions): Promise<FanOut
   const errors = tasks.flatMap(t => t.error ? [t.error] : []);
   const conflicts = tasks.flatMap(t => t.merge?.conflicts ?? []);
   const status = !errors.length ? 'completed' : options.signal?.aborted ? 'cancelled'
-    : timeout.aborted || errors.some(e => e.includes('budget_exhausted')) ? 'budget_exhausted' : 'failed';
+    : timeout.signal.aborted || tasks.some(t => t.status === 'budget_exhausted') ? 'budget_exhausted' : 'failed';
   return { status, tasks, conflicts, errors };
 }

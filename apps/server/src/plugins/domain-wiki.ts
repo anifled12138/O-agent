@@ -5,15 +5,16 @@ import type { ExperienceNote, HarnessStore } from '../store.js';
 
 export type WikiLookup = (query: string, capabilities: CapabilityContract[], remote: boolean) => Promise<ExperienceNote[]>;
 
-// SQLite owns revisions. Build a transient retrieval index for this turn.
+// Keep local and remote indexes separate. Share in-flight rebuilds for the same revision.
 export function wikiPlugin(store: HarnessStore, runtimeKind: 'local' | 'cloud'): KernelPlugin {
   return { id: 'core:domain-wiki', name: '领域知识检索', provides: ['wiki.lookup'],
     setup(kernel, scope) {
-      kernel.provideService<WikiLookup>(scope, 'wiki.lookup', async (query, caps, remote) => {
+      const cache = new Map<boolean, { revision: string; index: ReturnType<typeof build> }>();
+      async function build(remote: boolean) {
         const engine = new DomainWikiEngine(kernel);
         // Preserve legacy environment constraints, but use the reviewed SOP text and lifecycle after import.
         const notes = new Map(store.memory.wikiNotes(store.listNotes())
-          .filter(n => n.title.length + n.content.length + 8 <= 3000).map(n => [n.id, n]));
+          .map(n => [n.id, n]));
         for (const n of notes.values()) {
           if (remote && (n.envConstraints?.os?.length || n.envConstraints?.runtimeKind?.length)) continue;
           await engine.upsertEntry({
@@ -23,19 +24,22 @@ export function wikiPlugin(store: HarnessStore, runtimeKind: 'local' | 'cloud'):
             sopSteps: [{ order: 1, title: n.title, goal: n.content, effectClass: 'read_only', dependsOnOrders: [] }],
           });
         }
-        const hits = engine.retrieve({ query, topK: 3, availableCapabilities: caps.flatMap(c => [c.name, c.id]),
+        return { engine, notes };
+      }
+      kernel.provideService<WikiLookup>(scope, 'wiki.lookup', async (query, caps, remote) => {
+        const revision = store.memory.wikiRevision();
+        let cached = cache.get(remote);
+        if (cached?.revision !== revision) {
+          const index = build(remote);
+          cached = { revision, index };
+          cache.set(remote, cached);
+          index.catch(() => { if (cache.get(remote)?.index === index) cache.delete(remote); });
+        }
+        const { engine, notes } = await cached.index;
+        const hits = engine.retrieve({ query, availableCapabilities: caps.flatMap(c => [c.name, c.id]),
           env: { os: process.platform, arch: process.arch, runtimeKind, nodeVersion: process.version,
             installedCapabilitiesDigest: computeDigest(caps.map(c => c.digest)) } });
-        const selected: ExperienceNote[] = [];
-        let remaining = 3000;
-        for (const { entry } of hits) {
-          const note = notes.get(entry.id)!;
-          const size = note.title.length + note.content.length + 8;
-          if (size > remaining) continue;
-          remaining -= size;
-          selected.push(note);
-        }
-        return selected;
+        return hits.map(({ entry }) => structuredClone(notes.get(entry.id)!));
       });
     },
   };

@@ -1,6 +1,10 @@
 // Keep the full spelling beside subwords. The SQLite tokenizer treats _-./:\ as token characters.
 const lexemes = /\p{Script=Han}+|(?:[A-Za-z]:)?[./\\]*[a-zA-Z0-9_]+(?:[-./:\\]+[a-zA-Z0-9_]+)*/gu;
 
+export function literalTerms(text: string) {
+  return [...new Set(Array.from(text.matchAll(lexemes), ([part]) => part.toLowerCase()))];
+}
+
 function* terms(text: string, indexing: boolean) {
   for (const [part] of text.matchAll(lexemes)) {
     if (/^\p{Script=Han}/u.test(part)) {
@@ -12,7 +16,6 @@ function* terms(text: string, indexing: boolean) {
       continue;
     }
     yield part.toLowerCase();
-    if (!indexing) continue;
     for (const word of part.split(/[-./:\\_]+/)) {
       if (!word) continue;
       yield word.toLowerCase();
@@ -32,7 +35,6 @@ export function memoryQueryTerms(query: string): string[] {
   const words = new Set<string>();
   for (const word of terms(query, false)) {
     words.add(word);
-    if (words.size === 64) break;
   }
   return [...words];
 }
@@ -41,10 +43,10 @@ export function memoryQueryTerms(query: string): string[] {
 export function memoryRelevance(query: string[], indexed: string, title: string, tags: string[]) {
   const words = new Set(indexed.split(' '));
   const matches = query.filter(word => words.has(word));
+  if (!matches.length) return 0;
   const coverage = matches.length / query.length;
-  if (coverage < 0.35) return 0;
   const labels = new Set(tokenizeForFts(tags.join(' ')).split(' '));
   const heading = new Set(tokenizeForFts(title).split(' '));
-  return Math.round(100 * coverage) + matches.reduce((n, word) =>
+  return 100 * coverage + matches.reduce((n, word) =>
     n + (labels.has(word) ? 10 : 0) + (heading.has(word) ? 5 : 0), 0);
 }

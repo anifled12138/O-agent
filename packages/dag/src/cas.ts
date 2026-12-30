@@ -1,5 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
+import { availableParallelism } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { tmpdir, homedir } from 'node:os';
 import { computeDigest, sha256Hex } from '@harness/protocol';
@@ -47,9 +49,50 @@ export async function workspacePath(root: string, rel: string) {
   return abs;
 }
 
+// Give pending Windows handle releases a turn before rechecking. Persistent
+// errors on source files must still mark the manifest partial.
+async function readWorkspace(file: string) {
+  try {
+    return await fs.readFile(file);
+  } catch (error) {
+    if (!['EBUSY', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    await setImmediate();
+    return fs.readFile(file);
+  }
+}
+
+type IgnoreRule = (file: string, directory: boolean) => boolean | undefined;
+function ignoreRules(prefix: string, content: string): IgnoreRule[] {
+  const rules: IgnoreRule[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim() || line.startsWith('#')) continue;
+    const invert = line.startsWith('!');
+    const pattern = line.replace(/^!/, '').trimEnd().replace(/^\\([!#])/, '$1');
+    const directoryOnly = pattern.endsWith('/');
+    const glob = pattern.replace(/\/$/, '');
+    rules.push((file, directory) => {
+      if (directoryOnly && !directory) return;
+      const name = glob.includes('/') ? file.substring(prefix.length) : path.posix.basename(file);
+      if (path.posix.matchesGlob(name, glob.replace(/^\//, ''))) return !invert;
+    });
+  }
+  return rules;
+}
+
+// Use libuv's configured worker count for filesystem batches (default per libuv).
+const workers = Number(process.env.UV_THREADPOOL_SIZE) || 4;
+const ioWidth = Math.max(1, Math.min(availableParallelism(), workers));
+
 export class WorkspaceCAS {
   private readonly index = new Map<string, { fingerprint: string; hash: string; objectStamp: string }>();
-  constructor(readonly dir: string) {}
+  constructor(readonly dir: string, private readonly cacheEntries?: number) {
+    if (cacheEntries !== undefined && (!Number.isSafeInteger(cacheEntries) || cacheEntries < 0))
+      throw new Error('Invalid CAS cache size');
+  }
+
+  private evict(capacity: number) {
+    while (this.index.size > capacity) this.index.delete(this.index.keys().next().value!);
+  }
 
   private async stamp(file: string) {
     const s = await fs.stat(file, { bigint: true });
@@ -97,12 +140,26 @@ export class WorkspaceCAS {
       throw new Error('CAS must be outside the workspace');
     const files: Record<string, string> = Object.create(null);
     const skipped: WorkspaceManifest['skipped'] = [];
-    const walk = async (dir: string, prefix: string) => {
+    const walk = async (dir: string, prefix: string, inherited: IgnoreRule[]) => {
       const entries = await fs.readdir(dir, { withFileTypes: true });
+      let rules = inherited;
+      if (entries.some(e => e.isFile() && e.name === '.gitignore')) {
+        try {
+          const bytes = await readWorkspace(await workspacePath(real, prefix + '.gitignore'));
+          rules = inherited.concat(ignoreRules(prefix, bytes.toString('utf8')));
+        } catch (error) {
+          skipped.push({ path: prefix + '.gitignore', reason: String(error) });
+        }
+      }
       // Bound open files and avoid multiplying concurrency at nested directory levels.
       const visit = async (entry: (typeof entries)[number]) => {
         const rel = prefix + entry.name;
-        if (IGNORED_DIRS.has(entry.name.toLowerCase()) || entry.name === '.harness-tmp') {
+        let excluded = false;
+        for (const match of rules) excluded = match(rel, entry.isDirectory()) ?? excluded;
+        // Do not ignore dependency lockfiles such as yarn.lock or Cargo.lock.
+        const transient = /^(?:~\$|\.#)|^\.~lock\..*#$|^index\.lock$|\.tmp\.lock$/.test(entry.name);
+        if (IGNORED_DIRS.has(entry.name.toLowerCase()) || entry.name === '.harness-tmp' ||
+            (entry.isFile() && transient) || (excluded && entry.name !== '.gitignore')) {
           skipped.push({ path: rel, reason: 'excluded' });
           return;
         }
@@ -110,7 +167,7 @@ export class WorkspaceCAS {
           const file = await workspacePath(real, rel);
           if (entry.isDirectory()) {
             if (path.resolve(this.dir) === file) throw new Error('CAS inside workspace');
-            await walk(file, rel + '/');
+            await walk(file, rel + '/', rules);
           } else if (entry.isFile()) {
             const fingerprint = await this.stamp(file);
             const cached = this.index.get(file);
@@ -119,15 +176,18 @@ export class WorkspaceCAS {
               cached?.fingerprint === fingerprint &&
               (await this.stamp(this.object(cached.hash)).catch(() => null)) === cached.objectStamp
             ) {
+              this.index.delete(file);
+              this.index.set(file, cached);
               files[rel] = cached.hash;
               return;
             }
-            const buf = await fs.readFile(file);
+            const buf = await readWorkspace(file);
             if (fingerprint !== (await this.stamp(file))) throw new Error('changed during capture');
             const hash = await this.put(buf);
             files[rel] = hash;
-            if (this.index.size >= 100000) this.index.clear();
+            this.index.delete(file);
             this.index.set(file, { fingerprint, hash, objectStamp: await this.stamp(this.object(hash)) });
+            if (this.cacheEntries !== undefined) this.evict(this.cacheEntries);
           } else throw new Error('unsupported entry');
         } catch (err) {
           skipped.push({ path: rel, reason: String(err) });
@@ -135,11 +195,13 @@ export class WorkspaceCAS {
       };
       for (const entry of entries) if (entry.isDirectory()) await visit(entry);
       const leaves = entries.filter(e => !e.isDirectory());
-      for (let i = 0; i < leaves.length; i += 4) {
-        await Promise.all(leaves.slice(i, i + 4).map(visit));
+      for (let i = 0; i < leaves.length; i += ioWidth) {
+        await Promise.all(leaves.slice(i, i + ioWidth).map(visit));
       }
     };
-    await walk(real, '');
+    await walk(real, '', []);
+    // Default working set is the current manifest. Evict least recently used paths first.
+    this.evict(this.cacheEntries ?? Object.keys(files).length);
     skipped.sort((a, b) => a.path.localeCompare(b.path));
     return {
       files,
@@ -162,8 +224,8 @@ export class WorkspaceCAS {
       (p) => expected.files[p] !== target.files[p],
     );
     const checked = new Set<string>();
-    for (let i = 0; i < changes.length; i += 4) {
-      const checks = await Promise.allSettled(changes.slice(i, i + 4).map(async p => {
+    for (let i = 0; i < changes.length; i += ioWidth) {
+      const checks = await Promise.allSettled(changes.slice(i, i + ioWidth).map(async p => {
         await workspacePath(root, p);
         const hash = target.files[p];
         if (hash && !checked.has(hash)) {
@@ -187,7 +249,7 @@ export class WorkspaceCAS {
         const first = changes[i++];
         const batch = [first];
         if (!expected.files[first]) {
-          while (batch.length < 4 && i < changes.length) {
+          while (batch.length < ioWidth && i < changes.length) {
             const p = changes[i];
             if (expected.files[p] || path.dirname(p) !== path.dirname(first) ||
                 batch.some(b => b.toLowerCase() === p.toLowerCase())) break;

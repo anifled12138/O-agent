@@ -45,14 +45,14 @@ Git 变更由调用方提供，服务不运行 Git 命令。仅标记项目内�
 
 ## 按需召回与常驻前缀
 
-记忆仅作参考数据，绝不授予或更改权限、沙箱边界或审批策略。只读工具 `recall_memory` 绑定当前运行，和 HTTP 接口共用检索逻辑。必填 `query` 最多 4096 字符，按 ID 或时间查询时可传空字符串。`scope` 只缩小可见范围。`limit` 为 1 至 20，默认 5。
+记忆仅作参考数据，绝不授予或更改权限、沙箱边界或审批策略。只读工具 `recall_memory` 绑定当前运行，和 HTTP 接口共用检索逻辑。必填 `query`，按 ID 或时间查询时可传空字符串。`scope` 只缩小可见范围。`limit` 为 1 至 20，默认 5。
 
-- 默认 `search` 只查当前生效的 active 卡，布尔参数 `hybrid` 默认开启。按 FTS5 BM25 取当前可见的前 128 个候选，经过关键词覆盖率和衰减过滤后，用 RRF（k=60）融合 BM25 和向量余弦排名。`hybrid=false` 沿用关键词、标题和标签评分。两种模式最多扩展一跳，仅返回前 5 条索引并累计 `retrievedCount`。`totalMatched` 统计过滤后的候选和可见的一跳关联。寒暄或相关性不足返回 `zeroRecall: true` 和空数组。
+- 默认 `search` 只查当前生效的 active 卡，布尔参数 `hybrid` 默认开启。分别在当前可见范围进行 FTS5 关键词检索和向量检索，用 RRF（k=60）融合含标题与标签加权的词法排序和向量余弦排名。`hybrid=false` 沿用关键词、标题和标签评分。两种模式最多扩展一跳，按 `limit` 返回索引并累计 `retrievedCount`。`totalMatched` 统计过滤后的候选和可见的一跳关联。寒暄或相关性不足返回 `zeroRecall: true` 和空数组。
 - `read` 按 `ids` 读取正文、来源与可见关联，最多传 20 个 ID。读取累计 `usedCount` 和 `hits`。
 - `history` 按关键词或 ID 查 archived 卡及替代关系，也可传 `asOf` 查指定时间生效的 active 或 archived 卡。有效时间为左闭右开区间 `[validFrom, validTo)`，记录时间由 `recordedAt` 和 `invalidatedAt` 表示。时间使用 ISO 格式，两个结束时间可传 null 清空。替代时旧卡有效期截至新卡的 `validFrom`（默认当前时间），旧卡失效时间为本次记录时间。
 
-本地索引把脱敏后的单词、标识符子词和中文双字词映射为 128 维归一化 Float32 向量，随卡片在同一事务写入或清除。默认检索完全离线。只有显式调用 `MemoryStore.recallWithProvider(request, ctx, provider)` 才将脱敏后的查询和可见候选正文交给自定义异步函数 `EmbeddingProvider`。函数返回等维数值数组。自定义向量仅用于本次排序，不持久化。等待结束后重新检查候选。
+本地索引把脱敏后的单词、标识符子词和中文双字词映射为 128 维归一化 Float32 向量，随卡片在同一事务写入或清除。默认检索完全离线。只有显式调用 `MemoryStore.recallWithProvider(request, ctx, provider)` 才将脱敏后的查询和所有可见且有效的卡片正文交给自定义异步函数 `EmbeddingProvider`。函数返回等维数值数组。自定义向量仅用于本次排序，不持久化。等待结束后重新检查候选。
 
-`prompt.contributor.memory` 只注入已置顶、生效的 preference 和 decision，按 ID 排序。运行时 `estimateTextTokens` 估算整段上限 400，包含参考声明、换行和范围标记，放不下的条目整条跳过。没有合格条目时不注入。查询、时间戳、计数和分数均不写入前缀。
+`prompt.contributor.memory` 只注入已置顶、生效的 preference 和 decision，按 ID 排序。运行时 `estimateTextTokens` 估算整段上限 400，包含参考声明、换行和范围标记，超出前缀预算的条目由 `run.guidance` 事件列出完整 ID，仍可按 ID 读取。没有合格条目时不注入。查询、时间戳、计数和分数均不写入前缀。
 
 人工记忆不会因闲置过期。自动经验闲置满 30 天后停用，每次历史命中增加 3 天，最长 90 天。至少两次反例且反例率达到 50% 时也会停用。`staleReason` 标明 `idle` 或 `counterexamples`，显式重新启用可恢复使用。

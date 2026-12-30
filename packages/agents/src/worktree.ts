@@ -1,20 +1,31 @@
 import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { lstatSync } from 'node:fs';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { applyTransaction, snapshot, type Change } from './transaction.js';
 
-const exec = promisify(execFile);
-
 async function git(cwd: string, args: string[], signal?: AbortSignal) {
-  const { stdout } = await exec('git', ['--no-optional-locks', '-c', 'core.hooksPath=', '-c', 'core.quotePath=false', ...args], {
-    cwd, windowsHide: true, signal, timeout: 60000, maxBuffer: 8 * 1024 * 1024,
+  signal?.throwIfAborted();
+  const child = spawn('git', ['--no-optional-locks', '-c', 'core.hooksPath=', '-c', 'core.quotePath=false', ...args],
+    { cwd, windowsHide: true, signal, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '', diagnostics = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { diagnostics += chunk; });
+  return new Promise<string>((resolve, reject) => {
+    let failure: Error | undefined;
+    child.on('error', error => { failure = error; });
+    child.on('close', code => {
+      if (failure || code !== 0) reject(failure ?? new Error(diagnostics || 'git exited ' + code));
+      else resolve(output);
+    });
   });
-  return stdout;
+}
+
+function canonical(file: string) {
+  return process.platform === 'win32' ? file.toLowerCase() : file;
 }
 
 const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color',
@@ -55,7 +66,7 @@ export class TaskWorktree {
   async open(signal: AbortSignal) {
     if (this.base) throw new Error('Worktree already opened');
     const top = (await git(this.root, ['rev-parse', '--show-toplevel'], signal)).trim();
-    if (await realpath(top) !== await realpath(this.root)) throw new Error('可写任务必须使用 Git 仓库根目录');
+    if (canonical(await realpath(top)) !== canonical(await realpath(this.root))) throw new Error('可写任务必须使用 Git 仓库根目录');
     this.base = (await git(this.root, ['rev-parse', '--verify', 'HEAD'], signal)).trim();
     signal.throwIfAborted();
     // Let git finish its atomic registration before checking cancellation.
@@ -88,7 +99,11 @@ export class TaskWorktree {
   async review(signal: AbortSignal) {
     const files = await this.files(signal);
     const patch = await git(this.dir, [...diff, this.base, '--'], signal);
-    return { baseSha: this.base, files, patch: patch.slice(0, 64000), truncated: patch.length > 64000 };
+    // Git's text review omits binary payloads. Provide the apply-ready version alongside it.
+    const truncated = files.some(file => file.binary);
+    const binaryPatch = truncated
+      ? await git(this.dir, [...diff, '--binary', '--full-index', this.base, '--'], signal) : undefined;
+    return { baseSha: this.base, files, patch, truncated, binaryPatch };
   }
 
   async mergeBack(options: WorktreeMergeOptions = {}): Promise<WorktreeMergeResult> {
@@ -116,7 +131,7 @@ export class TaskWorktree {
     const root = trees[0].root;
     try {
       for (const [i, tree] of trees.entries()) {
-        if (tree.root !== root) throw new Error('Cannot merge different repositories');
+        if (canonical(tree.root) !== canonical(root)) throw new Error('Cannot merge different repositories');
         results[i].files = await tree.files(signal);
       }
       const plans = results.map((): Change[] => []);

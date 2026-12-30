@@ -115,17 +115,24 @@ export function findNearestParentCheckpoint(
   graph: DAGGraph,
   nodeId: string,
 ): { parentNodeId: string; checkpointId: string } | null {
-  const incoming = graph.edges.filter((e) => e.to === nodeId);
-  for (const edge of incoming) {
-    const parent = graph.nodes[edge.from];
-    if (parent?.status === 'succeeded' && parent.checkpointId && graph.checkpoints[parent.checkpointId]) {
-      return { parentNodeId: parent.id, checkpointId: parent.checkpointId };
-    }
+  const incoming = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    const parents = incoming.get(edge.to) ?? [];
+    parents.push(edge.from);
+    incoming.set(edge.to, parents);
   }
-  // Fallback: latest committed checkpoint across non-invalidated predecessors
-  const checkpoints = Object.values(graph.checkpoints).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  if (checkpoints.length > 0) {
-    return { parentNodeId: checkpoints[0].nodeId, checkpointId: checkpoints[0].id };
+  const visited = new Set([nodeId]);
+  const queue = [nodeId];
+  for (const current of queue) {
+    for (const id of incoming.get(current) ?? []) {
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const parent = graph.nodes[id];
+      if (parent?.status === 'succeeded' && parent.checkpointId &&
+          graph.checkpoints[parent.checkpointId]?.nodeId === id)
+        return { parentNodeId: id, checkpointId: parent.checkpointId };
+      queue.push(id);
+    }
   }
   return null;
 }
@@ -185,7 +192,7 @@ export function buildRecoveryPlan(params: {
     sourceNodeId: failedNodeId,
     failureClass,
     summary: `Avoid repeating failure on "${node.title}": ${reason}`,
-    forbiddenPattern: `${node.toolName ?? 'planner'}:${reason.slice(0, 120)}`,
+    forbiddenPattern: `${node.toolName ?? 'planner'}:${reason}`,
     createdAt: timestamp,
   };
 

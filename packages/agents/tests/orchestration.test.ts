@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { makeCoreContract, type CapabilityHandler } from '@harness/kernel';
 import type { CapabilityContract } from '@harness/protocol';
 import { MockModelClient, type CompletionResponse, type ModelClient } from '@harness/provider';
-import { routeModel, presets, type AgentTask } from '@harness/agents';
+import { prepareBatch, routeModel, presets, runFanOutSubagents, type AgentTask } from '@harness/agents';
 import { HarnessServerApp } from '../../../apps/server/src/app.js';
 import type { ChatSession } from '../../../apps/server/src/store.js';
 import type { CustomSubagentDispatcher } from '../../../apps/server/src/agent-runner.js';
@@ -263,7 +263,7 @@ it('rolls back worktrees and refs after a step cutoff, model failure or denied a
     if (reason === 'approval') {
       app.approvalBroker.resolve((await pendingApproval()).id, 'deny', session.id);
     }
-    expect((await result).output).toMatchObject({ status: 'failed', error: expect.stringMatching(/budget_exhausted|upstream failed|Permission denied/) });
+    expect((await result).output).toMatchObject({ status: reason === 'steps' ? 'budget_exhausted' : 'failed', error: expect.stringMatching(/budget_exhausted|upstream failed|Permission denied/) });
     expect(git('worktree', 'list')).not.toContain('o-sub-');
     expect(git('branch', '--list', 'agents/*')).toBe('');
   }
@@ -273,11 +273,11 @@ it('rolls back worktrees and refs after a step cutoff, model failure or denied a
 it('denies unadvertised tools, blocks over-budget requests and interrupts a nonresponsive model', async () => {
   const respond = vi.fn(() => write('x'));
   const client = new MockModelClient(respond);
-  expect((await launch({ task: 'read', maxTokens: 1 }, client)).output).toMatchObject({ status: 'failed', error: expect.stringContaining('max_total_tokens') });
+  expect((await launch({ task: 'read', maxTokens: 1 }, client)).output).toMatchObject({ status: 'budget_exhausted', error: expect.stringContaining('max_total_tokens') });
   expect(respond).not.toHaveBeenCalled();
   expect((await launch({ task: 'read' }, client)).output).toMatchObject({ status: 'failed', error: expect.stringContaining('白名单') });
   expect((await launch({ task: 'hang', timeoutMs: 20 }, { config: client.config, complete: () => new Promise(() => {}) })).output)
-    .toMatchObject({ status: 'failed', error: 'budget_exhausted: timeout' });
+    .toMatchObject({ status: 'budget_exhausted', error: 'budget_exhausted: timeout' });
   session.permissionProfile = 'full_auto';
   app.store.saveSession(session);
   expect((await launch({ task: 'read', role: 'researcher' }, client)).output)
@@ -386,4 +386,100 @@ it('exposes both the typed orchestration service and the callable main-agent slo
   expect(service.listRoles().length).toBe(4);
   await app.pluginCenter.togglePlugin('core:subagent',false);
   expect(app.kernel.getService('agents.runner')).toBeUndefined();
+});
+
+it('preserves unbounded batches and applies every explicit budget as a ceiling', () => {
+  const prompt = 'x'.repeat(32001);
+  const jobs = prepareBatch(presets, { tasks: Array.from({ length: 9 }, () => ({ prompt })) });
+  expect(jobs).toHaveLength(9);
+  expect(jobs[0].prompt).toBe(prompt);
+  for (const key of ['maxSteps', 'maxTokens', 'timeoutMs'] as const) expect(jobs[0].role[key]).toBeUndefined();
+  const limits = { maxSteps: 9, maxTokens: 11000, timeoutMs: 30000 };
+  const [{ role }] = prepareBatch([{ ...presets[0], ...limits }], {
+    prompt, maxSteps: 10, maxTokens: 12000, timeoutMs: 31000,
+  });
+  expect(role).toMatchObject(limits);
+  expect(routeModel(presets[1], [
+    { id: 'no-tools', limits: { tools: false, reasoning: true } },
+    { id: 'small', limits: { reasoning: false } },
+    { id: 'capable', limits: { reasoning: true } },
+  ])).toBe('capable');
+});
+
+it('recovers truncated calls without executing a partial write and joins text continuations', async () => {
+  await repo();
+  session.permissionProfile = 'full_auto';
+  app.store.saveSession(session);
+  const calls = vi.fn(async () => ({ output: { ok: true } }));
+  mount('check_piece', 'read_only', calls);
+  const around = vi.spyOn(app.runtimeHooks, 'runAroundToolExecution');
+  try {
+    const client = new MockModelClient((req, i) => {
+      if (!i) return write('intact');
+      if (i === 1) return { ...write('unsafe'), finishReason: 'length' };
+      if (i === 2) return { ...reply(''), finishReason: 'tool_calls', toolCalls:
+        Array.from({ length: 19 }, (_, index) => ({ id: String(index), name: 'check_piece', arguments: {} })) };
+      if (i === 3) {
+        expect(req.messages.filter(m => m.role === 'tool').map(m => m.toolCallId))
+          .toEqual(['test', ...Array.from({ length: 19 }, (_, index) => String(index))]);
+        return { ...reply('first '), finishReason: 'length' };
+      }
+      return reply('second');
+    });
+    const task = (await launch({ task: 'continue', role: 'implementer' }, client)).output as AgentTask;
+    expect(task).toMatchObject({ status: 'completed', summary: 'first second', toolCalls: 20 });
+    expect(calls).toHaveBeenCalledTimes(19);
+    expect(around).toHaveBeenCalledTimes(20);
+    expect(await readFile(join(task.worktreePath!, 'new.txt'), 'utf8')).toBe('intact');
+  } finally {
+    around.mockRestore();
+  }
+});
+
+it('shares unused steps and tokens across workers and reports the exhausted worker', async () => {
+  const job = (turns: number) => ({
+    role: presets[0], prompt: 'read', model: new MockModelClient((_, i) => i < turns
+      ? { ...reply('part'), finishReason: 'length' } : reply('done')),
+  });
+  const result = await runFanOutSubagents({
+    sessionId: session.id, workspaceDir: ws, nodeId: session.executionNodeId, kernel: app.kernel,
+    parentBudget: { maxSteps: 5, maxTokens: 50000 }, maxConcurrency: 1, authorize: async () => true,
+    tasks: [job(0), job(2), job(1)],
+  });
+  expect(result.tasks.map(t => t.steps)).toEqual([1, 3, 1]);
+  expect(result.tasks.map(t => t.status)).toEqual(['completed', 'completed', 'budget_exhausted']);
+  expect(result.status).toBe('budget_exhausted');
+});
+
+it('keeps the entire spilled tool result at the path reported to the subagent', async () => {
+  const output = { text: 'left'.repeat(15000) + 'unabridged middle' + 'right'.repeat(15000) };
+  mount('large_read', 'read_only', async () => ({ output }));
+  const client = new MockModelClient((req, i) => {
+    if (!i) return reply('', 'large_read');
+    const observation = req.messages.at(-1)!;
+    expect(observation.role).toBe('tool');
+    return reply(observation.content.split('\n').at(-1)!);
+  });
+  const task = (await launch({ task: 'read', role: 'researcher' }, client)).output as AgentTask;
+  expect(task.status).toBe('completed');
+  expect(dirname(task.summary!)).toBe(join(ws, '.o-artifacts'));
+  expect(JSON.parse(await readFile(task.summary!, 'utf8'))).toEqual(output);
+});
+
+it('accepts a later passing verification with different flags and keeps both results', async () => {
+  await repo();
+  session.permissionProfile = 'full_auto';
+  app.store.saveSession(session);
+  const client = new MockModelClient((_, i) => i < 2 ?
+    reply('', 'run_command', { command: i ? 'node --version' : 'node --invalid-flag' }) : reply('verified'));
+  const unsubscribe = app.approvalBroker.subscribe(({ type, approval }) => {
+    if (type === 'requested' && approval.sessionId === session.id &&
+        ['node --invalid-flag', 'node --version'].includes(String(approval.args.command)))
+      app.approvalBroker.resolve(approval.id, 'allow', session.id);
+  });
+  const task = (await launch({ task: 'test', role: 'tester' }, client).finally(unsubscribe)).output as AgentTask;
+  expect(task.status).toBe('completed');
+  expect(task.tests).toHaveLength(2);
+  expect(task.tests[0].exitCode).not.toBe(0);
+  expect(task.tests[1].exitCode).toBe(0);
 });
