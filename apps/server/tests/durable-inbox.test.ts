@@ -97,7 +97,7 @@ it('resumes queued follow-ups FIFO once after restart and coalesces wakeups sepa
     const prompts: string[] = [];
     (server as unknown as { resolveModelClient: () => MockModelClient }).resolveModelClient = () =>
       new MockModelClient(req => {
-        prompts.push(req.messages.at(-1)!.content);
+        prompts.push(req.messages.at(-1)!.content.split('\n\n[本轮参考上下文')[0]);
         return { content: 'done', toolCalls: [], finishReason: 'stop', model: 'mock', latencyMs: 1,
           usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0, totalTokens: 2 } };
       });

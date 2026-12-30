@@ -75,10 +75,10 @@ export class DeliveryQueue {
     this.track(Promise.resolve().then(() => {
       for (const channel of this.ops.list('channels')) {
         if (!channel.enabled || !channel.events.includes(notice.event)) continue;
-        this.track(this.schedule(channel.id, notice)).catch(() =>
-          this.ops.log('error', 'notifications', 'Notification dispatch failed'));
+        this.track(this.schedule(channel.id, notice)).catch(error =>
+          this.ops.log('error', 'notifications', 'Notification dispatch failed ' + redact(String(error))));
       }
-    }).catch(() => this.ops.log('error', 'notifications', 'Notification enqueue failed')));
+    }).catch(error => this.ops.log('error', 'notifications', 'Notification enqueue failed ' + redact(String(error)))));
   }
 
   test(id: string) {
@@ -90,11 +90,11 @@ export class DeliveryQueue {
     try {
       for (const id of this.ops.dueDeliveries()) {
         if (this.pending.size >= 8) break;
-        this.track(this.dispatch(id, false)).catch(() =>
-          this.ops.log('error', 'notifications', 'Delivery recovery failed'));
+        this.track(this.dispatch(id, false)).catch(error =>
+          this.ops.log('error', 'notifications', 'Delivery recovery failed ' + redact(String(error))));
       }
-    } catch {
-      this.ops.log('error', 'notifications', 'Delivery queue unavailable');
+    } catch (error) {
+      this.ops.log('error', 'notifications', 'Delivery queue unavailable ' + redact(String(error)));
     }
   }
 
@@ -197,7 +197,7 @@ export function registerTrack10OpsPlugins(ctx: TrackPluginExtensionContext): voi
               ops.log('error','scheduler',summary);
               notifier.notify({ event: 'cron_failed', summary });
             }
-          } catch { ops.log('error', 'scheduler', '定时任务通知读取失败'); }
+          } catch (error) { ops.log('error', 'scheduler', '定时任务通知读取失败 ' + redact(String(error))); }
         }, 1000).unref();
         scope.effect('ops.cron', () => clearInterval(timer));
       },

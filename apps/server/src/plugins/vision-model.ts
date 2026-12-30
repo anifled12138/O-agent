@@ -7,7 +7,6 @@ import type { HarnessStore } from '../store.js';
 type Selection = { providerId: string; model: string };
 type Binding = Selection & { endpoint: string };
 const key = 'vision_model_binding';
-const maxBytes = 10 * 1024 * 1024;
 
 function imageType(data: Buffer) {
   if (data.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'))) return 'image/png';
@@ -23,7 +22,7 @@ export class VisionModels {
   private choices() {
     return this.store.listProviders().flatMap(p => p.kind === 'mock' ? [] :
       p.models.filter(m => m.enabled && m.supportsVision).map(m => ({
-        providerId:p.id, model:m.id, label:p.name + ' · ' + (m.displayName || m.id),
+        providerId:p.id, model:m.id, label:p.name + ' / ' + (m.displayName || m.id),
         endpoint:createHash('sha256').update(JSON.stringify([p.id,m.id,p.kind,p.baseUrl])).digest('hex'),
       })));
   }
@@ -51,21 +50,17 @@ export class VisionModels {
     const selected = this.settings().selected;
     if (!selected) return;
     const cache = new Map<string,string>();
-    let calls = 0;
     const describe = async (data: Buffer, signal?:AbortSignal) => {
       const current = this.settings().selected;
       if (pluginSignal.aborted || current?.providerId !== selected.providerId || current.model !== selected.model ||
           current.endpoint !== selected.endpoint) throw new Error('视觉模型配置已改变');
-      if (data.length > maxBytes) throw new Error('图片超过 10 MB');
       const mimeType = imageType(data);
       const hash = createHash('sha256').update(data).digest('hex');
       if (cache.has(hash)) return cache.get(hash)!;
-      if (calls >= 4) throw new Error('本轮独立读图已达上限');
       const client = this.resolve(current.providerId,current.model);
       if (!client.config.supportsVision || client.config.id !== current.providerId || client.config.model !== current.model)
         throw new Error('视觉模型不可用');
-      calls++;
-      const stop = AbortSignal.any([pluginSignal,AbortSignal.timeout(30000),...(signal?[signal]:[])]);
+      const stop = AbortSignal.any([pluginSignal,...(signal?[signal]:[])]);
       stop.throwIfAborted();
       const result = await client.complete({
         messages:[
@@ -75,22 +70,20 @@ export class VisionModels {
             relPath:'',dataUrl:'data:'+mimeType+';base64,'+data.toString('base64'),
           }]},
         ],
-        maxTokens:1024, signal:stop,
+        signal:stop,
       });
       stop.throwIfAborted();
-      if (result.finishReason !== 'stop' || !result.content.trim() || result.toolCalls.length)
-        throw new Error('未取得完整图像描述');
-      const text = result.content.trim().slice(0,6000);
+      const text = result.content.trim();
+      if (!text) throw new Error('视觉模型未返回图像描述');
       cache.set(hash,text);
       return text;
     };
     return {
       selected, describe,
       read: async (workspace:string, rel:string, signal?:AbortSignal) => {
-        if (!/^\.o-attachments\/[^/\\]+$/.test(rel.replaceAll('\\','/'))) throw new Error('仅处理新上传的图片');
         const path = await safeResolveReal(workspace,rel);
         const info = await stat(path);
-        if (!info.isFile() || info.size > maxBytes) throw new Error('图片过大或不可读');
+        if (!info.isFile()) throw new Error('图片过大或不可读');
         return describe(await readFile(path,{signal}),signal);
       },
     };

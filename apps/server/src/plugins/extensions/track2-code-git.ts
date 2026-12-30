@@ -1,4 +1,5 @@
 import { createGitPlugin, createLspPlugin, createPatchPlugin } from '@harness/code-intel';
+import { withSessionLock } from '../workspace-attribution.js';
 import type { Scope } from '@harness/kernel';
 import type { TrackPluginExtensionContext } from './types.js';
 
@@ -11,12 +12,12 @@ export function registerTrack2CodeGitPlugins(ctx: TrackPluginExtensionContext) {
       async aroundToolExecution(call,next) {
         if (!call.isWorkspaceLocal || call.toolCall.name!==name || !pluginCenter.isEnabled('core:workspace-attribution')) return next();
         const toolCallId = call.invocationId ?? [call.runId,call.stepIndex,call.toolCall.id].join(':');
-        return store.workspace.trackFile({sessionId:call.sessionId,workspaceDir:call.workspaceDir,toolCallId},
+        return withSessionLock(call.sessionId, () => store.workspace.trackFile({sessionId:call.sessionId,workspaceDir:call.workspaceDir,toolCallId},
           call.stepId || 'turn_'+call.runId,record=>{
             if (!call.access) throw Error('缺少文件归因记录器');
             call.access.onAccess = record;
             return next();
-          },call.recordChanges,call.hookSignal);
+          },call.recordChanges,call.hookSignal));
       },
     },scope);
   };

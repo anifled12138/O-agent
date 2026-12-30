@@ -6,6 +6,7 @@ import { agentCard, boundary, containsCredential, promptText, taskEvents, taskSt
 import { computeDigest, newId, type RunRecord } from '@harness/protocol';
 import { normalizeRunBudget } from '@harness/runtime';
 import { runRealAgentTurn } from '../agent-runner.js';
+import { delegatedPromptClient } from '../agent-runner-prompt.js';
 import type { PeerBridge } from '../plugins/extensions/track6-a2a.js';
 import type { Task } from '../store-a2a.js';
 import type { ChatSession } from '../store.js';
@@ -55,7 +56,12 @@ export function submit(ctx: ServerRouteContext, content: string, messageId = new
     if (previous.prompt !== prompt) throw new RpcError(-32602, 'Conflicting messageId');
     return inbound(ctx, previous.id);
   }
-  if (ctx.runManager.getActiveSessionIds().length >= 16) throw new RpcError(-32000, 'Busy');
+  const configured = process.env.HARNESS_A2A_MAX_CONCURRENT_SESSIONS;
+  if (configured !== undefined) {
+    const capacity = Number(configured);
+    if (!Number.isSafeInteger(capacity) || capacity < 1) throw new RpcError(-32000, 'Invalid A2A concurrency setting');
+    if (ctx.runManager.getActiveSessionIds().length >= capacity) throw new RpcError(-32000, 'Busy');
+  }
   const now = new Date().toISOString();
   const id = newId('sess');
   const provider = ctx.store.listProviders()[0];
@@ -74,7 +80,7 @@ export function submit(ctx: ServerRouteContext, content: string, messageId = new
     try {
       const result = await runRealAgentTurn({
         session, userContent: prompt, interactive: false, budget: normalizeRunBudget(),
-        modelClient: ctx.resolveModelClient(session.providerId, session.model),
+        modelClient: delegatedPromptClient(ctx.resolveModelClient(session.providerId, session.model), prompt),
         kernel: ctx.kernel, store: ctx.store, bootstrap: ctx.bootstrap, toolManager: ctx.toolManager,
         scheduler: ctx.scheduler, branchManager: ctx.branchManager, globalDataDir: ctx.config.dataDir,
         approvalBroker: ctx.approvalBroker, interactionBroker: ctx.interactionBroker,

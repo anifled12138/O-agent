@@ -1,3 +1,4 @@
+import { redact } from '../../store-ops.js';
 import { agentCard, callPeer, cancelRemoteTask, containsCredential, discoverPeer, endpoint, exchangeMessage,
   probePeerHealth, promptText, terminal, type A2ABridgeService, type RemoteUpdate, type TaskEvent } from '@harness/a2a';
 import { computeDigest, newId, type A2APeerRecord, type CapabilityContract } from '@harness/protocol';
@@ -25,7 +26,7 @@ export class PeerBridge implements A2ABridgeService {
         this.mount(peer);
         if (peer.status !== 'connected') this.db.savePeer({ ...peer, status: 'connected', lastError: undefined });
       }
-      catch { this.db.savePeer({ ...peer, status: 'error', lastError: 'Peer mount failed' }); }
+      catch (error) { this.db.savePeer({ ...peer, status: 'error', lastError: 'Peer mount failed ' + redact(String(error)) }); }
     }
   }
 
@@ -217,13 +218,13 @@ export class PeerBridge implements A2ABridgeService {
       if (initial.remoteId && task === initial && !signal.aborted) throw error;
       if (signal.aborted && task.remoteId) {
         try { task = await this.control(task, 'tasks/cancel'); }
-        catch {
-          task = this.db.saveTask({ ...task, error: 'Remote cancellation unconfirmed' });
+        catch (error) {
+          task = this.db.saveTask({ ...task, error: 'Remote cancellation unconfirmed ' + redact(String(error)) });
         }
         progress?.(task);
         return task;
       }
-      task = this.db.saveTask({ ...task, state: 'failed', error: 'A2A transport or protocol failure' });
+      task = this.db.saveTask({ ...task, state: 'failed', error: 'A2A transport or protocol failure ' + redact(String(error)) });
       progress?.(task);
     } finally {
       parent?.removeEventListener('abort', onAbort);

@@ -168,6 +168,9 @@ it('discovers and probes a peer, streams status and structured artifacts in both
     expect(frames[1]).toMatchObject({ kind: 'artifact-update', artifact: { parts } });
     expect(frames[2]).toMatchObject({ kind: 'status-update', final: true, status: { state: 'completed' } });
     expect(remote.provider.calls).toHaveLength(1);
+    const { messages } = JSON.parse(remote.provider.calls[0]);
+    expect(messages[1]).toMatchObject({ role: 'user', content: 'report' });
+    expect(messages[2]).toMatchObject({ role: 'user', content: expect.stringContaining('当前工作区目录') });
   }
 });
 

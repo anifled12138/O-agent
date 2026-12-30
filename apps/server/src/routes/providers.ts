@@ -147,9 +147,7 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
             origin: 'remote',
             missingUpstream: false,
             ...defaults,
-            contextWindow: maxModelLenIds.has(id) && limits.deployed
-              ? Math.min(limits.deployed, limits.native ?? Infinity)
-              : defaultWindow(kind, baseUrl),
+            contextWindow: limits.deployed ?? limits.native ?? defaultWindow(kind, baseUrl),
             supportsVision: limits?.vision ?? defaults.supportsVision,
             supportsReasoning: limits?.reasoning ?? defaults.supportsReasoning,
           }),

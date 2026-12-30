@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import type { Hono } from 'hono';
@@ -56,7 +57,6 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
       ctx.store.saveSession(session);
     }
 
-    ctx.asyncCoordinator.resetWakeupCounter(session.id);
 
     try {
       ctx.runManager.startRun(session.id, async ({ signal, emit }) => {
@@ -123,8 +123,33 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
     return c.json({ ok: true });
   });
 
-  // Upload image or workspace file attachment (up to 10 MiB)
-  app.post('/api/v2/sessions/:id/attachments', async (c) => {
+  // Only server-issued attachment IDs resolve to files. A chat message may contain
+  // user-provided metadata, so it cannot authorize reads of arbitrary workspace paths.
+  type Upload = Pick<MessageAttachment, 'relPath' | 'mimeType'> & { digest: string };
+  const key = (sessionId: string, id: string) => 'attachment:' + JSON.stringify([sessionId, id]);
+  const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+  app.get('/api/v2/sessions/:id/attachments/:attId', async c => {
+    const session = ctx.store.getSession(c.req.param('id'));
+    const upload = session && ctx.store.getSetting<Upload | null>(key(session.id, c.req.param('attId')), null);
+    if (!session || !upload) return c.json({ error: 'Attachment not found' }, 404);
+    try {
+      const file = await safeResolveReal(session.workspaceDir, upload.relPath);
+      const bytes = await fs.readFile(file);
+      if (digest(bytes) !== upload.digest) return c.json({ error: 'Attachment changed' }, 409);
+      const inline = /^image\/(png|jpeg|gif|webp|avif)$/i.test(upload.mimeType);
+      return c.body(new Uint8Array(bytes), 200, {
+        'Content-Type': inline ? upload.mimeType : 'application/octet-stream',
+        'Content-Disposition': inline ? 'inline' : 'attachment',
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return c.json({ error: 'Attachment missing' }, 404);
+      throw error;
+    }
+  });
+
+  app.post('/api/v2/sessions/:id/attachments', async c => {
     const session = ctx.store.getSession(c.req.param('id'));
     if (!session) return c.json({ error: '会话不存在' }, 404);
     const body = (await c.req.json()) as {
@@ -137,29 +162,42 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
     }
     const rawBase64 = body.base64.includes(',') ? body.base64.split(',').pop()! : body.base64;
     const buf = Buffer.from(rawBase64, 'base64');
-    if (buf.length > 10 * 1024 * 1024) {
-      return c.json({ error: '单个附件不能超过 10 MB' }, 400);
-    }
+    // Retain the existing upload DoS guard as the default for this buffered JSON endpoint.
+    const maxBytes = Number(process.env.HARNESS_MAX_ATTACHMENT_BYTES ?? 10 * 1024 * 1024);
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('Invalid HARNESS_MAX_ATTACHMENT_BYTES');
+    if (buf.length > maxBytes) return c.json({ error: '附件超过字节上限 ' + maxBytes }, 413);
     const mimeType = body.mimeType || 'application/octet-stream';
     const isImage = mimeType.startsWith('image/');
     const safeName = path.basename(body.name).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_') || 'file';
     const subDir = isImage ? '.o-attachments' : 'uploads';
-    const uniqueName = `${Date.now().toString(36)}_${safeName}`;
-    const relPath = `${subDir}/${uniqueName}`;
+    const id = newId('att');
+    const uniqueName = id + '_' + safeName;
+    const relPath = subDir + '/' + uniqueName;
     const absPath = await safeResolveReal(session.workspaceDir, relPath);
     await fs.mkdir(path.dirname(absPath), { recursive: true });
-    await fs.writeFile(absPath, buf);
-
+    await fs.writeFile(absPath, buf, { flag: 'wx', mode: 0o600, flush: true });
+    const upload = { mimeType, relPath, digest: digest(buf) };
+    try {
+      if (digest(await fs.readFile(absPath)) !== upload.digest) throw new Error('Attachment verification failed');
+      ctx.store.withSessionWrite(() => {
+        ctx.store.setSetting(key(session.id, id), upload);
+        const saved = ctx.store.getSetting<Upload | null>(key(session.id, id), null);
+        if (saved?.digest !== upload.digest || saved.relPath !== relPath) throw new Error('Attachment registration failed');
+      });
+    } catch (error) {
+      await fs.unlink(absPath);
+      throw error;
+    }
     const attachment: MessageAttachment = {
-      id: newId('att'),
-      name: safeName,
+      id, name: safeName,
       mimeType,
       size: buf.length,
       kind: isImage ? 'image' : 'file',
       relPath,
       dataUrl: isImage && buf.length <= 2 * 1024 * 1024 ? `data:${mimeType};base64,${rawBase64}` : undefined,
     };
-    return c.json({ ok: true, attachment });
+    const previewUrl = '/api/v2/sessions/' + encodeURIComponent(session.id) + '/attachments/' + id;
+    return c.json({ ok: true, attachment: { ...attachment, previewUrl } });
   });
 
   // Optional { focus, keepRecentCount }. Savings compare estimated active context before and after.

@@ -193,11 +193,11 @@ it('allows cross-dir reads in all interactive modes, writes/commands in full_aut
 });
 
 it('keeps interactive limits opt-in and distinguishes failed calls from repeated steps', () => {
-  expect(normalizeRunBudget(undefined, true)).toEqual({maxConsecutiveFailures: 20, maxNoProgressSteps: 10});
+  expect(normalizeRunBudget(undefined, true)).toEqual({});
   const explicit = {maxSteps: 7, maxModelRequests: 8, maxWallClockMs: 9000};
   expect(normalizeRunBudget(explicit, true)).toMatchObject(explicit);
-  const failures = new BudgetTracker(undefined, undefined, true);
-  const repeated = new BudgetTracker(undefined, undefined, true);
+  const failures = new BudgetTracker({maxConsecutiveFailures: 20}, undefined, true);
+  const repeated = new BudgetTracker({maxNoProgressSteps: 10}, undefined, true);
   for (let i = 0; i < 20; i++) {
     expect(failures.checkBeforeStep().exhausted).toBe(false);
     failures.recordStep({allToolsFailed: true, madeProgress: true});
@@ -228,7 +228,8 @@ it('injects a dynamic contributor into real turns only while its scope is active
   expect(() => registerPromptContributor(app.kernel, scope, 'custom', () => 'duplicate')).toThrow(/Duplicate/);
   const prompts: string[] = [];
   const modelClient = new MockModelClient(req => {
-    prompts.push(req.messages.find(m => m.role === 'system')?.content ?? '');
+    expect(req.messages[0].content).not.toContain(marker);
+    prompts.push(req.messages.at(-1)!.content);
     return reply();
   });
   const turn = () => runRealAgentTurn({

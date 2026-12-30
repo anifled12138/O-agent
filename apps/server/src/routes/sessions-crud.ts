@@ -96,7 +96,14 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
     const activeModelOpt = prov?.models.find((m) => m.id === (session.model || prov.model));
     const contextWindow = activeModelOpt?.contextWindow ?? prov?.contextWindow ?? 128000;
     const compactor = ctx.kernel.getService<ContextCompactorService>('context.compactor');
-    const { estimatedTokens, activeMessages } = estimateSessionContextTokens(session, messages, compactor);
+    const { estimatedTokens, activeMessages } = estimateSessionContextTokens(session, messages, compactor, ctx.store);
+    let canCompact = !!compactor && !!activeMessages.length && !session.activeBranchId &&
+      !ctx.runManager.isRunning(session.id) && !ctx.store.runtime.getActiveLease(session.id) &&
+      !ctx.store.runtime.hasHiddenTurns(session.id) && !ctx.store.runtime.pendingEffects(session.id).length;
+    try {
+      ctx.store.workspace.assertNoRewrite(session.id);
+      ctx.resolveModelClient(session.providerId, session.model);
+    } catch { canCompact = false; }
     const latest = ctx.store.runtime.getLatestRun(session.id);
     const error = latest && 'error' in latest && typeof latest.error === 'string' ? latest.error : undefined;
     const lastPauseReason = latest && !['created', 'queued', 'running', 'verifying', 'completed'].includes(latest.status)
@@ -115,7 +122,8 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
       pendingQuestions: ctx.interactionBroker.listBySession(session.id),
       contextStats: {
         estimatedTokens,
-        compressAt: resolveCompressAt(session.compressAt, activeModelOpt?.compressAt),
+        canCompact,
+        compressAt: session.compressAt ?? resolveCompressAt(null, activeModelOpt?.compressAt),
         activeMessageCount: activeMessages.length,
         compactorEnabled: !!compactor,
         contextWindow,
@@ -135,8 +143,8 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
     >;
     if (body.compressAt !== undefined) {
       const value = body.compressAt;
-      if (value !== null && (!Number.isInteger(value) || resolveCompressAt(value) !== value)) {
-        return c.json({ error: 'compressAt 须为 50–90 的整数或 null' }, 400);
+      if (value !== null && (!Number.isInteger(value) || value < 10 || value > 99)) {
+        return c.json({ error: 'compressAt 须为 10–99 的整数或 null' }, 400);
       }
       session.compressAt = value;
     }

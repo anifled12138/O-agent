@@ -84,7 +84,8 @@ it('filters knowledge in actual model requests and retains run configuration and
     bootstrap:server.bootstrap, approvalBroker:server.approvalBroker,store:server.store,
     hooks:server.runtimeHooks, signal:new AbortController().signal, emit:()=>{},
     modelClient:new MockModelClient(({messages})=>{
-      prompt = messages[0].content;
+      expect(messages[0].content).not.toContain('approved SOP');
+      prompt = messages.at(-1)!.content;
       return { content:'ok', model:'mock', latencyMs:0, finishReason:'stop', toolCalls:[],
         usage:{promptTokens:10,completionTokens:1,totalTokens:11,cachedPromptTokens:0} };
     }),

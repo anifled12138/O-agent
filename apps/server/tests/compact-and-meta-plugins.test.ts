@@ -3,8 +3,8 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MockModelClient, type CompletionResponse } from '@harness/provider';
-import { defaultContextCompactor, resolveCompressAt, type ContextCompactorService } from '@harness/runtime';
-import { runRealAgentTurn, type StreamEvent } from '../src/agent-runner.js';
+import { createInitialTaskState, defaultContextCompactor, resolveCompressAt, type ContextCompactorService } from '@harness/runtime';
+import { registerPromptContributor, runRealAgentTurn, type StreamEvent } from '../src/agent-runner.js';
 import { HarnessServerApp } from '../src/app.js';
 import type { ChatSession } from '../src/store.js';
 
@@ -61,6 +61,22 @@ afterEach(async () => {
 });
 
 describe('compact and run-bound plugins', () => {
+  it('retains long recovery details without repeating the runtime task block', async () => {
+    const taskState = createInitialTaskState('recover');
+    taskState.activeFiles = ['source/' + 'a'.repeat(400) + '/last.ts'];
+    taskState.activatedTools = ['read_file'];
+    const service = server.kernel.services.require<ContextCompactorService>('context.compactor');
+    const result = await service.compact({ taskState, localOnly: true, force: true, keepRecentCount: 0,
+      modelClient: new MockModelClient(() => response()), contextWindow: 128000,
+      messages: [{ role: 'user', content: 'early' }, { role: 'assistant', content: 'done' }] });
+    expect(result.compacted).toBe(true);
+    for (const text of [result.summary!, result.messages[0].content]) {
+      expect(text.match(/结构化任务状态/g)).toHaveLength(1);
+      expect(text).toContain(taskState.activeFiles[0]);
+      expect(text).toContain('read_file');
+    }
+  });
+
   it('mounts real tools and revokes both the capability and service on disable', async () => {
     const plugins = {
       'core:context-compactor': ['compact_context'], 'core:plan': ['update_plan'],
@@ -84,7 +100,7 @@ describe('compact and run-bound plugins', () => {
 
   it('validates inputs, rolls back a failed cursor readback, and restores focused history after restart', async () => {
     history();
-    for (const value of [49, 91, 75.5, '75']) {
+    for (const value of [9, 100, 75.5, '75']) {
       expect((await request(url, { compressAt: value }, 'PATCH')).status).toBe(400);
     }
     for (const body of [{ focus: 123 }, { keepRecentCount: -1 }, { keepRecentCount: 2.5 }]) {
@@ -113,8 +129,10 @@ describe('compact and run-bound plugins', () => {
       return response();
     });
     await runRealAgentTurn(turn(model, []));
-    expect(prompts[0]).toContain(result.summary);
-    expect(prompts.slice(1)).toEqual(['history-6', 'history-7', 'continue']);
+    expect(prompts[0]).not.toContain(result.summary);
+    expect(prompts.at(-1)).toContain(result.summary);
+    expect(prompts.at(-1)).toMatch(/^continue/);
+    expect(prompts.slice(1, -1)).toEqual(['history-6', 'history-7']);
     await request(url, { compressAt: null }, 'PATCH');
     expect(server.store.getSession(session.id)?.compressAt).toBeNull();
     expect(await (await server.app.request(url)).json()).toMatchObject({ contextStats: { compressAt: 85 } });
@@ -125,7 +143,7 @@ describe('compact and run-bound plugins', () => {
     await request(url, { compressAt: 50 }, 'PATCH');
     const prompts: string[] = [];
     const model = new MockModelClient(req => {
-      prompts.push(req.messages[0].content);
+      prompts.push(req.messages.at(-1)!.content);
       return response();
     });
     model.config.contextWindow = 40000;
@@ -273,4 +291,122 @@ describe('compact and run-bound plugins', () => {
     expect(result.messages.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'tool']);
     expect(result.summary).toContain('schema');
   });
+});
+
+it('replays identical model-facing history with mutable wiki, memory and task state at the tail', async () => {
+  const stamp = new Date().toISOString();
+  server.store.saveNote({ id: 'cache-note', title: 'cacheprobe', content: 'wiki-version-one', tags: ['cacheprobe'],
+    enabled: true, createdAt: stamp, updatedAt: stamp });
+  const snapshots: string[][] = [];
+  const model = new MockModelClient(req => {
+    snapshots.push(req.messages.map(m => m.content));
+    return response();
+  });
+  const ocr = vi.fn(async () => 'image-description');
+  if (server.kernel.getService('vision.ocr')) await server.pluginCenter.togglePlugin('core:vision-bridge', false);
+  server.kernel.provideService(server.kernel.rootScope, 'vision.ocr', ocr);
+  registerPromptContributor(server.kernel, server.kernel.rootScope, 'memory', ({ userContent }) => 'memory-' + userContent);
+  await runRealAgentTurn({ ...turn(model, []), userContent: 'cacheprobe', attachments: [{
+    kind: 'image', id: 'image', name: 'image.png', mimeType: 'image/png', size: 1, relPath: 'image.png',
+  }] });
+  await runRealAgentTurn(turn(model, []));
+  const [first, second] = snapshots;
+  expect(first[0]).not.toMatch(/cacheprobe|wiki-version-one|memory-|TaskState/);
+  expect(first.at(-1)).toContain('wiki-version-one');
+  expect(first.at(-1)).toContain('image-description');
+  expect(second.slice(0, first.length)).toEqual(first);
+  expect(second.at(-1)).toContain('memory-continue');
+  expect(second.at(-1)).toContain('TaskState');
+  expect(ocr).toHaveBeenCalledTimes(1);
+  expect(server.store.listMessages(session.id)[0].content).toBe('cacheprobe');
+  expect(server.store.runtime.listTurnsBySession(session.id)[0].content).toBe(first.at(-1));
+});
+
+it('keeps the full session threshold range and refuses rewind during an active turn', async () => {
+  for (const compressAt of [10, 99]) {
+    expect((await request(url, { compressAt }, 'PATCH')).status).toBe(200);
+    expect(await (await server.app.request(url)).json()).toMatchObject({ contextStats: { compressAt } });
+  }
+  history();
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  server.runManager.startRun(session.id, () => pending);
+  try {
+    expect((await request(url + '/rewind', { messageId: 'm0' })).status).toBe(409);
+    expect(server.store.listMessages(session.id)).toHaveLength(8);
+    expect(await (await server.app.request(url)).json()).toMatchObject({ contextStats: { canCompact: false } });
+  } finally { release(); }
+});
+
+it('resumes committed subagent history after restart and rolls back a failed follow-up', async () => {
+  const observed: string[][] = [];
+  async function launch(prompt: string, existingTaskId?: string) {
+    const coordinator = server.asyncCoordinator;
+    coordinator.setSubagentExecutor(async ({ history, prompt }) => {
+      observed.push(history.map(m => m.content));
+      return { reply: prompt, history: [...history, { role: 'user', content: prompt }], toolCalls: 0 };
+    });
+    const done = new Promise<void>(resolve => {
+      coordinator.setTaskEventListener((_, event) => {
+        if (event.type === 'async_task_completed') resolve();
+      });
+    });
+    const task = await coordinator.launchSubagent({ sessionId: session.id, workspaceDir: session.workspaceDir,
+      role: 'researcher', prompt, existingTaskId });
+    await done;
+    return server.store.async.getTask(task.id)!;
+  }
+  const first = await launch('first');
+  expect(first.status).toBe('completed');
+  await server.shutdown();
+  await open();
+  const db = server.store.getRawDb();
+  db.exec(`CREATE TRIGGER fail_result BEFORE UPDATE ON async_tasks WHEN NEW.status = 'completed'
+    BEGIN SELECT RAISE(ABORT, 'failed result write'); END`);
+  expect((await launch('uncommitted', first.id)).status).toBe('failed');
+  db.exec('DROP TRIGGER fail_result');
+  expect((await launch('retry', first.id)).status).toBe('completed');
+  expect(observed).toEqual([[], ['first'], ['first']]);
+});
+
+it('keeps server credentials out of the child environment and persisted logs', async () => {
+  vi.stubEnv('HARNESS_AUTH_TOKEN', 'synthetic-secret-for-child-test');
+  try {
+    const result = await server.asyncCoordinator.runAsyncCommand({
+      sessionId: session.id, workspaceDir: session.workspaceDir,
+      command: process.platform === 'win32'
+        ? "if ($env:HARNESS_AUTH_TOKEN) { exit 1 }; Write-Output 'sanitized'"
+        : 'test -z "$HARNESS_AUTH_TOKEN" && echo sanitized',
+    });
+    expect(result.status).toBe('completed');
+    expect(await fs.readFile(path.join(session.workspaceDir, result.logRelPath), 'utf8')).toContain('sanitized');
+    expect(server.store.async.getTask(result.taskId)?.exitCode).toBe(0);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('serves an authenticated large image after restart and excludes missing assets and APIs from SPA routing', async () => {
+  await server.shutdown();
+  const webDistDir = path.join(dir, 'dist');
+  await fs.mkdir(webDistDir);
+  await fs.writeFile(path.join(webDistDir, 'index.html'), 'workbench');
+  const start = async () => {
+    server = new HarnessServerApp({ dataDir: dir, webDistDir, runtimeId: 'compact', runtimeName: 'test',
+      runtimeKind: 'local', masterSecret: 'test-only', authToken: 'test-token' });
+    await server.init({ readOnly: true });
+  };
+  await start();
+  const headers = { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' };
+  for (const missing of ['/api/v2/nonexistent', '/assets/missing.js', '/missing.css']) {
+    expect((await server.app.request(missing, { headers })).status, missing).toBe(404);
+  }
+  expect(await (await server.app.request('/workbench')).text()).toBe('workbench');
+  const bytes = Buffer.alloc(2 * 1024 * 1024 + 1, 42);
+  const response = await server.app.request(url + '/attachments', { method: 'POST', headers,
+    body: JSON.stringify({ name: 'large.png', mimeType: 'image/png', base64: bytes.toString('base64') }) });
+  const { attachment } = await response.json() as { attachment: { previewUrl: string } };
+  await server.shutdown();
+  await start();
+  expect((await server.app.request(attachment.previewUrl)).status).toBe(401);
+  const preview = await server.app.request(attachment.previewUrl, { headers });
+  expect(Buffer.from(await preview.arrayBuffer()).equals(bytes)).toBe(true);
 });

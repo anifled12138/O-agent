@@ -82,7 +82,7 @@ it.each([0, 1])('uses exactly one linear call for %i actionable steps', async n 
   expect(events().some(e => e.kind.startsWith('dag.'))).toBe(false);
 });
 
-it('runs roots concurrently, retries only C with evidence and persists just the consolidated conversation', async () => {
+it('serializes roots in a shared workspace, retries only C with evidence and persists just the consolidated conversation', async () => {
   plan(step('A'), step('B'), step('C', 'A', 'B'));
   expect(strategy().descriptor.capabilities).toMatchObject({ streaming: true, parallelDag: true });
   const log: StreamEvent[] = [];
@@ -102,9 +102,9 @@ it('runs roots concurrently, retries only C with evidence and persists just the 
     return reply('verified join');
   }), log);
   try {
-    await vi.waitFor(() => expect(prompts).toHaveLength(2));
-    expect(saved().map(s => s.status)).toEqual(['in_progress', 'in_progress', 'pending']);
-    expect(app.store.runtime.listTurnsBySession(session.id).map(t => t.content)).toEqual([goal]);
+    await vi.waitFor(() => expect(prompts).toHaveLength(1));
+    expect(saved().map(s => s.status)).toEqual(['in_progress', 'pending', 'pending']);
+    expect(app.store.runtime.listTurnsBySession(session.id).map(t => t.content.split('\n\n[本轮参考上下文')[0])).toEqual([goal]);
   } finally { release(); }
   const result = await running;
   expect(result.run?.status).toBe('completed');
@@ -140,7 +140,7 @@ it('runs roots concurrently, retries only C with evidence and persists just the 
   expect(app.store.runtime.getRun(result.run!.id)).toMatchObject({
     status: 'completed', finalMessageId: result.id, generation: { runtimeStrategyId: 'react-dag' },
   });
-  expect(app.store.runtime.listTurnsBySession(session.id).map(t => t.content)).toEqual([goal, result.content]);
+  expect(app.store.runtime.listTurnsBySession(session.id).map(t => t.content.split('\n\n[本轮参考上下文')[0])).toEqual([goal, result.content]);
   expect(saved()).toMatchObject([
     { id: 'A', status: 'done', summary: 'alpha evidence', revision: 1 },
     { id: 'B', status: 'done', summary: 'beta evidence', revision: 1 },
@@ -162,11 +162,11 @@ it('cancels in-flight nodes, preserving completed work and leaving downstream wo
       reject(signal!.reason);
     }, { once: true }));
   }), { signal: controller.signal });
-  await vi.waitFor(() => expect(calls).toEqual(['A', 'B', 'C']));
+  await vi.waitFor(() => expect(calls).toEqual(['A', 'B']));
   controller.abort();
   const result = await running;
-  expect(stopped.sort()).toEqual(['B', 'C']);
-  expect(calls).toEqual(['A', 'B', 'C']);
+  expect(stopped).toEqual(['B']);
+  expect(calls).toEqual(['A', 'B']);
   expect(result.run.status).toBe('cancelled');
   expect(app.store.runtime.getRun(result.run.id)?.status).toBe('cancelled');
   expect(app.store.runtime.getActiveLease(session.id)).toBeUndefined();
@@ -243,7 +243,7 @@ it('charges failed requests to the shared budget before retrying', async () => {
   expect(saved().map(s => s.status)).toEqual(['failed', 'pending']);
 });
 
-it('limits concurrency to three and performs whole-plan verification once', async () => {
+it('holds one workspace writer at a time and performs whole-plan verification once', async () => {
   plan(...['A', 'B', 'C', 'D', 'E'].map(id => step(id)));
   const verify = vi.fn(async () => ({ passed: false, summary: 'missing final deliverable' }));
   let live = 0, peak = 0;
@@ -253,7 +253,7 @@ it('limits concurrency to three and performs whole-plan verification once', asyn
     live--;
     return reply('node evidence');
   }), { verifiers: [{ id: 'contract', name: 'contract', kind: 'custom', run: verify }] });
-  expect(peak).toBe(3);
+  expect(peak).toBe(1);
   expect(verify).toHaveBeenCalledTimes(1);
   expect(result.run.status).toBe('failed');
   expect(result.verification?.status).toBe('failed');
@@ -267,7 +267,7 @@ it('keeps isolated branches on the original linear context', async () => {
   expect(saved()).toEqual(session.planSteps);
 });
 
-it('prevents a concurrent sibling from re-saving a rolled back transition and releases the lease', async () => {
+it('prevents a queued sibling from re-saving a rolled back transition and releases the lease', async () => {
   plan(step('A'), step('B'));
   app.store.getRawDb().exec(`CREATE TRIGGER corrupt_plan AFTER UPDATE OF plan_steps_json ON sessions
     WHEN json_extract(NEW.plan_steps_json, '$[0].status') = 'in_progress'
@@ -276,7 +276,7 @@ it('prevents a concurrent sibling from re-saving a rolled back transition and re
     END`);
   await expect(run(model(async () => reply('sibling')))).rejects.toThrow('readback');
   expect(saved()[0]).toEqual(step('A'));
-  expect(saved()[1]).toMatchObject({ id: 'B', status: 'done', summary: 'sibling' });
+  expect(saved()[1]).toEqual(step('B'));
   expect(app.store.runtime.getLatestRun(session.id)?.status).toBe('failed');
   expect(app.store.runtime.getActiveLease(session.id)).toBeUndefined();
 });

@@ -6,9 +6,11 @@ import { computeStepInvalidationClosure } from '../step-graph.js';
 import type { HarnessStore, PlanStep, StoredCheckpoint } from '../store.js';
 import { runContexts } from './meta-tools.js';
 
-const maxParallel = 3;
+import { withSessionLock } from './workspace-attribution.js';
+import { realpath } from 'node:fs/promises';
+
 const maxNodeRetries = 1;
-const concise = (text: string) => text.trim().slice(0, 1200);
+const concise = (text: string) => text.trim();
 
 const satisfied = (step: Pick<DagNode, 'status'>) => step.status === 'done' || step.status === 'skipped';
 
@@ -101,7 +103,7 @@ export async function runSmartDag(params: RunAgentParams, store: HarnessStore) {
       const retry = counts.has(step.id);
       const failure = step.failureReason;
       const id = newId('node');
-      const userPrompt = nodePrompt(step, byId, params.userPrompt, failure);
+      const userPrompt = nodePrompt(step, byId, params.userMessage?.content ?? params.userPrompt, failure);
       const previous = current.planSteps.find(s => s.id === step.id)!;
       const revision = (previous.revision ?? 1) + Number(step.attemptCount > 0 || step.status === 'failed');
       persist(step, { status: 'running', revision });
@@ -170,46 +172,38 @@ export async function runSmartDag(params: RunAgentParams, store: HarnessStore) {
       return { status, reason: step.failureReason };
     };
 
+    // Nodes can all invoke mutating tools. Lock through checkpoint persistence,
+    // including when two local sessions point at the same checkout.
+    const root = params.isWorkspaceLocal === false ? workspaceDir : await realpath(workspaceDir);
+    const writer = 'dag:' + (process.platform === 'win32' ? root.toLowerCase() : root);
     let status: DagOutcome['status'] = 'completed';
     let budgetExhaustionReason: DagOutcome['budgetExhaustionReason'];
     let reason: string | undefined;
     while (!signal.aborted && steps.some(step => !satisfied(step))) {
-      const limit = tracker.checkBeforeStep();
-      if (limit.exhausted) {
-        status = 'budget_exhausted';
-        budgetExhaustionReason = limit.reason;
-        reason = limit.message;
-        break;
-      }
-      const { budget, usage } = tracker;
-      const remaining = {
-        maxSteps: budget.maxSteps && budget.maxSteps - usage.steps,
-        maxModelRequests: budget.maxModelRequests && budget.maxModelRequests - usage.modelRequests,
-        maxTotalTokens: budget.maxTotalTokens && budget.maxTotalTokens - usage.totalTokens,
-      };
-      const width = Math.min(maxParallel, remaining.maxSteps ?? Infinity, remaining.maxModelRequests ?? Infinity,
-        remaining.maxTotalTokens ?? Infinity);
-      const ready = steps.filter(step => !satisfied(step) &&
-        (step.dependsOn ?? []).every(id => satisfied(byId.get(id)!))).slice(0, width);
-      if (!ready.length) throw new Error('DAG has no ready nodes');
-      const share: RunBudget = { ...budget, maxWallClockMs: budget.maxWallClockMs && budget.maxWallClockMs - usage.elapsedMs };
-      for (const key of ['maxSteps', 'maxModelRequests', 'maxTotalTokens'] as const) {
-        const value = remaining[key];
-        if (value !== undefined) share[key] = Math.max(1, Math.floor(value / ready.length));
-      }
-      const results = await Promise.allSettled(ready.map(step => attempt(step, share)));
-      const failedWrite = results.find(r => r.status === 'rejected');
-      if (failedWrite) throw failedWrite.reason;
-      for (const [index, result] of results.entries()) {
-        if (result.status !== 'fulfilled') continue;
-        const outcome = result.value;
-        if (outcome.status === 'completed') continue;
-        if (outcome.status === 'failed' && counts.get(ready[index].id)! <= maxNodeRetries) continue;
-        status = outcome.status;
-        reason = outcome.reason;
-        break;
-      }
-      if (status !== 'completed') break;
+      const step = steps.find(node => !satisfied(node) &&
+        (node.dependsOn ?? []).every(id => satisfied(byId.get(id)!)));
+      if (!step) throw new Error('DAG has no ready nodes');
+      const outcome = await withSessionLock(writer, async () => {
+        const limit = tracker.checkBeforeStep();
+        if (limit.exhausted) {
+          budgetExhaustionReason = limit.reason;
+          return { status: 'budget_exhausted' as const, reason: limit.message };
+        }
+        const { budget, usage } = tracker;
+        const share: RunBudget = { ...budget };
+        const remaining = { maxSteps: usage.steps, maxModelRequests: usage.modelRequests,
+          maxTotalTokens: usage.totalTokens, maxWallClockMs: usage.elapsedMs };
+        for (const key of Object.keys(remaining) as (keyof typeof remaining)[]) {
+          const value = budget[key];
+          if (value !== undefined) share[key] = Math.max(0, value - remaining[key]);
+        }
+        return attempt(step, share);
+      });
+      if (outcome.status === 'completed') continue;
+      if (outcome.status === 'failed' && counts.get(step.id)! <= maxNodeRetries) continue;
+      status = outcome.status;
+      reason = outcome.reason;
+      break;
     }
     if (signal.aborted) status = 'cancelled';
     const done = steps.filter(s => s.status === 'done');

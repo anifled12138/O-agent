@@ -200,6 +200,6 @@ describe('O-Agent Real Session & Workspace E2E API', () => {
     expect(handoffData.fileCount).toBeGreaterThanOrEqual(1);
 
     await fs.rm(session.workspaceDir, { recursive: true, force: true });
-    server.store.close();
+    await server.shutdown();
   });
 });

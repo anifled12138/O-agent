@@ -58,8 +58,8 @@ async function probeTool(item: InternalBundleRecord['toolSources'][number]) {
   const { timeoutMs, maxMemoryMb } = permissions;
   const input = spec.sampleInput ?? {};
   if (typeof input !== 'object' || Array.isArray(input)) throw new Error('sampleInput 必须是对象');
-  if (timeoutMs < 500 || timeoutMs > 30000 || maxMemoryMb < 32 || maxMemoryMb > 256)
-    throw new Error('工具资源限制应为 500~30000 ms、32~256 MiB');
+  if (![timeoutMs, maxMemoryMb].every(value => Number.isSafeInteger(value) && value > 0))
+    throw new Error('工具超时和内存配置须为正整数');
   const params = { sourceCode, input, timeoutMs, maxMemoryMb };
   if (spec.tier !== 'L3_RELEASE') return runPureFragment(params);
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'o-agent-probe-'));

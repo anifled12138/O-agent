@@ -142,6 +142,6 @@ describe('Module 2: Permission Profiles, Approval Broker, Attachments & Compacti
     expect(detail.contextStats.contextWindow).toBe(128000);
 
     await fs.rm(session.workspaceDir, { recursive: true, force: true });
-    server.store.close();
+    await server.shutdown();
   });
 });

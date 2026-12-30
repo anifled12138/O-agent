@@ -1,7 +1,12 @@
+import { selectMemory } from '@harness/wiki';
+import type { CompletionRequest, ModelClient } from '@harness/provider';
+import { estimateTextTokens } from '@harness/runtime';
+import { L1_CORE_MEMORY_TOKEN_LIMIT } from './plugins/memory.js';
+import { resolveProjectIdentity } from './plugins/project-identity.js';
 import type { VisionTurn } from './plugins/vision-model.js';
 import type { VisionBridge } from './plugins/vision-bridge.js';
 import { promises as fs } from 'node:fs';
-import type { ChatMessage, MessageAttachment } from '@harness/protocol';
+import { computeDigest, type KnowledgeUse, type ChatMessage, type MessageAttachment } from '@harness/protocol';
 import { safeResolveReal, type Microkernel, type Scope } from '@harness/kernel';
 import {
   needsLocalCompaction, type ContextCompactorService, formatTaskStateBlock, hydrateTurnsToMessages,
@@ -9,7 +14,7 @@ import {
 import type { AgentTurnParams } from './agent-runner.js';
 import type { ChatSession, ExperienceNote, StoredMessage } from './store.js';
 import type { AcceptanceContractManager } from './plugins/acceptance-contract.js';
-import { compactSessionContext, estimateSessionContextTokens } from './compaction.js';
+import { compactSessionContext, estimateSessionContextTokens, systemPromptFor } from './compaction.js';
 import { formatProjectContextForPrompt, loadWorkspaceProjectContext } from './workspace-context.js';
 
 export type PromptContributor = (ctx: {
@@ -19,6 +24,28 @@ export type PromptContributor = (ctx: {
 }) => Promise<string | undefined> | string | undefined;
 
 type PromptContributors = Map<string, PromptContributor>;
+
+const contextMarker = '\n\n[本轮参考上下文，后续轮次以最新状态为准]\n';
+
+// A delegated message is an exact protocol payload. Project the durable turn as
+// two adjacent messages, using the known payload length even if it quotes the marker.
+export function delegatedPromptClient(client: ModelClient, prompt: string): ModelClient {
+  function project(request: CompletionRequest): CompletionRequest {
+    const messages = [...request.messages];
+    const index = messages.findIndex(message => message.role === 'user');
+    const input = messages[index];
+    if (!input?.content.startsWith(prompt + contextMarker)) return request;
+    messages.splice(index, 1, { ...input, content: prompt },
+      { role: 'user', content: input.content.substring(prompt.length).trimStart() });
+    return { ...request, messages };
+  }
+  return {
+    config: client.config,
+    complete: request => client.complete(project(request)),
+    streamComplete: client.streamComplete
+      ? (request, callbacks) => client.streamComplete!(project(request), callbacks) : undefined,
+  };
+}
 
 export function registerPromptContributor(kernel: Microkernel, scope: Scope, id: string, fn: PromptContributor): void {
   const key = id.trim();
@@ -34,6 +61,7 @@ export function registerPromptContributor(kernel: Microkernel, scope: Scope, id:
 }
 
 async function promptBlocks(kernel: Microkernel, tools: ReadonlySet<string>, ctx: Parameters<PromptContributor>[0]) {
+  let memory: string | undefined;
   const registry = kernel.getService<PromptContributors>('prompt.contributors');
   // Keep legacy ordering and let a migrated plugin supply the same ID only once.
   const ids = new Set(['memory', 'code_intel', 'agents', 'a2a', ...registry?.keys() ?? []]);
@@ -45,18 +73,20 @@ async function promptBlocks(kernel: Microkernel, tools: ReadonlySet<string>, ctx
     if (!fn) continue;
     try {
       const block = (await fn(ctx))?.trim();
-      if (block && (!dynamic || registry?.get(id) === fn)) blocks.push(block);
+      if (block && (!dynamic || registry?.get(id) === fn)) {
+        if (id === 'memory') memory = block;
+        else blocks.push(block);
+      }
     } catch (error) {
       console.warn('Prompt contributor failed', id, error);
     }
   }
-  return blocks;
+  return { blocks, memory };
 }
 
-function buildSystemPrompt(
+function turnContext(
   session: ChatSession,
   activeNotes: ExperienceNote[],
-  tools: ReadonlySet<string>,
   projectContextBlock = '',
   priorTaskStateBlock = '',
   extensionBlocks: string[] = [],
@@ -72,8 +102,7 @@ function buildSystemPrompt(
   const extraBlocks =
     extensionBlocks.length > 0 ? `\n\n${extensionBlocks.join('\n\n')}` : '';
 
-  return `当前工作区目录：${session.workspaceDir}
-用工具核实工作区事实和执行结果。按需规划${tools.has('update_plan') ? '，可用 update_plan 跟踪进度' : ''}。默认跟随用户的语言回复。${projectContextBlock}${summaryBlock}${stateBlock}${notesBlock}${extraBlocks}`;
+  return [projectContextBlock, summaryBlock, stateBlock, notesBlock, extraBlocks].join('').trim();
 }
 
 export async function hydrateMessageForModel(
@@ -100,6 +129,7 @@ export async function hydrateMessageForModel(
         continue;
       } catch (error) {
         if (signal?.aborted) throw error;
+        console.warn('Vision failed', att.relPath, error);
         fileHints.push(ocr ? '[独立读图失败，尝试本地 OCR]' : '[独立读图失败] ' + att.relPath);
         if (!ocr) continue;
       }
@@ -112,6 +142,7 @@ export async function hydrateMessageForModel(
           : '[OCR 未识别到文字] ' + att.relPath);
       } catch (err) {
         if (signal?.aborted) throw err;
+        console.warn('OCR failed', att.relPath, err);
         fileHints.push('[OCR 失败，请检查本地识别引擎、语言包和图片格式] ' + att.relPath);
       }
       continue;
@@ -157,12 +188,12 @@ export async function prepareTurnPrompt(
     priorMessagesOverride, remoteToolExecutor, globalDataDir, emit } = params;
   // Only closed, visible history may advance the durable summary cursor.
   const latestRun = store.runtime.getLatestRun(session.id);
-  const persistedTurns = store.runtime.listTurnsBySession(session.id, 240);
+  const lastTurn = store.runtime.listTurnsBySession(session.id, 1).at(-1);
   const hasHiddenTurns = store.runtime.hasHiddenTurns(session.id);
-  const hasAuditHistory = hasHiddenTurns || persistedTurns.length > 0;
+  const hasAuditHistory = hasHiddenTurns || !!lastTurn;
   const continuing = params.taskMode === 'continue' ||
     (!params.taskMode && (parentRunId || /^(继续|接着|续上|continue\b|resume\b)/i.test(userContent.trim())));
-  const previousState = continuing && latestRun && persistedTurns.some((t) => t.runId === latestRun.id)
+  const previousState = continuing && latestRun && lastTurn?.runId === latestRun.id
     ? latestRun.taskState : undefined;
   session.compressAt = store.getSessionCompressAt(session.id);
   const compactor = kernel.getService<ContextCompactorService>('context.compactor');
@@ -179,31 +210,24 @@ export async function prepareTurnPrompt(
   }
 
   // Restore tool calls together with their results.
-  const { activeMessages: messagesToSend } = estimateSessionContextTokens(session, priorMessages);
+  const { activeMessages: messagesToSend, turns: activePersistedTurns } =
+    estimateSessionContextTokens(session, priorMessages, compactor, store);
   const supportsVision = Boolean(modelClient.config.supportsVision);
   const ocr = kernel.getService<VisionBridge>('vision.ocr');
   const vision = !supportsVision ? kernel.getService<() => VisionTurn>('vision.model')?.() : undefined;
-  // A user TurnRecord shares its message ID. Prefer that boundary over
-  // millisecond timestamps, which can tie across consecutive turns.
-  const firstRetained = messagesToSend[0];
-  const firstTurn = firstRetained?.role === 'user'
-    ? persistedTurns.findIndex(t => t.id === firstRetained.id) : -1;
-  const cutoffCreatedAt = session.compactedUpToMessageId
-    ? priorMessages.find((m) => m.id === session.compactedUpToMessageId)?.createdAt
-    : undefined;
-  const activePersistedTurns = cutoffCreatedAt
-    ? firstTurn >= 0 ? persistedTurns.slice(firstTurn) : persistedTurns.filter(t => t.createdAt > cutoffCreatedAt)
-    : persistedTurns;
-
   let priorChatMessages: ChatMessage[];
   if (priorMessagesOverride !== undefined) {
     priorChatMessages = [...priorMessagesOverride];
   } else if (hasAuditHistory) {
     const users = new Map<string, ChatMessage>();
-    const activeIds = new Set(activePersistedTurns.map((t) => t.id));
-    for (const m of messagesToSend) {
-      if (activeIds.has(m.id) && m.attachments?.length) {
-        users.set(m.id, await hydrateMessageForModel(m, session.workspaceDir, supportsVision, ocr, signal));
+    // User turns preserve their exact tail and extracted text. Only reload binary image parts.
+    if (supportsVision) {
+      const byId = new Map(activePersistedTurns.map(t => [t.id, t]));
+      for (const m of messagesToSend) {
+        const turn = byId.get(m.id);
+        if (!turn || !m.attachments?.length) continue;
+        const hydrated = await hydrateMessageForModel(m, session.workspaceDir, true, undefined, signal);
+        users.set(m.id, { ...hydrated, content: turn.content });
       }
     }
     priorChatMessages = hydrateTurnsToMessages(activePersistedTurns, users);
@@ -259,10 +283,42 @@ export async function prepareTurnPrompt(
   const capabilities = kernel.listActiveCapabilities(effectiveBranchId).filter(c => !excluded.has(c.name));
   const tools = new Set(capabilities.map(c => c.name));
   const notes = lookup ? await lookup(userContent, capabilities, !!remoteToolExecutor) : [];
-  const extensionBlocks = await promptBlocks(kernel, tools, { session, userContent, isRemote: !!remoteToolExecutor });
-  const systemPrompt = buildSystemPrompt(session, notes, tools, projectCtxBlock, combinedStateBlock, extensionBlocks);
+  const { blocks: extensionBlocks, memory } = await promptBlocks(kernel, tools, { session, userContent, isRemote: !!remoteToolExecutor });
+  // Only the initial, explicitly pinned L1 selection is session-scoped. Never
+  // freeze a plugin's arbitrary contribution, query result or later revision.
+  const prefixKey = 'prompt-prefix:' + session.id;
+  const selection = memory
+    ? selectMemory(store.memory.list({ ...resolveProjectIdentity(session.workspaceDir), sessionId: session.id },
+      undefined, Date.now(), true), '', L1_CORE_MEMORY_TOKEN_LIMIT, estimateTextTokens) : undefined;
+  const canonical = !!memory && selection?.block === memory;
+  const revisions: KnowledgeUse[] = canonical ? selection!.selected.map(record => ({
+    kind: 'note', id: record.id, version: record.updatedAt, digest: computeDigest([record.title, record.content]),
+  })) : memory ? [{ kind: 'note', id: 'memory:L1', version: computeDigest(memory), digest: computeDigest(memory) }] : [];
+  if (!store.getSetting(prefixKey, null)) {
+    const initial = systemPromptFor(session);
+    if (canonical && !latestRun) {
+      initial.pins = memory;
+      initial.text += '\n\n' + memory;
+      initial.knowledge = revisions;
+    }
+    store.setSetting(prefixKey, initial);
+    if (store.getSetting<{ text: string } | null>(prefixKey, null)?.text !== initial.text)
+      throw new Error('Session prefix persistence failed');
+  }
+  const prefix = systemPromptFor(session, store);
+  const systemPrompt = prefix.text;
+  const knowledge = [...prefix.knowledge];
+  if (memory !== prefix.pins) {
+    if (prefix.pins) extensionBlocks.unshift('会话开始时的固定记忆已失效，仅使用本轮参考资料。');
+    if (memory) extensionBlocks.push(memory);
+    knowledge.push(...revisions);
+  }
+  extensionBlocks.unshift('当前工作区目录：' + session.workspaceDir);
+  const tail = turnContext(session, notes, projectCtxBlock, combinedStateBlock, extensionBlocks);
+  const userPrompt = hydratedCurrentUser.content;
+  if (tail) hydratedCurrentUser.content += contextMarker + tail;
   return {
     latestRun, previousState, supportsVision, vision, hydratedCurrentUser, priorChatMessages,
-    contractMgr, notes, systemPrompt,
+    contractMgr, notes, systemPrompt, userPrompt, knowledge,
   };
 }

@@ -76,8 +76,15 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
 
 export function registerStaticWebRoutes(app: Hono, ctx: ServerRouteContext): void {
   // Serve built Web UI (registered LAST so it never intercepts API or .well-known routes)
+  app.get('/api/*', c => c.json({ error: 'Not found' }, 404));
   if (ctx.config.webDistDir) {
+    const index = serveStatic({ path: path.join(ctx.config.webDistDir, 'index.html') });
+    app.get('/plugin-ui/*', c => c.text('Not found', 404));
     app.use('/*', serveStatic({ root: ctx.config.webDistDir }));
-    app.get('*', serveStatic({ path: path.join(ctx.config.webDistDir, 'index.html') }));
+    app.get('*', async (c, next) => {
+      const pathname = c.req.path;
+      if (pathname.startsWith('/assets/') || path.posix.extname(pathname)) return c.text('Not found', 404);
+      return (await index(c, next)) ?? c.notFound();
+    });
   }
 }

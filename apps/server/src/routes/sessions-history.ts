@@ -12,6 +12,16 @@ import type { ServerRouteContext } from './context.js';
 import { streamSession } from './sessions-stream.js';
 import { registerSessionSnapshots } from './sessions-snapshots.js';
 
+// Rows are ordered newest first. SQLite LIMIT -1 disables the legacy store defaults.
+function pageBefore<T extends { id: string }>(rows: T[], query: Record<string, string>) {
+  const { beforeId, limit } = query;
+  const start = beforeId === undefined ? 0 : rows.findIndex(r => r.id === beforeId) + 1;
+  const size = limit === undefined ? rows.length : Number(limit);
+  if ((beforeId !== undefined && !start) ||
+      (limit !== undefined && (!Number.isSafeInteger(size) || size < 1))) return;
+  const items = rows.slice(start, start + size);
+  return { items, nextBeforeId: start + items.length < rows.length ? items.at(-1)?.id : undefined };
+}
 export function registerSessionSteps(app: Hono, ctx: ServerRouteContext): void {
   // Surgical step rollback to committed step checkpoint (preserving independent steps!)
   app.post('/api/v2/sessions/:id/steps/:stepId/rollback', async (c) => {
@@ -149,7 +159,7 @@ export function registerSessionSteps(app: Hono, ctx: ServerRouteContext): void {
       return c.json({ error: String(error) }, 409);
     }
     try {
-      const activeTurns = ctx.store.runtime.listTurnsBySession(session.id, 300);
+      const activeTurns = ctx.store.runtime.listTurnsBySession(session.id, -1);
       const hasWorkspaceHistory = workspaceHistory.length > 0;
       const rewriteOpId = newId('rew');
       if (hasWorkspaceHistory && body.restoreCheckpoint !== false) {
@@ -233,7 +243,6 @@ export function registerSessionSteps(app: Hono, ctx: ServerRouteContext): void {
       }
       release();
 
-      ctx.asyncCoordinator.resetWakeupCounter(session.id);
 
       try {
         ctx.runManager.startRun(session.id, async ({ signal, emit }) => {
@@ -278,10 +287,12 @@ export function registerSessionHistory(app: Hono, ctx: ServerRouteContext): void
     const id = c.req.param('id');
     const session = ctx.store.getSession(id);
     if (!session) return c.json({ error: '会话不存在' }, 404);
-    const runs = ctx.store.runtime.listRunsBySession(id, 30);
+    const page = pageBefore(ctx.store.runtime.listRunsBySession(id, -1), c.req.query());
+    if (!page) return c.json({ error: 'Invalid limit or beforeId' }, 400);
+    const runs = page.items;
     const latestRun = runs[0];
     return c.json({
-      runs,
+      runs, nextBeforeId: page.nextBeforeId,
       activeLease: ctx.store.runtime.getActiveLease(id) ?? null,
       recovery: ctx.store.getSetting('recovery:last:' + id, null),
       latestInvocations: latestRun ? ctx.store.runtime.listToolInvocationsByRun(latestRun.id) : [],
@@ -290,6 +301,17 @@ export function registerSessionHistory(app: Hono, ctx: ServerRouteContext): void
     });
   });
 
+  for (const resource of ['invocations', 'verifications'] as const) {
+    app.get('/api/v2/sessions/:id/runs/:runId/' + resource, c => {
+      const run = ctx.store.runtime.getRun(c.req.param('runId')!);
+      if (!run || run.sessionId !== c.req.param('id')) return c.json({ error: 'Run not found' }, 404);
+      const rows = resource === 'invocations' ? ctx.store.runtime.listToolInvocationsByRun(run.id)
+        : ctx.store.runtime.listVerificationsByRun(run.id);
+      const page = pageBefore<{ id: string }>(rows.reverse(), c.req.query());
+      if (!page) return c.json({ error: 'Invalid limit or beforeId' }, 400);
+      return c.json({ [resource]: page.items, nextBeforeId: page.nextBeforeId });
+    });
+  }
   // Antigravity-Style Async Tasks & Reactive Wakeup Management
   app.get('/api/v2/sessions/:id/async-tasks', (c) => {
     const id = c.req.param('id');

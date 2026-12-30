@@ -1,3 +1,4 @@
+import { redact } from '../store-ops.js';
 import { newId } from '@harness/protocol';
 import { cancel, hasBearer, inbound, submit } from './a2a.js';
 import { Hono } from 'hono';
@@ -152,8 +153,8 @@ export function registerMcpRoutes(root: Hono, ctx: ServerRouteContext): void {
         })).output;
       }
       return ok({ content: [{ type: 'text', text: JSON.stringify(output) }] });
-    } catch {
-      return ok({ isError: true, content: [{ type: 'text', text: 'O-Agent tool invocation failed' }] });
+    } catch (error) {
+      return ok({ isError: true, content: [{ type: 'text', text: 'O-Agent tool invocation failed ' + redact(String(error)) }] });
     } finally {
       await lease.release();
     }

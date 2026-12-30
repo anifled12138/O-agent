@@ -554,9 +554,10 @@ export class BranchStagingManager {
     if (latest && history.some(row => row.stepId === `branch-restore:${latest.id}` && row.evidence?.writes.length)) {
       throw new Error('回退后需要重新运行并通过验证才能合并');
     }
+    const verification = latest && this.store.runtime.listVerificationsByRun(latest.id).at(-1);
     if (!latest || latest.status !== 'completed' ||
         !this.store.runtime.listTurnsByRun(latest.id).some((t) => t.branchId === branchId) ||
-        this.store.runtime.listVerificationsByRun(latest.id).at(-1)?.status !== 'passed') {
+        verification?.status !== 'passed' || !verification.checks.length) {
       throw new Error('Branch requires a completed run with passing verification');
     }
     const head = history.at(-1)?.after;
@@ -826,7 +827,7 @@ export class BranchStagingManager {
 
   async disposeAll(): Promise<void> {
     for (const [, scope] of this.branchScopes.entries()) {
-      await scope.dispose().catch(() => {});
+      await scope.dispose().catch(error => console.error('Branch cleanup failed', error));
     }
     this.branchScopes.clear();
   }

@@ -57,10 +57,11 @@ browserTest('permits HMR sockets only for granted origins and uses document-scop
     expect(input).toMatchObject({label:'City',role:'textbox',tag:'INPUT'});
     expect(select.options).toContainEqual({label:'B',value:'b'});
     await run('assert_visible',{ref:input.ref});
-    await run('fill_ref',{ref:input.ref,text:'Test'});
+    const longText = 'Test'.repeat(600);
+    await run('fill_ref',{ref:input.ref,text:longText});
     await run('select_ref',{ref:select.ref,value:'b'});
     await run('click_ref',{ref:button.ref});
-    await run('assert_visible',{text:'Testb'});
+    await run('assert_visible',{text:longText+'b'});
     await expect(run('assert_visible',{text:'Hidden'})).rejects.toThrow(/缺少/);
     await run('reload');
     await expect(run('click_ref',{ref:button.ref})).rejects.toThrow(/失效/);

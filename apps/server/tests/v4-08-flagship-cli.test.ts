@@ -156,7 +156,7 @@ it('replays a piped chat across processes and persists real compaction', async (
   if (!id) throw Error('Missing session ID');
   const result = JSON.parse(await cli(['resume', id, '--prompt', 'which color?', '--json']));
   expect(result).toMatchObject({ sessionId: id, ok: true });
-  expect(requests[1].messages.filter(m => m.role !== 'system').map(m => m.content)).toEqual([
+  expect(requests[1].messages.filter(m => m.role !== 'system').map(m => m.content.split('\n\n[本轮参考上下文')[0])).toEqual([
     'remember cobalt', 'answer received', 'which color?',
   ]);
   expect(await cli(['chat', '--resume', id], '/compact\n/quit\n')).toMatch(/Compacted, saved \d+ estimated tokens/);

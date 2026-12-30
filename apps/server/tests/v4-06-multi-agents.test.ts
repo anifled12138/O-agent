@@ -93,7 +93,7 @@ it('runs three verified edits concurrently through the host helper and merges th
     },
   });
   unsubscribe();
-  expect(approvals).toHaveLength(3);
+  expect(approvals).toEqual([]);
   expect(result.errors).toEqual([]);
   expect(result.status).toBe('completed');
   expect(dirs.size).toBe(3);

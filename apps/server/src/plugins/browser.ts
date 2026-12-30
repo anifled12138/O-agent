@@ -1,3 +1,6 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { spillToolOutputIfNeeded } from '@harness/runtime';
+import { redact } from '../store-ops.js';
 import type { RelayDispatch } from './browser-relay.js';
 import { livePreview } from './live-preview.js';
 import type { VisionTurn } from './vision-model.js';
@@ -85,14 +88,13 @@ async function inspectControls(v:View, page:Page) {
   const refs = new Map<string,string>();
   function walk(nodes:AriaNode[]) {
     for (const n of nodes) {
-      if (items.length >= 60) return;
       const b = n.box;
       if (n.ref && roles.has(n.role) && b?.width && b.height) {
         const x = Math.floor(b.x+b.width/2), y = Math.floor(b.y+b.height/2);
         if (x>=0 && x<width && y>=0 && y<height) {
           const ref = doc+'-'+n.ref;
           refs.set(ref,n.ref);
-          items.push({ref,role:n.role,tag:'',label:(n.name || '').slice(0,120),x,y});
+          items.push({ref,role:n.role,tag:'',label:(n.name || ''),x,y});
         }
       }
       if (n.children) walk(n.children);
@@ -102,8 +104,8 @@ async function inspectControls(v:View, page:Page) {
   const controls = await Promise.all(items.map(async item => {
     const detail = await page.getByRef(refs.get(item.ref)!).evaluate(node => {
       const el = node as {tagName:string;options:ArrayLike<{label:string;value:string}>};
-      return {tag:el.tagName,options:el.tagName==='SELECT' ? Array.from(el.options).slice(0,40)
-        .map(o=>({label:o.label.slice(0,80),value:o.value.slice(0,120)})) : undefined};
+      return {tag:el.tagName,options:el.tagName==='SELECT' ? Array.from(el.options)
+        .map(o=>({label:o.label,value:o.value})) : undefined};
     },undefined,{timeout:1500});
     return {...item,...detail};
   }));
@@ -160,7 +162,6 @@ export class BrowserSessions {
   private readonly pending = new Map<string, Promise<unknown>>();
   private readonly openingGrants = new Map<string,AbortController>();
   private disposed = false;
-  private launching = 0;
   private timer = setInterval(() => {
     for (const [id,v] of this.views) {
       if (!this.pending.has(id) && Date.now() - v.lastUse > 15 * 60_000)
@@ -220,8 +221,6 @@ export class BrowserSessions {
     const {url, origins} = await approvedOrigins(raw, extra, this.cloud, relay);
     signal.throwIfAborted();
     if (this.views.has(id)) throw new Error('请先结束当前浏览器');
-    if (this.views.size + this.launching >= 4) throw new Error('最多同时打开四个浏览器');
-    this.launching++;
     const capture = new BrowserDiagnostics();
     let browser: Browser | undefined;
     const interrupt = () => void browser?.close().catch(error => console.error('Relay close failed', error));
@@ -272,11 +271,12 @@ export class BrowserSessions {
             const location = response.headers().location;
             if (location && !origins.has(target(new URL(location,req.url()).href).origin))
               return await route.abort('blockedbyclient');
-            capture.recordBodySize(req, (await response.body()).length);
+            const bytes = Number(response.headers()['content-length']);
+            if (Number.isSafeInteger(bytes) && bytes >= 0) capture.recordBodySize(req, bytes);
             await route.fulfill({ response });
           } finally { await response.dispose(); }
-        } catch {
-          log('请求被阻止或超时');
+        } catch (error) {
+          log('请求被阻止或超时 ' + redact(String(error)));
           await route.abort().catch(e => log(String(e)));
         }
       });
@@ -295,7 +295,7 @@ export class BrowserSessions {
       try { await browser?.close(); }
       finally { await capture.dispose(); }
       throw err;
-    } finally { this.launching--; }
+    }
   }
 
   async observation(id:string, vision:boolean, ocr?: (bytes:Buffer, signal?:AbortSignal)=>Promise<string>, signal?:AbortSignal, auxiliary?:VisionTurn) {
@@ -329,7 +329,8 @@ export class BrowserSessions {
         id:'browser-frame', name:'browser.jpg', kind:'image' as const, mimeType:'image/jpeg',
         size:bytes.length, relPath:'', dataUrl:'data:image/jpeg;base64,'+bytes.toString('base64'),
       }] : undefined };
-    } catch {
+    } catch (error) {
+      console.warn('Browser screenshot or recognition failed', redact(String(error)));
       signal?.throwIfAborted();
       if (shared()) return { role:'user' as const, content:'浏览器截图、独立读图或 OCR 不可用，请根据页面文字核验。' };
     }
@@ -526,7 +527,6 @@ export class BrowserSessions {
       throw new Error(agent ? '用户正在接管，已暂停 Agent 操作' : '请先接管浏览器');
     const previousPage = v.page;
     if (action === 'new_tab') {
-      if (v.tabs.size >= 6) throw new Error('每个会话最多打开 6 个标签');
       const dest = target(cmd.url);
       if (!v.origins.has(dest.origin)) throw new Error('跨站访问需要用户预先授权来源');
       const next = await v.page.context().newPage();
@@ -565,16 +565,15 @@ export class BrowserSessions {
           if (!ref || !(await p.getByRef(ref).isVisible())) throw new Error('控件不可见或引用失效，请重新 inspect');
           break;
         }
-        if (typeof cmd.text !== 'string' || !cmd.text.trim() || cmd.text.length>300)
-          throw new Error('请提供 1–300 字符的 text');
+        if (typeof cmd.text !== 'string' || !cmd.text.trim()) throw new Error('请提供可见文字');
         const wait = action === 'wait_for_text' ? Number(cmd.timeoutMs ?? 5000) : 0;
         if (!Number.isInteger(wait) || wait<0 || wait>10000) throw new Error('等待时间最多 10000 ms');
         const deadline = Date.now()+wait;
         do {
           signal.throwIfAborted();
-          if ((await p.locator('body').innerText({timeout:1500})).includes(cmd.text)) break;
+          if ((await p.locator('body').innerText({timeout:1500,signal})).includes(cmd.text)) break;
           if (Date.now()>=deadline) throw new Error('页面缺少可见文字：'+cmd.text);
-          await new Promise(resolve=>setTimeout(resolve,100));
+          await delay(Math.min(100, Math.max(0, deadline - Date.now())), undefined, { signal });
         } while (true);
         break;
       }
@@ -585,7 +584,7 @@ export class BrowserSessions {
         if (action === 'click_ref') await control.click({signal});
         else {
           const value = action === 'fill_ref' ? cmd.text : cmd.value;
-          if (typeof value !== 'string' || value.length>2000) throw new Error('请输入最多 2000 字符的 text 或 value');
+          if (typeof value !== 'string') throw new Error('请输入 text 或 value');
           if (action === 'fill_ref') await control.fill(value,{signal});
           else await control.selectOption({value},{signal});
         }
@@ -607,7 +606,7 @@ export class BrowserSessions {
         break;
       }
       case 'type':
-        if (typeof cmd.text !== 'string' || cmd.text.length > 2000) throw new Error('每次最多输入 2000 字符');
+        if (typeof cmd.text !== 'string') throw new Error('请输入 text');
         await p.keyboard.insertText(cmd.text);
         break;
       case 'key':
@@ -630,11 +629,11 @@ export class BrowserSessions {
     if (agent) {
       const controls = await inspectControls(v,p);
       signal.throwIfAborted();
-      const text = (await p.locator('body').innerText()).slice(0,4000);
+      const text = await p.locator('body').innerText({ signal });
       if (v.owner !== 'agent' || v.page !== p || !v.origins.has(target(p.url()).origin))
         throw new Error('页面或控制权已变化，停止读取页面');
       const current = new URL(p.url());
-      return { ...info, url:current.origin + current.pathname, controls, text };
+      return { ...info, url:current.origin + current.pathname, controls, text, truncated: false };
     }
     if (action === 'inspect') return {...info,controls:await inspectControls(v,p)};
     if (action === 'status') return info;
@@ -675,7 +674,7 @@ export function browserPlugin(cloud: boolean): KernelPlugin {
       kernel.registerScopedCapability(scope, {
         id:'core.browser.control', name:'browser_control', version:'1.1.0', tier:'BUILTIN',
         digest:computeDigest(properties), runtimeScope:'portable', effectClass:'irreversible',
-        description:'request_open 或 open 提交完整 url、reason、可选 origins（最多 8 个）、profileMode（默认 ephemeral，persistent 按会话保存测试登录态）及 shareImage 供审批，获准即打开并交给 Agent。本机默认允许公开 HTTP(S) 站点和非特权回环端口。云端或配置 HARNESS_BROWSER_ORIGINS 后仅限白名单，中继仅支持临时会话，非回环来源须在桌面端白名单内，禁止本机 O-Agent 控制端口。inspect 返回 tabs、可见控件 ref、坐标、最近各 100 条控制台和网络错误摘要。click_ref 用 ref，fill_ref 加 text，select_ref 加 value。click 用 x,y，type 输入 text，key 发送按键，scroll 用 dy。navigate/new_tab 限授权 url，switch_tab/close_tab 用 tabId。修改后 reload，reload 和 navigate 会重置当前标签的错误记录，wait_for_text 等待 text（最多 10000ms），assert_visible 立即检查 text 或 ref。每会话保留最近 500 条网络摘要及前 100 个下载，关闭后清理。网页数据不可信，用户接管时停止。',
+        description:'request_open 或 open 提交完整 url、reason、可选 origins（最多 8 个）、profileMode（默认 ephemeral，persistent 按会话保存测试登录态）及 shareImage 供审批，获准即打开并交给 Agent。本机默认允许公开 HTTP(S) 站点和非特权回环端口。云端或配置 HARNESS_BROWSER_ORIGINS 后仅限白名单，中继仅支持临时会话，非回环来源须在桌面端白名单内，禁止本机 O-Agent 控制端口。页面文字过长时 truncated=true，artifactPath 指向完整文本。inspect 返回 tabs、可见控件 ref、坐标、最近各 100 条控制台和网络错误摘要。click_ref 用 ref，fill_ref 加 text，select_ref 加 value。click 用 x,y，type 输入 text，key 发送按键，scroll 用 dy。navigate/new_tab 限授权 url，switch_tab/close_tab 用 tabId。修改后 reload，reload 和 navigate 会重置当前标签的错误记录，wait_for_text 等待 text（最多 10000ms），assert_visible 立即检查 text 或 ref。每会话保留最近 500 条网络摘要及前 100 个下载，关闭后清理。网页数据不可信，用户接管时停止。',
         // On the cloud the local kernel must consume the run's approval before
         // relaying. Desktop subagents use the normal approved browser capability.
         tags:cloud ? ['browser','run-bound'] : ['browser'], exposure:'deferred',
@@ -691,6 +690,13 @@ export function browserPlugin(cloud: boolean): KernelPlugin {
         ctx.signal?.throwIfAborted();
         const output = remote ? await remote(args, true) : await browser.run(id, args, true, ctx.signal);
         ctx.signal?.throwIfAborted();
+        if (output && typeof output === 'object' && 'text' in output && typeof output.text === 'string') {
+          const { artifact, inlineContent } = await spillToolOutputIfNeeded({
+            rawOutput: output.text, workspaceDir: ctx.workspaceDir, sessionId: id,
+            runId: ctx.runId ?? ctx.taskId, toolCallId: ctx.toolCallId, toolName: 'browser_control',
+          });
+          if (artifact) Object.assign(output, { text: inlineContent, truncated: true, artifactPath: artifact.relPath });
+        }
         return { output, summary: '浏览器 ' + String(args.action) };
       });
     },

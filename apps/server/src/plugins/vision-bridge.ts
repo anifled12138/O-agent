@@ -1,3 +1,5 @@
+import { spillToolOutputIfNeeded } from '@harness/runtime';
+import { redact } from '../store-ops.js';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -99,7 +101,7 @@ function execute(exe:string,args:string[],bytes:Buffer,signal?:AbortSignal,langu
   signal?.throwIfAborted();
   return new Promise<string>((resolve,reject)=>{
     const child = execFile(exe,args,{
-      windowsHide:true,timeout:30000,maxBuffer:8*1024*1024,signal,encoding:'utf8',
+      windowsHide:true,maxBuffer:Infinity,signal,encoding:'utf8',
       env:{...buildSanitizedEnv(),O_AGENT_OCR_LANG:language},
     },(err,stdout)=>{
       if (err) reject(err);
@@ -117,7 +119,7 @@ async function paddle(exe:string,bytes:Buffer,language:string,signal?:AbortSigna
     await writeFile(file,bytes,{signal,mode:0o600});
     await execute(exe,['ocr','-i',file,'--lang',language,'--save_path',dir],Buffer.alloc(0),signal);
     const result = (await readdir(dir)).find(name=>name.endsWith('_res.json'));
-    if (!result || (await stat(join(dir,result))).size>2*1024*1024) throw new Error('无效 PaddleOCR 输出');
+    if (!result) throw new Error('无效 PaddleOCR 输出');
     const json = JSON.parse(await readFile(join(dir,result),'utf8'));
     if (!Array.isArray(json.rec_texts)) throw new Error('缺少 rec_texts');
     return json.rec_texts.join('\n') as string;
@@ -137,10 +139,10 @@ export async function recognizeLocal(image:Buffer,signal?:AbortSignal,settings=d
       : engine==='tesseract'
       ? await execute(exe,['stdin','stdout','-l',language==='auto'?'eng':language],image,signal)
       : await paddle(exe,image,language==='auto'?'ch':language,signal);
-    return result.trim().slice(0,6000);
-  } catch {
+    return result.trim();
+  } catch (error) {
     signal?.throwIfAborted();
-    throw new Error(engine+' 识别失败，请检查语言包、图片格式或 CLI 版本');
+    throw new Error(engine+' 识别失败，请检查语言包、图片格式或 CLI 版本 ' + redact(String(error)));
   }
 }
 
@@ -199,9 +201,9 @@ const readPdf:PdfReader = async (workspace,rel,selection={},render=false,signal)
   const python = findExecutable(process.env.O_AGENT_PDF_PYTHON || (process.platform==='win32'?'python':'python3'));
   if (!python) throw new Error('请配置 O_AGENT_PDF_PYTHON');
   const raw = await execute(python,['-I','-c',pdfScript,String(page),render?'render':'text'],bytes,signal)
-    .catch(()=>{
+    .catch(error => {
       signal?.throwIfAborted();
-      throw new Error('PDF 处理失败，请检查文档或 Python 的 pdfplumber、pypdfium2 和 Pillow 依赖');
+      throw new Error('PDF 处理失败，请检查文档或 Python 依赖 ' + redact(String(error)));
     });
   const result = JSON.parse(raw) as PdfPage & {outOfRange?:boolean};
   if (result.outOfRange) throw new Error('页码超出 PDF 范围');
@@ -219,13 +221,17 @@ export function visionBridgePlugin(recognize = recognizeLocal): KernelPlugin {
       const read: VisionBridge = async (workspace, relPath, signal) => {
         const path = await safeResolveReal(workspace, relPath);
         const info = await stat(path);
-        if (!info.isFile() || info.size > 10 * 1024 * 1024) throw new Error('图片超过 10 MB 或不可读');
+        if (!info.isFile()) throw new Error('图片不可读');
         const bytes = await readFile(path, { signal });
-        return recognizeCached(bytes, signal);
+        const rawOutput = await recognizeCached(bytes, signal);
+        const result = await spillToolOutputIfNeeded({
+          rawOutput, workspaceDir: workspace, runId: 'ocr', sessionId: 'ocr',
+          toolName: 'vision_ocr', toolCallId: computeDigest(relPath),
+        });
+        return result.artifact ? result.inlineContent : rawOutput;
       };
       const recognizeCached = async (bytes:Buffer, signal?:AbortSignal) => {
         signal?.throwIfAborted();
-        if (bytes.length>10*1024*1024) throw new Error('图片超过 10 MB');
         const config = settings?.current() ?? defaults();
         const key = createHash('sha256').update(JSON.stringify(config)).update(bytes).digest('hex');
         if (cache.has(key)) return cache.get(key)!;
