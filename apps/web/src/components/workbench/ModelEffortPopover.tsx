@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Cpu, Eye, Sparkles, Zap } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Eye, Sparkles } from 'lucide-react';
 import {
   effortChoices,
   effortNames,
@@ -86,7 +86,7 @@ export function ModelEffortPopover({
     });
   }
 
-  const sliderPct = efforts.length > 1 ? (activeIdx / (efforts.length - 1)) * 100 : 100;
+  const sliderFrac = efforts.length > 1 ? activeIdx / (efforts.length - 1) : 1;
 
   return (
     <div ref={rootRef} className="relative">
@@ -122,34 +122,28 @@ export function ModelEffortPopover({
         >
           {panelView === 'effort' && hasReasoning ? (
             <div className="p-4 space-y-3.5">
-              {/* Header: Effort level + switch model */}
-              <div className="flex items-start justify-between gap-2">
-                <span className="p-1.5 rounded-lg text-zinc-400" title="思考强度">
-                  <Zap className="w-4 h-4" />
-                </span>
-                <div className="text-center min-w-0 flex-1">
-                  <div className="inline-flex items-center gap-1.5 justify-center">
-                    <span className="text-base font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
-                      {activeLabel}
+              {/* Centered Effort Level + Model Switcher */}
+              <div className="text-center min-w-0">
+                <div className="inline-flex items-center gap-1.5 justify-center">
+                  <span className="text-base font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
+                    {activeLabel}
+                  </span>
+                  {effectiveEffort === recommended && (
+                    <span className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
+                      推荐
                     </span>
-                    {effectiveEffort === recommended && (
-                      <span className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
-                        推荐
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setPanelView('models')}
-                    className="mt-0.5 mx-auto flex items-center justify-center gap-0.5 text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition max-w-full"
-                  >
-                    <span className="truncate">
-                      {currentModel?.displayName || currentModel?.id}
-                    </span>
-                    <ChevronRight className="w-3.5 h-3.5 shrink-0" />
-                  </button>
+                  )}
                 </div>
-                <span className="w-7 shrink-0" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={() => setPanelView('models')}
+                  className="mt-0.5 mx-auto flex items-center justify-center gap-0.5 text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition max-w-full"
+                >
+                  <span className="truncate">
+                    {currentModel?.displayName || currentModel?.id}
+                  </span>
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                </button>
               </div>
 
               {/* Tactile Pill Track Slider */}
@@ -162,7 +156,7 @@ export function ModelEffortPopover({
                       width:
                         efforts.length <= 1
                           ? 'calc(100% - 8px)'
-                          : `calc(${sliderPct}% * (100% - 28px) / 100% + 24px)`,
+                          : `calc(24px + (100% - 32px) * ${sliderFrac})`,
                     }}
                   />
                   <div className="relative z-10 w-full flex items-center justify-between px-2.5 pointer-events-none">
@@ -186,7 +180,7 @@ export function ModelEffortPopover({
                       left:
                         efforts.length <= 1
                           ? 'calc(100% - 28px)'
-                          : `calc(${sliderPct}% * (100% - 32px) / 100% + 4px)`,
+                          : `calc(4px + (100% - 32px) * ${sliderFrac})`,
                     }}
                   />
                   <input
@@ -226,36 +220,9 @@ export function ModelEffortPopover({
                   })}
                 </div>
               </div>
-
-              <div className="pt-1.5 border-t border-zinc-100 dark:border-zinc-800/90 flex items-center justify-between text-[11px] text-zinc-400">
-                <span>新对话将沿用此选择</span>
-                <button
-                  type="button"
-                  onClick={() => setPanelView('models')}
-                  className="text-zinc-700 dark:text-zinc-200 hover:underline font-medium"
-                >
-                  切换模型 ({orderedModels.length})
-                </button>
-              </div>
             </div>
           ) : (
-            <div className="p-2 space-y-1">
-              <div className="px-2.5 py-1.5 flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800/80">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-                  <Cpu className="w-3.5 h-3.5 text-zinc-500" />
-                  模型
-                </span>
-                {hasReasoning && (
-                  <button
-                    type="button"
-                    onClick={() => setPanelView('effort')}
-                    className="text-[11px] text-zinc-600 dark:text-zinc-300 hover:underline"
-                  >
-                    思考强度
-                  </button>
-                )}
-              </div>
-
+            <div className="p-1.5">
               {orderedModels.length === 0 ? (
                 <div className="px-3 py-6 text-center text-xs text-zinc-400">
                   暂无可用模型

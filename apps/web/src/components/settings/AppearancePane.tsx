@@ -195,13 +195,13 @@ export function AppearancePane({
             aria-checked={settings.wallpaperEnabled}
             disabled={saving}
             onClick={() => void savePatch({ wallpaperEnabled: !settings.wallpaperEnabled })}
-            className={`w-10 h-5.5 rounded-full transition-colors relative shrink-0 ${
+            className={`inline-flex items-center p-[3px] w-10 h-5.5 rounded-full transition-colors relative shrink-0 ${
               settings.wallpaperEnabled ? 'bg-zinc-900 dark:bg-zinc-100' : 'bg-zinc-300 dark:bg-zinc-700'
             }`}
           >
             <span
               className={`block w-4 h-4 rounded-full bg-white dark:bg-zinc-900 transition-transform ${
-                settings.wallpaperEnabled ? 'translate-x-5' : 'translate-x-1'
+                settings.wallpaperEnabled ? 'translate-x-[18px]' : 'translate-x-0'
               }`}
             />
           </button>

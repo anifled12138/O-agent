@@ -126,14 +126,14 @@ export function ModelRowEditor({
             role="switch"
             aria-checked={model.enabled}
             onClick={onToggleEnabled}
-            className={`w-8 h-4.5 rounded-full transition-colors relative shrink-0 ${
+            className={`inline-flex items-center p-[2px] w-8 h-4.5 rounded-full transition-colors relative shrink-0 ${
               model.enabled ? 'bg-zinc-900 dark:bg-zinc-100' : 'bg-zinc-300 dark:bg-zinc-700'
             }`}
             title={model.enabled ? '已在对话框显示，点击隐藏' : '点击启用并在对话框显示'}
           >
             <span
               className={`block w-3.5 h-3.5 rounded-full bg-white dark:bg-zinc-900 transition-transform ${
-                model.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                model.enabled ? 'translate-x-[14px]' : 'translate-x-0'
               }`}
             />
           </button>

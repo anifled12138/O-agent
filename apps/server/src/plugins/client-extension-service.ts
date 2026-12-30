@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Context } from 'hono';
 import { getMimeType } from 'hono/utils/mime';
+import { makeCoreContract } from '@harness/kernel';
 import { canonicalJSON, sha256Hex, type ClientExtensionEvent, type ClientExtensionListResponse,
   type ClientExtensionStoredReport, type ClientExtensionTicketResponse, type ClientExtensionView } from '@harness/protocol';
 import type { RouteRegistrar, ServerRouteContext } from '../routes/context.js';
@@ -494,4 +495,82 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
   app.post(base + '/:id/publish-dev', handle((id, body) => service.publish(id, body)));
   app.post(base + '/scaffold', handle((_, body) => service.create(String(body.id ?? ''), body, true)));
   app.delete(base + '/:id/dev', handle(id => service.remove(id)));
+
+  // Expose native Agent tool so O-Agent can fork, scaffold, edit, verify live browser reports, and publish
+  // Open Client Extensions directly without needing the desktop HTTP Bearer token.
+  ctx.kernel.registerScopedCapability(
+    ctx.kernel.rootScope,
+    makeCoreContract({
+      pluginId: 'core:client-extensions',
+      id: 'core.manage_client_extension',
+      name: 'manage_client_extension',
+      effectClass: 'compensatable',
+      description:
+        '管理 O-Agent 开放前端实时扩展（Open UI Runtime）：列出扩展与实机浏览器激活/报错状态（list/status）、派生内置或已安装扩展到可热重载的 .dev/ 目录（fork_dev）、新建实时扩展（scaffold）、开关或授权（set_dev）、发布正式版（publish_dev）或删除开发副本（delete_dev）。修改 .dev/<id>/client/ 下文件后会自动热重载，可用 status 回读实机生效结果与报错堆栈。',
+      tags: ['core', 'ui', 'extensions'],
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'status', 'fork_dev', 'scaffold', 'set_dev', 'publish_dev', 'delete_dev'],
+            description: '操作类型',
+          },
+          id: { type: 'string', description: '扩展 ID（如 oa.wallpaper 或 custom.clock）' },
+          name: { type: 'string', description: 'scaffold 时使用的显示名称' },
+          description: { type: 'string', description: 'scaffold 时使用的简短说明' },
+          entryCode: { type: 'string', description: 'scaffold 时可选的 client/entry.mjs 初始源码' },
+          styleCss: { type: 'string', description: 'scaffold 时可选的 client/style.css 初始样式' },
+          version: { type: 'string', description: 'publish_dev 时可选的 SemVer 版本号' },
+          enabled: { type: 'boolean', description: 'set_dev 时启停扩展' },
+          devEnabled: { type: 'boolean', description: 'set_dev 时开启或退出开发态覆盖' },
+          trusted: { type: 'boolean', description: 'set_dev 时授予或撤销主渲染器执行信任' },
+        },
+        required: ['action'],
+      },
+    }),
+    async (args) => {
+      const action = String(args.action ?? '').trim();
+      const id = typeof args.id === 'string' ? args.id.trim() : '';
+      return service.run(async () => {
+        if (action === 'list') {
+          const out = service.list();
+          return { output: { ...out }, summary: `已列出 ${out.extensions.length} 个开放前端扩展` };
+        }
+        if (action === 'status') {
+          if (!id) throw new Error('status 操作需要提供扩展 id');
+          const out = service.list();
+          const ext = out.extensions.find((e) => e.id === id);
+          if (!ext) throw new Error(`未找到扩展 ${id}`);
+          return { output: { devRootDir: out.devRootDir, extension: ext }, summary: `已查询扩展 ${id} 实机状态` };
+        }
+        if (action === 'fork_dev') {
+          if (!id) throw new Error('fork_dev 操作需要提供扩展 id');
+          const out = await service.create(id, args, false);
+          return { output: { ...out }, summary: `已将 ${id} 派生至开发热重载目录` };
+        }
+        if (action === 'scaffold') {
+          if (!id) throw new Error('scaffold 操作需要提供扩展 id');
+          const out = await service.create(id, args, true);
+          return { output: { ...out }, summary: `已创建实时前端扩展 ${id}` };
+        }
+        if (action === 'set_dev') {
+          if (!id) throw new Error('set_dev 操作需要提供扩展 id');
+          const out = await service.update(id, args);
+          return { output: { ...out }, summary: `已更新扩展 ${id} 状态` };
+        }
+        if (action === 'publish_dev') {
+          if (!id) throw new Error('publish_dev 操作需要提供扩展 id');
+          const out = await service.publish(id, args);
+          return { output: { ...out }, summary: `已发布扩展 ${id} 正式版` };
+        }
+        if (action === 'delete_dev') {
+          if (!id) throw new Error('delete_dev 操作需要提供扩展 id');
+          const out = await service.remove(id);
+          return { output: { ...out }, summary: `已删除扩展 ${id} 开发副本` };
+        }
+        throw new Error(`不支持的操作: ${action}`);
+      });
+    },
+  );
 };

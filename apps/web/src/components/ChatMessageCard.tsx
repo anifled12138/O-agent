@@ -96,6 +96,7 @@ function toolFriendlyLabel(name: string): string {
     tool_search: '按需发现扩展工具',
     manage_process: '管理后台进程',
     manage_plugin: '管理版本化插件包',
+    manage_client_extension: '管理开放前端实时扩展',
     delegate_codex_worker: '派发 Codex CLI 隔离编码',
     delegate_a2a_task: '委派远端 A2A 代理任务',
     lsp_diagnostics: 'LSP 静态诊断检查',
