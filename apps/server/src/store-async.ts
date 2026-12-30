@@ -1,3 +1,4 @@
+import { defaultPreview, notificationBatch, taskNotification } from './task-notification.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { newId } from '@harness/protocol';
 
@@ -16,6 +17,8 @@ export interface AsyncTaskRecord {
   isDaemon: boolean;
   status: AsyncTaskStatus;
   pid?: number;
+  sandboxBackend?: 'host' | 'bwrap';
+  cwd?: string;
   exitCode?: number;
   logRelPath?: string;
   resultSummary?: string;
@@ -51,6 +54,14 @@ export interface InboxEventRecord {
  * Durable SQLite store for Antigravity-style Async Tasks & Reactive Wakeup Inbox.
  */
 export class AsyncTaskStore {
+  private preview = { ...defaultPreview };
+  get previewBudget() { return this.preview; }
+  set previewBudget(value: typeof defaultPreview) {
+    if (![value.chars, value.lines].every(n => Number.isSafeInteger(n) && n >= 0))
+      throw new RangeError('Invalid notification preview budget');
+    this.preview = { ...value };
+  }
+
   constructor(private readonly db: DatabaseSync) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS async_tasks (
@@ -90,6 +101,10 @@ export class AsyncTaskStore {
       );
       CREATE INDEX IF NOT EXISTS idx_session_inbox_pending ON session_inbox(session_id, delivered_at, created_at);
     `);
+    const columns = this.db.prepare('PRAGMA table_info(async_tasks)').all();
+    for (const name of ['sandbox_backend', 'cwd']) {
+      if (!columns.some(c => c.name === name)) this.db.exec('ALTER TABLE async_tasks ADD COLUMN ' + name + ' TEXT');
+    }
   }
 
   saveTask(t: AsyncTaskRecord): void {
@@ -98,10 +113,14 @@ export class AsyncTaskStore {
         `INSERT INTO async_tasks (
            id, session_id, branch_id, kind, title, command, role, prompt,
            is_daemon, status, pid, exit_code, log_rel_path, result_summary, error,
-           notification_timeout_sec, owner_runtime_id, owner_pid, created_at, updated_at, ended_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           notification_timeout_sec, owner_runtime_id, owner_pid, created_at, updated_at, ended_at, sandbox_backend, cwd
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            status = excluded.status,
+           owner_runtime_id = excluded.owner_runtime_id,
+           owner_pid = excluded.owner_pid,
+           branch_id = excluded.branch_id,
+           prompt = excluded.prompt,
            pid = excluded.pid,
            exit_code = excluded.exit_code,
            log_rel_path = excluded.log_rel_path,
@@ -132,6 +151,8 @@ export class AsyncTaskStore {
         t.createdAt,
         t.updatedAt,
         t.endedAt ?? null,
+        t.sandboxBackend ?? null,
+        t.cwd ?? null,
       );
   }
 
@@ -142,11 +163,48 @@ export class AsyncTaskStore {
     return row ? this.mapTask(row) : undefined;
   }
 
+  finalizeTaskAndEnqueueNotification(task: AsyncTaskRecord, notification?: {
+    kind: InboxEventKind; message: string;
+  }, cancelTimers: string[] = []): boolean {
+    if (task.status === 'running') throw new Error('Expected terminal status');
+    this.db.exec('SAVEPOINT finalize_task');
+    try {
+      const changed = this.db.prepare(`UPDATE async_tasks SET status=?,exit_code=?,error=?,result_summary=?,
+        updated_at=?,ended_at=?,log_rel_path=? WHERE id=? AND session_id=? AND status='running' AND owner_runtime_id=? AND owner_pid=?`)
+        .run(task.status, task.exitCode ?? null, task.error ?? null, task.resultSummary ?? null,
+          task.updatedAt, task.endedAt ?? task.updatedAt, task.logRelPath ?? null, task.id, task.sessionId, task.ownerRuntimeId, task.ownerPid);
+      if (changed.changes) {
+        if (task.status === 'completed' || task.status === 'failed') {
+          for (const id of cancelTimers) {
+            const updated = this.db.prepare(`UPDATE async_tasks SET status='killed',updated_at=?,ended_at=?,result_summary=?
+              WHERE id=? AND session_id=? AND kind='timer' AND status='running'`)
+              .run(task.updatedAt, task.updatedAt, 'Cancelled by ' + task.id, id, task.sessionId);
+            if (!updated.changes || this.getTask(id)?.status !== 'killed') throw new Error('Timer cancellation failed');
+          }
+        }
+        if (notification) {
+          const event = this.enqueueInbox({ sessionId: task.sessionId, sourceTaskId: task.id, ...notification });
+          if (!this.db.prepare('SELECT id FROM session_inbox WHERE id=? AND message=? AND delivered_at IS NULL')
+            .get(event.id, notification.message)) throw new Error('Notification persistence failed');
+        }
+        const saved = this.getTask(task.id);
+        if (saved?.status !== task.status || saved.exitCode !== task.exitCode || !saved.endedAt)
+          throw new Error('Task finalization failed');
+      }
+      this.db.exec('RELEASE finalize_task');
+      return !!changed.changes;
+    } catch (error) {
+      this.db.exec('ROLLBACK TO finalize_task; RELEASE finalize_task');
+      throw error;
+    }
+  }
+
+  // The existing session history page size applies only to finished records.
   listTasksBySession(sessionId: string, limit = 50): AsyncTaskRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM async_tasks WHERE session_id = ? ORDER BY created_at DESC LIMIT ?')
+      .prepare("SELECT * FROM async_tasks WHERE session_id=? AND status!='running' ORDER BY created_at DESC,rowid DESC LIMIT ?")
       .all(sessionId, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapTask(r));
+    return [...this.listRunningTasks(sessionId), ...rows.map(r => this.mapTask(r))];
   }
 
   listRunningTasks(sessionId?: string): AsyncTaskRecord[] {
@@ -179,14 +237,9 @@ export class AsyncTaskStore {
       task.error = '服务重启或原执行进程异常退出，后台任务已中断';
       task.updatedAt = now;
       task.endedAt = now;
-      this.saveTask(task);
-      this.enqueueInbox({
-        sessionId: task.sessionId,
-        sourceTaskId: task.id,
-        kind: 'task_interrupted',
-        message: `后台任务「${task.title}」(${task.id}) 因服务重启而中断，请核实状态后决定是否重新执行。`,
-      });
-      recovered.push(task);
+      if (this.finalizeTaskAndEnqueueNotification(task, {
+        kind: 'task_interrupted', message: taskNotification(task, 'task_interrupted', task.error, false, this.previewBudget),
+      })) recovered.push(task);
     }
     return recovered;
   }
@@ -238,15 +291,19 @@ export class AsyncTaskStore {
           (id,session_id,source_task_id,kind,message,created_at) VALUES(?,?,?,?,?,?)`)
           .run(item.id, item.sessionId, item.runId ?? '', item.mode, item.content, item.createdAt);
       },
-      pending: sessionId => this.listPendingInbox(sessionId).map(row => {
-        const user = row.kind === 'steer' || row.kind === 'follow_up';
-        return {
-          id: row.id, sessionId, createdAt: row.createdAt, source: user ? 'user' : 'async',
-          runId: user && row.sourceTaskId ? row.sourceTaskId : undefined,
-          mode: row.kind === 'follow_up' ? 'follow_up' : 'steer',
-          content: user ? row.message : '[后台异步通知]\n' + row.message,
-        };
-      }),
+      pending: sessionId => {
+        const rows = this.listPendingInbox(sessionId);
+        const messages = notificationBatch(rows, this.previewBudget);
+        return rows.map((row, index) => {
+          const user = row.kind === 'steer' || row.kind === 'follow_up';
+          return {
+            id: row.id, sessionId, createdAt: row.createdAt, source: user ? 'user' : 'async',
+            runId: user && row.sourceTaskId ? row.sourceTaskId : undefined,
+            mode: row.kind === 'follow_up' ? 'follow_up' : 'steer',
+            content: user ? row.message : '[后台异步通知]\n' + messages[index],
+          };
+        });
+      },
       accept: (sessionId, ids, writeTurn) => {
         this.db.exec('SAVEPOINT inbox_accept');
         try {
@@ -294,6 +351,8 @@ export class AsyncTaskStore {
       prompt: r.prompt ? String(r.prompt) : undefined,
       isDaemon: Number(r.is_daemon) === 1,
       status: String(r.status) as AsyncTaskStatus,
+      sandboxBackend: r.sandbox_backend === 'bwrap' || r.sandbox_backend === 'host' ? r.sandbox_backend : undefined,
+      cwd: r.cwd ? String(r.cwd) : undefined,
       pid: r.pid !== null && r.pid !== undefined ? Number(r.pid) : undefined,
       exitCode: r.exit_code !== null && r.exit_code !== undefined ? Number(r.exit_code) : undefined,
       logRelPath: r.log_rel_path ? String(r.log_rel_path) : undefined,

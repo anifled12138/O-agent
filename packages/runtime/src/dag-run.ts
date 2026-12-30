@@ -190,7 +190,7 @@ export async function runDagTurn(
         },
         kernel: nodeKernel(params, runId, stepId), persistence: local, hooks: nodeHooks(hooks),
         signal, budget, toolExecutor, resolveStepId: () => stepId, excludeKernelTools: excluded,
-        priorMessages: [], initialTaskState: undefined, userPrompt, userMessage: undefined, userMessageId: undefined,
+        priorMessages: [], initialTaskState: undefined, userPrompt, userMessage: undefined, userMessageId: undefined, initialGuidance: undefined,
         onContextReady: undefined, inboxIds: undefined, steeringQueue: undefined,
         verifiers: undefined, additionalChecks: undefined,
         emit(event) {
@@ -234,7 +234,8 @@ export async function runDagTurn(
     record('running');
     await hooks?.emit('onRunStart', { ...base, userPrompt: params.userPrompt });
     const appendUser = () => persistence.appendTurn({
-      ...base, id: params.userMessageId ?? newId('turn'), role: 'user', content: params.userPrompt, createdAt,
+      ...base, id: params.userMessageId ?? newId('turn'), role: params.initialGuidance ? 'guidance' : 'user',
+      content: params.initialGuidance ?? params.userPrompt, createdAt,
     });
     if (params.inboxIds?.length) {
       if (!params.steeringQueue) throw new Error('Missing inbox persistence');

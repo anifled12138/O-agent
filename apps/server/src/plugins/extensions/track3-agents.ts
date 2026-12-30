@@ -173,7 +173,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
             if (task.status !== 'running' && task.status !== 'queued') return false;
             controller.abort();
             if (asyncId) {
-              kernel.services.require<AsyncTaskCoordinator>('async.coordinator').killTask(sessionId, asyncId);
+              kernel.services.require<AsyncTaskCoordinator>('async.coordinator').cancelSubagent(sessionId, asyncId);
               const record = store.async.getTask(asyncId);
               if (record?.sessionId !== sessionId || record.status !== 'killed' || !record.endedAt)
                 throw new Error('异步子任务取消校验失败');

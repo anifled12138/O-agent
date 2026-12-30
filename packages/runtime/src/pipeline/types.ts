@@ -61,6 +61,7 @@ export interface RunAgentParams {
   budget?: Partial<RunBudget>;
   persistence?: RuntimePersistencePort;
   inboxIds?: string[];
+  initialGuidance?: string;
   /** Synchronous host write inside the same transaction as admission. */
   persistInboxMessage?: () => void;
   onInboxAccepted?: () => void;

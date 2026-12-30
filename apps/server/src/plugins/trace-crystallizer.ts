@@ -170,6 +170,7 @@ export class TraceCrystallizerManager {
     workspaceDir: string;
     name: string;
     asyncOverride?: boolean;
+    signal?: AbortSignal;
     approved?: { command: unknown; cwd: unknown };
   }): Promise<{
     preset: WorkspacePresetScript;
@@ -191,8 +192,9 @@ export class TraceCrystallizerManager {
       branchId: sess?.activeBranchId ?? null,
       workspaceDir: params.workspaceDir,
       command: preset.command,
+      signal: params.signal,
       cwd: preset.cwd,
-      title: `预设 · ${preset.name}`,
+      title: `预设 / ${preset.name}`,
       waitMsBeforeAsync: preset.waitMsBeforeAsync ?? (useAsync ? 500 : 12_000),
       isDaemon: Boolean(preset.isDaemon),
     });
@@ -550,6 +552,7 @@ export function createTraceCrystallizerPlugin(manager: TraceCrystallizerManager)
           const { preset, result } = await manager.runPreset({
             sessionId: ctx.sessionId ?? ctx.taskId,
             workspaceDir: ctx.workspaceDir,
+            signal: ctx.signal,
             name: String(args.name ?? ''),
             approved: args.command === undefined && args.cwd === undefined ? undefined : { command: args.command, cwd: args.cwd },
             asyncOverride: args.async !== undefined ? Boolean(args.async) : undefined,

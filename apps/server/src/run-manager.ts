@@ -12,6 +12,7 @@ interface ActiveRun {
   // SSE IDs count live frames. Offsets allow resuming inside a merged output event.
   cursors: { lastId: number; offsets?: number[] }[];
   subscribers: Set<EventListener>;
+  emit?: (ev: StreamEvent) => void;
   finished: boolean;
   stoppedByUser: boolean;
   startedAt: string;
@@ -29,10 +30,40 @@ export class ActiveRunManager {
   private readonly runs = new Map<string, ActiveRun>();
   constructor(public readonly steeringQueue = new SteeringQueue()) {}
 
+  private readonly dispatching = new Set<string>();
+  private readonly suspended = new Set<string>();
+  suspension?: { get(id: string): boolean; set(id: string, stopped: boolean): void };
+
+  canDispatch(id: string) {
+    return !this.isRunning(id) && !this.reserved.has(id) && !this.dispatching.has(id) &&
+      !(this.suspension?.get(id) ?? this.suspended.has(id));
+  }
+
+  private suspend(id: string, value: boolean) {
+    if (this.suspension) this.suspension.set(id, value);
+    else if (value) this.suspended.add(id);
+    else this.suspended.delete(id);
+  }
+
+  async dispatchIdle(id: string, dispatch: () => void | Promise<void>) {
+    if (!this.canDispatch(id)) return;
+    this.dispatching.add(id);
+    try {
+      await dispatch();
+    } finally {
+      this.dispatching.delete(id);
+    }
+  }
+
+  broadcastEvent(sessionId: string, event: StreamEvent) {
+    const run = this.runs.get(sessionId);
+    if (run && !run.finished) run.emit?.(event);
+  }
+
   onIdle?: (sessionId: string) => void;
 
   resumePending(sessionId: string): void {
-    if (this.isRunning(sessionId) || this.reserved.has(sessionId)) return;
+    if (!this.canDispatch(sessionId)) return;
     const item = this.steeringQueue.peekFollowUp(sessionId);
     const dispatch = this.followUpDispatcher;
     if (!item || !dispatch) {
@@ -40,7 +71,8 @@ export class ActiveRunManager {
       return;
     }
     // The row stays pending until the new user turn commits. Never spin on dispatcher failure.
-    void Promise.resolve().then(() => dispatch(sessionId, item.content, item.id)).catch(() => undefined);
+    void this.dispatchIdle(sessionId, () => dispatch(sessionId, item.content, item.id))
+      .catch(error => console.error('Follow-up dispatch failed', sessionId, item.id, error));
   }
   private followUpDispatcher?: (sessionId: string, content: string, inboxId: string) => void | Promise<void>;
 
@@ -55,8 +87,10 @@ export class ActiveRunManager {
     this.reserved.add(sessionId);
     let released = false;
     return () => {
-      if (!released) this.reserved.delete(sessionId);
+      if (released) return;
       released = true;
+      this.reserved.delete(sessionId);
+      this.resumePending(sessionId);
     };
   }
 
@@ -99,6 +133,7 @@ export class ActiveRunManager {
       throw new Error('该会话当前已有正在执行的任务，可使用 steer 插入引导或等待完成');
     }
 
+    if (this.suspension?.get(sessionId) ?? this.suspended.has(sessionId)) this.suspend(sessionId, false);
     const abortController = new AbortController();
     const run: ActiveRun = {
       sessionId,
@@ -142,7 +177,10 @@ export class ActiveRunManager {
         run.cursors.push({ lastId: idx });
       }
     };
+    let runFailed = false;
     const emit = (ev: StreamEvent) => {
+      if (ev.type === 'error' || (ev.type === 'done' && ev.runStatus && ev.runStatus !== 'completed'))
+        runFailed = true;
       const idx = nextId++;
       remember(ev, idx);
       for (const listener of run.subscribers) {
@@ -154,11 +192,12 @@ export class ActiveRunManager {
       }
     };
 
-    let runFailed = false;
+    run.emit = emit;
+    this.runs.set(sessionId, run);
     run.promise = executor({ signal: abortController.signal, emit })
-      .catch(() => {
+      .catch(error => {
         runFailed = true;
-        // Error event already emitted by agent-runner
+        console.error('Run executor failed', sessionId, error);
       })
       .finally(() => {
         run.finished = true;
@@ -172,11 +211,22 @@ export class ActiveRunManager {
         if (!run.stoppedByUser && !runFailed) this.resumePending(sessionId);
       });
 
-    this.runs.set(sessionId, run);
     return run;
   }
 
+  async shutdown() {
+    this.onIdle = undefined;
+    this.followUpDispatcher = undefined;
+    const active = [...this.runs.values()].filter(run => !run.finished);
+    for (const run of active) {
+      run.stoppedByUser = true;
+      run.abortController.abort();
+    }
+    await Promise.all(active.map(run => run.promise));
+  }
+
   stopRun(sessionId: string): boolean {
+    this.suspend(sessionId, true);
     const run = this.runs.get(sessionId);
     if (!run || run.finished) return false;
     run.stoppedByUser = true;

@@ -125,6 +125,7 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
         workspaceDir: session.workspaceDir,
         name,
         asyncOverride: body.async,
+        signal: c.req.raw.signal,
       });
       if (out.result.status === 'failed') {
         return c.json({ error: '预设执行失败', ...out, session: ctx.store.getSession(id) }, 422);
@@ -303,7 +304,7 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
     const now = new Date().toISOString();
     const note: ExperienceNote = {
       id: newId('note'),
-      title: `${session.title} · 经验总结`,
+      title: `${session.title} / 经验总结`,
       tags: ['自动总结'],
       content: completion.content.trim(),
       sourceSessionId: session.id,

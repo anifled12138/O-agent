@@ -1,46 +1,15 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { once } from 'node:events';
-import { existsSync, promises as fs, createWriteStream } from 'node:fs';
-import path from 'node:path';
-import os from 'node:os';
-import { StringDecoder } from 'node:string_decoder';
-import { constants } from 'node:buffer';
-import { scheduleDeadline } from '../deadline.js';
-import { killProcessTree } from '../process-tree.js';
 import { newId } from '@harness/protocol';
 import type { CapabilityHandler, KernelPlugin } from '../microkernel.js';
-import { makeCoreContract, inlineBudget, safeResolveReal } from './shared.js';
+import { makeCoreContract, inlineBudget } from './shared.js';
 
-const posixShell = () => existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
-
-export type TerminalSandboxMode = 'auto' | 'bwrap' | 'host';
-
-export interface TerminalSandboxConfig {
-  maxTimeoutMs?: number;
-  sandboxMode: TerminalSandboxMode;
-  networkIsolated: boolean;
-  failClosed: boolean;
-}
-
-interface ManagedBgProcess {
-  owner: string;
-  id: string;
-  command: string;
-  cwd: string;
-  sandboxBackend: 'bwrap' | 'host';
-  child: ChildProcess;
-  logPath: string;
-  closed: boolean;
-  completion: Promise<void>;
-  error?: Error;
-  status: 'running' | 'exited';
-  exitCode: number | null;
-  startedAt: string;
-  endedAt?: number;
-}
+import {
+  createTerminalExecutor, waitForCommand, type AsyncCommandAdoptionPort,
+  type BackgroundCommandHandle, type BackgroundCommandSnapshot, type TerminalSandboxConfig,
+} from './terminal-execution.js';
 
 // Published manage_process start acknowledgement window (not a process lifetime).
 const DEFAULT_WAIT_MS = 400;
+// Legacy manage_process.start schema (m1-coding-polish). Bounds acknowledgement only.
 const MAX_WAIT_MS = 10_000;
 const waitMsSchema = {
   type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, default: DEFAULT_WAIT_MS,
@@ -52,32 +21,8 @@ const waitMsSchema = {
 // Silent compilers (tsc, cargo, pytest) can run >30s without stdout, so never trigger early on silence alone.
 const FOREGROUND_DEFAULT_WAIT_MS = (() => {
   const env = Number(process.env.O_AGENT_COMMAND_WAIT_MS);
-  return Number.isSafeInteger(env) && env >= 100 ? env : 120_000;
+  return Number.isSafeInteger(env) && env >= 0 ? env : 120_000;
 })();
-
-async function processStats(entry: ManagedBgProcess, tail?: number) {
-  const file = await fs.open(await safeResolveReal(entry.cwd, entry.logPath), 'r');
-  try {
-    const { size } = await file.stat();
-    let text = '';
-    if (tail && size) {
-      // UTF-8 needs at most four bytes per code point. Drop a partial leading scalar.
-      const start = Math.max(0, size - tail * 4);
-      for await (const chunk of file.createReadStream({ start, end: size - 1, autoClose: false, encoding: 'utf8' })) {
-        text += chunk;
-      }
-      text = text.slice(-tail).replace(/^[\uDC00-\uDFFF]/, '');
-    }
-    return {
-      logPath: entry.logPath, totalBytes: size, bufferedBytes: size, closed: entry.closed,
-      truncated: tail !== undefined && Buffer.byteLength(text) < size, error: entry.error?.message,
-      elapsedMs: Math.max(0, (entry.endedAt ?? Date.now()) - Date.parse(entry.startedAt)),
-      ...(tail !== undefined ? { output: text } : {}),
-    };
-  } finally {
-    await file.close();
-  }
-}
 
 // Only the host that writes and reads back the artifact can confirm the final log status.
 export function formatCommandLogStatus(text: string, saved: boolean, partial: boolean) {
@@ -101,149 +46,6 @@ function preview(text: string, limit: number) {
   return text.slice(0, head) + omission + text.slice(end);
 }
 
-const SENSITIVE_ENV_RE =
-  /(^NODE_OPTIONS$|^NODE_PATH$|^BASH_ENV$|^ENV$|^LD_PRELOAD$|^DYLD_|^O_AGENT_CAS_DIR$|API_?KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY)/i;
-
-export function buildSanitizedEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const clean: Record<string, string> = {};
-  for (const [k, v] of Object.entries(sourceEnv)) {
-    if (v === undefined) continue;
-    if (SENSITIVE_ENV_RE.test(k)) continue;
-    clean[k] = v;
-  }
-  return clean;
-}
-
-async function stopAndWait(entry: ManagedBgProcess) {
-  if (!entry.closed) await killProcessTree(entry.child);
-  await entry.completion;
-  if (entry.error) throw entry.error;
-}
-
-let cachedBwrapAvailable: boolean | null = null;
-
-export function detectBwrapAvailable(forceRefresh = false): boolean {
-  if (process.platform !== 'linux') return false;
-  if (!forceRefresh && cachedBwrapAvailable !== null) return cachedBwrapAvailable;
-  try {
-    execFileSync('bwrap', ['--version'], { stdio: 'ignore' });
-    cachedBwrapAvailable = true;
-  } catch {
-    cachedBwrapAvailable = false;
-  }
-  return cachedBwrapAvailable;
-}
-
-/**
- * Builds strict Linux bubblewrap (bwrap) confinement arguments:
- * - Read-only OS runtime trees (/usr, /bin, /sbin, /lib, /lib64, /etc)
- * - Fresh private /tmp tmpfs
- * - Read-write bind ONLY for the active session workspaceDir
- * - Isolated PID namespace + automatic child cleanup (--die-with-parent)
- * - Optional full network isolation (--unshare-net)
- */
-export function buildBwrapArgs(command: string, workspaceDir: string, networkIsolated: boolean): string[] {
-  const args: string[] = [
-    '--die-with-parent',
-    '--unshare-pid',
-    '--unshare-ipc',
-    '--unshare-uts',
-    '--new-session',
-    '--clearenv',
-    '--setenv',
-    'PATH',
-    process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-    '--setenv',
-    'HOME',
-    '/tmp',
-    '--setenv',
-    'LANG',
-    process.env.LANG || 'C.UTF-8',
-    '--setenv',
-    'TERM',
-    'xterm-256color',
-    // Docker masks parts of procfs. A nested proc mount can fail with EPERM.
-    // Keep the private PID namespace and never bind the parent process table.
-    process.env.HARNESS_BWRAP_EMPTY_PROC === '1' ? '--dir' : '--proc',
-    '/proc',
-    '--dev',
-    '/dev',
-    '--tmpfs',
-    '/tmp',
-  ];
-  for (const sysDir of ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/usr/local']) {
-    if (existsSync(sysDir)) {
-      args.push('--ro-bind', sysDir, sysDir);
-    }
-  }
-  if (networkIsolated) {
-    args.push('--unshare-net');
-  }
-  args.push('--bind', workspaceDir, workspaceDir, '--chdir', workspaceDir, '--', posixShell(), '-lc', command);
-  return args;
-}
-
-export function terminalIsolation(cfg: TerminalSandboxConfig) {
-  const available = detectBwrapAvailable();
-  const isolated = cfg.sandboxMode !== 'host' && available;
-  const blocked = !isolated && (cfg.sandboxMode === 'bwrap' || cfg.networkIsolated || cfg.failClosed);
-  return {
-    platform: process.platform,
-    backend: blocked ? 'unavailable' : isolated ? 'bwrap' : 'host',
-    networkIsolated: isolated && cfg.networkIsolated,
-  };
-}
-
-function resolveTerminalExecution(
-  command: string,
-  workspaceDir: string,
-  cfg: TerminalSandboxConfig,
-): { file: string; args: string[]; backend: 'bwrap' | 'host' } {
-  const bwrapOk = detectBwrapAvailable();
-  if (cfg.sandboxMode === 'bwrap') {
-    if (!bwrapOk) {
-      throw new Error(
-        'SANDBOX_UNAVAILABLE: 当前已要求使用 Linux bubblewrap (bwrap) OS 级沙箱，但本机未检测到 bwrap（已按 Fail-Closed 策略拒绝降级裸跑）',
-      );
-    }
-    return {
-      file: 'bwrap',
-      args: buildBwrapArgs(command, workspaceDir, cfg.networkIsolated),
-      backend: 'bwrap',
-    };
-  }
-  if (cfg.sandboxMode === 'auto') {
-    if (bwrapOk) {
-      return {
-        file: 'bwrap',
-        args: buildBwrapArgs(command, workspaceDir, cfg.networkIsolated),
-        backend: 'bwrap',
-      };
-    }
-    if (cfg.failClosed) {
-      throw new Error(
-        'SANDBOX_UNAVAILABLE: 已开启 Fail-Closed 严格隔离模式且当前系统不支持 bwrap 沙箱，已拒绝执行命令',
-      );
-    }
-  }
-  if (cfg.networkIsolated || cfg.failClosed)
-    throw new Error('SANDBOX_UNAVAILABLE: requested isolation requires bwrap');
-  // Host shell execution
-  if (process.platform === 'win32') {
-    return {
-      file: 'powershell.exe',
-      args: ['-NoProfile', '-NonInteractive', '-Command',
-        '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; ' + command],
-      backend: 'host',
-    };
-  }
-  return {
-    file: posixShell(),
-    args: ['-lc', command],
-    backend: 'host',
-  };
-}
-
 /**
  * Built-in Replaceable Substrate Plugin: `core:terminal`
  * Provides `run_command` + background process lifecycle with pluggable OS-level bwrap sandbox
@@ -253,12 +55,23 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
   const pluginId = 'core:terminal';
   return {
     id: pluginId,
+    provides: ['terminal.executor'],
     name: '受控终端与后台进程',
     setup(kernel, scope) {
-      const processes = new Map<string, ManagedBgProcess>();
-
+      const processes = new Map<string, BackgroundCommandHandle>();
+      const port = () => kernel.getService<AsyncCommandAdoptionPort>('async.coordinator');
+      const snapshot = (h: BackgroundCommandHandle): BackgroundCommandSnapshot => ({
+        id: h.id, command: h.command, sandboxBackend: h.sandboxBackend, pid: h.pid, logRelPath: h.logRelPath,
+        startedAt: h.startedAt, status: h.settled ? 'exited' : 'running', exitCode: h.settled?.exitCode ?? null,
+        endedAt: h.settled?.endedAt, error: h.settled?.error,
+      });
+      const local = (owner: string, id: string) => {
+        const h = processes.get(id);
+        if (!h || h.sessionId !== owner) throw new Error('Unknown background process');
+        return h;
+      };
       scope.effect('kill-all-managed-processes', async () => {
-        const results = await Promise.allSettled([...processes.values()].map(stopAndWait));
+        const results = await Promise.allSettled([...processes.values()].map(h => h.stop()));
         processes.clear();
         const errors = results.flatMap(r => r.status === 'rejected' ? [r.reason] : []);
         if (errors.length) throw new AggregateError(errors, 'Process cleanup failed: ' + errors.join(', '));
@@ -267,6 +80,51 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
       const readCfg = (): TerminalSandboxConfig =>
         getConfig?.() ?? { sandboxMode: 'auto', networkIsolated: false, failClosed: false };
 
+      const execute = createTerminalExecutor(readCfg);
+      kernel.provideService(scope, 'terminal.executor', execute);
+      type Ctx = Parameters<CapabilityHandler>[1];
+      const launch = (ctx: Ctx, command: string, foreground: boolean, timeoutMs?: number) => {
+        const id = newId('proc');
+        return execute({
+          id, sessionId: ctx.sessionId ?? ctx.taskId, workspaceDir: ctx.workspaceDir,
+          command, logRelPath: '.o-artifacts/' + id + '.txt', signal: ctx.signal, timeoutMs,
+          stdin: !foreground, previewChars: foreground ? inlineBudget(ctx) : undefined,
+          onOutput: foreground ? ctx.onOutput : undefined,
+        });
+      };
+      const adopt = async (cmd: Awaited<ReturnType<typeof execute>>, ctx: Ctx, isDaemon: boolean) => {
+        const h = cmd.handle;
+        try {
+          ctx.signal?.throwIfAborted();
+          if (cmd.temporaryLog) throw new Error('Artifact directory unavailable. Capture retained at ' + cmd.temporaryLog);
+          const coordinator = port();
+          if (coordinator) {
+            const entry = await coordinator.adoptCommand(h, { isDaemon });
+            return h.settled && entry.status === 'running' ? await coordinator.getCommand(h.sessionId, h.id) : entry;
+          }
+          processes.set(h.id, h);
+          return snapshot(h);
+        } catch (error) {
+          await h.stop();
+          throw new Error('Command adoption failed (' + h.logRelPath + '): ' + String(error), { cause: error });
+        } finally {
+          cmd.release();
+        }
+      };
+      const get = async (owner: string, id: string) => processes.has(id) || !port()
+        ? snapshot(local(owner, id)) : port()!.getCommand(owner, id);
+      const stats = async (owner: string, entry: BackgroundCommandSnapshot, chars?: number) => {
+        const { id, logRelPath, ...meta } = entry;
+        const { output, totalBytes, truncated } = processes.has(id)
+          ? await local(owner, id).readTail(chars ?? 0)
+          : await port()!.readCommand(owner, id, chars ?? 0);
+        return {
+          ...meta, processId: id, taskId: id, logPath: logRelPath, totalBytes, bufferedBytes: totalBytes,
+          closed: entry.status === 'exited', truncated: chars !== undefined && truncated,
+          elapsedMs: Math.max(0, (entry.endedAt ? Date.parse(entry.endedAt) : Date.now()) - Date.parse(entry.startedAt)),
+          ...(chars !== undefined ? { output } : {}),
+        };
+      };
       // 1. run_command
       kernel.registerScopedCapability(
         scope,
@@ -277,11 +135,13 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           pluginId,
           effectClass: 'irreversible',
           description:
-            '在工作区执行命令。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。未传 timeoutMs 时不会强杀长耗时或常驻进程：超过前台等待窗口（默认 120s，可用 waitMs 调整）时自动转入后台 manage_process 并返回 processId 与当前输出；显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
+            '在工作区执行命令。runInBackground 或 isDaemon 立即转后台，返回相同的 processId 和 taskId。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。未传 timeoutMs 时不会强杀长耗时或常驻进程：超过前台等待窗口（默认 120s，可用 waitMs 调整）时自动转入后台 manage_process 并返回 processId 与当前输出；显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
           inputSchema: {
             type: 'object',
             properties: {
               command: { type: 'string', description: '要执行的命令字符串' },
+              runInBackground: { type: 'boolean' },
+              isDaemon: { type: 'boolean' },
               timeoutMs: {
                 type: 'integer',
                 description:
@@ -290,7 +150,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               },
               waitMs: {
                 type: 'integer',
-                description: '可选前台等待毫秒数（>=100，默认 120000，同 Claude Code）；未传 timeoutMs 且超时仍在运行时自动转后台',
+                description: '可选前台等待毫秒数（>=0，默认 120000，同 Claude Code）；未传 timeoutMs 且超时仍在运行时自动转后台',
               },
             },
             required: ['command'],
@@ -307,9 +167,12 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > maximum))
             throw new Error('Timeout outside configured bounds');
           const rawWait = args.waitMs === undefined ? undefined : Number(args.waitMs);
-          if (rawWait !== undefined && (!Number.isSafeInteger(rawWait) || rawWait < 100))
-            throw new Error('waitMs must be an integer >= 100');
-          const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, cfg);
+          if (rawWait !== undefined && (!Number.isSafeInteger(rawWait) || rawWait < 0))
+            throw new Error('waitMs must be an integer >= 0');
+          const immediate = args.runInBackground === true || args.isDaemon === true;
+          const cmd = await launch(ctx, command, !immediate, timeout);
+          const { handle } = cmd;
+          const execSpec = { backend: handle.sandboxBackend };
           const result = (exitCode: number | null, stdout: string, stderr: string, captureError?: string, timedOut = false) => {
             const stdoutBytes = Buffer.byteLength(stdout);
             const stderrBytes = Buffer.byteLength(stderr);
@@ -333,299 +196,61 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             };
           };
 
-          ctx.signal?.throwIfAborted();
-          const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'o-command-'));
-          let retain = false;
-          const startedAtMs = Date.now();
-          const startedAtIso = new Date(startedAtMs).toISOString();
-          try {
-            ctx.signal?.throwIfAborted();
-            const child = spawn(execSpec.file, execSpec.args, {
-              cwd: ctx.workspaceDir, env: buildSanitizedEnv(), windowsHide: true,
-              stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32',
-            });
-            let timedOut = false;
-            let failure: Error | undefined;
-            let killing: Promise<void> | undefined;
-            let exited = false;
-            let promoted = false;
-            let handoffReason: 'long_running' | undefined;
-            const stop = () => {
-              killing ??= killProcessTree(child).catch(err => { failure = err; });
+          const done = immediate ? undefined : timeout === undefined && handle.sessionId
+            ? await waitForCommand(handle, rawWait ?? FOREGROUND_DEFAULT_WAIT_MS) : await handle.completion;
+          if (!done) {
+            const preview = cmd.preview;
+            const entry = await adopt(cmd, ctx, args.isDaemon === true);
+            return {
+              output: {
+                ...await stats(handle.sessionId, entry), ...preview, backgrounded: true,
+                platform: process.platform, handoffReason: immediate ? 'requested' : 'long_running',
+                hint: 'Use manage_process or manage_task with ID ' + entry.id,
+              },
+              summary: '后台命令 ' + entry.id + ' [' + entry.status + '] ' + command,
             };
-            const cancelDeadline = timeout === undefined ? () => {} : scheduleDeadline(timeout, () => { timedOut = true; stop(); });
-            ctx.signal?.addEventListener('abort', stop, { once: true });
-
-            const owner = ctx.sessionId ?? ctx.taskId;
-            const canAutoBackground = timeout === undefined && Boolean(owner);
-            const totalWaitMs = rawWait ?? FOREGROUND_DEFAULT_WAIT_MS;
-            let cancelHandoff: (() => void) | undefined;
-            let triggerHandoff!: (reason: 'long_running') => void;
-            const handoffSignal = new Promise<'long_running'>(resolve => {
-              triggerHandoff = resolve;
-            });
-            const clearHandoffTimers = () => {
-              cancelHandoff?.();
-              cancelHandoff = undefined;
-            };
-            if (canAutoBackground) {
-              cancelHandoff = scheduleDeadline(totalWaitMs, () => {
-                if (!exited && !promoted) triggerHandoff('long_running');
-              }, true);
-            }
-
-            let resolveClose!: (code: number | null) => void;
-            const closed = new Promise<number | null>(resolve => { resolveClose = resolve; });
-            child.once('error', err => { failure = err; });
-            child.once('close', code => {
-              exited = true;
-              cancelDeadline();
-              clearHandoffTimers();
-              ctx.signal?.removeEventListener('abort', stop);
-              resolveClose(code);
-            });
-
-            const streams = ['stdout', 'stderr'] as const;
-            const logs = streams.map(stream => path.join(dir, stream + '.txt'));
-            const writers = logs.map(file => createWriteStream(file, { mode: 0o600, flags: 'wx' }));
-            const decoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
-            let bgWriter: ReturnType<typeof createWriteStream> | undefined;
-            const streamEnded = streams.map((stream, i) => new Promise<void>(resolve => {
-              const readable = child[stream];
-              const onData = (chunk: Buffer) => {
-                if (!promoted) {
-                  ctx.onOutput?.(stream, decoders[i].write(chunk));
-                  writers[i].write(chunk);
-                } else if (bgWriter && !bgWriter.destroyed && !bgWriter.writableEnded) {
-                  bgWriter.write(chunk);
-                }
-              };
-              const onEnd = () => {
-                if (!promoted) {
-                  const tail = decoders[i].end();
-                  if (tail) ctx.onOutput?.(stream, tail);
-                  writers[i].end(() => resolve());
-                } else {
-                  resolve();
-                }
-              };
-              readable.on('data', onData);
-              readable.once('end', onEnd);
-              readable.once('error', err => {
-                if (!promoted) { failure = err; stop(); }
-                resolve();
-              });
-            }));
-
-            const race = canAutoBackground
-              ? await Promise.race([
-                  closed.then(code => ({ kind: 'closed' as const, code })),
-                  handoffSignal.then(reason => ({ kind: 'handoff' as const, reason })),
-                ])
-              : { kind: 'closed' as const, code: await closed };
-
-            if (race.kind === 'handoff' && !exited && owner) {
-              promoted = true;
-              handoffReason = race.reason;
-              clearHandoffTimers();
-              ctx.signal?.removeEventListener('abort', stop);
-
-              // Pause live pipes briefly while flushing foreground buffers into the durable background log
-              // so zero bytes are lost or reordered across the handoff boundary.
-              child.stdout.pause();
-              child.stderr.pause();
-              await Promise.all(writers.map(w => new Promise<void>(resolve => w.end(() => resolve()))));
-
-              const procId = newId('proc');
-              const logPath = '.o-artifacts/' + procId + '.txt';
-              const absLog = await safeResolveReal(ctx.workspaceDir, logPath);
-              await fs.mkdir(path.dirname(absLog), { recursive: true });
-              const [prevOut, prevErr] = await Promise.all(logs.map(file => fs.readFile(file, 'utf8').catch(() => '')));
-              const initialCombined = [prevOut, prevErr].filter(Boolean).join(prevOut && prevErr && !prevOut.endsWith('\n') ? '\n' : '');
-              await fs.writeFile(absLog, initialCombined, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-              bgWriter = createWriteStream(absLog, { flags: 'a', mode: 0o600 });
-
-              const entry: ManagedBgProcess = {
-                owner,
-                id: procId,
-                command,
-                cwd: ctx.workspaceDir,
-                sandboxBackend: execSpec.backend,
-                child,
-                logPath,
-                closed: false,
-                status: 'running',
-                exitCode: null,
-                startedAt: startedAtIso,
-                completion: closed.then(async code => {
-                  await Promise.all(streamEnded);
-                  await new Promise<void>(resolve => bgWriter!.end(() => resolve()));
-                  entry.closed = true;
-                  entry.status = 'exited';
-                  entry.exitCode = code;
-                  entry.endedAt = Date.now();
-                }),
-              };
-              child.on('error', err => { entry.error = err; });
-              processes.set(procId, entry);
-              child.stdout.resume();
-              child.stderr.resume();
-
-              const limit = Math.floor(inlineBudget(ctx) * 0.85);
-              const half = Math.floor(limit / 2);
-              const outPreview = preview(prevOut, limit - Math.min(prevErr.length, half));
-              const errPreview = preview(prevErr, limit - Math.min(prevOut.length, half));
-              return {
-                output: {
-                  backgrounded: true,
-                  processId: procId,
-                  pid: child.pid ?? null,
-                  command,
-                  sandboxBackend: execSpec.backend,
-                  platform: process.platform,
-                  status: 'running',
-                  exitCode: null,
-                  logPath,
-                  elapsedMs: Date.now() - startedAtMs,
-                  handoffReason,
-                  stdout: outPreview,
-                  stderr: errPreview,
-                  hint: `命令仍在运行，已自动转入后台进程 ${procId}（未终止）。请用 manage_process({ action: 'output', processId: '${procId}' }) 查看进展，或用 manage_process({ action: 'stop', processId: '${procId}' }) 停止。`,
-                },
-                summary: `命令仍在运行，已自动转入后台进程 ${procId} [${execSpec.backend}]：${command}`,
-              };
-            }
-
-            const exitCode = race.kind === 'closed' ? race.code : await closed;
-            await Promise.all([...streamEnded, killing]);
-            ctx.signal?.throwIfAborted();
-            if (failure) throw failure;
-            const [out, err] = await Promise.all(logs.map(file => fs.stat(file)));
-            // artifactOutput is a JS string. Keep both original streams on disk
-            // if combining them would exceed V8's physical string size.
-            if (out.size + err.size + JSON.stringify(command).length >= constants.MAX_STRING_LENGTH) {
-              retain = true;
-              return { output: { exitCode, timedOut, truncated: true, stdoutPath: logs[0], stderrPath: logs[1],
-                totalBytes: out.size + err.size }, summary: '完整日志保存在 ' + dir };
-            }
-            return result(exitCode, await fs.readFile(logs[0], 'utf8'), await fs.readFile(logs[1], 'utf8'),
-              timedOut ? 'Process timed out' : undefined, timedOut);
-          } finally {
-            if (!retain) await fs.rm(dir, { recursive: true, force: true });
           }
+          ctx.signal?.throwIfAborted();
+          if (done.error) throw new Error(done.error + ' (' + handle.logRelPath + ')');
+          const streams = await cmd.foreground();
+          if (!streams) return {
+            output: { exitCode: done.exitCode, timedOut: done.timedOut, truncated: true, logPath: cmd.temporaryLog ?? handle.logRelPath },
+            summary: '完整日志保存在 ' + (cmd.temporaryLog ?? handle.logRelPath),
+          };
+          return result(done.exitCode, streams.stdout, streams.stderr,
+            done.timedOut ? 'Process timed out' : undefined, done.timedOut);
         },
       );
 
       const start: CapabilityHandler = async (args, ctx) => {
-        const waitMs = args.waitMs === undefined ? DEFAULT_WAIT_MS : args.waitMs;
-        if (typeof waitMs !== 'number' || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS)
-          throw new Error(`waitMs must be an integer from 0 to ${MAX_WAIT_MS}`);
+        const waitMs = args.waitMs ?? DEFAULT_WAIT_MS;
+        if (typeof waitMs !== 'number' || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) throw new Error('Invalid waitMs');
         const command = String(args.command ?? '').trim();
         if (!command) throw new Error('command 不能为空');
-        const owner = ctx.sessionId ?? ctx.taskId;
-        if (!owner) throw new Error('Missing session');
-        const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, readCfg());
-        const id = newId('proc');
-        const logPath = '.o-artifacts/' + id + '.txt';
-        const log = await safeResolveReal(ctx.workspaceDir, logPath);
-        // Only create the log directory. A missing working directory must fail
-        // before spawning, just as it does for a foreground command.
-        const logDir = path.dirname(log);
-        try {
-          await fs.mkdir(logDir);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !(await fs.lstat(logDir)).isDirectory()) throw error;
-        }
-        const file = await fs.open(log, 'wx', 0o600);
-        // Both descriptors share one file offset. The OS provides backpressure
-        // and keeps draining output even when nobody is polling the process.
-        let child: ChildProcess;
-        try {
-          child = spawn(execSpec.file, execSpec.args, {
-            cwd: ctx.workspaceDir, env: buildSanitizedEnv(),
-            stdio: ['ignore', file.fd, file.fd], windowsHide: true, detached: process.platform !== 'win32',
-          });
-        } catch (err) {
-          await file.close();
-          throw err;
-        }
-        const entry: ManagedBgProcess = {
-          owner, id, command, cwd: ctx.workspaceDir, sandboxBackend: execSpec.backend, child, logPath,
-          closed: false, status: 'running', exitCode: null, startedAt: new Date().toISOString(),
-          completion: new Promise<void>(resolve => child.once('close', () => {
-            entry.closed = true;
-            entry.endedAt = Date.now();
-            entry.status = 'exited';
-            resolve();
-          })),
-        };
-        child.on('error', err => { entry.error = err; });
-        child.on('exit', code => {
-          entry.status = 'exited';
-          entry.exitCode = code;
-        });
-        processes.set(id, entry);
-
-        try {
-          await Promise.all([once(child, 'spawn'), file.close()]);
-        } catch (error) {
-          await stopAndWait(entry).catch(err => { entry.error = err; });
-          processes.delete(id);
-          throw error;
-        }
-        if (waitMs && !entry.closed) await new Promise<void>(resolve => {
-          const finish = () => {
-            clearTimeout(timer);
-            child.off('close', finish);
-            resolve();
-          };
-          const timer = setTimeout(finish, waitMs);
-          child.once('close', finish);
-        });
-
-        const { output: initialOutput, ...stats } = await processStats(entry, inlineBudget(ctx));
-        return {
-          output: {
-            processId: id,
-            pid: child.pid ?? null,
-            sandboxBackend: execSpec.backend,
-            status: entry.status,
-            exitCode: entry.exitCode,
-            initialOutput, ...stats,
-          },
-          summary: `已启动后台进程 ${id} [${execSpec.backend}]：${command}`,
-        };
+        const cmd = await launch(ctx, command, false);
+        const entry = await adopt(cmd, ctx, args.isDaemon === true);
+        const owner = cmd.handle.sessionId;
+        if (waitMs) await waitForCommand(cmd.handle, waitMs);
+        const { output: initialOutput, ...meta } = await stats(owner, await get(owner, entry.id), inlineBudget(ctx));
+        return { output: { ...meta, initialOutput }, summary: '后台进程 ' + entry.id };
       };
-
       const output: CapabilityHandler = async (args, ctx) => {
-        const id = String(args.processId ?? '');
-        const entry = processes.get(id);
-        if (!entry || entry.owner !== (ctx.sessionId ?? ctx.taskId))
-          throw new Error('Unknown background process');
-        const tail = Number(args.tailChars ?? inlineBudget(ctx));
-        if (!Number.isSafeInteger(tail) || tail < 0) throw new Error('Invalid tailChars');
+        const owner = ctx.sessionId ?? ctx.taskId;
+        const entry = await get(owner, String(args.processId ?? ''));
         return {
-          output: {
-            processId: entry.id,
-            command: entry.command,
-            sandboxBackend: entry.sandboxBackend,
-            status: entry.status,
-            exitCode: entry.exitCode,
-            ...await processStats(entry, tail),
-          },
-          summary: `读取进程 ${id} 日志（状态：${entry.status}）`,
+          output: await stats(owner, entry, Number(args.tailChars ?? inlineBudget(ctx))),
+          summary: '读取进程 ' + entry.id,
         };
       };
-
       const stop: CapabilityHandler = async (args, ctx) => {
         const id = String(args.processId ?? '');
-        const entry = processes.get(id);
-        if (!entry || entry.owner !== (ctx.sessionId ?? ctx.taskId))
-          throw new Error('Unknown background process');
-        await stopAndWait(entry);
+        const owner = ctx.sessionId ?? ctx.taskId;
+        if (processes.has(id) || !port()) await local(owner, id).stop();
+        else await port()!.stopCommand(owner, id);
+        const entry = await get(owner, id);
         return {
-          output: { processId: id, stopped: true, exitCode: entry.exitCode },
-          summary: `已停止后台进程 ${id}`,
+          output: { processId: id, taskId: id, stopped: entry.status === 'exited', exitCode: entry.exitCode },
+          summary: '进程 ' + id + ' ' + entry.status,
         };
       };
 
@@ -637,11 +262,13 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           exposure: 'core',
           pluginId,
           effectClass: 'irreversible',
-          description: '管理当前会话后台进程，完整日志写入 logPath，返回 totalBytes、truncated 和 closed。start 需 command，output/stop 需 processId。start/output/list 返回 bufferedBytes 和 elapsedMs。',
+          description: '管理当前会话后台进程，完整日志写入 logPath，返回 totalBytes、truncated 和 closed。start 需 command，output/read/stop/input 需 processId (proc_* 或 atask_，input 写入支持 stdin 的进程)。start/output/list 返回 bufferedBytes 和 elapsedMs。',
           inputSchema: {
             type: 'object',
             properties: {
-              action: { type: 'string', enum: ['start', 'output', 'stop', 'list'] },
+              action: { type: 'string', enum: ['start', 'output', 'read', 'stop', 'list', 'input'] },
+              input: { type: 'string' },
+              isDaemon: { type: 'boolean' },
               waitMs: waitMsSchema,
               command: { type: 'string' },
               processId: { type: 'string' },
@@ -654,16 +281,25 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
         async (args, ctx) => {
           switch (args.action) {
             case 'start': return start(args, ctx);
+            case 'input': {
+              const id = String(args.processId ?? '');
+              const owner = ctx.sessionId ?? ctx.taskId;
+              const input = String(args.input ?? '');
+              if (processes.has(id) || !port()) {
+                const h = local(owner, id);
+                if (!h.sendInput) throw new Error('Command stdin unavailable');
+                await h.sendInput(input);
+              } else await port()!.sendInput(owner, id, input);
+              return { output: { processId: id, taskId: id, ok: true }, summary: '已发送输入 ' + id };
+            }
+            case 'read':
             case 'output': return output(args, ctx);
             case 'stop': return stop(args, ctx);
             case 'list': {
               const owner = ctx.sessionId ?? ctx.taskId;
-              const items = await Promise.all([...processes.values()]
-                .filter(p => p.owner === owner)
-                .map(async p => ({
-                  processId: p.id, command: p.command, status: p.status, exitCode: p.exitCode,
-                  startedAt: p.startedAt, sandboxBackend: p.sandboxBackend, ...await processStats(p),
-                })));
+              const entries = [...processes.values()].filter(h => h.sessionId === owner).map(snapshot);
+              entries.push(...await port()?.listCommands(owner) ?? []);
+              const items = await Promise.all(entries.map(entry => stats(owner, entry)));
               return { output: { processes: items }, summary: `当前会话有 ${items.length} 个后台进程记录` };
             }
             default: throw new Error('Unknown process action');

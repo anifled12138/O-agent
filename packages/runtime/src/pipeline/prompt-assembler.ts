@@ -102,8 +102,8 @@ export function startConversation({ params, runRecord: { id: runId }, branchId, 
     stepIndex: 0,
     stepId: getActiveStepId(),
     branchId,
-    role: 'user',
-    content: params.userPrompt, attachments: params.userMessage?.attachments,
+    role: params.initialGuidance ? 'guidance' : 'user',
+    content: params.initialGuidance ?? params.userPrompt, attachments: params.userMessage?.attachments,
     createdAt: new Date().toISOString(),
   };
   if (params.inboxIds?.length) {

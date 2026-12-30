@@ -53,6 +53,7 @@ export interface AgentTurnParams {
   uiArtifactsEnabled?: boolean;
   globalDataDir?: string;
   inboxIds?: string[];
+  initialGuidance?: string;
   steeringQueue?: SteeringQueue;
   hooks?: RuntimeHookRegistry;
   interactive?: boolean;
@@ -75,7 +76,8 @@ export interface AgentTurnParams {
  * and reflects honest durable run state into SQLite and SSE events.
  */
 export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTurnOutput> {
-  const { session, userContent, attachments, modelClient, kernel, toolManager, asyncCoordinator,
+  const asyncCoordinator = params.asyncCoordinator ?? params.kernel.getService<AsyncTaskCoordinator>('async.coordinator');
+  const { session, userContent, attachments, modelClient, kernel, toolManager,
     remoteToolExecutor, approvalBroker, steeringQueue, hooks, budget, verifiers, maxVerificationAttempts,
     parentRunId, branchId, store, signal, emit } = params;
   const now = new Date().toISOString();
@@ -137,7 +139,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       emit({ type: 'user_message', message: userMsg });
     }
 
-    if (priorMessages.length === 0 && (session.title === '新对话' || !session.title.trim())) {
+    if (!params.initialGuidance && priorMessages.length === 0 && (session.title === '新对话' || !session.title.trim())) {
       session.title = userContent.replace(/\s+/g, ' ').trim().slice(0, 32) || '新对话';
     }
     session.status = 'running';
@@ -246,8 +248,9 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       userMessage: hydratedCurrentUser,
       userMessageId: userMsg.id,
       inboxIds: params.inboxIds,
-      persistInboxMessage: () => store.saveMessage(userMsg),
-      onInboxAccepted: () => emit({ type: 'user_message', message: userMsg }),
+      initialGuidance: params.initialGuidance,
+      persistInboxMessage: params.initialGuidance ? undefined : () => store.saveMessage(userMsg),
+      onInboxAccepted: params.initialGuidance ? undefined : () => emit({ type: 'user_message', message: userMsg }),
       systemPrompt,
       knowledge: [...knowledge, ...notes.map(n => ({
         kind: 'wiki' as const, id: n.id, version: String(n.version ?? 1), digest: computeDigest([n.title, n.content]),

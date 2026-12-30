@@ -70,10 +70,10 @@ export class HarnessServerApp extends ServerBootstrap {
   }
 
   async shutdown(): Promise<void> {
-    this.asyncCoordinator.disposeAll();
     this.scheduler.stop();
     this.cloudLink.stop();
     this.nodes.close();
+    await Promise.all([this.runManager.shutdown(), this.asyncCoordinator.disposeAll()]);
     await this.kernel.shutdown();
     this.store.close();
   }

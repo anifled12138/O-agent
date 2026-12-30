@@ -220,17 +220,27 @@ export abstract class ServerBootstrap {
   }
 
   private wireDispatchers() {
+    this.runManager.suspension = {
+      get: id => this.store.getSetting<boolean>('async-stop:' + id, false),
+      set: (id, stopped) => {
+        const key = 'async-stop:' + id;
+        this.store.setSetting(key, stopped);
+        if (this.store.getSetting(key, !stopped) !== stopped) throw new Error('Stop persistence failed');
+      },
+    };
+    this.asyncCoordinator.setTaskEventListener((id, event) => this.runManager.broadcastEvent(id, event));
     const dispatch = (sessionId: string, content: string, inboxIds: string[], wakeup: boolean) => {
       const session = this.store.getSession(sessionId);
-      if (!session || this.store.runtime.pendingEffects(sessionId).length) return;
+      if (!session || this.store.runtime.pendingEffects(sessionId).length || this.store.runtime.getActiveLease(sessionId) ||
+          (wakeup && !this.kernel.services.has('async.coordinator'))) return;
       const modelClient = this.resolveModelClient(session.providerId, session.model);
       this.runManager.startRun(sessionId, async ({ signal, emit }) => {
-        if (wakeup) emit({ type: 'wakeup_triggered', sessionId, summary: content.slice(0, 180) });
+        if (wakeup) emit({ type: 'wakeup_triggered', sessionId, summary: '后台任务通知 ' + inboxIds.length });
         await runRealAgentTurn({
           interactive: true,
-          ...(wakeup && { taskMode: 'continue' as const }),
+          ...(wakeup && { taskMode: 'continue' as const, initialGuidance: content }),
           session,
-          userContent: content,
+          userContent: wakeup ? '继续当前任务' : content,
           inboxIds,
           modelClient,
           kernel: this.kernel,

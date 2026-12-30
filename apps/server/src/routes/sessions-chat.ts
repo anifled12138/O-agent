@@ -72,6 +72,7 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
           bootstrap: ctx.bootstrap,
           toolManager: ctx.toolManager,
           branchManager: ctx.branchManager,
+          asyncCoordinator: ctx.asyncCoordinator,
           scheduler: ctx.scheduler,
           remoteToolExecutor: ctx.buildRemoteToolExecutor(session),
           approvalBroker: ctx.approvalBroker,

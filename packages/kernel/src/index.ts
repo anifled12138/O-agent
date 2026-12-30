@@ -9,5 +9,6 @@ export * from './plugins/shared.js';
 export * from './plugins/workspace-fs.js';
 export * from './plugins/workspace-search.js';
 export * from './plugins/terminal.js';
+export * from './plugins/terminal-execution.js';
 export * from './plugins/web-fetch.js';
 export * from './plugins/web-search.js';

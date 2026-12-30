@@ -319,6 +319,7 @@ export async function prepareTurnPrompt(
   // Keep compactedSummary out of persisted user turns so it is never cloned across future turns.
   const durableTail = turnContext(session, notes, projectCtxBlock, combinedStateBlock, extensionBlocks, false);
   const userPrompt = hydratedCurrentUser.content;
+  if (params.initialGuidance) hydratedCurrentUser.content = params.initialGuidance;
   const durableUserContent = durableTail ? userPrompt + contextMarker + durableTail : userPrompt;
   if (tail) hydratedCurrentUser.content += contextMarker + tail;
   return {

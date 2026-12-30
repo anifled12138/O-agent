@@ -1,4 +1,3 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import type { ModelUsage, ModelUsageBreakdownItem, RuntimeOpsMetrics, SubprocessHealthItem } from '@harness/protocol';
 import type { ServerRouteContext } from '../routes/context.js';
 import type { BrowserSessions } from '../plugins/browser.js';
@@ -140,20 +139,8 @@ export async function recycle(ctx: ServerRouteContext, kind: string, id: string)
     const task = ctx.store.async.getTask(id);
     if (!task || task.status !== 'running' || task.ownerRuntimeId !== ctx.config.runtimeId ||
         task.ownerPid !== process.pid) throw new OpsError(409, '任务已变化');
-    ctx.asyncCoordinator.killTask(task.sessionId, task.id);
+    await ctx.asyncCoordinator.killTask(task.sessionId, task.id);
     if (ctx.store.async.getTask(id)?.status !== 'killed') throw new OpsError(409, '任务未终止');
-    if (task.pid && task.pid > 0) {
-      // Probe only. Termination is delegated to the coordinator's owned child handle.
-      for (let i = 0; i < 20; i++) {
-        try { process.kill(task.pid, 0); }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ESRCH') break;
-          throw new OpsError(409, '无法确认子进程已退出');
-        }
-        if (i === 19) throw new OpsError(409, '子进程仍在退出中');
-        await delay(50);
-      }
-    }
   } else throw new OpsError(400, '不支持回收');
   ctx.store.ops.log('info', 'recycle', '已回收 ' + kind);
 }

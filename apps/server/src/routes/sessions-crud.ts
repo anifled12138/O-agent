@@ -192,8 +192,9 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
   app.delete('/api/v2/sessions/:id', async (c) => {
     const id = c.req.param('id');
     await ctx.kernel.getService<BrowserSessions>('browser.sessions')?.close(id);
-    ctx.asyncCoordinator.killSessionTasks(id);
     ctx.runManager.stopRun(id);
+    await ctx.runManager.subscribe(id, () => {}).promise;
+    await ctx.asyncCoordinator.killSessionTasks(id);
     ctx.store.deleteSession(id);
     return c.json({ ok: true });
   });

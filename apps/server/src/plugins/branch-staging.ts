@@ -697,7 +697,7 @@ export class BranchStagingManager {
     branchId: string,
     reason?: string,
     revision?: string,
-    stopTasks?: () => void,
+    stopTasks?: () => Promise<number> | void,
   ): Promise<{
     branch: ExplorationBranch;
     restoredWorkspace: boolean;
@@ -742,7 +742,7 @@ export class BranchStagingManager {
     if (root !== session.workspaceDir || manifestHash(target.files) !== target.workspaceTreeHash ||
         manifestHash(before.files) !== before.workspaceTreeHash) throw new Error('Branch manifest mismatch');
     try {
-      stopTasks?.();
+      await stopTasks?.();
       if (live.workspaceTreeHash !== target.workspaceTreeHash) {
         if (live.workspaceTreeHash !== before.workspaceTreeHash) throw new Error('Workspace conflict: 撤销期间文件已变更，需先核实');
         await this.store.workspace.cas.apply(root, before, target);

@@ -1,0 +1,425 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, promises as fs, createWriteStream } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { finished } from 'node:stream/promises';
+import { StringDecoder } from 'node:string_decoder';
+import { constants } from 'node:buffer';
+import { scheduleDeadline } from '../deadline.js';
+import { killProcessTree } from '../process-tree.js';
+import { safeResolveReal } from './shared.js';
+
+const posixShell = () => existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
+
+export type TerminalSandboxMode = 'auto' | 'bwrap' | 'host';
+
+export interface TerminalSandboxConfig {
+  maxTimeoutMs?: number;
+  sandboxMode: TerminalSandboxMode;
+  networkIsolated: boolean;
+  failClosed: boolean;
+}
+
+const SENSITIVE_ENV_RE =
+  /(^NODE_OPTIONS$|^NODE_PATH$|^BASH_ENV$|^ENV$|^LD_PRELOAD$|^DYLD_|^O_AGENT_CAS_DIR$|API_?KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY|ACCESS_KEY)/i;
+
+export function buildSanitizedEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (v === undefined) continue;
+    if (SENSITIVE_ENV_RE.test(k)) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+let cachedBwrapAvailable: boolean | null = null;
+
+export function detectBwrapAvailable(forceRefresh = false): boolean {
+  if (process.platform !== 'linux') return false;
+  if (!forceRefresh && cachedBwrapAvailable !== null) return cachedBwrapAvailable;
+  try {
+    execFileSync('bwrap', ['--version'], { stdio: 'ignore' });
+    cachedBwrapAvailable = true;
+  } catch {
+    cachedBwrapAvailable = false;
+  }
+  return cachedBwrapAvailable;
+}
+
+/**
+ * Builds strict Linux bubblewrap (bwrap) confinement arguments:
+ * - Read-only OS runtime trees (/usr, /bin, /sbin, /lib, /lib64, /etc)
+ * - Fresh private /tmp tmpfs
+ * - Read-write bind ONLY for the active session workspaceDir
+ * - Isolated PID namespace + automatic child cleanup (--die-with-parent)
+ * - Optional full network isolation (--unshare-net)
+ */
+export function buildBwrapArgs(command: string, workspaceDir: string, networkIsolated: boolean, cwd = workspaceDir): string[] {
+  const args: string[] = [
+    '--die-with-parent',
+    '--unshare-pid',
+    '--unshare-ipc',
+    '--unshare-uts',
+    '--new-session',
+    '--clearenv',
+    '--setenv',
+    'PATH',
+    process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    '--setenv',
+    'HOME',
+    '/tmp',
+    '--setenv',
+    'LANG',
+    process.env.LANG || 'C.UTF-8',
+    '--setenv',
+    'TERM',
+    'xterm-256color',
+    // Docker masks parts of procfs. A nested proc mount can fail with EPERM.
+    // Keep the private PID namespace and never bind the parent process table.
+    process.env.HARNESS_BWRAP_EMPTY_PROC === '1' ? '--dir' : '--proc',
+    '/proc',
+    '--dev',
+    '/dev',
+    '--tmpfs',
+    '/tmp',
+  ];
+  for (const sysDir of ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/usr/local']) {
+    if (existsSync(sysDir)) {
+      args.push('--ro-bind', sysDir, sysDir);
+    }
+  }
+  if (networkIsolated) {
+    args.push('--unshare-net');
+  }
+  args.push('--bind', workspaceDir, workspaceDir, '--chdir', cwd, '--', posixShell(), '-lc', command);
+  return args;
+}
+
+export function terminalIsolation(cfg: TerminalSandboxConfig) {
+  const available = detectBwrapAvailable();
+  const isolated = cfg.sandboxMode !== 'host' && available;
+  const blocked = !isolated && (cfg.sandboxMode === 'bwrap' || cfg.networkIsolated || cfg.failClosed);
+  return {
+    platform: process.platform,
+    backend: blocked ? 'unavailable' : isolated ? 'bwrap' : 'host',
+    networkIsolated: isolated && cfg.networkIsolated,
+  };
+}
+
+function resolveTerminalExecution(
+  command: string,
+  workspaceDir: string,
+  cfg: TerminalSandboxConfig, cwd: string,
+): { file: string; args: string[]; backend: 'bwrap' | 'host' } {
+  const bwrapOk = detectBwrapAvailable();
+  if (cfg.sandboxMode === 'bwrap') {
+    if (!bwrapOk) {
+      throw new Error(
+        'SANDBOX_UNAVAILABLE: 当前已要求使用 Linux bubblewrap (bwrap) OS 级沙箱，但本机未检测到 bwrap（已按 Fail-Closed 策略拒绝降级裸跑）',
+      );
+    }
+    return {
+      file: 'bwrap',
+      args: buildBwrapArgs(command, workspaceDir, cfg.networkIsolated, cwd),
+      backend: 'bwrap',
+    };
+  }
+  if (cfg.sandboxMode === 'auto') {
+    if (bwrapOk) {
+      return {
+        file: 'bwrap',
+        args: buildBwrapArgs(command, workspaceDir, cfg.networkIsolated, cwd),
+        backend: 'bwrap',
+      };
+    }
+    if (cfg.failClosed) {
+      throw new Error(
+        'SANDBOX_UNAVAILABLE: 已开启 Fail-Closed 严格隔离模式且当前系统不支持 bwrap 沙箱，已拒绝执行命令',
+      );
+    }
+  }
+  if (cfg.networkIsolated || cfg.failClosed)
+    throw new Error('SANDBOX_UNAVAILABLE: requested isolation requires bwrap');
+  // Host shell execution
+  if (process.platform === 'win32') {
+    return {
+      file: 'powershell.exe',
+      args: ['-NoProfile', '-NonInteractive', '-Command',
+        '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; ' + command],
+      backend: 'host',
+    };
+  }
+  return {
+    file: posixShell(),
+    args: ['-lc', command],
+    backend: 'host',
+  };
+}
+
+
+export interface CommandCompletion {
+  exitCode: number | null;
+  error?: string;
+  timedOut: boolean;
+  endedAt: string;
+}
+export interface CommandTail {
+  output: string;
+  totalBytes: number;
+  truncated: boolean;
+}
+export interface BackgroundCommandSnapshot {
+  id: string;
+  command: string;
+  pid?: number;
+  sandboxBackend?: 'host' | 'bwrap';
+  logRelPath: string;
+  startedAt: string;
+  endedAt?: string;
+  status: 'running' | 'exited';
+  exitCode: number | null;
+  error?: string;
+}
+export interface BackgroundCommandHandle {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly branchId?: string;
+  readonly command: string;
+  readonly cwd: string;
+  readonly pid?: number;
+  readonly sandboxBackend: 'host' | 'bwrap';
+  readonly logRelPath: string;
+  readonly startedAt: string;
+  readonly supportsStdin: boolean;
+  readonly completion: Promise<CommandCompletion>;
+  readonly settled?: CommandCompletion;
+  readTail(chars: number): Promise<CommandTail>;
+  stop(): Promise<CommandCompletion>;
+  sendInput?(input: string): Promise<void>;
+}
+export interface AsyncCommandAdoptionPort {
+  adoptCommand(handle: BackgroundCommandHandle, options: {
+    isDaemon: boolean; notificationTimeoutSec?: number;
+  }): Promise<BackgroundCommandSnapshot>;
+  listCommands(sessionId: string): Promise<BackgroundCommandSnapshot[]>;
+  getCommand(sessionId: string, id: string): Promise<BackgroundCommandSnapshot>;
+  readCommand(sessionId: string, id: string, chars: number): Promise<CommandTail>;
+  stopCommand(sessionId: string, id: string): Promise<BackgroundCommandSnapshot>;
+  sendInput(sessionId: string, id: string, input: string): Promise<{ ok: boolean }>;
+}
+
+export async function readCommandTail(root: string, logPath: string, chars: number): Promise<CommandTail> {
+  if (!Number.isSafeInteger(chars) || chars < 0) throw new RangeError('Invalid tailChars');
+  const file = await fs.open(await safeResolveReal(root, logPath), 'r');
+  try {
+    const { size } = await file.stat();
+    // UTF-8 requires at most four bytes per scalar. Only decode the requested suffix.
+    const start = Math.max(0, size - chars * 4);
+    let text = '';
+    if (start < size) {
+      for await (const chunk of file.createReadStream({ start, end: size - 1, autoClose: false, encoding: 'utf8' }))
+        text += chunk;
+    }
+    const output = text.slice(-chars).replace(/^[\uDC00-\uDFFF]/, '');
+    return { output, totalBytes: size, truncated: start > 0 || output.length < text.length };
+  } finally {
+    await file.close();
+  }
+}
+
+export async function waitForCommand(handle: BackgroundCommandHandle, ms: number) {
+  if (!ms || handle.settled) return handle.settled;
+  let cancel!: () => void;
+  const deadline = new Promise<undefined>(resolve => {
+    cancel = scheduleDeadline(ms, () => resolve(undefined), true);
+  });
+  try {
+    return await Promise.race([handle.completion, deadline]);
+  } finally {
+    cancel();
+  }
+}
+
+interface Launch {
+  id: string;
+  sessionId: string;
+  branchId?: string;
+  workspaceDir: string;
+  command: string;
+  cwd?: string;
+  logRelPath: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  stdin: boolean;
+  onOutput?: (stream: 'stdout' | 'stderr', text: string) => void;
+  previewChars?: number;
+}
+export type TerminalExecutor = ReturnType<typeof createTerminalExecutor>;
+
+export function createTerminalExecutor(readCfg: () => TerminalSandboxConfig) {
+  return async (params: Launch) => {
+    const { command, logRelPath, signal } = params;
+    signal?.throwIfAborted();
+    const root = await fs.realpath(params.workspaceDir);
+    const cwd = await fs.realpath(await safeResolveReal(root, params.cwd || '.'));
+    const cfg = readCfg();
+    const spec = resolveTerminalExecution(command, root, cfg, cwd);
+    const timeout = params.timeoutMs ?? cfg.maxTimeoutMs;
+    if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > (cfg.maxTimeoutMs ?? Infinity)))
+      throw new RangeError('Timeout outside configured bounds');
+    const log = await safeResolveReal(root, logRelPath);
+    let created: string | undefined;
+    let temporaryLog: string | undefined;
+    try {
+      created = await fs.mkdir(path.dirname(log), { recursive: true });
+    } catch (error) {
+      // Preserve foreground artifact failure reporting when .o-artifacts is occupied.
+      // Promotion must fail with the exact retained path, never register a missing log.
+      if (params.previewChars === undefined || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      created = await fs.mkdtemp(path.join(os.tmpdir(), 'o-command-'));
+      temporaryLog = path.join(created, path.basename(log));
+    }
+    signal?.throwIfAborted();
+    const writer = createWriteStream(temporaryLog ?? log, { flags: 'wx', mode: 0o600 });
+    await once(writer, 'open');
+    const startedAt = new Date().toISOString();
+    let child: ChildProcess;
+    try {
+      signal?.throwIfAborted();
+      child = spawn(spec.file, spec.args, {
+        cwd, env: buildSanitizedEnv(), windowsHide: true, detached: process.platform !== 'win32',
+        stdio: [params.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      writer.end();
+      await finished(writer);
+      throw error;
+    }
+    const spawned = once(child, 'spawn');
+    let failure: Error | undefined;
+    let timedOut = false;
+    let killing: Promise<void> | undefined;
+    let settled: CommandCompletion | undefined;
+    let pipesClosed = false;
+    const terminate = () => {
+      if (pipesClosed) return Promise.resolve();
+      killing ??= killProcessTree(child, Date.parse(startedAt)).catch(error => {
+        killing = undefined;
+        throw error;
+      });
+      return killing;
+    };
+    const abort = () => { void terminate().catch(error => { failure = error; }); };
+    const fail = (error: Error) => { failure = error; abort(); };
+    const flushed = finished(writer).catch(fail);
+    child.on('error', fail);
+    child.stdin?.on('error', error => { failure = error; });
+    const cancel = timeout === undefined ? undefined : scheduleDeadline(timeout, () => {
+      timedOut = true;
+      abort();
+    });
+    signal?.addEventListener('abort', abort, { once: true });
+    // Keep only stream boundaries for reconstructing the legacy foreground artifact.
+    // The log itself is written once, in observed pipe order, even across adoption.
+    const runs: { stream: 'stdout' | 'stderr'; end: number }[] = [];
+    let bytes = 0;
+    let preview = { stdout: '', stderr: '' };
+    const release = () => {
+      signal?.removeEventListener('abort', abort);
+      params.onOutput = undefined;
+      params.previewChars = undefined;
+      runs.length = 0;
+      preview = { stdout: '', stderr: '' };
+    };
+    for (const stream of ['stdout', 'stderr'] as const) {
+      const pipe = child[stream]!;
+      const decoder = new StringDecoder();
+      pipe.on('error', fail);
+      pipe.on('data', (chunk: Buffer) => {
+        if (writer.destroyed) return;
+        if (!writer.write(chunk)) {
+          pipe.pause();
+          writer.once('drain', () => pipe.resume());
+        }
+        bytes += chunk.length;
+        if (params.previewChars !== undefined) {
+          const last = runs.at(-1);
+          if (last?.stream === stream) last.end = bytes;
+          else runs.push({ stream, end: bytes });
+          const text = decoder.write(chunk);
+          if (params.previewChars) preview[stream] = (preview[stream] + text).slice(-params.previewChars);
+          try { params.onOutput?.(stream, text); } catch (err) { fail(err as Error); }
+        }
+      });
+      writer.once('error', () => pipe.resume());
+      pipe.once('end', () => {
+        const tail = decoder.end();
+        if (tail) {
+          try { params.onOutput?.(stream, tail); } catch (err) { fail(err as Error); }
+        }
+      });
+    }
+    const closed = new Promise<number | null>(resolve => child.once('close', code => {
+      pipesClosed = true;
+      cancel?.();
+      signal?.removeEventListener('abort', abort);
+      writer.end();
+      resolve(code);
+    }));
+    const completion = closed.then(async exitCode => {
+      await flushed;
+      await killing?.catch(error => { failure = error; });
+      settled = { exitCode, timedOut, error: failure?.message, endedAt: new Date().toISOString() };
+      return settled;
+    });
+    const handle: BackgroundCommandHandle = {
+      id: params.id, sessionId: params.sessionId, branchId: params.branchId, command, cwd,
+      pid: child.pid, startedAt, sandboxBackend: spec.backend, logRelPath, completion,
+      get settled() { return settled; },
+      supportsStdin: !!child.stdin,
+      readTail: chars => readCommandTail(root, logRelPath, chars),
+      async stop() {
+        if (!settled) await terminate();
+        return completion;
+      },
+      async sendInput(input) {
+        if (!child.stdin?.writable) throw new Error('Command stdin unavailable');
+        await new Promise<void>((resolve, reject) => child.stdin!.write(input, err => err ? reject(err) : resolve()));
+      },
+    };
+    try {
+      await spawned;
+      signal?.throwIfAborted();
+    } catch (error) {
+      await handle.stop();
+      throw error;
+    }
+    return {
+      handle, release, temporaryLog,
+      get preview() { return preview; },
+      async foreground() {
+        // A JS artifact string cannot exceed V8's physical string limit.
+        if (bytes + JSON.stringify(command).length >= constants.MAX_STRING_LENGTH) return;
+        const capture = temporaryLog ?? await safeResolveReal(root, logRelPath);
+        if (capture !== (temporaryLog ?? log)) throw new Error('Command log path changed');
+        const data = await fs.readFile(capture);
+        if (data.length !== bytes) throw new Error('Command log changed during capture');
+        const parts = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+        let start = 0;
+        for (const run of runs) {
+          parts[run.stream].push(data.subarray(start, run.end));
+          start = run.end;
+        }
+        await fs.unlink(capture);
+        if (created) {
+          try { await fs.rmdir(created); } catch (error) {
+            if (!['ENOTEMPTY', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+          }
+        }
+        return { stdout: Buffer.concat(parts.stdout).toString(), stderr: Buffer.concat(parts.stderr).toString() };
+      },
+    };
+  };
+}

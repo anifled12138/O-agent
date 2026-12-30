@@ -323,11 +323,11 @@ export function registerSessionHistory(app: Hono, ctx: ServerRouteContext): void
     });
   });
 
-  app.post('/api/v2/sessions/:id/async-tasks/:taskId/kill', (c) => {
+  app.post('/api/v2/sessions/:id/async-tasks/:taskId/kill', async (c) => {
     const id = c.req.param('id');
     const taskId = c.req.param('taskId');
     try {
-      const task = ctx.asyncCoordinator.killTask(id, taskId, '用户在工作台手动终止');
+      const task = await ctx.asyncCoordinator.killTask(id, taskId, '用户在工作台手动终止');
       return c.json({ ok: true, task, session: ctx.store.getSession(id) });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
