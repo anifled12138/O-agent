@@ -90,7 +90,7 @@ export class DomainWikiEngine {
   }
 
   async upsertEntry(entry: WikiEntry): Promise<WikiEntry> {
-    const commitHash = computeDigest(entry).slice(7, 19);
+    const commitHash = computeDigest(entry);
     const saved: WikiEntry = { ...entry, gitCommit: commitHash };
     const prev = this.entries.get(saved.id);
     if (prev) {
@@ -179,18 +179,19 @@ export class DomainWikiEngine {
 
     const antiPatterns: WikiAntiPattern[] = recoveryHistory.map((plan) => ({
       id: newId('ap'),
-      trigger: `${plan.failureClass}: ${plan.reason.slice(0, 120)}`,
+      trigger: `${plan.failureClass}: ${plan.reason}`,
       invalidAttempt: plan.antiConstraint?.forbiddenPattern ?? plan.failedNodeId,
       recoveryAction: plan.action,
       defenseAssertion: plan.antiConstraint?.summary ?? `Avoid ${plan.failureClass}`,
     }));
 
-    // Conflict & merge check against existing entry in same domain + overlapping tags
-    const existing = Array.from(this.entries.values()).find(
-      (e) =>
-        e.domain === domain &&
-        e.intentTags.some((t) => intentTags.includes(t)),
-    );
+    // Tool tags describe execution, not intent. Only revise the same procedure.
+    const fingerprint = (title: string) => title.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ');
+    const title = fingerprint(graph.title);
+    const existing = title && Array.from(this.entries.values()).find(e =>
+      e.domain === domain && fingerprint(e.title) === title &&
+      (!e.envConstraints.os?.length || e.envConstraints.os.includes(env.os)) &&
+      (!e.envConstraints.runtimeKind?.length || e.envConstraints.runtimeKind.includes(env.runtimeKind)));
 
     const now = new Date().toISOString();
     const outcome: 'succeeded' | 'recovered' | 'failed' =
@@ -237,7 +238,7 @@ export class DomainWikiEngine {
       .replace(/[^a-z0-9-]+/g, '-');
     const entry: WikiEntry = {
       id: newId('wiki'),
-      slug: `${slugBase}-${Date.now().toString(36).slice(-4)}`,
+      slug: `${slugBase}-${newId('sop')}`,
       title: graph.title,
       domain,
       intentTags,
@@ -289,10 +290,10 @@ export class DomainWikiEngine {
     topK?: number;
   }): WikiRetrievalResult[] {
     const threshold = params.fastPathThreshold ?? 0.75;
-    const topK = params.topK ?? 3;
+    const topK = params.topK;
     const tokens = [...new Set(Array.from(new Intl.Segmenter('zh', { granularity: 'word' })
-      .segment(params.query.slice(0, 4096).toLowerCase()))
-      .filter(t => t.isWordLike && t.segment.length >= 2).map(t => t.segment))];
+      .segment(params.query.toLowerCase()))
+      .filter(t => t.isWordLike).map(t => t.segment))];
     const wantedTags = (params.tags ?? []).map((t) => t.toLowerCase());
     const availSet = new Set(params.availableCapabilities ?? []);
 
@@ -302,7 +303,7 @@ export class DomainWikiEngine {
       if (entry.status !== 'stable') continue;
 
       // Stage 1: Metadata recall
-      const haystack = `${entry.title} ${entry.domain} ${entry.intentTags.join(' ')}`.toLowerCase();
+      const haystack = [entry.title, entry.domain, ...entry.intentTags, ...entry.sopSteps.map(s => s.goal)].join(' ').toLowerCase();
       const matchedTags = entry.intentTags.filter(
         (t) => wantedTags.includes(t.toLowerCase()) || tokens.some((tok) => t.toLowerCase().includes(tok)),
       );

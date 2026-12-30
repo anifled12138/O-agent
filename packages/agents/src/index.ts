@@ -1,6 +1,5 @@
 import type {
   SubagentMode,
-  SubagentRoleProfile,
   SubagentTaskView,
 } from '@harness/protocol';
 
@@ -25,7 +24,7 @@ export interface SubagentLaunchInput {
 }
 
 export interface SubagentOrchestratorService {
-  listRoles(): SubagentRoleProfile[];
+  listRoles(): import('./roles.js').Role[];
   listTasks(sessionId: string): SubagentTaskView[];
   cancelTask(sessionId: string, taskId: string): boolean;
   launch(input: SubagentLaunchInput): Promise<SubagentTaskView>;

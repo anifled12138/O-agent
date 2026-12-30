@@ -2,9 +2,10 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { memoryQueryTerms, redactMemory } from '@harness/wiki';
 import { MockModelClient, type CompletionResponse } from '@harness/provider';
 import { createInitialTaskState, type ContextCompactorService } from '@harness/runtime';
-import { runRealAgentTurn } from '../src/agent-runner.js';
+import { runRealAgentTurn, type PromptContributor } from '../src/agent-runner.js';
 import { HarnessServerApp } from '../src/app.js';
 import { compactSessionContext } from '../src/compaction.js';
 import type { WikiLookup } from '../src/plugins/domain-wiki.js';
@@ -215,4 +216,108 @@ it('persists the local block across restart and declares the intended exposure o
   await server.shutdown();
   await open();
   expect(server.store.getSession(session.id)?.compactedSummary?.endsWith(block)).toBe(true);
+});
+
+it('keeps technical prose and redacts assignments, bearer credentials and standalone keys', () => {
+  const prose = 'keep token budget under limit, password hashing, secret vault';
+  expect(redactMemory(prose)).toBe(prose);
+  expect(redactMemory('api_key=sk-1234567890abcdef')).toBe('api_key=[redacted]');
+  expect(redactMemory('tool --token privateValue --password "two words" --verbose'))
+    .toBe('tool --token [redacted] --password "[redacted]" --verbose');
+  expect(redactMemory('ghp_1234567890abcdef Bearer abc.def')).toBe('[redacted] Bearer [redacted]');
+  expect(memoryQueryTerms('readCache snake_case kebab-case')).toEqual(expect.arrayContaining(['cache', 'case', 'kebab']));
+});
+
+it('finds a late term and independent semantic matches, and honors the requested result count', async () => {
+  const m = server.store.memory;
+  const title = 'allocation '.repeat(12).trim();
+  const subject = 'subject '.repeat(12).trim();
+  const semantic = m.create({ scope: 'user', title: 'eviction', content: 'remove old objects' });
+  const cards = Array.from({ length: 20 }, () => m.create({ scope: 'user', title, subject, content: 'pageCache' }));
+  const query = Array.from({ length: 80 }, (_, i) => 'unrelated' + i).join(' ') + ' cache';
+  const result = m.recall({ query, limit: 20 });
+  expect(result.items).toHaveLength(20);
+  expect(result.items[0]).toMatchObject({ title, subject });
+  for (const card of cards) expect(m.get(card.id)?.retrievedCount).toBe(1);
+  const dense = await m.recallWithProvider({ query: 'How should I free space?' }, {}, async text =>
+    text.includes('allocation') ? [0, 1] : [1, 0]);
+  expect(dense.items.map(item => item.id)).toEqual([semantic.id]);
+  expect(m.get(semantic.id)?.retrievedCount).toBe(1);
+});
+
+it('list only projects decay, maintenance persists it across restart', async () => {
+  const m = server.store.memory;
+  const proposal = m.propose({ id: 'decay', kind: 'memory', workspaceHash: 'w', title: 'age',
+    confidence: 1, summary: 'age', payload: {} });
+  const card = m.create({ scope: 'user', title: 'age', content: 'age' }, proposal);
+  const now = Date.parse(card.updatedAt) + 31 * 86_400_000;
+  const changes = () => m.db.prepare('SELECT total_changes() AS n').get()?.n;
+  const before = changes();
+  expect(m.list(undefined, undefined, now)).toMatchObject([{ enabled: false, staleReason: 'idle' }]);
+  expect(changes()).toBe(before);
+  expect(m.get(card.id)?.enabled).toBe(true);
+  m.maintain(now);
+  await server.shutdown();
+  await open();
+  expect(server.store.memory.get(card.id)).toMatchObject({ enabled: false, staleReason: 'idle' });
+});
+
+it('indexes long notes once per version and invalidates edits', async () => {
+  const content = 'guide '.repeat(700) + 'xylophone';
+  await api('/notes', 'POST', { title: 'notes', content, id: 'long' });
+  const lookup = server.kernel.services.require<WikiLookup>('wiki.lookup');
+  const builds = vi.spyOn(server.store.memory, 'wikiNotes');
+  for (const query of ['notes', 'xylophone'])
+    expect((await lookup(query, [], false))[0].content).toBe(content);
+  expect(builds).toHaveBeenCalledOnce();
+  await api('/notes', 'POST', { title: 'notes', content: 'zebra', id: 'long' });
+  expect(await lookup('xylophone', [], false)).toEqual([]);
+  expect((await lookup('zebra', [], false))[0].content).toBe('zebra');
+});
+
+it('unions local vector-only candidates and purges their postings', () => {
+  const m = server.store.memory;
+  const card = m.create({ scope: 'user', title: 'Object', content: 'cache_key' });
+  for (const query of ['cacheKey', 'cache-key'])
+    expect(m.recall({ query, hybrid: false }).items).toMatchObject([{ id: card.id }]);
+  expect(m.recall({ query: 'cachekey', hybrid: false }).items).toEqual([]);
+  expect(m.recall({ query: 'cachekey' }).items).toMatchObject([{ id: card.id }]);
+  m.delete(card.id);
+  expect(m.db.prepare('SELECT term FROM memory_features WHERE memory_id=?').all(card.id)).toEqual([]);
+});
+
+it('reports every oversized pinned card and keeps its full text available by ID', async () => {
+  const m = server.store.memory;
+  const cards = ['a', 'b'].map(title => m.create({ scope: 'user', kind: 'decision', pinned: true,
+    title, content: title.repeat(3000) }));
+  const prompt = server.kernel.services.require<PromptContributor>('prompt.contributor.memory');
+  expect(await prompt({ session, userContent: '', isRemote: false })).toBeUndefined();
+  const ids = cards.map(card => card.id).sort();
+  expect(server.kernel.events.getTaskEvents(session.id)).toContainEqual(expect.objectContaining({
+    kind: 'run.guidance', payload: expect.objectContaining({ reason: 'pinned_memory_overflow', ids }),
+  }));
+  expect(m.recall({ mode: 'read', query: '', ids }).items).toMatchObject(
+    ids.map(id => ({ id, content: cards.find(card => card.id === id)!.content })));
+});
+
+it('records the actual changed command and only matches its precise failed invocation', async () => {
+  const hooks = server.runtimeHooks;
+  const ctx = { sessionId: session.id, runId: 'immunity-test', workspaceDir: session.workspaceDir, stepIndex: 1 };
+  const failed = 'npm run test -- --wrong';
+  const fixed = 'npm run test -- --correct';
+  const command = (value: string) => ({ name: 'run_command', id: value, arguments: { command: value } });
+  await hooks.emit('afterToolCall', { ...ctx, toolCall: command(failed), durationMs: 1, ok: false, error: 'bad flag' });
+  await hooks.emit('afterToolCall', { ...ctx, toolCall: command(fixed), durationMs: 1, ok: true });
+  await hooks.emit('onRunEnd', { ...ctx, status: 'completed' });
+  const [card] = server.store.evolution.listImmunityCards();
+  expect(card).toMatchObject({ commandPrefix: failed, recommendedFix: fixed });
+  await api('/evolution/inbox/' + card.id + '/decision', 'POST', { action: 'accept' });
+  expect(server.store.evolution.getImmunityCard(card.id)?.status).toBe('active');
+  const db = server.store.getRawDb();
+  const before = db.prepare('SELECT total_changes() AS n').get()?.n;
+  await hooks.runBeforeToolCall({ ...ctx, toolCall: command('npm run build') });
+  await hooks.runBeforeToolCall({ ...ctx, toolCall: command(failed) });
+  expect(db.prepare('SELECT total_changes() AS n').get()?.n).toBe(before);
+  await hooks.emit('afterToolCall', { ...ctx, toolCall: command(failed), durationMs: 1, ok: true });
+  expect(server.store.evolution.getImmunityCard(card.id)?.hits).toBe(1);
 });

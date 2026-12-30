@@ -1,4 +1,4 @@
-import { it, expect, afterEach } from 'vitest';
+import { it, expect, afterEach, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -74,4 +74,28 @@ it('H08 preflights all paths before reverting any change', async () => {
   ).rejects.toThrow(/conflict/);
   expect(await fs.readFile(path.join(root, 'a'), 'utf8')).toBe('agent');
   expect(await fs.readFile(path.join(root, 'b'), 'utf8')).toBe('user');
+});
+
+it('excludes transient and ignored files, retries busy reads and preserves source locks', async () => {
+  const root = await tmp();
+  const cas = new WorkspaceCAS(await tmp(), 1);
+  await fs.writeFile(path.join(root, '.gitignore'), '*.log\n!keep.log\ncache/\n');
+  await fs.mkdir(path.join(root, 'cache'));
+  for (const file of ['Cargo.lock', 'debug.log', 'keep.log', '~$locked.doc', 'cache/file'])
+    await fs.writeFile(path.join(root, file), 'ok');
+  const read = fs.readFile;
+  let busy = true;
+  const spy = vi.spyOn(fs, 'readFile').mockImplementation(async (file, opts) => {
+    if (String(file).endsWith('Cargo.lock') && busy) {
+      busy = false;
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    }
+    return read(file, opts);
+  });
+  try {
+    const manifest = await cas.capture(root);
+    expect(busy).toBe(false);
+    expect(manifest.captureStatus).toBe('complete');
+    expect(Object.keys(manifest.files).sort()).toEqual(['.gitignore', 'Cargo.lock', 'keep.log']);
+  } finally { spy.mockRestore(); }
 });

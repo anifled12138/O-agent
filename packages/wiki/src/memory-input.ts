@@ -8,7 +8,7 @@ export function parseRecallRequest(input: Record<string, unknown>): RecallMemory
   if (mode !== 'search' && mode !== 'read' && mode !== 'history') throw new MemoryInputError('无效的召回模式');
   if (scope !== undefined && scope !== 'user' && scope !== 'workspace' && scope !== 'project' && scope !== 'session')
     throw new MemoryInputError('无效的记忆范围');
-  if (typeof query !== 'string' || query.length > 4096) throw new MemoryInputError('query 必须是最多 4096 字符的文本');
+  if (typeof query !== 'string') throw new MemoryInputError('query 必须是文本');
   if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 20)
     throw new MemoryInputError('limit 必须是 1 至 20 的整数');
   if (asOf !== undefined && (mode !== 'history' || typeof asOf !== 'string' || !Number.isFinite(Date.parse(asOf))))
@@ -19,7 +19,7 @@ export function parseRecallRequest(input: Record<string, unknown>): RecallMemory
   if (mode === 'read' && !ids?.length) throw new MemoryInputError('读取记忆需要 ids');
   if (mode === 'history' && !asOf && !ids?.length && !query.trim())
     throw new MemoryInputError('历史查询需要关键词、ids 或 asOf');
-  return { query, mode, scope, asOf, ids, hybrid, limit: mode === 'search' ? Math.min(5, limit) : limit };
+  return { query, mode, scope, asOf, ids, hybrid, limit };
 }
 
 // Redact before deriving summaries, snapshots or search tokens. Keep ordinary Markdown URLs intact.
@@ -29,7 +29,12 @@ export function redactMemory(text: string) {
     .replace(/([a-z][a-z\d+.-]*:\/\/)[^\s/"'<>@]+@/gi, '$1[redacted]@')
     .replace(/(\b(?:authorization|cookie|set-cookie)["']?\s*[:=：])[^\r\n]*/gi, '$1 [redacted]')
     .replace(/\bBearer\s+[^\s,;"'<>]+/gi, 'Bearer [redacted]')
-    .replace(/((?:api[ _-]?key|token|secret|password|passwd|authorization|signature|密钥|令牌|密码)["']?\s*[:=：]\s*["']?)(?:Bearer\s+)?[^\s,;"'&<>]+/gi, '$1[redacted]')
-    .replace(/\b(api[ _-]?key|token|password|secret)\s+[^\s,;"'<>]+/gi, '$1 [redacted]')
+    // Recovery hints include command lines. A credential option is explicit
+    // syntax even when a shell separates its value with whitespace.
+    .replace(/(--(?:api[_-]?key|token|password|passwd|secret)[ \t]+|(?:api[ _-]?key|token|secret|password|passwd|authorization|signature|密钥|令牌|密码)["']?\s*[:=：]\s*)(?:"(?:\\.|[^"\\\r\n])*"?|'[^'\r\n]*'?|(?:Bearer\s+)?[^\s,;"'&<>]+)/gi,
+      (match, prefix: string) => {
+        const quote = match[prefix.length];
+        return prefix + (quote === '"' || quote === "'" ? quote + '[redacted]' + quote : '[redacted]');
+      })
     .replace(/\b(?:sk-[\w-]+|gh[pousr]_[\w-]+|github_pat_[\w-]+|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, '[redacted]');
 }

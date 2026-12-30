@@ -118,3 +118,23 @@ describe('Domain Wiki Post-Task Reviewer, SOP-to-DAG Compilation & Paired A/B Ev
     expect(evalEngine.getStableGeneration()?.id).toBe(better.id);
   });
 });
+
+it('keeps distinct SOPs that share read_file and revises only the same title', async () => {
+  const kernel = new Microkernel('wiki');
+  const engine = new DomainWikiEngine(kernel);
+  const review = (title: string) => engine.reviewCompletedTask({
+    graph: { taskId: title, title, status: 'succeeded', edges: [], nodes: {
+      read: { id: 'read', title, goal: title, status: 'succeeded', toolName: 'read_file',
+        effectClass: 'read_only', postVerifiers: [] },
+    } },
+    intentTags: ['read_file'], domain: 'workspace', recoveryHistory: [],
+    env: { os: 'linux', arch: 'x64', nodeVersion: 'v22', runtimeKind: 'cloud', installedCapabilitiesDigest: 'd' },
+  });
+  const a = await review('Build the client');
+  const b = await review('Audit SQL');
+  expect(a.id).not.toBe(b.id);
+  expect(a.slug).not.toBe(b.slug);
+  expect(engine.getEntry(a.id)).toEqual(a);
+  expect(await review('audit SQL')).toMatchObject({ id: b.id, version: 2 });
+  expect(engine.listEntries()).toHaveLength(2);
+});

@@ -3,9 +3,9 @@ import { replaceWorkspaceFile } from '@harness/kernel';
 import { sha256Hex, type EffectRecord } from '@harness/protocol';
 import { workspaceCAS, workspacePath, manifestHash, type WorkspaceManifest } from './cas.js';
 
-export async function captureWorkspaceSnapshot(root: string, portable = false) {
+export async function captureWorkspaceSnapshot(root: string, portable = false, verified?: WorkspaceManifest) {
   const cas = workspaceCAS();
-  const manifest = await cas.capture(root);
+  const manifest = verified ?? await cas.capture(root);
   const workspaceSnapshot: Record<string, string> = Object.create(null);
   for (const [p, hash] of Object.entries(manifest.files)) {
     workspaceSnapshot[p] = portable ? (await cas.get(hash)).toString('base64') : 'cas:' + hash;

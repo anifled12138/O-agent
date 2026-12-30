@@ -9,6 +9,8 @@ import { registerRunTool } from './meta-tools.js';
 import { computeWorkspaceHash, distillationSource, resolveProjectIdentity } from './project-identity.js';
 import type { TraceCrystallizerManager } from './trace-crystallizer.js';
 
+// Stable inline prefix allowance published by the host and measured by O-Memory.
+// Overflow remains queryable by ID and is reported through run guidance.
 export const L1_CORE_MEMORY_TOKEN_LIMIT = 400;
 
 export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginExtensionContext): KernelPlugin {
@@ -17,6 +19,12 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
     id: 'core:memory', name: '分层记忆与经验审核', provides: ['prompt.contributor.memory'],
     setup(kernel, scope) {
       const reads = new Map<string, Set<string>>();
+      const detach = new Map<string, () => void>();
+      function clearReads(runId: string) {
+        reads.delete(runId);
+        detach.get(runId)?.();
+        detach.delete(runId);
+      }
       const context = (session: { workspaceDir: string; id: string }) =>
         ({ ...resolveProjectIdentity(session.workspaceDir), sessionId: session.id });
       registerRunTool(kernel, scope, makeCoreContract({
@@ -29,18 +37,24 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
         inputSchema: {
           type: 'object', additionalProperties: false, required: ['query'],
           properties: {
-            query: { type: 'string', description: '检索关键词，最多 4096 字符，按 ID 或时间读取时可传空字符串' },
+            query: { type: 'string', description: '检索关键词，按 ID 或时间读取时可传空字符串' },
             hybrid: { type: 'boolean', description: 'search 默认融合 BM25 与本地向量排序，false 使用关键词匹配' },
             mode: { type: 'string', enum: ['search', 'read', 'history'] },
             ids: { type: 'array', items: { type: 'string' }, description: 'read 必填，最多 20 个 ID，每个 1 至 200 字符' },
             asOf: { type: 'string', description: '仅 history，ISO 日期时间' },
-            limit: { type: 'integer', description: '1 至 20，默认 5，search 最多 5 条' },
+            limit: { type: 'integer', description: '1 至 20，默认 5' },
             scope: { type: 'string', enum: ['user', 'project', 'workspace', 'session'] },
           },
         },
-      }), async ({ session, hooks }, args, { runId }) => {
+      }), async ({ session, hooks, signal }, args, { runId }) => {
         const output = memory.recall(args, context(session));
         if (runId && hooks && hooks === runtimeHooks && output.mode === 'read' && output.items.length) {
+          if (!reads.has(runId)) {
+            const clear = () => clearReads(runId);
+            signal.throwIfAborted();
+            signal.addEventListener('abort', clear, { once: true });
+            detach.set(runId, () => signal.removeEventListener('abort', clear));
+          }
           const ids = reads.get(runId) ?? new Set<string>();
           for (const item of output.items) ids.add(item.id);
           reads.set(runId, ids);
@@ -49,7 +63,13 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
       });
       kernel.provideService<PromptContributor>(scope, 'prompt.contributor.memory', ({ session }) => {
         const records = memory.list(context(session), undefined, Date.now(), true);
-        return selectMemory(records, '', L1_CORE_MEMORY_TOKEN_LIMIT, estimateTextTokens).block;
+        const { block, overflow } = selectMemory(records, '', L1_CORE_MEMORY_TOKEN_LIMIT, estimateTextTokens);
+        if (overflow.length) kernel.events.append({
+          taskId: session.id, kind: 'run.guidance',
+          payload: { reason: 'pinned_memory_overflow', ids: overflow,
+            message: '以下置顶记忆未放入上下文，可用 recall_memory 按 ID 读取：' + overflow.join(', ') },
+        });
+        return block;
       });
 
       async function distill(sessionId: string, runId: string, workspaceDir: string, signal: AbortSignal) {
@@ -77,7 +97,7 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
           const { entry, content } = result;
           memory.propose({
             ...source, id: 'sop_' + sha256Hex(JSON.stringify([workspaceHash, entry.title, content])),
-            kind: 'wiki_note', title: entry.title, summary: content.slice(0, 220), confidence: entry.confidence,
+            kind: 'wiki_note', title: entry.title, summary: content, confidence: entry.confidence,
             payload: { content, tags: [...entry.intentTags, entry.title], entry, ...origin },
           });
         };
@@ -91,15 +111,18 @@ export function memoryPlugin({ store, runtimeHooks, runtimeKind }: TrackPluginEx
 
       // Yield to foreground work between jobs. Drain accepted work before SQLite closes.
       let tail = Promise.resolve();
-      scope.beforeDispose(() => { reads.clear(); return tail; });
+      scope.beforeDispose(() => { for (const id of reads.keys()) clearReads(id); return tail; });
       runtimeHooks?.register({
         id: 'plugin:memory', priority: 1000,
         onRunEnd({ sessionId, runId, workspaceDir, status, branchId, verification }) {
-          const used = reads.get(runId);
-          reads.delete(runId);
-          if (scope.isDisposed || status !== 'completed') return;
-          if (used && verification?.status !== 'failed' && store.runtime.getRun(runId)?.status === 'completed')
-            memory.recordVerifiedSuccess([...used]);
+          try {
+            const used = reads.get(runId);
+            if (scope.isDisposed || status !== 'completed') return;
+            if (used && verification?.status !== 'failed' && store.runtime.getRun(runId)?.status === 'completed')
+              memory.recordVerifiedSuccess([...used]);
+          } finally {
+            clearReads(runId);
+          }
           if (branchId && branchId !== 'main') return;
           const privacy = memory.getPrivacySettings();
           if (privacy.autoLearnPaused) return;

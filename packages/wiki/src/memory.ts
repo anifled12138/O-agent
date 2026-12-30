@@ -19,14 +19,21 @@ export function selectMemory(records: MemoryRecord[], _query: string, limit: num
     (!m.validFrom || Date.parse(m.validFrom) <= now) && (!m.validTo || Date.parse(m.validTo) > now))
     .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const selected: MemoryRecord[] = [];
-  let block = '## ' + MEMORY_REFERENCE_ONLY;
+  const overflow: string[] = [];
+  const lines = ['## ' + MEMORY_REFERENCE_ONLY];
+  let remaining = limit - tokens('\n\n' + lines[0]);
   for (const record of core) {
-    const next = block + '\n' + JSON.stringify([record.scope, record.title, record.content]);
-    if (tokens('\n\n' + next) > limit) continue;
-    block = next;
+    const line = JSON.stringify([record.scope, record.title, record.content]);
+    const cost = tokens('\n' + line);
+    if (cost > remaining) {
+      overflow.push(record.id);
+      continue;
+    }
+    remaining -= cost;
+    lines.push(line);
     selected.push(record);
   }
-  return { selected, block: selected.length ? block : undefined };
+  return { selected, overflow, block: selected.length ? lines.join('\n') : undefined };
 }
 
 export function confirmedStep(call: ToolInvocationRecord) {
@@ -55,13 +62,13 @@ export async function reviewRun(engine: DomainWikiEngine, run: RunRecord, calls:
   const nodes = steps.map(call => ({
     id: call.id, title: call.toolName, toolName: call.toolName, effectClass: call.effectClass,
     status: 'succeeded' as const, postVerifiers: [],
-    goal: (call.summary?.trim() || call.toolName).slice(0, 160),
+    goal: (call.summary?.trim() || call.toolName),
   }));
-  const tags = [...new Set(steps.map(c => c.toolName))].slice(0, 20);
+  const tags = [...new Set(steps.map(c => c.toolName))];
   const entry = await engine.reviewCompletedTask({
     domain: 'workspace', intentTags: tags, env, recoveryHistory,
     graph: {
-      taskId: run.id, title: run.userPrompt.trim().slice(0, 120) || tags.join(' → ').slice(0, 120),
+      taskId: run.id, title: run.userPrompt.trim() || tags.join(' → '),
       status: 'succeeded', nodes: Object.fromEntries(nodes.map(n => [n.id, n])),
       edges: nodes.slice(1).map((n, i) => ({ from: nodes[i].id, to: n.id, kind: 'control' })),
     },

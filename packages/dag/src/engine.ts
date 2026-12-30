@@ -1,5 +1,6 @@
 import { graphWorkspace, recordStep, revertSteps } from './history.js';
-import { workspaceCAS } from './cas.js';
+import { availableParallelism } from 'node:os';
+import { workspaceCAS, workspacePath, type WorkspaceManifest } from './cas.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
@@ -8,6 +9,7 @@ import {
   newId,
   type AblationFlags,
   type AssertionRule,
+  type ChatMessage,
   type DAGEdge,
   type DAGGraph,
   type DAGNode,
@@ -33,6 +35,9 @@ export interface DagRunOptions {
   workspaceDir: string;
   ablation?: Partial<AblationFlags>;
   maxParallelNodes?: number;
+  /** Optional budget in ready batches, including any synthesis continuation rounds. */
+  maxIterations?: number;
+  signal?: AbortSignal;
   generationDigest?: string;
   wikiCommit?: string;
   onRewriteNode?: NodeRewriteCallback;
@@ -65,8 +70,8 @@ async function runAssertion(
       : { ok: false, reason: `Assertion "${rule.description}" failed: ${rule.target} is empty` };
   }
   if (rule.kind === 'file_exists') {
-    const targetPath = path.resolve(workspaceDir, rule.target);
     try {
+      const targetPath = await workspacePath(workspaceDir, rule.target);
       await fs.access(targetPath);
       return { ok: true };
     } catch {
@@ -75,7 +80,12 @@ async function runAssertion(
   }
   if (rule.kind === 'regex_match') {
     const val = String(output[rule.target] ?? JSON.stringify(output));
-    const re = new RegExp(String(rule.expected ?? ''));
+    let re: RegExp;
+    try {
+      re = new RegExp(String(rule.expected ?? ''));
+    } catch (error) {
+      return { ok: false, reason: 'Invalid verification regex: ' + String(error) };
+    }
     return re.test(val)
       ? { ok: true }
       : {
@@ -215,12 +225,17 @@ export class ReActDagEngine {
     options: DagRunOptions,
   ): Promise<{
     graph: DAGGraph;
+    status: DAGGraph['status'] | 'budget_exhausted';
     metrics: DagRunMetrics;
     recoveryHistory: RecoveryPlan[];
   }> {
     const started = performance.now();
     const flags: AblationFlags = { ...DEFAULT_FULL_ABLATION, ...options.ablation };
-    const maxParallel = flags.enableDagParallel ? (options.maxParallelNodes ?? 3) : 1;
+    const maxParallel = flags.enableDagParallel ? (options.maxParallelNodes ?? availableParallelism()) : 1;
+    if (!Number.isSafeInteger(maxParallel) || maxParallel < 1) throw new Error('Invalid maxParallelNodes');
+    if (options.maxIterations !== undefined &&
+        (!Number.isSafeInteger(options.maxIterations) || options.maxIterations < 0))
+      throw new Error('Invalid maxIterations');
     const recoveryHistory: RecoveryPlan[] = [];
     const metrics: DagRunMetrics = {
       stepsExecuted: 0,
@@ -235,9 +250,11 @@ export class ReActDagEngine {
     };
 
     graph.status = 'running';
-    let guardIterations = 0;
+    let iterations = 0;
+    let exhausted = false;
+    const takeRound = () => options.maxIterations === undefined || iterations++ < options.maxIterations;
 
-    while (guardIterations++ < 200) {
+    while (true) {
       this.recomputeReadyNodes(graph);
       const readyNodes = Object.values(graph.nodes).filter((n) => n.status === 'ready');
 
@@ -245,15 +262,19 @@ export class ReActDagEngine {
         break;
       }
 
+      if (!takeRound() || options.signal?.aborted) {
+        exhausted = !options.signal?.aborted;
+        graph.status = 'paused';
+        break;
+      }
+      const contracts = this.kernel.listActiveCapabilities();
       // Check irreversible approval gate first
       const executableBatch: DAGNode[] = [];
       for (const node of readyNodes) {
         if (
           flags.enableEffectProtocol &&
           (node.effectClass === 'irreversible' ||
-            this.kernel
-              .listActiveCapabilities()
-              .some(
+            contracts.some(
                 (c) =>
                   (c.name === node.toolName || c.id === node.toolName) && c.effectClass === 'irreversible',
               )) &&
@@ -275,9 +296,8 @@ export class ReActDagEngine {
           continue;
         }
         // Workspace writers require exclusive attribution. Only known read-only calls may overlap.
-        const readOnly = ['read_file', 'list_files', 'grep_search', 'glob_files'].includes(
-          node.toolName ?? '',
-        );
+        const contract = contracts.find(c => c.id === node.toolName || c.name === node.toolName);
+        const readOnly = contract?.effectClass === 'read_only' && node.effectClass === 'read_only';
         if (!readOnly && executableBatch.length) break;
         this.approved.delete(node);
         executableBatch.push(node);
@@ -292,13 +312,19 @@ export class ReActDagEngine {
 
       // Run ready batch concurrently
       const results = await Promise.all(
-        executableBatch.map((node) => this.executeSingleNode(graph, node, options, metrics)),
+        executableBatch.map((node) => this.executeSingleNode(graph, node, options, metrics, takeRound)),
       );
 
       // Process failures via Recovery Controller
       let halted = false;
       for (const res of results) {
         if (res.ok) continue;
+        if ('paused' in res) {
+          exhausted = !options.signal?.aborted;
+          graph.status = 'paused';
+          halted = true;
+          break;
+        }
 
         if (!flags.enableDagLocalRecovery) {
           graph.status = 'failed';
@@ -338,18 +364,20 @@ export class ReActDagEngine {
     graph.updatedAt = new Date().toISOString();
     metrics.durationMs = Math.round(performance.now() - started);
 
+    // The shared graph protocol represents resumable states as paused.
+    const status = exhausted ? 'budget_exhausted' : graph.status;
     this.kernel.events.append({
       taskId: graph.taskId,
-      kind:
+      kind: exhausted ? 'task.budget_exhausted' :
         graph.status === 'succeeded'
           ? 'task.completed'
           : graph.status === 'paused'
             ? 'task.paused'
             : 'task.failed',
-      payload: { dagId: graph.id, status: graph.status, metrics },
+      payload: { dagId: graph.id, status, metrics },
     });
 
-    return { graph, metrics, recoveryHistory };
+    return { graph, status, metrics, recoveryHistory };
   }
 
   private async executeSingleNode(
@@ -357,7 +385,8 @@ export class ReActDagEngine {
     node: DAGNode,
     options: DagRunOptions,
     metrics: DagRunMetrics,
-  ): Promise<{ ok: true; node: DAGNode } | { ok: false; node: DAGNode; error: string }> {
+    takeRound: () => boolean,
+  ): Promise<{ ok: false; paused: true; node: DAGNode } | { ok: true; node: DAGNode } | { ok: false; node: DAGNode; error: string }> {
     node.status = 'running';
     node.startedAt = new Date().toISOString();
     metrics.stepsExecuted++;
@@ -387,6 +416,7 @@ export class ReActDagEngine {
         }
       }
 
+      let verified: WorkspaceManifest | undefined;
       let output: Record<string, unknown> = {};
 
       if (node.toolName) {
@@ -453,7 +483,7 @@ export class ReActDagEngine {
         )
           throw new Error('Workspace conflict after tool write');
         state.history.push(step);
-        state.head = after;
+        verified = state.head = after;
 
         effectRecord.status = 'applied';
         effectRecord.compensation = execResult.compensation;
@@ -478,27 +508,30 @@ export class ReActDagEngine {
           node.antiConstraints.length > 0
             ? `\nForbidden patterns from prior failures:\n${node.antiConstraints.map((a) => `- ${a.summary}`).join('\n')}`
             : '';
-        const completion = await this.model.complete({
-          messages: [
-            {
-              role: 'system',
-              content: 'You are a concise, deterministic execution node inside Agent Harness V2.',
-            },
-            {
-              role: 'user',
-              content: `Goal: ${node.goal}\nUpstream inputs: ${JSON.stringify(upstreamOutputs)}${antiText}`,
-            },
-          ],
-          tools: lease
-            .listContracts()
-            .filter((c) =>
-              node.allowedCapabilities.length === 0 ? true : node.allowedCapabilities.includes(c.name),
-            ),
-        });
-        if (completion.finishReason === 'length') throw new Error('Model output truncated');
-        metrics.totalTokens += completion.usage.totalTokens;
-        metrics.cachedTokens += completion.usage.cachedPromptTokens;
-        output = { text: completion.content, toolCalls: completion.toolCalls };
+        // Only explicit tool nodes can produce effects and supply checkpoint evidence.
+        const messages: ChatMessage[] = [
+          { role: 'system', content: 'Synthesize a deterministic text answer. No tools are available.' },
+          { role: 'user', content: 'Goal: ' + node.goal + '\nUpstream inputs: ' + JSON.stringify(upstreamOutputs) + antiText },
+        ];
+        let text = '';
+        for (;;) {
+          const completion = await this.model.complete({ messages: [...messages], tools: [], signal: options.signal });
+          metrics.totalTokens += completion.usage.totalTokens;
+          metrics.cachedTokens += completion.usage.cachedPromptTokens;
+          if (!completion.toolCalls.length) text += completion.content;
+          if (completion.finishReason !== 'length' && !completion.toolCalls.length) {
+            if (completion.finishReason !== 'stop' || !text.trim()) throw new Error('Missing synthesis result');
+            break;
+          }
+          if (!takeRound() || options.signal?.aborted) {
+            node.status = 'ready';
+            return { ok: false, paused: true, node };
+          }
+          if (completion.content) messages.push({ role: 'assistant', content: completion.content });
+          messages.push({ role: 'user', content: completion.toolCalls.length
+            ? 'No tools were executed. Answer in plain text.' : 'Continue from where the text ended without repeating it.' });
+        }
+        output = { text, toolCalls: [] };
       } else {
         output = { summary: `Completed "${node.title}"`, upstreamKeys: Object.keys(upstreamOutputs) };
       }
@@ -515,7 +548,7 @@ export class ReActDagEngine {
       // Commit verified output + CAS NodeCheckpoint
       const ckptStart = performance.now();
       const { workspaceTreeHash, workspaceSnapshot, manifest } = await captureWorkspaceSnapshot(
-        options.workspaceDir,
+        options.workspaceDir, false, verified,
       );
       if (
         manifest.captureStatus !== 'complete' ||
@@ -560,6 +593,10 @@ export class ReActDagEngine {
 
       return { ok: true, node };
     } catch (err) {
+      if (options.signal?.aborted && !node.toolName) {
+        node.status = 'ready';
+        return { ok: false, paused: true, node };
+      }
       const errorMsg = err instanceof Error ? err.message : String(err);
       node.status = 'failed';
       node.failureReason = errorMsg;

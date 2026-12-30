@@ -33,7 +33,7 @@ function queueConflict(store: MemoryStore, active: StoredMemory, other: StoredMe
     id, kind: 'memory', workspaceHash: other.scope === 'project' ? other.projectId! :
       other.workspaceHash ?? other.workspaceId ?? 'user',
     title: '记忆冲突 ' + active.subject + ' / ' + active.predicate,
-    summary: active.summary.slice(0, 100) + ' ↔ ' + other.summary.slice(0, 100),
+    summary: active.summary + ' ↔ ' + other.summary,
     confidence: other.confidence,
     payload: { type: 'conflict', memoryId: other.id, conflictsWith: active.id,
       scope: other.scope, projectId: other.projectId, sessionId: other.sessionId,

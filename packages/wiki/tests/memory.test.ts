@@ -180,7 +180,7 @@ it('reviews successful evidence asynchronously and makes approved edits availabl
   await request('/memory/' + id, 'PATCH', { enabled: true });
   expect((await read()).items).toMatchObject([{ content: 'REVIEWED_928' }]);
   expect(await prompt()).toBeUndefined();
-  server.store.memory.list(undefined, undefined, Date.now() + 34 * 86_400_000);
+  server.store.memory.maintain(Date.now() + 34 * 86_400_000);
   expect(server.store.memory.get(id)).toMatchObject({ enabled: false, staleReason: 'idle' });
   expect(await prompt()).toBeUndefined();
 });

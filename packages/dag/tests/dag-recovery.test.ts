@@ -3,6 +3,8 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createCoreToolsPlugin, Microkernel } from '@harness/kernel';
+import { MockModelClient } from '@harness/provider';
+import { findNearestParentCheckpoint } from '../src/recovery.js';
 import { ReActDagEngine } from '../src/engine.js';
 
 describe('ReAct-DAG Minimal Invalidation Closure, Compensation & Irreversible Gate', () => {
@@ -117,4 +119,50 @@ describe('ReAct-DAG Minimal Invalidation Closure, Compensation & Irreversible Ga
 
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
+});
+
+it('rejects out-of-workspace evidence and malformed regexes before committing checkpoints', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dag-assertions-'));
+  const workspaceDir = path.join(root, 'workspace');
+  try {
+    await fs.mkdir(workspaceDir);
+    await fs.writeFile(path.join(root, 'outside.txt'), 'exists');
+    const engine = new ReActDagEngine(new Microkernel('dag'));
+    for (const rule of [
+      { kind: 'file_exists', target: '../outside.txt' },
+      { kind: 'regex_match', target: 'summary', expected: '[' },
+    ] as const) {
+      const graph = engine.createGraph({ taskId: rule.kind, title: 'test', rootGoal: 'test', edges: [],
+        nodes: [{ id: 'check', title: 'check', goal: 'check',
+          postVerifiers: [{ ...rule, id: 'verify', description: 'check evidence' }] }] });
+      const result = await engine.execute(graph, { workspaceDir, ablation: { enableDagLocalRecovery: false } });
+      expect(result.status).toBe('failed');
+      expect(result.metrics.checkpointsCommitted).toBe(0);
+      expect(graph.nodes.check.failureReason).toContain(rule.kind === 'file_exists' ? 'outside.txt' : 'Invalid verification regex');
+    }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+it('continues text-only synthesis, returns a resumable budget result and only searches ancestors', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dag-continuation-'));
+  const kernel = new Microkernel('dag');
+  const model = new MockModelClient((req, i) => {
+    expect(req.tools).toEqual([]);
+    return { content: i ? 'two' : 'one ', toolCalls: [], finishReason: i ? 'stop' : 'length',
+      usage: { promptTokens: 2, completionTokens: 2, cachedPromptTokens: 0, totalTokens: 4 },
+      latencyMs: 1, model: 'mock' };
+  });
+  const engine = new ReActDagEngine(kernel, model);
+  const graph = engine.createGraph({ taskId: 'test', title: 'test', rootGoal: 'test',
+    nodes: ['root', 'mid', 'leaf', 'parallel'].map(id => ({ id, goal: id, title: id })),
+    edges: [{ from: 'root', to: 'mid', kind: 'control' }, { from: 'mid', to: 'leaf', kind: 'data' }] });
+  try {
+    const result = await engine.execute(graph, { workspaceDir: dir, maxIterations: 2 });
+    expect(result.status).toBe('budget_exhausted');
+    expect(graph.nodes.root.output?.text).toBe('one two');
+    expect(result.metrics.totalTokens).toBe(8);
+    expect(findNearestParentCheckpoint(graph, 'parallel')).toBeNull();
+    expect(findNearestParentCheckpoint(graph, 'leaf')?.parentNodeId).toBe('root');
+    expect((await engine.execute(graph, { workspaceDir: dir })).status).toBe('succeeded');
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
