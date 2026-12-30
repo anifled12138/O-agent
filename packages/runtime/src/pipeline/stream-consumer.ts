@@ -1,6 +1,7 @@
-import { newId, type TurnRecord } from '@harness/protocol';
+import { newId, type ModelUsage, type TurnRecord } from '@harness/protocol';
 import type { CompletionRequest, CompletionResponse, ModelClient } from '@harness/provider';
-import { estimateTextTokens } from '../context-manager.js';
+import { responseUsage } from '../request-budget.js';
+import { classifyToolFailure } from '../failure-verifier.js';
 import type { assemblePrompt } from './prompt-assembler.js';
 import type { RunAgentParams, StepContext } from './types.js';
 
@@ -41,16 +42,37 @@ export async function consumeStream(
   return request.signal?.aborted ? { text, reasoning } : { text, reasoning, response };
 }
 
+export class RetryableRequest extends Error {
+  constructor(readonly overflow: boolean, message: string, cause: unknown, readonly usage?: ModelUsage) {
+    super(message, { cause });
+  }
+}
+
+export function incompleteTools(response: CompletionResponse) {
+  return response.toolCalls.some(call => response.finishReason === 'length' || '_parseError' in call.arguments);
+}
+
 export async function consumeModelTurn(
   ctx: StepContext, prompt: Awaited<ReturnType<typeof assemblePrompt>>,
 ) {
   const { params, runRecord: { id: runId }, stepIndex, branchId, currentStepId, budgetTracker } = ctx;
   const { requestMessages, tools, inputEstimate, allowance } = prompt;
-  const { text, reasoning, response } = await consumeStream(params.modelClient, {
-    messages: requestMessages, tools, maxTokens: allowance.maxTokens,
+  const request = {
+    messages: requestMessages, tools, promptCacheKey: prompt.promptCacheKey,
+    ...(prompt.omitOutputLimit ? {} : { maxTokens: allowance.maxTokens }),
     effort: allowance.decision?.effort, signal: params.signal,
-  }, params.emit);
-  if (!response) {
+  };
+  // Only retry the transport. Never replay persistence, hooks or a committed tool dispatch.
+  const { text, reasoning, response: received } = await consumeStream(params.modelClient, request, params.emit).catch(error => {
+    params.signal?.throwIfAborted();
+    const status = error?.status ?? error?.statusCode ?? error?.response?.status;
+    const detail = [status && 'HTTP ' + status, error?.code, error?.cause?.code, String(error)].filter(Boolean).join(' ');
+    const kind = classifyToolFailure(detail);
+    const overflow = kind === 'context_overflow' || error?.isContextOverflow === true;
+    if (!overflow && kind !== 'transient_network' && kind !== 'timeout') throw error;
+    throw new RetryableRequest(overflow, detail, error);
+  });
+  if (!received) {
     if (text || reasoning) params.persistence?.appendTurn({
       id: newId('turn'), runId, sessionId: params.sessionId, stepIndex, stepId: currentStepId, branchId,
       role: 'assistant', content: text, reasoning: reasoning || undefined, createdAt: new Date().toISOString(),
@@ -58,11 +80,11 @@ export async function consumeModelTurn(
     return { text, reasoning, response: undefined };
   }
 
-  if (budgetTracker.budget.maxTotalTokens && !response.usage.totalTokens) {
-    const completion = estimateTextTokens(response.content + (response.reasoning ?? '') + JSON.stringify(response.toolCalls));
-    response.usage = { promptTokens: inputEstimate, completionTokens: completion,
-      totalTokens: inputEstimate + completion, cachedPromptTokens: 0 };
+  if (received.usage) prompt.calibration.observe(prompt.units, received.usage);
+  if (String(received.finishReason) === 'context_overflow') {
+    throw new RetryableRequest(true, 'context_overflow', undefined, received.usage);
   }
+  const response = { ...received, usage: responseUsage(received, inputEstimate) };
   budgetTracker.recordModelRequest(response.usage);
   budgetTracker.usage.reasoningDecision = allowance.decision;
   params.kernel.events.append({
@@ -91,11 +113,10 @@ export async function consumeModelTurn(
     role: 'assistant',
     content: response.content,
     reasoning: response.reasoning,
-    toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
+    toolCalls: !incompleteTools(response) && response.toolCalls.length > 0 ? response.toolCalls : undefined,
     usage: response.usage,
     finishReason: response.finishReason,
     createdAt: new Date().toISOString(),
   };
-  params.persistence?.appendTurn(assistantTurn);
   return { text, reasoning, response, assistantTurn };
 }

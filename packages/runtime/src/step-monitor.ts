@@ -35,10 +35,8 @@ export class StepMonitor {
       const previous = this.files.get(path);
       const states = previous?.at(-1) === start ? previous : [start];
       states.push(after ?? 'absent');
-      if (states.length > 12) states.shift();
       this.files.delete(path);
       this.files.set(path, states);
-      if (this.files.size > 128) this.files.delete(this.files.keys().next().value!);
       const cycle = repeated(states, 'file');
       if (cycle) this.fileCycle = { ...cycle, path };
     }
@@ -51,7 +49,6 @@ export class StepMonitor {
     this.count = this.previous === key ? this.count + 1 : 1;
     this.previous = key;
     this.tools.push(key);
-    if (this.tools.length > 12) this.tools.shift();
     this.cycle = this.fileCycle ?? repeated(this.tools, 'tools');
     this.fileCycle = undefined;
     return this.count;
@@ -92,7 +89,7 @@ export function createProgressAdvisor(): RuntimeLifecycleHook {
       }
       warned.delete(runId);
       if (identicalBatches === (allToolsFailed ? 2 : 3)) {
-        advise(`连续 ${identicalBatches} 步的工具输入和结果完全相同。请利用已有结果，换一种方法或说明阻塞原因。继续原样重试会触发自动停止。`, 'repetition');
+        advise(`连续 ${identicalBatches} 步的工具输入和结果完全相同。请利用已有结果，换一种方法或说明阻塞原因。`, 'repetition');
         return;
       }
       const previous = reminders.get(runId);

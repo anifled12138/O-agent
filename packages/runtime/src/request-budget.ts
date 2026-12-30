@@ -1,4 +1,45 @@
-import { requestBudget as allocate } from '@harness/provider';
+import { requestBudget as allocate, type CompletionResponse } from '@harness/provider';
+import type { ModelUsage } from '@harness/protocol';
+import { estimateTextTokens } from './token-estimator.js';
+
+/** Keep real prompt usage separate from cumulative billing and fallback estimates. */
+export class TokenCalibration {
+  private measured?: { units: number; tokens: number };
+
+  observe(units: number, usage: ModelUsage) {
+    if (units && !usage.estimated && usage.promptTokens > 0) {
+      this.measured = { units, tokens: usage.promptTokens };
+    }
+  }
+
+  overflow(units: number, window: number, detail: string, reservedOutput?: number) {
+    // A rejected request is a lower bound, not a billable measurement.
+    const actual = /(?:requested|prompt is too long:|input token count[^\d]*)\s*([\d,]+)/i.exec(detail);
+    // With a requested output reservation, the rejection only proves input + output > window.
+    const tokens = Number(actual?.[1].replaceAll(',', '')) || window - (reservedOutput ?? 0) + 1;
+    this.measured = { units, tokens: Math.max(tokens, this.estimate(units)) };
+  }
+
+  get ratio() {
+    return this.measured ? this.measured.tokens / this.measured.units : 1;
+  }
+
+  estimate(units: number) {
+    const base = this.measured;
+    return base ? base.tokens + Math.ceil((units - base.units) * this.ratio) : units;
+  }
+}
+
+export function responseUsage(response: CompletionResponse, input: number): ModelUsage {
+  const usage = response.usage;
+  if (usage?.totalTokens && usage.promptTokens) return usage;
+  const completionTokens = usage?.completionTokens || estimateTextTokens(
+    response.content + (response.reasoning ?? '') + (response.toolCalls.length ? JSON.stringify(response.toolCalls) : ''),
+  );
+  const promptTokens = usage?.promptTokens || input;
+  return { promptTokens, completionTokens, totalTokens: usage?.totalTokens || promptTokens + completionTokens,
+    cachedPromptTokens: usage?.cachedPromptTokens ?? 0, estimated: true };
+}
 
 // The session runs API stores usage as JSON. Keep its compact last-decision
 // shape stable and retain the full per-request trace alongside it.

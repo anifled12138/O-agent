@@ -1,7 +1,9 @@
 import { computeDigest, newId, type ModelUsage, type RunRecord, type RunStatus,
-  type RunBudget, type TerminalRunStatus, type VerificationReport } from '@harness/protocol';
+  isTerminalRunStatus, type RunBudget, type TerminalRunStatus, type VerificationReport } from '@harness/protocol';
 import { createInitialTaskState } from './context-manager.js';
 import { runVerificationGate } from './failure-verifier.js';
+import { acquireRunLease } from './pipeline/run-lifecycle.js';
+import { verificationEvidence, verificationFailureDigest } from './pipeline/verification-loop.js';
 import type { RuntimeHookRegistry } from './hooks.js';
 import type { RuntimePersistencePort } from './ports.js';
 import { linearRuntimeStrategy, type RunAgentParams, type RunAgentResult } from './runner.js';
@@ -112,30 +114,33 @@ export async function runDagTurn(
   };
   const record = (status: RunStatus, reason?: string) => {
     const from = sm.current;
-    sm.transition(status, reason);
+    // Publish terminal events only after durable readback, even if a final save fails.
     run.status = status;
     run.updatedAt = now();
-    if (sm.isTerminal) {
+    if (isTerminalRunStatus(status)) {
       run.completedAt = run.updatedAt;
       run.stopReason = reason;
     }
     persistence.saveRun(run);
     if (persistence.getRun(runId)?.status !== status) throw new Error('DAG run readback failed');
+    sm.transition(status, reason);
     kernel.events.append({ taskId: sessionId, kind: 'run.status_changed', payload: { runId, branchId, from, to: status } });
     emit?.({ type: 'run_status', runId, status, reason });
   };
-  const expires = () => new Date(Date.now() + 60000).toISOString();
-  if (!persistence.acquireRunLease({ runId, sessionId, ...owner, acquiredAt: createdAt,
-    heartbeatAt: createdAt, expiresAt: expires() })) throw new Error('Session already running: ' + sessionId);
   const stop = new AbortController();
   const signal = params.signal ? AbortSignal.any([params.signal, stop.signal]) : stop.signal;
-  const timer = setInterval(() => {
-    try { persistence.heartbeatRunLease(runId, kernel.runtimeId, expires()); }
-    catch (error) { stop.abort(error); }
-  }, 15000).unref();
+  const release = acquireRunLease({ params, runRecord: run }, stop);
   let verification: VerificationReport | undefined;
+  let nodeBudgetReason: RunRecord['budgetExhaustionReason'];
+  let telemetry: DagOutcome['telemetry'] = {};
+  let finalText = '';
   const invocations = new Map<string, RunAgentResult['invocations'][number]>();
   const artifacts = new Map<string, RunAgentResult['artifacts'][number]>();
+  const onArtifact = (artifact: RunAgentResult['artifacts'][number]) => {
+    persistence.saveArtifact(artifact);
+    artifacts.set(artifact.id, artifact);
+    emit?.({ type: 'artifact_created', artifact });
+  };
   const excluded = new Set([...(params.excludeKernelTools ?? []), 'update_plan']);
   // The linear loop allows calls to unadvertised tools. Protect plan ownership
   // at dispatch too, and serialize side effects across concurrent model loops.
@@ -213,7 +218,8 @@ export async function runDagTurn(
           usage[key] += tokens[key];
         usage.steps += node.usage.steps;
         usage.modelRequests += Math.max(requests, node.usage.modelRequests);
-        if (node.budgetExhaustionReason) run.budgetExhaustionReason = node.budgetExhaustionReason;
+        if (tokens.estimated) usage.estimated = true;
+        if (node.status === 'budget_exhausted') nodeBudgetReason = node.budgetExhaustionReason;
         for (const path of node.taskState?.artifacts ?? []) if (!taskState.artifacts.includes(path)) taskState.artifacts.push(path);
       }
       if (result) {
@@ -238,52 +244,98 @@ export async function runDagTurn(
 
     const outcome = await execute({ runId, tracker, signal, runNode,
       artifactPaths: id => [...(nodeArtifacts.get(id) ?? [])] });
-    run.budgetExhaustionReason ??= outcome.budgetExhaustionReason;
-    let { status, reason, finalText } = outcome;
+    telemetry = outcome.telemetry;
+    finalText = outcome.finalText;
+    let { status, reason } = outcome;
+    let budgetReason = outcome.budgetExhaustionReason ?? nodeBudgetReason;
+    let attempt = 0;
+    let lastFeedback: string | undefined;
     taskState.completedSteps = outcome.completedSteps;
-    if (status === 'completed' && !signal.aborted) {
+    while (status === 'completed' && !signal.aborted) {
       record('verifying');
       const mutatedPaths = taskState.artifacts.filter(path => !params.initialTaskState?.artifacts.includes(path));
       await hooks?.emit('beforeVerification', { ...base, mutatedPaths, executedCommands: [] });
       verification = await runVerificationGate({
-        ...base, attempt: 1, signal, mutatedPaths, hasMutations: mutatedPaths.length > 0,
+        ...base, attempt: ++attempt, signal, mutatedPaths,
+        onArtifact,
+        hasMutations: mutatedPaths.length > 0,
         specs: params.verifiers, additionalChecks: params.additionalChecks?.(),
       });
       persistence.saveVerification(verification);
       emit?.({ type: 'verification_completed', report: verification });
       await hooks?.emit('afterVerification', { ...base, verification });
       const decision = await hooks?.decide('beforeRunComplete', { ...base, verification, answer: finalText, usage });
-      if (verification.status === 'failed' || decision) {
+      const failed = verification.status === 'failed';
+      const canRepair = params.interactive && (params.maxVerificationAttempts === undefined ||
+        attempt < params.maxVerificationAttempts);
+      if (decision?.action === 'reject' || (failed && !canRepair)) {
         status = 'failed';
-        reason = decision?.reason ?? verification.summary;
+        reason = decision?.action === 'reject' ? decision.reason : verification.summary;
+        break;
       }
+      if ((!failed && decision?.action !== 'continue') || signal.aborted) break;
+      const digest = failed ? verificationFailureDigest(verification) : computeDigest(decision!.reason);
+      // Re-enter only the unfinished review, never replay a successful DAG node's effects.
+      tracker.recordStep({ allToolsFailed: failed, madeProgress: lastFeedback !== digest });
+      lastFeedback = digest;
+      const limit = tracker.checkBeforeStep();
+      if (limit.exhausted) {
+        status = 'budget_exhausted';
+        reason = limit.message;
+        budgetReason = limit.reason;
+        break;
+      }
+      const feedback = failed ? (await verificationEvidence(params, verification, onArtifact)).inlineContent
+        : decision!.reason;
+      record('running', feedback);
+      const prompt = [params.userPrompt, finalText, '[运行时验收反馈] ' + feedback].join('\n\n');
+      const review = await runNode(newId('node'), newId('review'), prompt, {
+        ...budget,
+        maxSteps: budget.maxSteps && budget.maxSteps - usage.steps,
+        maxModelRequests: budget.maxModelRequests && budget.maxModelRequests - usage.modelRequests,
+        maxTotalTokens: budget.maxTotalTokens && budget.maxTotalTokens - usage.totalTokens,
+        maxWallClockMs: budget.maxWallClockMs && budget.maxWallClockMs - usage.elapsedMs,
+      });
+      if (!isTerminalRunStatus(review.run.status)) throw new Error('DAG review did not finish');
+      status = review.run.status;
+      reason = review.run.stopReason;
+      finalText = review.finalText;
+      budgetReason = review.run.budgetExhaustionReason;
     }
     if (stop.signal.aborted) throw stop.signal.reason;
     if (signal.aborted) { status = 'cancelled'; reason = 'Cancelled'; }
     if (status !== 'completed') finalText += '\n\n' + status + ': ' + (reason ?? '');
     tracker.refreshElapsed();
-    const tokens: ModelUsage = { promptTokens: usage.promptTokens, completionTokens: usage.completionTokens,
+    const tokens: ModelUsage = { ...(usage.estimated && { estimated: true }), promptTokens: usage.promptTokens, completionTokens: usage.completionTokens,
       cachedPromptTokens: usage.cachedPromptTokens, totalTokens: usage.totalTokens };
     const answer = { ...base, id: newId('turn'), role: 'assistant' as const, stepIndex: usage.steps + 1,
       content: finalText, usage: tokens, createdAt: now() };
     persistence.appendTurn(answer);
     if (!persistence.listTurnsByRun(runId).some(t => t.id === answer.id && t.content === finalText))
       throw new Error('DAG answer readback failed');
+    if (status === 'budget_exhausted') run.budgetExhaustionReason = budgetReason;
     record(status, reason);
-    kernel.events.append({ taskId: sessionId,
-      kind: status === 'completed' ? 'dag.completed' : status === 'cancelled' ? 'dag.cancelled' : 'dag.failed',
-      payload: { runId, status, ...outcome.telemetry } });
-    kernel.events.append({ taskId: sessionId, kind: `task.${status}`,
-      payload: { runId, branchId, runtimeStrategyId: generation.runtimeStrategyId, status, stopReason: reason, usage } });
     emit?.({ type: 'text_delta', delta: finalText });
-    emit?.({ type: 'run_finished', run, finalText, verification });
     return { run, finalText, usage: tokens, invocations: [...invocations.values()], artifacts: [...artifacts.values()], verification };
   } catch (error) {
-    if (!sm.isTerminal) record('failed', String(error));
+    if (!sm.isTerminal) {
+      delete run.budgetExhaustionReason;
+      finalText = String(error);
+      record(stop.signal.aborted ? 'interrupted' : signal.aborted ? 'cancelled' : 'failed', finalText);
+    }
     throw error;
   } finally {
-    clearInterval(timer);
-    persistence.releaseRunLease(runId, kernel.runtimeId);
-    await hooks?.emit('onRunEnd', { ...base, status: run.status, stopReason: run.stopReason, verification });
+    const status = run.status as TerminalRunStatus;
+    try {
+      kernel.events.append({ taskId: sessionId,
+        kind: status === 'completed' ? 'dag.completed' : status === 'cancelled' ? 'dag.cancelled' : 'dag.failed',
+        payload: { ...telemetry, runId, status, stopReason: run.stopReason } });
+      kernel.events.append({ taskId: sessionId, kind: `task.${status}`,
+        payload: { runId, branchId, runtimeStrategyId: generation.runtimeStrategyId, status, stopReason: run.stopReason, usage } });
+      emit?.({ type: 'run_finished', run, finalText, verification });
+    } finally {
+      release?.();
+      await hooks?.emit('onRunEnd', { ...base, status, stopReason: run.stopReason, verification });
+    }
   }
 }

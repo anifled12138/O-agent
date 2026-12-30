@@ -1,16 +1,19 @@
 import { sha256Hex } from '@harness/protocol';
-import { promises as fs } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { createReadStream, promises as fs } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { buildSanitizedEnv, safeResolveReal } from '@harness/kernel';
-import { promisify } from 'node:util';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { dirname } from 'node:path';
 import {
   newId,
+  type RunArtifactRecord,
   type RuntimeFailureClass,
   type VerificationCheckResult,
   type VerificationReport,
 } from '@harness/protocol';
 
-const execFileAsync = promisify(execFile);
+
 
 /**
  * Classifies tool errors into actionable categories so the runtime and model
@@ -31,13 +34,13 @@ export function classifyToolFailure(errorMsg: string, _toolName?: string): Runti
   ) {
     return 'permission_denied';
   }
-  if (/context_length|maximum context|too many tokens|context window/.test(lower)) {
+  if (/context[_ ](?:length|overflow)|maximum context|too many tokens|context window|prompt is too long|exceeds the maximum number of tokens|input is too long|request entity too large|http\s*413\b/.test(lower)) {
     return 'context_overflow';
   }
   if (/timeout|timed out|超时|etimedout|aborted/.test(lower)) {
     return 'timeout';
   }
-  if (/econnreset|econnrefused|enotfound|fetch failed|http 429|http 502|http 503|http 504/.test(lower)) {
+  if (/econnreset|econnrefused|enotfound|eai_again|enetunreach|ehostunreach|fetch failed|http\s*(?:408|429|5\d\d)\b|und_err_socket|epipe|overloaded|socket hang up|interrupted .*stream|stream (?:dropped|interrupted)|network error|terminated/.test(lower)) {
     return 'transient_network';
   }
   if (/enoent|not found|不存在|未找到/.test(lower)) {
@@ -99,6 +102,7 @@ export interface VerificationInput {
   specs?: VerificationSpec[];
   additionalChecks?: VerificationSpec[];
   commandFailures?: string[];
+  onArtifact?: (artifact: RunArtifactRecord) => void;
   expectedDigests?: ReadonlyMap<string, string>;
   signal?: AbortSignal;
 }
@@ -124,7 +128,7 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
     }
   }
 
-  if (!input.specs?.length) {
+  if (!input.specs?.length && !input.additionalChecks?.length) {
     for (const [index, failure] of (input.commandFailures ?? []).entries()) {
       effectiveSpecs.push({
         id: `command_failure_${index}`,
@@ -169,40 +173,9 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
           durationMs: Math.round(performance.now() - started),
         });
       } else if (spec.kind === 'command' && spec.command) {
-        const shellFile = process.platform === 'win32' ? 'powershell.exe' : '/bin/bash';
-        const shellArgs =
-          process.platform === 'win32'
-            ? ['-NoProfile', '-Command', spec.command]
-            : ['-c', spec.command];
-        try {
-          const { stdout, stderr } = await execFileAsync(shellFile, shellArgs, {
-            cwd: input.workspaceDir,
-            env: buildSanitizedEnv(),
-            timeout: Math.min(Math.max(spec.timeoutMs ?? 60_000, 1000), 180_000),
-            maxBuffer: 1024 * 1024,
-            signal: input.signal,
-          });
-          checks.push({
-            id: spec.id,
-            name: spec.name,
-            kind: 'command',
-            passed: true,
-            summary: `验证命令通过: ${spec.command}`,
-            details: `${stdout}\n${stderr}`.trim().slice(0, 2000) || undefined,
-            durationMs: Math.round(performance.now() - started),
-          });
-        } catch (err) {
-          const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
-          checks.push({
-            id: spec.id,
-            name: spec.name,
-            kind: 'command',
-            passed: false,
-            summary: `验证命令失败 (exit=${e.code ?? 1}): ${spec.command}`,
-            details: `${e.stdout ?? ''}\n${e.stderr ?? e.message ?? ''}`.trim().slice(0, 3000),
-            durationMs: Math.round(performance.now() - started),
-          });
-        }
+        const result = await verifyCommand(input, spec.command, spec.timeoutMs);
+        checks.push({ id: spec.id, name: spec.name, kind: 'command', ...result,
+          durationMs: Math.round(performance.now() - started) });
       } else if (spec.kind === 'custom' && spec.run) {
         const res = await spec.run({
           workspaceDir: input.workspaceDir,
@@ -218,6 +191,8 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
           details: res.details,
           durationMs: Math.round(performance.now() - started),
         });
+      } else {
+        throw new Error('Missing verification target: ' + spec.id);
       }
     } catch (err) {
       checks.push({
@@ -250,4 +225,74 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
     summary,
     createdAt: new Date().toISOString(),
   };
+}
+
+/** Both descriptors stream directly to one private log. There is no JS output buffer. */
+async function verifyCommand(input: VerificationInput, command: string, timeoutMs?: number) {
+  input.signal?.throwIfAborted();
+  const name = newId('verify') + '.txt';
+  const relPath = '.o-artifacts/' + name;
+  const abs = await safeResolveReal(input.workspaceDir, relPath);
+  await fs.mkdir(dirname(abs), { recursive: true });
+  const log = await fs.open(abs, 'wx', 0o600);
+  const windows = process.platform === 'win32';
+  let exit: number | null;
+  let timedOut = false;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    input.signal?.throwIfAborted();
+    const child = spawn(windows ? 'powershell.exe' : '/bin/sh',
+      windows ? ['-NoProfile', '-NonInteractive', '-Command',
+        '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' + command] : ['-c', command],
+      { cwd: input.workspaceDir, windowsHide: true, env: buildSanitizedEnv(), detached: !windows,
+        stdio: ['ignore', log.fd, log.fd] });
+    let terminating: Promise<void> | undefined;
+    const terminate = () => {
+      if (!child.pid || child.exitCode !== null || child.signalCode) return;
+      if (windows) {
+        const kill = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'],
+          { windowsHide: true, stdio: 'ignore' });
+        terminating = once(kill, 'close').then(([code]) => {
+          if (code) child.kill();
+        }, () => { child.kill(); });
+      } else {
+        try { process.kill(-child.pid, 'SIGKILL'); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL'); }
+      }
+    };
+    input.signal?.addEventListener('abort', terminate, { once: true });
+    try {
+      if (timeoutMs !== undefined) {
+        const deadline = performance.now() + timeoutMs;
+        const schedule = () => {
+          const remaining = deadline - performance.now();
+          // Node timers accept signed 32-bit milliseconds. Chain longer caller deadlines.
+          if (remaining > 0) timer = setTimeout(schedule, Math.min(remaining, 0x7fffffff));
+          else { timedOut = true; terminate(); }
+        };
+        schedule();
+      }
+      [exit] = await once(child, 'close');
+      await terminating;
+      await log.sync();
+    } finally {
+      clearTimeout(timer);
+      input.signal?.removeEventListener('abort', terminate);
+    }
+  } finally {
+    await log.close();
+  }
+  const hash = createHash('sha256');
+  let bytes = 0;
+  for await (const chunk of createReadStream(abs)) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  const digest = 'sha256:' + hash.digest('hex');
+  input.onArtifact?.({ id: newId('art'), runId: input.runId, sessionId: input.sessionId, kind: 'verification_log',
+    name, relPath, bytes, digest, createdAt: new Date().toISOString() });
+  const passed = exit === 0 && !timedOut && !input.signal?.aborted;
+  const reason = timedOut ? 'timeout' : input.signal?.aborted ? 'cancelled' : 'exit=' + exit;
+  return { passed, summary: (passed ? '验证命令通过: ' : '验证命令失败 (' + reason + '): ') + command,
+    details: 'read_file ' + relPath + ' ' + digest };
 }

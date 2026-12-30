@@ -78,21 +78,21 @@ async function dispatch(tc = call) {
 }
 
 describe('prompt-assembler', () => {
-  it('ranks core tools deterministically within both first-request limits', () => {
+  it('ranks every core tool deterministically regardless of schema size', () => {
     const tools = ['tool_search', 'read_file', ...Array.from({ length: 15 }, (_, i) => 'x' + i)]
       .map(name => contract(name));
     const select = () => selectTools(new Map(tools.map(t => [t.name, t])), [], new Set());
     const first = select();
-    expect(first).toHaveLength(12);
+    expect(first).toHaveLength(tools.length);
     expect(first.slice(0, 2).map(t => t.name)).toEqual(['read_file', 'tool_search']);
     tools.reverse();
     expect(select()).toEqual(first);
     tools.push(contract('a', '长'.repeat(3000)));
-    expect(select()).toEqual(first);
-    expect(schemaTokens(select())).toBeLessThanOrEqual(2000);
+    expect(select()).toContain(tools.at(-1));
+    expect(schemaTokens(select())).toBeGreaterThan(2000);
   });
 
-  it('keeps overflow schemas searchable in the lease and exposes them after activation', async () => {
+  it('exposes large core schemas without redundant activation', async () => {
     const { kernel } = ctx.params;
     const overflow = contract('overflow', '长'.repeat(3000));
     kernel.registerScopedCapability(kernel.rootScope, overflow, async () => ({ output: {} }));
@@ -102,7 +102,7 @@ describe('prompt-assembler', () => {
     });
     await dispatch({ id: 'search', name: 'tool_search', arguments: {} });
     expect(currentToolDiscovery()).toBeUndefined();
-    expect(ctx.taskState.activatedTools).toEqual(['overflow']);
+    expect(ctx.taskState.activatedTools ?? []).toEqual([]);
     const lease = kernel.acquireLease();
     try {
       expect(prepareTools(ctx, lease).exposedTools.map(t => t.name)).toEqual(['tool_search', 'overflow']);
@@ -159,7 +159,7 @@ describe('stream-consumer', () => {
 });
 
 describe('tool-dispatcher', () => {
-  it('streams bounded UTF-8 chunks live and keeps the complete unabridged artifact', async () => {
+  it('streams all UTF-8 chunks live and keeps the complete unabridged artifact', async () => {
     const log = '日志🚀'.repeat(9000);
     const { kernel, workspaceDir } = ctx.params;
     let live = false;
@@ -173,11 +173,7 @@ describe('tool-dispatcher', () => {
     expect(live).toBe(true);
     const deltas = events.filter(e => e.type === 'tool_output_delta');
     expect(deltas[0]).toMatchObject({ toolCallId: 'command', stream: 'stderr', chunk: '!' });
-    expect(deltas.every(d => Buffer.byteLength(d.chunk) <= 4096)).toBe(true);
-    const retained = deltas.map(d => d.chunk).join('');
-    expect(Buffer.byteLength(retained)).toBeLessThanOrEqual(32768);
-    expect(Buffer.byteLength(retained)).toBeGreaterThan(32760);
-    expect(('!' + log).startsWith(retained)).toBe(true);
+    expect(deltas.map(d => d.chunk).join('')).toBe('!' + log);
     const artifact = journal.artifacts[0];
     expect(await readFile(join(workspaceDir, artifact.relPath), 'utf8')).toBe(log);
     expect(batch.toolResults[0].content).toContain(artifact.relPath);
@@ -256,7 +252,7 @@ describe('compaction-bridge', () => {
     expect(first.afterTokens).toBe(estimateChatMessagesTokens(conversation.messages));
     expect(first.summary).toContain('[工作现场回填]');
     expect(first.summary).toContain('活跃文件：file.ts');
-    expect(events[0]).toMatchObject({ type: 'context_compacted', afterTokens: first.afterTokens });
+    expect(events.at(-1)).toMatchObject({ type: 'context_compacted', afterTokens: first.afterTokens });
     const outstanding: ChatMessage = { role: 'assistant', content: '', toolCalls: [call] };
     conversation.messages.push(outstanding);
     const second = await compact({ keepRecentCount: 0 });

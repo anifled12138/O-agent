@@ -44,17 +44,19 @@ it('checks admission, reports isolated failures and lets rejection override cont
   expect((await run(hooks)).inputs).toHaveLength(0);
 });
 
-it('disposes scoped registrations by identity, bounds continuation and honors late steering', async () => {
+it('disposes scoped registrations by identity, continues on request and honors late steering', async () => {
   const hooks = new RuntimeHookRegistry();
   const old = new Scope('old');
   const live = new Scope('live');
   hooks.register({ id: 'review' }, old);
-  hooks.register({ id: 'review', beforeRunComplete: () => ({ action: 'continue', reason: 'check again' }) }, live);
+  let reviews = 0;
+  hooks.register({ id: 'review', beforeRunComplete: () => ++reviews < 5
+    ? { action: 'continue', reason: 'check again' } : undefined }, live);
   await old.dispose();
   const { inputs, result } = await run(hooks);
-  expect(inputs).toHaveLength(3);
+  expect(inputs).toHaveLength(5);
   expect(inputs[1]).toContain('check again');
-  expect(result).toMatchObject({ run: { status: 'failed' } });
+  expect(result).toMatchObject({ run: { status: 'completed' } });
   await live.dispose();
   expect(hooks.listIds()).toEqual([]);
   const resumed = await run(hooks, false, new SteeringQueue());

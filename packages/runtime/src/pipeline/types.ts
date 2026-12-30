@@ -55,7 +55,7 @@ export interface RunAgentParams {
   onContextReady?: (compact: (options: CompactionOptions) => Promise<CompactionResult>) => void;
   modelClient: ModelClient;
   kernel: Microkernel;
-  /** Only interactive hosts opt out of default step, request and elapsed-time limits. */
+  /** Interactive hosts opt out of all default budgets, including failure and no-progress limits. */
   interactive?: boolean;
   budget?: Partial<RunBudget>;
   persistence?: RuntimePersistencePort;
@@ -128,6 +128,11 @@ export interface Conversation {
   messages: ChatMessage[];
   completedTools: Set<string>;
   effortPrompt: string;
+  calibration: import('../request-budget.js').TokenCalibration;
+  anchor: string;
+  tools?: CapabilityContract[];
+  observation?: ChatMessage;
+  effort?: string;
 }
 
 export class ToolJournal {

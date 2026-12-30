@@ -7,10 +7,11 @@ import { createProgressAdvisor, StepMonitor } from './step-monitor.js';
 import { reviewBatch } from './pipeline/batch-review.js';
 import { createCompactionBridge } from './pipeline/compaction-bridge.js';
 import {
-  assemblePrompt, injectSteering, prepareTools, restoreActivations, startConversation,
+  injectSteering, prepareTools, restoreActivations, startConversation,
 } from './pipeline/prompt-assembler.js';
-import { acquireRunLease, startRun, finishRun } from './pipeline/run-lifecycle.js';
-import { consumeModelTurn } from './pipeline/stream-consumer.js';
+import { LeaseLost, acquireRunLease, startRun, finishRun } from './pipeline/run-lifecycle.js';
+import { requestTurn } from './pipeline/request-turn.js';
+import { incompleteTools } from './pipeline/stream-consumer.js';
 import { dispatchTools, ReconciliationRequired } from './pipeline/tool-dispatcher.js';
 import { ToolJournal, type RunAgentParams, type RunAgentResult, type RunContext } from './pipeline/types.js';
 import { createVerificationLoop } from './pipeline/verification-loop.js';
@@ -35,6 +36,8 @@ export const linearRuntimeStrategy: AgentRuntimeStrategy = {
  * real-time steering, lifecycle hooks, failure loop detection, and post-execution verification.
  */
 export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentResult> {
+  const stop = new AbortController();
+  params = { ...params, signal: params.signal ? AbortSignal.any([params.signal, stop.signal]) : stop.signal };
   const runId = params.runId ?? newId('run');
   const runtimeStrategyId = params.runtimeStrategyId ?? linearRuntimeStrategy.descriptor.id;
   // External workers use complete() as a local dispatcher that checks its own mounted
@@ -57,6 +60,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   const journal = new ToolJournal();
   const { invocations, artifacts } = journal;
   const textSegments: string[] = [];
+  let continuing = false;
+  const fragments = new Set<string>();
   let combinedReasoning = '';
   let stepIndex = 0;
 
@@ -77,6 +82,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   };
 
   const transitionTo = (next: RunStatus, reason?: string) => {
+    if (stop.signal.reason instanceof LeaseLost) {
+      next = 'interrupted';
+      reason = stop.signal.reason.message;
+    }
     const from = sm.current;
     sm.transition(next, reason);
     runRecord.status = sm.current;
@@ -95,12 +104,12 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   };
   const verification = createVerificationLoop(ctx, journal);
 
-  const release = acquireRunLease(ctx);
+  const release = acquireRunLease(ctx, stop);
   try {
     restoreActivations(ctx);
     await startRun(ctx, runtimeStrategyId);
     const conversation = startConversation(ctx);
-    const compactContext = createCompactionBridge(ctx, conversation, () => stepIndex);
+    const compactContext = createCompactionBridge(ctx, conversation, () => stepIndex, journal);
 
     while (!sm.isTerminal) {
       if (params.signal?.aborted) {
@@ -127,7 +136,6 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         break;
       }
 
-      await compactContext();
 
       const currentStepId = getActiveStepId();
       const lease = params.kernel.acquireLease({
@@ -140,38 +148,57 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         });
         const step = { ...ctx, stepIndex, currentStepId };
         const selection = prepareTools(step, lease, externalWorker);
-        const prompt = await assemblePrompt(step, conversation, selection.exposedTools, verification.retry);
-        const { allowance } = prompt;
-        if (allowance.reason) {
-          runRecord.budgetExhaustionReason = allowance.reason;
-          transitionTo('budget_exhausted', allowance.message);
-          break;
-        }
-
-        const { response, assistantTurn, text, reasoning } = await consumeModelTurn(step, prompt);
+        const turn = await requestTurn(step, conversation, selection, verification.retry, compactContext);
+        if (!turn) break;
+        const { response, assistantTurn, text, reasoning, prompt } = turn;
         if (reasoning) combinedReasoning += (combinedReasoning ? '\n\n' : '') + reasoning;
-        if (text.trim()) textSegments.push(text.trim());
+        const brokenCall = response && incompleteTools(response);
+        const duplicate = continuing && !brokenCall && !response?.toolCalls.length &&
+          (!text.trim() || fragments.has(text.trim()) || textSegments.at(-1)?.trimEnd().endsWith(text.trim()));
+        if (!duplicate && !brokenCall && text) {
+          if (continuing) textSegments[textSegments.length - 1] += text;
+          else textSegments.push(text);
+        }
         if (!response || params.signal?.aborted) {
           transitionTo('cancelled', '用户主动停止生成');
           break;
         }
+        if (!duplicate && (!brokenCall || response.content)) params.persistence?.appendTurn(assistantTurn);
         if (budgetTracker.budget.maxTotalTokens && budgetTracker.usage.totalTokens > budgetTracker.budget.maxTotalTokens) {
           runRecord.budgetExhaustionReason = 'max_total_tokens';
           transitionTo('budget_exhausted', '已超出任务 Token 预算，停止后续操作');
           break;
         }
-        // A truncated tool batch is unsafe to execute, even if some calls parsed.
-        if (response.finishReason === 'length') {
-          runRecord.budgetExhaustionReason = 'model_output_limit';
-          transitionTo(
-            'budget_exhausted',
-            '模型输出达到单次响应长度上限（finishReason=length），结果不完整',
-          );
+        if (duplicate || (!brokenCall && response.finishReason === 'length' && !text.trim())) {
+          transitionTo('interrupted', '模型未提供新的续写内容');
           break;
         }
+        if (brokenCall || response.finishReason === 'length') {
+          continuing = !brokenCall;
+          if (continuing) fragments.add(text.trim());
+          else fragments.clear();
+          const content = brokenCall
+            ? '工具调用被截断或参数 JSON 无效，整批调用均未执行。请拆分为更小的步骤，用完整参数重新调用。'
+            : '请从中断处直接继续，不要重复已输出内容';
+          if (response.content) conversation.messages.push({
+            role: 'assistant', content: response.content, reasoning: response.reasoning,
+          });
+          conversation.messages.push({ role: 'user', content });
+          params.persistence?.appendTurn({
+            id: newId('turn'), runId, sessionId: params.sessionId, stepIndex, stepId: currentStepId,
+            branchId, role: 'guidance', content, createdAt: new Date().toISOString(),
+          });
+          params.kernel.events.append({ taskId: params.sessionId, kind: 'turn.continuation',
+            payload: { runId, branchId, stepIndex, reason: brokenCall ? 'incomplete_tools' : 'length' } });
+          budgetTracker.recordStep({ allToolsFailed: false, madeProgress: !brokenCall });
+          continue;
+        }
 
+        const answer = continuing ? textSegments.at(-1) : response.content;
+        continuing = false;
+        fragments.clear();
         if (!response.toolCalls.length) {
-          await verification.verify(stepIndex, currentStepId, conversation.messages, response);
+          await verification.verify(stepIndex, currentStepId, conversation.messages, response, answer);
           continue;
         }
 
@@ -184,7 +211,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
 
         const batch = await dispatchTools(step, journal, {
           lease, selection, knowledge: prompt.knowledge, response, turnId: assistantTurn.id,
-          completedTools: conversation.completedTools,
+          completedTools: conversation.completedTools, tokenRatio: conversation.calibration.ratio,
         });
         await reviewBatch(step, journal, conversation.messages, assistantTurn.id, batchHooks, batch);
       } finally {
@@ -209,7 +236,9 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         transitionTo('failed', errMsg);
       }
     }
-    if (!(err instanceof ReconciliationRequired)) throw err;
+    const aborted = params.signal?.aborted && (err === params.signal.reason ||
+      (err instanceof Error && err.name === 'AbortError'));
+    if (!(err instanceof ReconciliationRequired) && !aborted) throw err;
   } finally {
     try {
       await finishRun(ctx, runtimeStrategyId, stepIndex, invocations.length, verification.lastReport);
@@ -224,6 +253,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
     finalText = `${combinedText ? `${combinedText}\n\n` : ''}> ⚠️ 任务尚未完成（状态：\`budget_exhausted\`）：${
       runRecord.stopReason ?? '已达到运行预算上限'
     }。如需继续，请回复「继续」或调整预算。`;
+  } else if (runRecord.status === 'interrupted') {
+    finalText = [combinedText, '任务已中断：' + runRecord.stopReason].filter(Boolean).join('\n\n');
   } else if (runRecord.status === 'needs_reconciliation') {
     finalText = '任务已暂停。' + runRecord.stopReason;
   } else if (runRecord.status === 'cancelled') {
@@ -237,6 +268,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   }
 
   const usage: ModelUsage = {
+    ...(runRecord.usage.estimated && { estimated: true }),
     promptTokens: runRecord.usage.promptTokens,
     completionTokens: runRecord.usage.completionTokens,
     cachedPromptTokens: runRecord.usage.cachedPromptTokens,
