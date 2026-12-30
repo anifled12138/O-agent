@@ -17,7 +17,7 @@ it.each(['length', 'tool_calls'] as const)('stops truncated or stagnant batches 
       systemPrompt: 'Test', userPrompt: 'test', budget: { maxNoProgressSteps: 2 },
       toolExecutor: async () => ({ output: { entries: [] } }),
     });
-    expect(result.run.budgetExhaustionReason).toBe(finishReason === 'length' ? 'model_output_limit' : 'max_no_progress');
+    expect(result.run.budgetExhaustionReason).toBe('max_no_progress');
     expect(result.invocations).toHaveLength(finishReason === 'length' ? 0 : 3);
   } finally {
     await kernel.shutdown();

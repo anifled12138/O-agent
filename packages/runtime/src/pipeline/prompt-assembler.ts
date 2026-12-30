@@ -1,8 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { newId, type CapabilityContract, type ChatMessage, type KnowledgeUse, type TurnRecord } from '@harness/protocol';
+import { newId, sha256Hex, type CapabilityContract, type ChatMessage, type KnowledgeUse, type TurnRecord } from '@harness/protocol';
 import type { TurnLease } from '@harness/kernel';
-import { hydrateTurnsToMessages, estimateTextTokens, estimateChatMessagesTokens } from '../context-manager.js';
-import { requestBudget } from '../request-budget.js';
+import { hydrateTurnsToMessages, restoredAnchor, estimateChatMessagesTokens } from '../context-manager.js';
+import { schemaTokens } from '../token-estimator.js';
+export { schemaTokens } from '../token-estimator.js';
+import { TokenCalibration, requestBudget } from '../request-budget.js';
 import type { Conversation, RunContext, StepContext } from './types.js';
 
 const knowledgeByMessage = new WeakMap<ChatMessage, KnowledgeUse[]>();
@@ -18,15 +20,11 @@ const CORE_DEFAULT_TOOLS = [
   'manage_process', 'web_fetch', 'ask_user', 'recall_memory', 'tool_search',
 ];
 const coreOrder = new Map(CORE_DEFAULT_TOOLS.map((name, index) => [name, index]));
-const MAX_CORE_TOOLS = 12;
-const MAX_SCHEMA_TOKENS = 2000;
-
 function declaredCore(contract: CapabilityContract): boolean {
-  return contract.exposure === 'core' || coreOrder.has(contract.name);
+  return contract.exposure === 'core' || (contract.exposure === undefined && coreOrder.has(contract.name));
 }
 
 export function isCoreTool(contract: CapabilityContract): boolean {
-  // Within tool_search, over-budget core extensions must still be discoverable.
   return discovery.getStore()?.coreNames.has(contract.name) ?? declaredCore(contract);
 }
 
@@ -47,35 +45,23 @@ export function messageKnowledge(messages: ChatMessage[]) {
   return messages.flatMap(m => knowledgeByMessage.get(m) ?? []);
 }
 
-export function schemaTokens(tools: CapabilityContract[]) {
-  return estimateTextTokens(JSON.stringify(tools.map(t => ({
-    name: t.name, description: t.description, parameters: t.inputSchema,
-  }))));
+function byName(a: CapabilityContract, b: CapabilityContract) {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 }
 
 function coldStartTools(available: ReadonlyMap<string, CapabilityContract>) {
   const core = [...available.values()].filter(declaredCore);
   const rank = (name: string) => coreOrder.get(name) ?? coreOrder.size;
-  core.sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
-  // Reserve space for discovery before fitting schemas, preserving canonical order on the wire.
-  const search = available.get('tool_search');
-  const selected: CapabilityContract[] = search ? [search] : [];
-  if (schemaTokens(selected) > MAX_SCHEMA_TOKENS) {
-    throw new Error('tool_search alone exceeds the core schema token budget');
-  }
-  for (const tool of core) {
-    if (selected.length === MAX_CORE_TOOLS) break;
-    if (tool !== search && schemaTokens([...selected, tool]) <= MAX_SCHEMA_TOKENS) selected.push(tool);
-  }
-  return core.filter(tool => selected.includes(tool));
+  core.sort((a, b) => rank(a.name) - rank(b.name) || byName(a, b));
+  return core;
 }
 
 export function selectTools(
   available: ReadonlyMap<string, CapabilityContract>, extras: CapabilityContract[],
   activated: ReadonlySet<string>, selected = coldStartTools(available),
 ) {
-  // Keep explicit host extras and previously discovered schemas outside the cold-start allowance.
-  const exposed = new Map([...selected, ...extras].map(tool => [tool.name, tool]));
+  // Keep explicit host extras and discovered schemas after the stable core prefix.
+  const exposed = new Map([...selected, ...[...extras].sort(byName)].map(tool => [tool.name, tool]));
   for (const name of activated) {
     const tool = available.get(name);
     if (tool && !exposed.has(name)) exposed.set(name, tool);
@@ -103,9 +89,9 @@ export function startConversation({ params, runRecord: { id: runId }, branchId, 
   // Build initial conversation history (preferring lossless TurnRecord history when available)
   let baseHistory: ChatMessage[] = [];
   if (params.priorMessages) {
-    baseHistory = [...params.priorMessages];
+    baseHistory = params.priorMessages;
   } else if (params.persistence) {
-    const priorTurns = params.persistence.listTurnsBySession(params.sessionId, 200);
+    const priorTurns = params.persistence.listTurnsBySession(params.sessionId, -1);
     baseHistory = hydrateTurnsToMessages(priorTurns);
   }
 
@@ -117,7 +103,7 @@ export function startConversation({ params, runRecord: { id: runId }, branchId, 
     stepId: getActiveStepId(),
     branchId,
     role: 'user',
-    content: params.userPrompt,
+    content: params.userPrompt, attachments: params.userMessage?.attachments,
     createdAt: new Date().toISOString(),
   };
   if (params.inboxIds?.length) {
@@ -132,6 +118,8 @@ export function startConversation({ params, runRecord: { id: runId }, branchId, 
   return {
     completedTools: new Set(),
     effortPrompt: params.userPrompt,
+    calibration: new TokenCalibration(),
+    anchor: restoredAnchor(baseHistory),
     messages: [
       withKnowledge({ role: 'system', content: params.systemPrompt }, params.knowledge ?? []),
       ...baseHistory,
@@ -154,7 +142,7 @@ export function injectSteering(ctx: RunContext, stepIndex: number, conversation:
     for (const s of steered) {
       if (s.source !== 'async') {
         conversation.effortPrompt = s.content;
-        taskState.constraints.push(s.content.slice(0, 240));
+        taskState.constraints.push(s.content);
       }
       conversation.messages.push({
         role: 'user',
@@ -178,14 +166,14 @@ export function prepareTools(ctx: RunContext, lease: TurnLease, externalWorker?:
   let activatedTools = new Set(taskState.activatedTools);
   const kernelTools = lease
     .listContracts()
-    .filter((c) => !params.excludeKernelTools?.has(c.name));
+    .filter((c) => !params.excludeKernelTools?.has(c.name)).sort(byName);
   const extras = params.extraTools ?? [];
   const available = new Map(kernelTools.map(tool => [tool.name, tool]));
   const deferred = !externalWorker && available.has('tool_search');
   const core = deferred ? coldStartTools(available) : kernelTools.filter(declaredCore);
   const coreNames = new Set(core.map(t => t.name));
   const exposedTools = policy.limits?.tools === false ? []
-    : deferred ? selectTools(available, extras, activatedTools, core) : [...kernelTools, ...extras];
+    : deferred ? selectTools(available, extras, activatedTools, core) : [...kernelTools, ...[...extras].sort(byName)];
   const activate = (names: unknown[]) => {
     const next = new Set(activatedTools);
     for (const name of names) {
@@ -216,8 +204,8 @@ export type ToolSelection = ReturnType<typeof prepareTools>;
 export async function assemblePrompt(
   ctx: StepContext, conversation: Conversation, tools: CapabilityContract[], retry: boolean,
 ) {
-  const { params, runRecord: { id: runId }, branchId, stepIndex, currentStepId, budgetTracker } = ctx;
-  const { completedTools, effortPrompt } = conversation;
+  const { params, runRecord: { id: runId }, branchId, stepIndex, currentStepId } = ctx;
+  const { completedTools } = conversation;
   const hookContext = () => ({
     runId, branchId, stepIndex, stepId: currentStepId, sessionId: params.sessionId,
     workspaceDir: params.workspaceDir, messages: conversation.messages, tools,
@@ -229,9 +217,25 @@ export async function assemblePrompt(
 
   const observation = completedTools.size ? await params.observeTools?.(completedTools) : undefined;
   completedTools.clear();
-  const requestMessages = observation ? [...conversation.messages, observation] : conversation.messages;
-  const inputEstimate = estimateChatMessagesTokens(requestMessages) + schemaTokens(tools);
+  conversation.tools = tools;
+  conversation.observation = observation;
+  return measurePrompt(ctx, conversation, retry);
+}
+
+export function measurePrompt(ctx: StepContext, conversation: Conversation, retry: boolean) {
+  const { params, budgetTracker } = ctx;
+  const { messages, tools = [], observation, calibration, anchor, effortPrompt } = conversation;
+  const requestMessages = observation ? [...messages, observation] : messages.slice();
+  const units = estimateChatMessagesTokens(requestMessages) + schemaTokens(tools);
+  const inputEstimate = calibration.estimate(units);
   const allowance = requestBudget(params.modelClient.config, budgetTracker.usage, inputEstimate,
     budgetTracker.budget.maxTotalTokens, { prompt: effortPrompt, retry });
-  return { requestMessages, tools, inputEstimate, allowance, knowledge: messageKnowledge(conversation.messages) };
+  conversation.effort = allowance.decision?.effort;
+  const promptCacheKey = cacheKey(params.sessionId, anchor);
+  return { requestMessages, tools, omitOutputLimit: false, units, calibration, promptCacheKey, inputEstimate, allowance,
+    knowledge: messageKnowledge(messages) };
+}
+
+export function cacheKey(sessionId: string, anchor: string) {
+  return sha256Hex(JSON.stringify([sessionId, anchor]));
 }

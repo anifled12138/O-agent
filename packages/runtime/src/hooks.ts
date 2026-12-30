@@ -191,6 +191,7 @@ export class RuntimeHookRegistry {
 
   register(hook: RuntimeLifecycleHook, scope?: import('@harness/kernel').Scope): () => void {
     // A stale disposer from a replaced plugin must not unregister its successor.
+    // Node timers use signed 32-bit milliseconds.
     if (hook.timeoutMs !== undefined && (!Number.isSafeInteger(hook.timeoutMs) || hook.timeoutMs < 1 || hook.timeoutMs > 2147483647))
       throw new Error('Invalid hook timeoutMs');
     const entry = { ...hook };
@@ -221,7 +222,7 @@ export class RuntimeHookRegistry {
             !(stage === 'beforeRunComplete' && decision.action === 'continue'))) {
           throw new Error('Invalid hook decision');
         }
-        const result = { action: decision.action, reason: decision.reason.trim().slice(0, 1000), hookId: hook.id };
+        const result = { action: decision.action, reason: decision.reason.trim(), hookId: hook.id };
         if (decision.action === 'reject') return result;
         pending ??= result;
       } catch (err) {

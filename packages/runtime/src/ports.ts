@@ -1,5 +1,5 @@
 import type {
-  ChatMessage,
+  ChatMessage, CapabilityContract, ModelUsage,
   TaskState,
   RunArtifactRecord,
   RunLeaseRecord,
@@ -46,6 +46,7 @@ export interface RuntimePersistencePort {
   listRunsBySession(sessionId: string, limit?: number): RunRecord[];
 
   appendTurn(turn: TurnRecord): void;
+  /** A negative limit requests all visible rows (SQLite LIMIT -1). */
   listTurnsBySession(sessionId: string, limit?: number): TurnRecord[];
   listTurnsByRun(runId: string): TurnRecord[];
 
@@ -61,6 +62,8 @@ export interface RuntimePersistencePort {
   listVerificationsByRun(runId: string): VerificationReport[];
 
   acquireRunLease(lease: RunLeaseRecord): boolean;
+  /** Read back renewals when the host's conditional update may affect zero rows. */
+  getActiveLease?(sessionId: string): RunLeaseRecord | undefined;
   heartbeatRunLease(runId: string, ownerRuntimeId: string, expiresAt: string): void;
   releaseRunLease(runId: string, ownerRuntimeId: string): void;
 }
@@ -73,12 +76,30 @@ export interface CompactionOptions {
 
 export interface CompactionRequest extends CompactionOptions {
   messages: ChatMessage[];
+  tools?: CapabilityContract[];
+  promptCacheKey?: string;
+  effort?: string;
+  estimateInput?: (messages: ChatMessage[]) => number;
+  /** Undefined means no task token budget. */
+  remainingTokens?: number;
+  onUsage?: (usage: ModelUsage) => void;
+  onRequestFailed?: () => void;
+  workspaceDir?: string;
+  runId?: string;
+  sessionId?: string;
+  onArtifact?: (artifact: RunArtifactRecord) => void;
+  /** Transient observations participate in the fork but never in a checkpoint. */
+  observation?: ChatMessage;
   modelClient: import('@harness/provider').ModelClient;
   contextWindow: number;
   compressAt?: number | null;
   force?: boolean;
   priorSummary?: string;
   taskState?: TaskState;
+  /** Pre-rendered by the live runtime so host decorators cannot append a second TaskState. */
+  recovery?: string;
+  /** Automatic overflow recovery must never publish a larger prompt. */
+  requireSavings?: boolean;
   beforeCompaction?: (estimatedTokens: number) => void | Promise<void>;
   signal?: AbortSignal;
 }
@@ -89,7 +110,9 @@ export interface CompactionResult {
   beforeTokens: number;
   afterTokens: number;
   summary?: string;
-  method?: 'model' | 'local' | 'fallback';
+  method?: 'model' | 'local' | 'fallback' | 'mask';
+  error?: string;
+  maskedCount?: number;
 }
 
 /** Both durable history and live tool spans use the same policy and summary engine. */

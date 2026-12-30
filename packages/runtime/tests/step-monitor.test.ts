@@ -42,11 +42,11 @@ it('continues beyond 40 model requests and injects one advisory at step 30', asy
     maxConsecutiveFailures: 8, maxNoProgressSteps: 10 });
 });
 
-it('warns on three equal batches and stops after ten unchanged retries', async () => {
+it('warns on three equal batches without stopping interactive retries', async () => {
   const { res, prompts } = await exercise(Array(12).fill(1));
   expect(prompts[3]).toContain('连续 3 步');
-  expect(res.run.usage.steps).toBe(11);
-  expect(res.run.budgetExhaustionReason).toBe('max_no_progress');
+  expect(res.run.usage.steps).toBe(12);
+  expect(res.run.status).toBe('completed');
 });
 
 it('resets streaks on changed results, accepts plugin advice and enforces explicit caps', async () => {

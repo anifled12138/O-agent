@@ -2,6 +2,7 @@ import {
   DEFAULT_RUN_BUDGET,
   isTerminalRunStatus,
   type BudgetExhaustionReason,
+  type ModelUsage,
   type RunBudget,
   type RunBudgetUsage,
   type RunStatus,
@@ -99,6 +100,7 @@ export function normalizeRunBudget(partial?: Partial<RunBudget>, interactive = f
 // Only restore current counters and reasoning history from persisted runs.
 export function createInitialBudgetUsage(usage: Partial<RunBudgetUsage> = {}): RunBudgetUsage {
   return {
+    ...(usage.estimated && { estimated: true }),
     steps: usage.steps ?? 0,
     modelRequests: usage.modelRequests ?? 0,
     promptTokens: usage.promptTokens ?? 0,
@@ -129,12 +131,8 @@ export class BudgetTracker {
     return this.usage.elapsedMs;
   }
 
-  recordModelRequest(tokens: {
-    promptTokens: number;
-    completionTokens: number;
-    cachedPromptTokens: number;
-    totalTokens: number;
-  }): void {
+  recordModelRequest(tokens: ModelUsage): void {
+    if (tokens.estimated) this.usage.estimated = true;
     this.usage.modelRequests += 1;
     this.usage.promptTokens += tokens.promptTokens;
     this.usage.completionTokens += tokens.completionTokens;

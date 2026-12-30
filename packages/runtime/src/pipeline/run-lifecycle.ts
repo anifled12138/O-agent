@@ -1,7 +1,9 @@
 import { computeDigest, type EventKind, type RunStatus, type VerificationReport } from '@harness/protocol';
 import type { RunContext } from './types.js';
 
-export function acquireRunLease({ params, runRecord }: RunContext) {
+export class LeaseLost extends Error {}
+
+export function acquireRunLease({ params, runRecord }: Pick<RunContext, 'params' | 'runRecord'>, stop: AbortController) {
   const { persistence, kernel } = params;
   if (!persistence) return;
   const { id: runId, createdAt: now } = runRecord;
@@ -15,9 +17,16 @@ export function acquireRunLease({ params, runRecord }: RunContext) {
 
   const timer = setInterval(() => {
     try {
-      persistence.heartbeatRunLease(runId, kernel.runtimeId, expiresAt());
+      const expiry = expiresAt();
+      persistence.heartbeatRunLease(runId, kernel.runtimeId, expiry);
+      if (persistence.getActiveLease) {
+        const lease = persistence.getActiveLease(params.sessionId);
+        if (lease?.runId !== runId || lease.ownerRuntimeId !== kernel.runtimeId || lease.expiresAt !== expiry)
+          throw new Error('Lease renewal readback failed');
+      }
     } catch (error) {
-      console.warn('Run lease heartbeat failed', runId, error);
+      clearInterval(timer);
+      stop.abort(new LeaseLost('运行租约续期失败：' + String(error), { cause: error }));
     }
   }, 15_000);
   timer.unref();

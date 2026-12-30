@@ -1,7 +1,28 @@
-import { newId, type ChatMessage, type VerificationReport } from '@harness/protocol';
+import { estimateTextTokens, spillToolOutputIfNeeded, toolInlineChars } from '../context-manager.js';
+import { computeDigest, newId, type RunArtifactRecord, type ChatMessage, type VerificationReport } from '@harness/protocol';
 import type { CompletionResponse } from '@harness/provider';
 import { runVerificationGate } from '../failure-verifier.js';
-import type { RunContext, ToolJournal } from './types.js';
+import type { RunAgentParams, RunContext, ToolJournal } from './types.js';
+
+export function verificationFailureDigest(report: VerificationReport) {
+  // Verifier logs get fresh paths on each attempt. Compare their content hashes.
+  return computeDigest(report.checks.filter(c => !c.passed).map(c =>
+    [c.id, c.summary, c.kind === 'command' ? c.details?.split(' ').at(-1) : c.details]));
+}
+
+export async function verificationEvidence(params: RunAgentParams, report: VerificationReport,
+  onArtifact: (artifact: RunArtifactRecord) => void) {
+  const rawOutput = report.checks.filter(c => !c.passed)
+    .map(c => `- ${c.name}: ${c.summary}${c.details ? `\n  ${c.details}` : ''}`).join('\n');
+  const spill = await spillToolOutputIfNeeded({
+    rawOutput, runId: report.runId, sessionId: report.sessionId, toolCallId: report.id, toolName: 'verification',
+    workspaceDir: params.isWorkspaceLocal === false ? undefined : params.workspaceDir,
+    maxInlineChars: toolInlineChars(params.modelClient.config.contextWindow,
+      rawOutput.length / Math.max(1, estimateTextTokens(rawOutput))),
+  });
+  if (spill.artifact) onArtifact({ ...spill.artifact, kind: 'verification_log' });
+  return spill;
+}
 
 export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
   const { params, runRecord, branchId, getActiveStepId, budgetTracker, transitionTo, taskState, monitor } = ctx;
@@ -10,7 +31,13 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
   let lastVerification: VerificationReport | undefined;
   let verificationAttempt = 0;
   let failedVerifications = 0;
-  let pluginContinuations = 0;
+  let previousFailure: string | undefined;
+  let previousFeedback: string | undefined;
+  const onArtifact = (artifact: RunArtifactRecord) => {
+    params.persistence?.saveArtifact(artifact);
+    journal.artifacts.push(artifact);
+    params.emit?.({ type: 'artifact_created', artifact });
+  };
   const decide = async (
     stepIndex: number, stage: 'beforeStep' | 'beforeRunComplete', report?: VerificationReport, answer?: string,
   ) => {
@@ -25,11 +52,11 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
     });
     return decision;
   };
-  const maxVerificationAttempts = Math.max(1, params.maxVerificationAttempts ?? 2);
+
 
   async function verify(
     stepIndex: number, currentStepId: string, llmMessages: ChatMessage[],
-    response: Pick<CompletionResponse, 'content' | 'reasoning'>,
+    response: Pick<CompletionResponse, 'content' | 'reasoning'>, answer = response.content,
   ) {
     transitionTo('verifying', '执行独立验证检查');
     params.kernel.events.append({
@@ -57,7 +84,7 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
       specs: params.verifiers,
       additionalChecks: params.additionalChecks?.(),
       commandFailures: [...commandFailures.values()],
-      expectedDigests,
+      expectedDigests, onArtifact,
       signal: params.signal,
     });
     lastVerification = report;
@@ -75,7 +102,7 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
     });
     if (params.signal?.aborted) return transitionTo('cancelled', '用户已停止运行');
     if (report.status === 'passed' || report.status === 'skipped' || report.status === 'unverifiable') {
-      const decision = await decide(stepIndex, 'beforeRunComplete', report, response.content);
+      const decision = await decide(stepIndex, 'beforeRunComplete', report, answer);
       if (params.signal?.aborted) {
         transitionTo('cancelled', '用户已停止运行');
         return;
@@ -87,9 +114,9 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
       const steeringPending = params.steeringQueue?.listPending(params.sessionId).some(m => m.mode === 'steer');
       if (steeringPending || decision?.action === 'continue') {
         // Fresh user input takes precedence over plugin continuations.
-        if (!steeringPending && ++pluginContinuations > 2) {
-          transitionTo('failed', '插件连续要求补充执行，已达两次续跑上限');
-          return;
+        if (!steeringPending && decision) {
+          budgetTracker.recordStep({ allToolsFailed: false, madeProgress: previousFeedback !== decision.reason });
+          previousFeedback = decision.reason;
         }
         llmMessages.push({ role: 'assistant', content: response.content, reasoning: response.reasoning });
         if (!steeringPending && decision) {
@@ -110,13 +137,11 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
     }
 
     // Only re-enter with concrete evidence and remaining budget.
-    const failedDetails = report.checks
-      .filter((c) => !c.passed)
-      .map((c) => `- ${c.name}: ${c.summary}${c.details ? `\n  ${c.details.slice(0, 800)}` : ''}`)
-      .join('\n');
-    taskState.failedApproaches.push(`验证未通过(第${verificationAttempt}次): ${report.summary}`);
+    const digest = verificationFailureDigest(report);
     monitor.resetSequence();
-    budgetTracker.recordStep({ allToolsFailed: true, madeProgress: false });
+    budgetTracker.recordStep({ allToolsFailed: true, madeProgress: digest !== previousFailure });
+    previousFailure = digest;
+    failedVerifications++;
 
     const limit = budgetTracker.checkBeforeStep();
     if (limit.exhausted) {
@@ -124,9 +149,12 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
       transitionTo('budget_exhausted', limit.message);
       return;
     }
-    if (++failedVerifications < maxVerificationAttempts) {
+    if (params.maxVerificationAttempts === undefined || failedVerifications < params.maxVerificationAttempts) {
       transitionTo('running', '验证未通过，回灌失败证据继续修复');
-      const feedback = `独立验证未通过，不能结束交付：\n${failedDetails}\n\n请根据上述失败证据定位原因并修复，然后再次验证。`;
+      const spill = await verificationEvidence(params, report, onArtifact);
+      const evidence = spill.artifact?.relPath ?? report.summary;
+      if (!taskState.failedApproaches.includes(evidence)) taskState.failedApproaches.push(evidence);
+      const feedback = `独立验证未通过，不能结束交付：\n${spill.inlineContent}\n\n请根据上述失败证据定位原因并修复，然后再次验证。`;
       llmMessages.push({ role: 'assistant', content: response.content, reasoning: response.reasoning });
       llmMessages.push({ role: 'user', content: `[独立验证反馈]\n${feedback}` });
       params.persistence?.appendTurn({

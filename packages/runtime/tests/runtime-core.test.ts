@@ -134,8 +134,7 @@ describe('@harness/runtime core behavior (H01, H04, H05, H09, H10)', () => {
       const events: string[] = [];
 
       const model = new MockModelClient((req, idx) => {
-        // Compaction summary call uses system prompt containing '上下文压缩器'
-        if (req.messages[0]?.content.includes('上下文压缩器')) {
+        if (req.messages.at(-1)?.content.startsWith('TEXT ONLY')) {
           return {
             content: '摘要：已读取 big.log 并将完整输出落盘，保留后续约束。',
             toolCalls: [],
@@ -149,7 +148,7 @@ describe('@harness/runtime core behavior (H01, H04, H05, H09, H10)', () => {
           return {
             content: `读取第 ${idx + 1} 次`,
             toolCalls: [{ id: `tc_read_${idx}`, name: 'read_file', arguments: { path: 'big.log', startLine: 1, endLine: 1000 } }],
-            usage: { promptTokens: 200, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 220 },
+            usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0, totalTokens: 0 },
             finishReason: 'tool_calls',
             model: 'mock',
             latencyMs: 1,
@@ -166,6 +165,7 @@ describe('@harness/runtime core behavior (H01, H04, H05, H09, H10)', () => {
       });
       // Set tight contextWindow to trigger in-turn compaction deterministically
       model.config.contextWindow = 3200;
+      model.config.compressAt = 50;
 
       const res = await runAgentRuntime({
         sessionId: 'sess_h05',
@@ -213,7 +213,7 @@ describe('@harness/runtime core behavior (H01, H04, H05, H09, H10)', () => {
         systemPrompt: 'Test agent',
         modelClient: model,
         kernel,
-        budget: { maxSteps: 20, maxConsecutiveFailures: 10, maxNoProgressSteps: 10 },
+        budget: { maxSteps: 20, maxConsecutiveFailures: 10, maxNoProgressSteps: 2 },
       });
 
       expect(res.run.status).toBe('budget_exhausted');

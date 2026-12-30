@@ -40,7 +40,8 @@ export async function evaluateApproval(
     summary: `参数解析失败：${tc.name}`, reason: `工具参数 JSON 解析失败：${args._parseError}`,
   };
   if (params.persistence?.confirmedEffect?.(sessionId, tc.name, computeDigest(args))) {
-    throw new Error('已人工核实该操作生效，禁止重复执行：' + tc.name);
+    const reason = '已人工核实该操作生效，禁止重复执行：' + tc.name;
+    return { allowed: false, args, failureClass: 'permission_denied', summary: reason, reason };
   }
   if (approvalGate) {
     const approval = await suspended(ctx, 'waiting_approval', `等待确认执行 ${tc.name}`, () =>

@@ -1,89 +1,89 @@
-import type { TaskState } from '@harness/protocol';
-import { defaultContextCompactor, needsLocalCompaction, resolveCompressAt } from '../context-manager.js';
+import { newId, type ChatMessage } from '@harness/protocol';
+import { checkpointPrefix, defaultContextCompactor, recoveryBlock, resolveCompressAt } from '../context-manager.js';
+import { schemaTokens } from '../token-estimator.js';
 import type { CompactionOptions, CompactionResult, ContextCompactorService } from '../ports.js';
-import type { Conversation, RunContext } from './types.js';
+import { cacheKey } from './prompt-assembler.js';
+import type { Conversation, RunContext, ToolJournal } from './types.js';
 
-/** Standalone fallback. A mounted compactor owns its own summary and recovery formatting. */
-export function recoveryBlock(state: TaskState) {
-  const fields = [
-    ['目标', state.goal],
-    ['已完成', state.completedSteps.slice(-3).join('；')],
-    ['下一步', state.nextAction ?? ''],
-    ['活跃文件', [...new Set(state.activeFiles)].slice(-6).join('、')],
-    ['已激活工具', [...new Set(state.activatedTools)].join('、')],
-  ].filter(([, value]) => value.trim());
-  if (!fields.length) return '';
-  const marker = '[工作现场回填]';
-  let remaining = 400 - marker.length - fields.reduce((n, [label]) => n + label.length + 2, 0);
-  for (const [index, field] of fields.slice().sort((a, b) => a[1].length - b[1].length).entries()) {
-    const limit = Math.floor(remaining / (fields.length - index));
-    const value = field[1].replace(/[\r\n]+/g, ' ').trim();
-    field[1] = value.length <= limit ? value : value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
-    remaining -= field[1].length;
-  }
-  return [marker, ...fields.map(([key, value]) => key + '：' + value)].join('\n');
-}
-
-function recover(result: CompactionResult, state: TaskState) {
-  if (!result.compacted || !result.summary) return;
-  const block = recoveryBlock(state);
-  if (!block) return;
-  const append = (text: string) => text.replace(
-    /\n\[工作现场回填\](?:\n(?:目标|已完成|下一步|活跃文件|已激活工具)：[^\r\n]+){1,5}/g, '',
-  ) + '\n' + block;
-  const index = result.messages[0].role === 'system' ? 1 : 0;
-  const summary = result.messages[index];
-  result.summary = append(result.summary);
-  result.messages[index] = { ...summary, content: append(summary.content) };
-  result.afterTokens = defaultContextCompactor.estimate(result.messages);
-}
-
-export function createCompactionBridge(ctx: RunContext, conversation: Conversation, currentStep: () => number) {
+export function createCompactionBridge(
+  ctx: RunContext, conversation: Conversation, currentStep: () => number, journal?: ToolJournal,
+) {
   const { params, runRecord: { id: runId }, branchId, budgetTracker, taskState } = ctx;
   const policy = params.modelClient.config;
-  const contextWindow = policy.contextWindow || 128_000;
-  const compactContext = async (options?: CompactionOptions): Promise<CompactionResult> => {
+  const { contextWindow } = policy;
+  let baseline: { count: number; tokens: number } | undefined;
+
+  const compactContext = async (options?: CompactionOptions, overflow = false): Promise<CompactionResult> => {
     const stepIndex = currentStep();
     const service = params.kernel.getService<ContextCompactorService>('context.compactor') ?? defaultContextCompactor;
     const percent = resolveCompressAt(params.resolveSessionCompressAt?.(), policy.compressAt);
-    const compactRes = await service.compact({
-      ...options,
-      messages: conversation.messages,
-      modelClient: params.modelClient,
-      contextWindow,
-      compressAt: percent,
-      force: !!options,
-      localOnly: options?.localOnly || needsLocalCompaction(policy, budgetTracker.budget.maxTotalTokens),
+    const { tools, messages, calibration, observation, anchor, effort } = conversation;
+    const schemas = schemaTokens(tools ?? []);
+    const estimateInput = (input: ChatMessage[]) => calibration.estimate(service.estimate(input) + schemas);
+    const beforeTokens = estimateInput(observation ? [...messages, observation] : messages);
+    const trigger = contextWindow * percent / 100;
+    // Scale the default 75% -> 60% gap with the configured high watermark.
+    const growth = trigger * (1 - 60 / resolveCompressAt());
+    // Don't invalidate another warm prefix until a low-to-high watermark's worth of history
+    // has accumulated. Actual overflow and manual compaction always bypass the breaker.
+    if (!options && baseline && beforeTokens < contextWindow && (messages.length <= baseline.count ||
+        beforeTokens - baseline.tokens < growth)) {
+      return { compacted: false, messages, beforeTokens, afterTokens: beforeTokens };
+    }
+    const limit = budgetTracker.budget.maxTotalTokens;
+    const result = await service.compact({
+      ...options, messages, tools, observation, effort, estimateInput, modelClient: params.modelClient,
+      contextWindow, compressAt: percent, force: !!options, localOnly: options?.localOnly ?? false,
+      promptCacheKey: cacheKey(params.sessionId, anchor),
+      remainingTokens: limit === undefined ? undefined : limit - budgetTracker.usage.totalTokens,
+      onUsage: usage => budgetTracker.recordModelRequest(usage),
+      onRequestFailed: () => { budgetTracker.usage.modelRequests++; },
+      workspaceDir: params.isWorkspaceLocal === false ? undefined : params.workspaceDir,
+      runId, sessionId: params.sessionId,
+      onArtifact(artifact) {
+        params.persistence?.saveArtifact(artifact);
+        journal?.artifacts.push(artifact);
+        params.emit?.({ type: 'artifact_created', artifact });
+      },
       // A tool-triggered compaction must keep the outstanding assistant tool-call batch.
-      keepRecentCount: Math.max(1, options?.keepRecentCount ?? (contextWindow <= 8192 ? 2 : 6)),
-      beforeCompaction: (estimatedTokens) => params.hooks?.emit('beforeCompaction', {
+      keepRecentCount: Math.max(1, options?.keepRecentCount ?? 1),
+      beforeCompaction: estimatedTokens => params.hooks?.emit('beforeCompaction', {
         runId, sessionId: params.sessionId, workspaceDir: params.workspaceDir,
         stepIndex, branchId, estimatedTokens, contextWindow,
       }),
-      taskState,
-      signal: params.signal,
+      recovery: recoveryBlock(taskState), requireSavings: overflow, signal: params.signal,
     });
-    if (service === defaultContextCompactor) recover(compactRes, taskState);
-    if (compactRes.compacted) {
-      conversation.messages = compactRes.messages;
-      params.emit?.({
-        type: 'context_compacted',
-        runId,
-        beforeTokens: compactRes.beforeTokens,
-        afterTokens: compactRes.afterTokens,
-        summary: compactRes.summary ?? '',
-      });
+    params.signal?.throwIfAborted();
+    const payload = { runId, branchId, stepIndex, beforeTokens, method: result.method, error: result.error };
+    if (result.error) params.kernel.events.append({
+      taskId: params.sessionId, kind: 'run.guidance', payload: { ...payload, reason: 'compaction' },
+    });
+    if (result.compacted) {
+      const id = checkpointPrefix + newId('anchor');
+      const saved = result.messages.slice(result.messages[0]?.role === 'system' ? 1 : 0);
+      if (params.persistence) {
+        const content = JSON.stringify(saved);
+        params.persistence.appendTurn({
+          id, runId, sessionId: params.sessionId, stepIndex, stepId: ctx.getActiveStepId(), branchId,
+          role: 'guidance', content, createdAt: new Date().toISOString(),
+        });
+        if (!params.persistence.listTurnsByRun(runId).some(t => t.id === id && t.content === content))
+          throw new Error('Compaction checkpoint readback failed');
+      }
+      conversation.anchor = id;
+      conversation.messages = result.messages;
+      result.afterTokens = estimateInput(observation ? [...result.messages, observation] : result.messages);
+      params.emit?.({ type: 'context_compacted', runId, beforeTokens,
+        afterTokens: result.afterTokens, summary: result.summary ?? '' });
       params.kernel.events.append({
         taskId: params.sessionId,
-        kind: 'context.compacted',
-        payload: {
-          runId,
-          beforeTokens: compactRes.beforeTokens,
-          afterTokens: compactRes.afterTokens,
-        },
+        kind: result.method === 'mask' ? 'context.observation_masked' : 'context.compacted',
+        payload: { ...payload, anchor: id, afterTokens: result.afterTokens, maskedCount: result.maskedCount },
       });
     }
-    return compactRes;
+    if (result.compacted || beforeTokens >= trigger)
+      baseline = { count: conversation.messages.length, tokens: result.afterTokens };
+    return result;
   };
   params.onContextReady?.(compactContext);
   return compactContext;

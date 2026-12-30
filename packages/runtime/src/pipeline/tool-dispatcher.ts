@@ -4,7 +4,7 @@ import {
 } from '@harness/protocol';
 import { formatCommandLogStatus, type TurnLease } from '@harness/kernel';
 import type { CompletionResponse } from '@harness/provider';
-import { spillToolOutputIfNeeded, toolInlineChars } from '../context-manager.js';
+import { estimateTextTokens, spillToolOutputIfNeeded, toolInlineChars } from '../context-manager.js';
 import { classifyToolFailure, getFailureGuidance } from '../failure-verifier.js';
 import { HookTimeoutError } from '../hooks.js';
 import { evaluateApproval, withUserQuestion } from './approval-gate.js';
@@ -13,28 +13,10 @@ import type { RunAgentParams, RuntimeToolExecResult, StepContext, ToolJournal } 
 
 export class ReconciliationRequired extends Error {}
 
-const STREAM_BYTES = 32 * 1024;
-const CHUNK_BYTES = 4 * 1024;
-
 function toolOutputStream(tc: ToolCallRequest, emit: RunAgentParams['emit']) {
   if (!emit) return undefined;
-  let remaining = STREAM_BYTES;
-  let buffer: Buffer | undefined;
-  return (stream: 'stdout' | 'stderr', text: string) => {
-    for (let offset = 0; remaining > 0 && offset < text.length;) {
-      // Buffer.write stops at a UTF-8 boundary. Copy out only the bytes retained for SSE.
-      buffer ??= Buffer.allocUnsafe(CHUNK_BYTES);
-      const written = buffer.write(text.slice(offset, offset + CHUNK_BYTES), 0, Math.min(remaining, CHUNK_BYTES));
-      if (!written) {
-        remaining = 0;
-        break;
-      }
-      remaining -= written;
-      const chunk = buffer.toString('utf8', 0, written);
-      emit({ type: 'tool_output_delta', toolCallId: tc.id, toolName: tc.name, stream, chunk });
-      offset += chunk.length;
-    }
-  };
+  return (stream: 'stdout' | 'stderr', chunk: string) =>
+    emit({ type: 'tool_output_delta', toolCallId: tc.id, toolName: tc.name, stream, chunk });
 }
 
 const COMMAND_TOOLS = new Set(['run_command','run_async_command','run_preset']);
@@ -55,6 +37,7 @@ export interface ToolBatch {
   response: Pick<CompletionResponse, 'usage' | 'toolCalls'>;
   turnId: string;
   completedTools: Set<string>;
+  tokenRatio?: number;
 }
 
 /** Bind a single approved call to its lease, including access observation and live output. */
@@ -99,9 +82,8 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
   const { artifacts, invocations, mutatedPaths, expectedDigests, commandFailures, executedCommands } = journal;
   const { lease, selection, knowledge, response, turnId, completedTools } = batch;
   const { deferred, exposedTools, activate } = selection;
-  const contextWindow = params.modelClient.config.contextWindow || 128_000;
-  // Very small windows still need room for instructions, tool definitions and a response.
-  const maxInlineChars = Math.min(contextWindow, toolInlineChars(contextWindow));
+  const remaining = params.modelClient.config.contextWindow - response.usage.promptTokens - response.usage.completionTokens;
+  const maxInlineChars = toolInlineChars(remaining, 3.8 / (batch.tokenRatio ?? 1), response.toolCalls.length);
   let stepSuccessCount = 0;
   let stepFailureCount = 0;
   const recordToolEvent = (inv: ToolInvocationRecord) => {
@@ -133,7 +115,7 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
     const intent = {
       id: newId('inv'), runId, sessionId: params.sessionId, turnId, stepId: toolStepId, branchId,
       toolCallId: tc.id, toolName: tc.name, argsDigest: computeDigest(effectiveArgs),
-      argsJson: JSON.stringify(effectiveArgs).slice(0, 4000), effectClass, startedAt: startedIso,
+      argsJson: JSON.stringify(effectiveArgs), effectClass, startedAt: startedIso,
     };
     if (!gate.allowed) {
       const { failureClass, summary, reason } = gate;
@@ -190,7 +172,10 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
       const spilled = await spillToolOutputIfNeeded({
         rawOutput: rawForModel,
         artifactOutput: execRes.artifactOutput,
-        maxInlineChars,
+        // Actual text density matters for CJK and mixed-language output.
+        maxInlineChars: rawForModel ? toolInlineChars(remaining,
+          rawForModel.length / estimateTextTokens(rawForModel) / (batch.tokenRatio ?? 1), response.toolCalls.length)
+          : maxInlineChars,
         runId,
         sessionId: params.sessionId,
         toolCallId: tc.id,
@@ -226,7 +211,7 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
           failedCommandResult = execRes.output;
           // Artifact names vary per attempt. Compare captured output, including hidden middle sections.
           fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'error', execRes.artifactOutput ?? rawForModel]));
-          const detail = [result?.stdout, result?.output, result?.stderr, result?.captureError].filter(Boolean).join('\n').slice(-4000);
+          const detail = [result?.stdout, result?.output, result?.stderr, result?.captureError].filter(Boolean).join('\n');
           commandFailure = result?.timedOut ? 'timeout' : 'execution_error';
           if (result?.timedOut) throw new Error(execRes.summary ?? 'Command timed out');
           throw new Error(`Command failed (exitCode=${result?.exitCode ?? 'unknown'}): ${detail}`);
@@ -243,6 +228,8 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
       }
       const mutatedPath = execRes.mutatedPath ?? inferMutatedPath(tc.name, effectiveArgs);
       if (mutatedPath) {
+        // Pre-edit diagnostics describe an older workspace revision.
+        commandFailures.clear();
         journal.hasMutations = true;
         const digest = (execRes.output as { digest?: unknown } | null)?.digest;
         if (typeof digest === 'string') expectedDigests.set(mutatedPath, digest);
@@ -286,7 +273,10 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
       // Post-execution observer failures must not reclassify an already committed side effect.
       if (invocation.status === 'done') throw err;
       const errMsg = err instanceof Error ? err.message : String(err);
-      if (COMMAND_TOOLS.has(tc.name)) commandFailures.set(commandKey, errMsg);
+      const noMatches = (failedCommandResult as { exitCode?: number })?.exitCode === 1 &&
+        /^\s*(?:(?:git\s+)?grep|rg|findstr)(?:\s|$)/i.test(String(effectiveArgs.command));
+      if (COMMAND_TOOLS.has(tc.name) && !noMatches) commandFailures.set(commandKey,
+        invocation.resultArtifactPath ? '验证命令失败，日志：' + invocation.resultArtifactPath : errMsg);
       // Cancellation belongs to the run status. It must not be reported as a command timeout.
       const failureClass = params.signal?.aborted ? 'execution_error'
         : commandFailure ?? classifyToolFailure(errMsg, tc.name);
@@ -296,7 +286,7 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
       invocation.status = 'error';
       invocation.failureClass = failureClass;
       invocation.error = errMsg;
-      invocation.summary = `失败 [${failureClass}]：${errMsg.slice(0, 80)}`;
+      invocation.summary = '失败 [' + failureClass + ']：' + (invocation.resultArtifactPath ?? errMsg);
       invocation.durationMs = Math.round(performance.now() - startedMs);
       invocation.finishedAt = new Date().toISOString();
       params.persistence?.saveToolInvocation(invocation);
@@ -307,7 +297,7 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
         throw new ReconciliationRequired('工具 ' + tc.name + ' 的外部操作结果未知，请核实后再继续。');
       }
       if (err instanceof HookTimeoutError) throw err;
-      taskState.failedApproaches.push(`${tc.name}(${failureClass}): ${errMsg.slice(0, 120)}`);
+
       stepFailureCount++;
 
       await params.hooks?.emit('afterToolCall', {
@@ -322,14 +312,13 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
         durationMs: invocation.durationMs,
       });
 
-      return {
-        tc,
-        stepId: toolStepId,
-        content: failedCommandOutput
-          ? JSON.stringify({ error: errMsg.split(': ', 1)[0], failureClass, guidance: getFailureGuidance(failureClass) })
-              + '\n' + failedCommandOutput
-          : JSON.stringify({ error: errMsg, failureClass, guidance: getFailureGuidance(failureClass) }),
-      };
+      const content = failedCommandOutput
+        ? JSON.stringify({ error: errMsg.split(': ', 1)[0], failureClass, guidance: getFailureGuidance(failureClass) })
+          + '\n' + failedCommandOutput
+        : JSON.stringify({ error: errMsg, failureClass, guidance: getFailureGuidance(failureClass) });
+      const evidence = tc.name + '(' + failureClass + '): ' + (invocation.resultArtifactPath ?? failureClass);
+      if (!taskState.failedApproaches.includes(evidence)) taskState.failedApproaches.push(evidence);
+      return { tc, stepId: toolStepId, content };
     }
   };
 
@@ -356,7 +345,7 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
   }
 
   return {
-    toolResults, fingerprints, canParallel: Boolean(canParallel),
+    toolResults, maxInlineChars, fingerprints, canParallel: Boolean(canParallel),
     allToolsFailed: stepFailureCount > 0 && stepSuccessCount === 0,
   };
 }
