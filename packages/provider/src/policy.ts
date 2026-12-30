@@ -41,7 +41,7 @@ export function catalog(kind: ProviderKind, id: string): ModelLimits {
   if (kind === 'deepseek' && ['deepseek-flash','deepseek-v4-flash','deepseek-v4-flash-vision-exp','deepseek-v4-pro'].includes(id))
     return { native: 1000000, output: 384000, reasoning: true, vision:id !== 'deepseek-v4-pro', tools:true, efforts: ['off','low','high','max'] };
   if (kind === 'openai' && /^(o1|o3|o3-mini|o4-mini)$/.test(name))
-    return { reasoning: true, efforts: ['low','medium','high'] };
+    return { native: 200000, output: 100000, vision: name !== 'o3-mini', reasoning: true, efforts: ['low','medium','high'] };
   if (kind === 'gemini') {
     const limits = { native: 1048576, output: 65536, vision: true, reasoning: true };
     if (/^gemini-2\.5-[a-z0-9-]+$/.test(name))
@@ -54,7 +54,7 @@ export function catalog(kind: ProviderKind, id: string): ModelLimits {
   if (kind === 'anthropic') {
     const claude = name.replace(/-(\d{8}|latest)$/, '');
     if (/^claude-(3-7-sonnet|(sonnet|opus|haiku)-4(-[015])?)$/.test(claude))
-      return { reasoning: true, thinkingMode: 'budget', efforts: ['off','low','medium','high'] };
+      return { native: 200000, output: 64000, vision: true, reasoning: true, thinkingMode: 'budget', efforts: ['off','low','medium','high'] };
     if (/^claude-(sonnet|opus)-4-6$/.test(claude))
       return { native: 200000, output: 64000, vision: true, reasoning: true, thinkingMode: 'adaptive',
         efforts: ['low','medium','high', ...(claude.includes('opus') ? ['max'] : [])] };
@@ -67,8 +67,21 @@ export function keyOptional(kind:ProviderKind, base:string) {
     (kind === 'openai-compatible' && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//i.test(base.trim() + '/'));
 }
 
-export function defaultWindow(kind: ProviderKind, base: string) {
-  return kind === 'ollama' || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])[:/]/i.test(base + '/') ? 8192 : 65536;
+export function defaultWindow(kind: ProviderKind, _base: string) {
+  // Estimates only for unknown deployments. Ollama allocates KV memory for num_ctx.
+  return kind === 'ollama' ? 8192 : 128_000;
+}
+
+// Legacy callers know only the ID. Reuse exact catalog matches, never substring guesses.
+export function inferModelDefaults(modelId: string): Omit<ModelOption, 'id' | 'enabled'> {
+  const id = modelId.toLowerCase();
+  const kinds = ['openai', 'anthropic', 'gemini', 'deepseek'] as const;
+  const limits = kinds.map(kind => catalog(kind, id)).find(entry => entry.native);
+  return {
+    contextWindow: limits?.native ?? defaultWindow('openai-compatible', ''),
+    supportsVision: limits?.vision ?? false,
+    supportsReasoning: limits?.reasoning ?? false,
+  };
 }
 
 const rankedEfforts = ['on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -88,7 +101,7 @@ export function resolveAutoEffort(limits: ModelLimits | undefined, target = 'low
 }
 
 export function resolveCompressAt(session?: number | null, model?: number): number {
-  return Math.min(90, Math.max(50, positive(session) ?? positive(model) ?? 75));
+  return Math.min(99, Math.max(10, positive(session) ?? positive(model) ?? 85));
 }
 
 // Only server observations and the built-in catalog determine ceilings. Never trust submitted limits.
@@ -103,10 +116,13 @@ export function constrain(m: ModelOption, kind: ProviderKind, base: string, remo
   if (known.efforts && remote.efforts) limits.efforts = known.efforts.filter(e => remote.efforts!.includes(e));
   if (limits.reasoning === false) limits.efforts = [];
   if (known.output && remote.output) limits.output = Math.min(known.output, remote.output);
-  const contextWindow = Math.min(positive(m.contextWindow) ?? defaultWindow(kind, base),
-    limits.native ?? Infinity, limits.deployed ?? Infinity);
-  const maxTokens = Math.min(positive(m.maxTokens) ?? Math.min(8192, Math.floor(contextWindow / 4)),
-    limits.output ?? Infinity, Math.max(1, contextWindow - 1));
+
+  const observed = positive(limits.deployed) ?? positive(limits.native);
+  const contextWindow = Math.min(positive(m.contextWindow) ?? observed ?? defaultWindow(kind, base),
+    positive(limits.native) ?? Infinity, positive(limits.deployed) ?? Infinity);
+  const requested = positive(m.maxTokens);
+  // An explicit ceiling must fit the deployment and leave room for the input.
+  const maxTokens = requested && Math.min(requested, limits.output ?? Infinity, Math.max(1, contextWindow - 1));
   const supportsReasoning = limits.reasoning !== false && Boolean(m.supportsReasoning);
   // Only forward supported fields from submitted or previously stored model options.
   return {
@@ -120,9 +136,32 @@ export function constrain(m: ModelOption, kind: ProviderKind, base: string, remo
   };
 }
 
+// Divide the usable output into quarters for low, medium and high. Even high
+// leaves a full quarter visible. Never invent a capacity for an unknown model.
+function legacyThinkingBudget(config: ProviderConfig, effort: string, capacity: number) {
+  if (effort === 'off') return 0;
+  if (!Number.isFinite(capacity)) return undefined;
+  // Reserve at least a quarter and never leave only one visible token.
+  const available = Math.min(Math.floor(capacity * 3 / 4), capacity - 2);
+  const tier = effort === 'low' ? 1 : effort === 'medium' ? 2 : 3;
+  if (config.kind === 'anthropic') {
+    // Messages requires at least 1,024 thinking tokens. Omit thinking if they cannot fit.
+    return available >= 1024 ? Math.max(1024, Math.floor(available * tier / 3)) : undefined;
+  }
+  // Gemini 2.5 thinkingBudget ranges differ by family. Pro cannot disable thinking.
+  const pro = config.model.includes('2.5-pro');
+  const minimum = pro ? 128 : config.model.includes('2.5-flash-lite') ? 512 : 1;
+  if (available < minimum) return pro ? undefined : 0;
+  const usable = Math.min(pro ? 32768 : 24576, available);
+  return Math.max(minimum, Math.floor(usable * tier / 3));
+}
+
 export function applyGeneration(body: Record<string, unknown>, config: ProviderConfig, requested?: number, selected?: string) {
-  const max = Math.min(positive(requested) ?? Infinity, positive(config.maxTokens) ?? Infinity);
-  const modern = config.kind === 'openai' && /^(gpt-[5-9]|o[134])/.test(config.model);
+  const max = config.kind === 'anthropic'
+    ? positive(requested) ?? positive(config.maxTokens) ?? Infinity
+    : Math.min(positive(requested) ?? Infinity, positive(config.maxTokens) ?? Infinity);
+  const modern = (config.kind === 'openai' || config.kind === 'openai-compatible') &&
+    /^(?:openai\/)?(?:gpt-[5-9]|o[134](?:$|[-.]))/i.test(config.model);
   const nativeGemini = config.kind === 'gemini' && !/\/openai\/?$/.test(config.baseUrl);
   if (Number.isFinite(max)) {
     if (nativeGemini) body.generationConfig = { ...body.generationConfig as object, maxOutputTokens: max };
@@ -130,18 +169,21 @@ export function applyGeneration(body: Record<string, unknown>, config: ProviderC
     else body[modern ? 'max_completion_tokens' : 'max_tokens'] = max;
   }
   if (modern) delete body.temperature;
-  const effort = config.effort === 'auto' ? resolveAutoEffort(config.limits, selected) : config.effort;
-  if (!effort || !allowsEffort(config.limits, effort)) return;
-  const mode = config.limits?.thinkingMode ?? catalog(config.kind, config.model).thinkingMode;
-  const budget = effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 8192;
+  const known = catalog(config.kind, config.model);
+  const limits = { ...known, ...config.limits };
+  const effort = config.effort === 'auto' ? resolveAutoEffort(limits, selected) : config.effort;
+  if (!effort || !allowsEffort(limits, effort)) return;
+  const mode = limits.thinkingMode;
+  const capacity = Math.min(max, positive(body.max_tokens) ?? Infinity, positive(limits.output) ?? Infinity);
   if (config.kind === 'gemini') {
     if (!nativeGemini) {
       body.reasoning_effort = effort === 'off' ? 'none' : effort;
       return;
     }
     const thinkingConfig = mode === 'budget'
-      ? { thinkingBudget: effort === 'off' ? 0 : Math.min(budget, Math.max(1, max - 1)) }
+      ? { thinkingBudget: legacyThinkingBudget(config, effort, capacity) }
       : { thinkingLevel: effort.toUpperCase() };
+    if ('thinkingBudget' in thinkingConfig && thinkingConfig.thinkingBudget === undefined) return;
     body.generationConfig = { ...body.generationConfig as object, thinkingConfig };
     return;
   }
@@ -162,9 +204,9 @@ export function applyGeneration(body: Record<string, unknown>, config: ProviderC
       return;
     }
     if (mode === 'budget') {
-      const available = Math.min(max, positive(body.max_tokens) ?? Infinity) - 1;
-      if (available >= 1024) {
-        body.thinking = { type: 'enabled', budget_tokens: Math.min(budget, available) };
+      const budget = legacyThinkingBudget(config, effort, capacity);
+      if (budget) {
+        body.thinking = { type: 'enabled', budget_tokens: budget };
         delete body.temperature;
       }
       return;

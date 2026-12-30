@@ -1,8 +1,54 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
+function retryAfterMs(header: string | null, now = Date.now()) {
+  const value = header?.trim();
+  if (!value) return undefined;
+  // Date.parse also accepts malformed delta-seconds such as "-1" as calendar dates.
+  const delay = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000
+    : /[a-z]/i.test(value) ? Date.parse(value) - now : NaN;
+  return Number.isFinite(delay) ? Math.max(0, delay) : undefined;
+}
+
+function errorCode(body: string) {
+  let data;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    // Proxies also send plain text and HTML. Keep those bodies intact.
+    return undefined;
+  }
+  const error = data?.error ?? data;
+  const code = error?.code ?? error?.type ?? error?.status ?? data?.code;
+  return typeof code === 'string' || typeof code === 'number' ? code : undefined;
+}
+
+function contextOverflow(body: string) {
+  // OpenAI codes, Anthropic prompt errors, Gemini input counts and local
+  // engines (vLLM, Ollama) use different names for the same boundary.
+  return /context[_ -](?:length|window|limit)(?:[_ -](?:exceeded|overflow|too (?:small|long)))|context[_ -]overflow/i.test(body)
+    || /maximum context (?:length|window)|max_model_len|too many (?:input |prompt )?tokens/i.test(body)
+    || /(?:prompt|input|request|sequence)(?: is)? too (?:long|large)|request[_ -]too[_ -]large|input[_ -]token[_ -]limit[_ -]exceeded/i.test(body)
+    || /(?:input|prompt|token count|sequence length|context (?:length|window)).*(?:exceed|longer than|greater than|too large)/i.test(body)
+    || /(?:exceed|larger than|longer than|greater than|does not fit).*(?:context|token limit|num_ctx)/i.test(body);
+}
+
 export class ProviderHttpError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
+  readonly code?: string | number;
+  readonly isContextOverflow: boolean;
+  readonly isRateLimit: boolean;
+
+  constructor(readonly status: number, readonly body: string, readonly retryAfterMs?: number, attempts = 1) {
+    const tries = attempts > 1 ? ` after ${attempts} attempts` : '';
+    super(`Provider HTTP ${status}${tries}: ${body}`);
+    this.name = 'ProviderHttpError';
+    this.code = errorCode(body);
+    this.isRateLimit = status === 429 || /rate[_ -]?limit(?:ed|[_ -](?:error|exceeded|reached))|RESOURCE_EXHAUSTED/i.test(body);
+    this.isContextOverflow = status === 413 || (!this.isRateLimit && contextOverflow(body));
+  }
+
+  static async fromResponse(response: Response, attempts = 1) {
+    const delay = retryAfterMs(response.headers.get('retry-after'));
+    return new ProviderHttpError(response.status, await response.text(), delay, attempts);
   }
 }
 
@@ -10,45 +56,65 @@ const retryable = new Set([408, 429, 500, 502, 503, 504, 529]);
 const networkCodes = new Set([
   'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH',
   'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT', 'UND_ERR_ABORTED', 'ECONNABORTED', 'ENOTFOUND',
 ]);
 
-function transient(error: unknown) {
-  if (!(error instanceof Error)) return false;
-  const cause = error.cause ?? error;
-  return cause instanceof Error && 'code' in cause && networkCodes.has(String(cause.code));
+export function transient(error: unknown) {
+  const seen = new Set<object>();
+  while (error && typeof error === 'object' && !seen.has(error)) {
+    seen.add(error);
+    if ('code' in error && networkCodes.has(String(error.code))) return true;
+    error = 'cause' in error ? error.cause : undefined;
+  }
+  return false;
+}
+
+function backoff(attempt: number) {
+  return 800 * 2 ** attempt + Math.floor(Math.random() * 300);
 }
 
 export function retryDelayMs(attempt: number, header: string | null, now = Date.now()) {
-  const value = header?.trim();
-  if (value) {
-    // Date.parse also accepts malformed delta-seconds such as "-1" as calendar dates.
-    const delay = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000
-      : /[a-z]/i.test(value) ? Date.parse(value) - now : NaN;
-    if (Number.isFinite(delay)) return Math.min(15_000, Math.max(0, delay));
-  }
-  return Math.min(10_000, 800 * 2 ** attempt + Math.floor(Math.random() * 300));
+  return retryAfterMs(header, now) ?? backoff(attempt);
 }
 
-/** Retry only before handing a response body to a consumer. A partial stream is never replayed. */
+async function waitForRetry(delay: number, signal: AbortSignal) {
+  // Node converts delays above signed int32 milliseconds to 1 ms. Wait
+  // in timer-sized chunks so even a long server deadline is respected.
+  const maxTimerMs = 2 ** 31 - 1;
+  try {
+    do {
+      const chunk = Math.min(Math.ceil(delay), maxTimerMs);
+      await sleep(chunk, undefined, { signal });
+      delay -= chunk;
+    } while (delay > 0);
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  }
+}
+
+/** Retry only before handing a response body to a consumer. A partial stream is never replayed.
+ * The caller owns cancellation and any optional attempt or header deadline.
+ */
 export async function fetchWithRetry(
   url: string,
   init: RequestInit,
   outerSignal?: AbortSignal,
-  maxAttempts = 3,
-  timeoutMs = 120_000,
+  maxAttempts = Infinity,
+  timeoutMs?: number,
 ): Promise<Response> {
   const signal = AbortSignal.any([...(init.signal ? [init.signal] : []), ...(outerSignal ? [outerSignal] : [])]);
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     signal.throwIfAborted();
-    const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(new Error(`Provider request timed out (${timeoutMs}ms)`)), timeoutMs);
+    const timeout = timeoutMs === undefined ? undefined : new AbortController();
+    const timer = timeout && setTimeout(() => timeout.abort(new Error(`Provider request timed out (${timeoutMs}ms)`)), timeoutMs);
     let response: Response | undefined;
     try {
       // Keep the caller's signal connected to fetch even after the headers arrive.
-      response = await fetch(url, { ...init, signal: AbortSignal.any([signal, timeout.signal]) });
+      response = await fetch(url, { ...init, signal: timeout ? AbortSignal.any([signal, timeout.signal]) : signal });
     } catch (error) {
       signal.throwIfAborted();
-      if (!timeout.signal.aborted && !transient(error)) throw error;
+      if (!timeout?.signal.aborted && !transient(error)) throw error;
       if (attempt === maxAttempts) {
         const detail = error instanceof Error ? error.message : String(error);
         throw new Error(`Provider request failed after ${attempt} attempts: ${detail}`, { cause: error });
@@ -58,19 +124,11 @@ export async function fetchWithRetry(
     }
 
     if (response?.ok) return response;
-    if (response && (!retryable.has(response.status) || attempt === maxAttempts)) {
-      const detail = (await response.text()).slice(0, 400);
-      const tries = attempt > 1 ? ` after ${attempt} attempts` : '';
-      throw new ProviderHttpError(response.status, `Provider HTTP ${response.status}${tries}: ${detail}`);
+    const failure = response && await ProviderHttpError.fromResponse(response, attempt);
+    if (failure && (failure.isContextOverflow || !retryable.has(failure.status) || attempt === maxAttempts)) {
+      throw failure;
     }
-    const delay = retryDelayMs(attempt - 1, response?.headers.get('retry-after') ?? null);
-    await response?.body?.cancel();
-    try {
-      await sleep(delay, undefined, { signal });
-    } catch (error) {
-      signal.throwIfAborted();
-      throw error;
-    }
+    await waitForRetry(failure?.retryAfterMs ?? backoff(attempt - 1), signal);
   }
   throw new RangeError('maxAttempts must be positive');
 }

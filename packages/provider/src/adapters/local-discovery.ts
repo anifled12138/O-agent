@@ -1,3 +1,5 @@
+import { availableParallelism } from 'node:os';
+import { ProviderHttpError } from './retry-policy.js';
 import { BlockList } from 'node:net';
 import { catalog, positive, type ModelLimits } from '../policy.js';
 import type { ProviderKind } from './types.js';
@@ -21,14 +23,14 @@ interface LMStudioModel {
   capabilities?: string[] | { vision?: boolean; tool_use?: boolean; trained_for_tool_use?: boolean; reasoning?: unknown };
 }
 
-async function lmStudioMetadata(base: URL, apiKey?: string): Promise<LMStudioModel[]> {
+async function lmStudioMetadata(base: URL, apiKey?: string, signal?: AbortSignal): Promise<LMStudioModel[]> {
   const host = base.hostname.replace(/^\[|\]$/g, '');
   if (base.port !== '1234' && host !== 'localhost' && !localNetworks.check(host, host.includes(':') ? 'ipv6' : 'ipv4')) {
     return [];
   }
   const init: RequestInit = {
     headers: apiKey ? { Authorization: 'Bearer ' + apiKey } : {},
-    redirect: 'error', signal: AbortSignal.timeout(2500),
+    redirect: 'error', signal,
   };
   try {
     let response = await fetch(new URL('/api/v1/models', base), init);
@@ -44,6 +46,7 @@ async function lmStudioMetadata(base: URL, apiKey?: string): Promise<LMStudioMod
     const rows = models ?? data;
     return Array.isArray(rows) ? rows : [];
   } catch {
+    signal?.throwIfAborted();
     // Auxiliary metadata is optional. Preserve the compatible endpoint's own observations.
     return [];
   }
@@ -66,10 +69,10 @@ function modelRows(json: unknown): Row[] {
 }
 
 // The running-model endpoint and per-model metadata are optional on older Ollama servers.
-async function ollamaMetadata(url: string, headers: Headers, model?: string): Promise<Row | undefined> {
+async function ollamaMetadata(url: string, headers: Headers, signal?: AbortSignal, model?: string): Promise<Row | undefined> {
   try {
     const response = await fetch(url, {
-      headers, redirect: 'error', signal: AbortSignal.timeout(3000),
+      headers, redirect: 'error', signal,
       ...(model && { method: 'POST', body: JSON.stringify({ model }) }),
     });
     if (!response.ok) {
@@ -78,6 +81,7 @@ async function ollamaMetadata(url: string, headers: Headers, model?: string): Pr
     }
     return await response.json() as Row;
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   }
 }
@@ -88,6 +92,7 @@ async function ollamaMetadata(url: string, headers: Headers, model?: string): Pr
  * Anthropic (/v1/models), and Gemini (/v1beta/models).
  */
 export async function fetchProviderModels(params: {
+  signal?: AbortSignal;
   discovered?: Map<string, ModelLimits>;
   /** IDs reporting max_model_len, distinct from generic input token ceilings. */
   maxModelLenIds?: Set<string>;
@@ -196,12 +201,12 @@ export async function fetchProviderModels(params: {
 
   let rows: Row[] | undefined;
   for (const url of urls) {
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+    const res = await fetch(url, { headers, signal: params.signal });
     if (res.status === 404 || res.status === 405) {
       await res.body?.cancel();
       continue;
     }
-    if (!res.ok) throw new Error(`拉取模型列表失败 (${res.status}): ${(await res.text()).slice(0, 240)}`);
+    if (!res.ok) throw await ProviderHttpError.fromResponse(res);
     // Validate the whole listing before publishing any observations to the caller.
     rows = modelRows(await res.json());
     break;
@@ -211,7 +216,7 @@ export async function fetchProviderModels(params: {
   observe(rows);
   if (params.kind === 'openai-compatible' && params.discovered) {
     const listed = new Set(rawIds);
-    for (const m of await lmStudioMetadata(new URL(base), params.apiKey)) {
+    for (const m of await lmStudioMetadata(new URL(base), params.apiKey, params.signal)) {
       const key = m?.key ?? m?.id;
       if (!key) continue;
       const instances = Array.isArray(m.loaded_instances) ? m.loaded_instances.filter(Boolean) : [];
@@ -234,16 +239,22 @@ export async function fetchProviderModels(params: {
   }
   if (params.kind === 'ollama' && params.discovered) {
     headers.set('Content-Type', 'application/json');
-    const ps = await ollamaMetadata(ollamaRoot + '/api/ps', headers);
+    const ps = await ollamaMetadata(ollamaRoot + '/api/ps', headers, params.signal);
+    const listed = new Set(rawIds);
     const running = Array.isArray(ps?.models)
-      ? ps.models.filter((row: Row) => row && rawIds.includes(modelId(row))) : [];
+      ? ps.models.filter((row: Row) => row && listed.has(modelId(row))) : [];
     observe(running);
     // Prefer running models. /show reads metadata without loading weights or generating tokens.
-    const ids = running.length ? running.map(modelId) : rawIds;
-    await Promise.all(ids.slice(0, 4).map(async name => {
-      const details = await ollamaMetadata(ollamaRoot + '/api/show', headers, name);
-      if (details) observe([{ name, capabilities: details.capabilities, model_info: details.model_info, thinking: details.thinking }]);
-    }));
+    const ids = new Set([...running.map(modelId), ...rawIds]);
+    const pending = ids.values();
+    // Share a single queue across workers bounded by the host's available CPUs.
+    async function probe() {
+      for (const name of pending) {
+        const details = await ollamaMetadata(ollamaRoot + '/api/show', headers, params.signal, name);
+        if (details) observe([{ name, capabilities: details.capabilities, model_info: details.model_info, thinking: details.thinking }]);
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(ids.size, availableParallelism()) }, probe));
   }
   return rawIds;
 }

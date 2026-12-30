@@ -1,3 +1,4 @@
+import { parseJsonArgs } from './tool-arguments.js';
 import { applyGeneration } from '../policy.js';
 import { imageFallback, openAIUsage, sendOpenAI } from './openai-chat.js';
 import { events, errorDetail } from './sse.js';
@@ -68,22 +69,14 @@ interface ResponseEvent {
 
 function checkStatus(data: ResponseData) {
   const status = data.status ?? (data.incomplete_details ? 'incomplete' : 'completed');
+  if (!data.error && (status === 'incomplete' || status === 'completed')) {
+    if (data.incomplete_details?.reason === 'max_output_tokens') return 'length';
+    if (data.incomplete_details?.reason === 'content_filter') return 'content_filter';
+  }
   if (status !== 'completed' || data.error || data.incomplete_details) {
     const detail = data.error ?? data.incomplete_details?.reason ?? status;
     throw new Error(`OpenAI response ${status}: ${errorDetail(detail)}`);
   }
-}
-
-function parseCall(item: OutputItem) {
-  if (!item.call_id || !item.name || !item.arguments?.trim()) throw new Error('Incomplete OpenAI function_call');
-  let args: unknown;
-  try {
-    args = JSON.parse(item.arguments);
-  } catch (cause) {
-    throw new Error('Invalid OpenAI function_call arguments', { cause });
-  }
-  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected an arguments object');
-  return { id: item.call_id, name: item.name, arguments: args as Record<string, unknown> };
 }
 
 export async function completeResponses(
@@ -96,6 +89,7 @@ export async function completeResponses(
   applyGeneration(generation, config, request.maxTokens, request.effort);
   const body = {
     model: config.model,
+    prompt_cache_key: request.promptCacheKey,
     input: responseInput(config, request),
     tools: request.tools?.map(t => ({
       type: 'function', name: t.name, description: t.description, parameters: t.inputSchema, strict: false,
@@ -107,6 +101,8 @@ export async function completeResponses(
   };
   const res = await sendOpenAI(config, config.baseUrl.replace(/\/+$/, ''), body, request.signal);
   let content = '', reasoning = '';
+  let incompleteItem = false;
+  const snapshots = new Map<number, OutputItem>();
   const calls = new Map<number, OutputItem>();
   const indices = new Map<string, number>();
 
@@ -122,9 +118,13 @@ export async function completeResponses(
   }
 
   function record(item: OutputItem, index: number) {
-    if (item.status === 'incomplete' || item.status === 'failed') throw new Error('Incomplete OpenAI output item');
-    if (item.type !== 'function_call') return;
+    if (item.status === 'incomplete') incompleteItem = true;
+    if (item.status === 'failed') throw new Error('Incomplete OpenAI output item');
     if (item.id) indices.set(item.id, index);
+    if (item.type !== 'function_call') {
+      snapshots.set(index, item);
+      return;
+    }
     const previous = calls.get(index);
     calls.set(index, { ...previous, ...item, arguments: item.arguments || previous?.arguments || '' });
   }
@@ -155,8 +155,10 @@ export async function completeResponses(
           call.arguments = event.arguments ?? ((call.arguments ?? '') + (event.delta ?? ''));
           break;
         }
-        case 'response.failed':
         case 'response.incomplete':
+          return { ...event.response, status: 'incomplete',
+            incomplete_details: event.response?.incomplete_details ?? { reason: 'max_output_tokens' } };
+        case 'response.failed':
         case 'response.cancelled':
           throw new Error(`${event.type}: ${errorDetail(event.response?.error ??
             event.response?.incomplete_details?.reason ?? event.message ?? event.type)}`);
@@ -170,26 +172,46 @@ export async function completeResponses(
 
   const data = await consume();
   request.signal?.throwIfAborted();
-  checkStatus(data);
-  // Completed snapshots include the deltas already delivered. Fill only missing output.
-  let fullText = '', fullReasoning = '';
+  const boundary = checkStatus(data);
+  // Some gateways only send item snapshots before a response.incomplete event.
   for (const [index, item] of (data.output ?? []).entries()) {
     record(item, indices.get(item.id ?? '') ?? index);
+  }
+  let fullText = '', fullReasoning = '';
+  for (const [, item] of [...snapshots.entries()].sort(([a], [b]) => a - b)) {
     if (item.type === 'message') {
       for (const part of item.content ?? []) if (part.type === 'output_text') fullText += part.text ?? '';
     }
-    if (item.type === 'reasoning') for (const part of item.summary ?? []) fullReasoning += part.text ?? '';
+    if (item.type === 'reasoning') {
+      for (const part of item.summary?.length ? item.summary : item.content ?? []) fullReasoning += part.text ?? '';
+    }
   }
-  if (fullText && !fullText.startsWith(content)) throw new Error('OpenAI output conflicts with streamed text');
-  if (fullReasoning && !fullReasoning.startsWith(reasoning)) throw new Error('OpenAI reasoning conflicts with stream');
+  // Incomplete snapshots can lag live deltas. Preserve the longer prefix.
+  if (fullText && !fullText.startsWith(content) && !(boundary && content.startsWith(fullText))) {
+    throw new Error('OpenAI output conflicts with streamed text');
+  }
+  if (fullReasoning && !fullReasoning.startsWith(reasoning) && !(boundary && reasoning.startsWith(fullReasoning))) {
+    throw new Error('OpenAI reasoning conflicts with stream');
+  }
   append(fullText.slice(content.length), false);
   append(fullReasoning.slice(reasoning.length), true);
   request.signal?.throwIfAborted();
-  const toolCalls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, item]) => parseCall(item));
-  if (!content && !toolCalls.length) throw new Error('Empty OpenAI response');
+  if (incompleteItem && !boundary) throw new Error('Incomplete OpenAI output item');
+  const toolCalls = [];
+  for (const [, item] of [...calls.entries()].sort(([a], [b]) => a - b)) {
+    if (boundary === 'content_filter') break;
+    if (!item.call_id || !item.name) {
+      if (boundary) continue;
+      throw new Error('Incomplete OpenAI function_call');
+    }
+    if (!boundary && !item.arguments?.trim()) throw new Error('Incomplete OpenAI function_call');
+    toolCalls.push({ id: item.call_id, name: item.name, arguments: parseJsonArgs(item.arguments ?? '') });
+  }
+  if (!boundary && !content && !toolCalls.length) throw new Error('Empty OpenAI response');
   return {
     content, reasoning: reasoning || undefined, toolCalls,
-    finishReason: toolCalls.length ? 'tool_calls' : 'stop',
+    finishReason: boundary ? 'length' : toolCalls.length ? 'tool_calls' : 'stop',
+    ...(boundary === 'content_filter' && { providerFinishReason: boundary }),
     model: data.model ?? config.model,
     latencyMs: Math.round(performance.now() - started),
     usage: openAIUsage({

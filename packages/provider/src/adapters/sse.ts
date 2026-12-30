@@ -25,14 +25,14 @@ async function* frames(res: Response, signal?: AbortSignal) {
 }
 
 export function errorDetail(error: unknown): string {
-  if (typeof error === 'string') return error.slice(0, 400);
-  if (error && typeof error === 'object' && 'message' in error) return String(error.message).slice(0, 400);
-  return JSON.stringify(error)?.slice(0, 400) ?? 'Unknown provider error';
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object' && 'message' in error) return String(error.message);
+  return JSON.stringify(error) ?? 'Unknown provider error';
 }
 
 export async function* events<T>(res: Response, provider: string, signal?: AbortSignal) {
   for await (const { event, data } of frames(res, signal)) {
-    if (event === 'error') throw new Error(`${provider} SSE error: ${data.slice(0, 400)}`);
+    if (event === 'error') throw new Error(`${provider} SSE error: ${data}`);
     if (data.trim() === '[DONE]') {
       yield '[DONE]' as const;
       return;

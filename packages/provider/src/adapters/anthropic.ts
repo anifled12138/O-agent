@@ -1,5 +1,6 @@
 import type { ToolCallRequest } from '@harness/protocol';
-import { applyGeneration } from '../policy.js';
+import { parseJsonArgs } from './tool-arguments.js';
+import { applyGeneration, catalog } from '../policy.js';
 import { fetchWithRetry } from './retry-policy.js';
 import { events, errorDetail } from './sse.js';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './types.js';
@@ -80,7 +81,7 @@ async function consumeAnthropic(res: Response, cb: StreamCallbacks, signal?: Abo
       case 'message_stop':
         if (!message?.stop_reason) throw new Error('Missing Anthropic stop reason');
         if (!isTruncated(message.stop_reason)) {
-          for (const [idx, json] of args) blocks[idx].input = JSON.parse(json || '{}');
+          for (const [idx, json] of args) blocks[idx].input = parseJsonArgs(json);
         }
         return { ...message, content: blocks };
     }
@@ -104,62 +105,42 @@ export async function completeAnthropic(
     .filter((m) => m.role === 'system')
     .map((m) => m.content)
     .join('\n\n');
-  const nonSystem: Array<{ role: string; content: unknown }> = [];
+  type Block = AnthropicBlock | { type: 'tool_result'; tool_use_id: string; content: string }
+    | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } };
+  const nonSystem: Array<{ role: 'user' | 'assistant'; content: Block[] }> = [];
   for (const m of request.messages) {
     if (m.role === 'system') continue;
+    const content: Block[] = [];
     if (m.role === 'tool') {
-      const block = {
-        type: 'tool_result',
-        tool_use_id: m.toolCallId ?? 'call_unknown',
-        content: m.content,
-      };
-      const prev = nonSystem[nonSystem.length - 1];
-      if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
-        prev.content.push(block);
-      } else {
-        nonSystem.push({ role: 'user', content: [block] });
+      content.push({ type: 'tool_result', tool_use_id: m.toolCallId ?? 'call_unknown', content: m.content });
+    } else if (m.role === 'assistant') {
+      const first = m.toolCalls?.[0] as SignedAnthropicCall | undefined;
+      content.push(...(first?.thinkingBlocks ?? []));
+      if (m.content) content.push({ type: 'text', text: m.content });
+      for (const tc of m.toolCalls ?? []) {
+        content.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments });
       }
-      continue;
-    }
-    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-      nonSystem.push({
-        role: 'assistant',
-        content: [
-          ...((m.toolCalls[0] as SignedAnthropicCall).thinkingBlocks ?? []),
-          ...(m.content ? [{ type: 'text', text: m.content }] : []),
-          ...m.toolCalls.map((tc) => ({
-            type: 'tool_use',
-            id: tc.id,
-            name: tc.name,
-            input: tc.arguments,
-          })),
-        ],
-      });
-      continue;
-    }
-    if (m.role === 'user' && config.supportsVision) {
-      const imgs = (m.attachments ?? []).filter(
-        (a) => a.kind === 'image' && a.dataUrl?.startsWith('data:'),
-      );
-      if (imgs.length > 0) {
-        nonSystem.push({
-          role: 'user',
-          content: [
-            ...imgs.map((img) => {
-              const comma = img.dataUrl!.indexOf(',');
-              const base64 = comma >= 0 ? img.dataUrl!.slice(comma + 1) : '';
-              return {
-                type: 'image',
-                source: { type: 'base64', media_type: img.mimeType || 'image/png', data: base64 },
-              };
-            }),
-            { type: 'text', text: m.content || '请查看附带的图片。' },
-          ],
-        });
-        continue;
+    } else {
+      if (config.supportsVision) for (const img of m.attachments ?? []) {
+        if (img.kind !== 'image' || !img.dataUrl?.startsWith('data:')) continue;
+        content.push({ type: 'image', source: {
+          type: 'base64', media_type: img.mimeType || 'image/png', data: img.dataUrl.slice(img.dataUrl.indexOf(',') + 1),
+        } });
       }
+      if (m.content || content.length) content.push({ type: 'text', text: m.content || '请查看附带的图片。' });
     }
-    nonSystem.push({ role: m.role, content: m.content });
+    if (!content.length) continue;
+    const role = m.role === 'assistant' ? 'assistant' : 'user';
+    const last = nonSystem.at(-1);
+    if (role === 'user' && last?.role === role) last.content.push(...content);
+    else nonSystem.push({ role, content });
+  }
+
+  // Messages allows four breakpoints. Use one each for tools, system and
+  // committed history. Leave the current input and signed thinking untouched.
+  const tail = nonSystem.at(-2)?.content.at(-1);
+  if (tail && tail.type !== 'thinking' && tail.type !== 'redacted_thinking') {
+    Object.assign(tail, { cache_control: { type: 'ephemeral' } });
   }
 
   const anthropicTools = request.tools?.map((cap, idx, arr) => ({
@@ -171,7 +152,9 @@ export async function completeAnthropic(
 
   const body: Record<string, unknown> = {
     model: config.model,
-    max_tokens: request.maxTokens ?? config.maxTokens ?? 4096,
+    // Messages requires max_tokens. Use the Claude 4 output ceiling for unlisted aliases.
+    max_tokens: request.maxTokens ?? config.maxTokens ?? config.limits?.output
+      ?? catalog('anthropic', config.model).output ?? 64_000,
     system: systemMsg
       ? [{ type: 'text', text: systemMsg, cache_control: { type: 'ephemeral' } }]
       : undefined,
@@ -241,9 +224,11 @@ export async function completeAnthropic(
       promptTokens,
       completionTokens,
       cachedPromptTokens,
+      cacheCreationPromptTokens: data.usage?.cache_creation_input_tokens ?? 0,
       totalTokens: promptTokens + completionTokens,
     },
-    finishReason: truncated ? 'length' : toolCalls.length ? 'tool_calls' : 'stop',
+    finishReason: data.stop_reason === 'model_context_window_exceeded' ? 'context_overflow'
+      : truncated ? 'length' : toolCalls.length ? 'tool_calls' : 'stop',
     model: data.model ?? config.model,
     latencyMs: Math.round(performance.now() - started),
   };

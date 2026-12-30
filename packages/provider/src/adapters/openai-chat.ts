@@ -1,8 +1,11 @@
 import type { CapabilityContract, ChatMessage, ModelUsage } from '@harness/protocol';
+import { parseJsonArgs } from './tool-arguments.js';
 import { applyGeneration } from '../policy.js';
 import { fetchWithRetry } from './retry-policy.js';
 import { errorDetail, events } from './sse.js';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './types.js';
+
+export { parseJsonArgs };
 
 function normalizeOpenAITools(tools?: CapabilityContract[]) {
   if (!tools || tools.length === 0) return undefined;
@@ -56,21 +59,6 @@ function toOpenAIMessages(messages: ChatMessage[], supportsVision: boolean) {
     }
     return { role: m.role, content: m.content };
   });
-}
-
-export function parseJsonArgs(raw: string): Record<string, unknown> {
-  if (!raw || !raw.trim()) return {};
-  try {
-    const parsed = JSON.parse(raw);
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : { value: parsed };
-  } catch (err) {
-    return {
-      _parseError: err instanceof Error ? err.message : 'Invalid JSON arguments',
-      _raw: raw.slice(0, 2000),
-    };
-  }
 }
 
 interface OpenAIUsage {
@@ -139,6 +127,7 @@ export async function completeChat(
   const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
   const body: Record<string, unknown> = {
     model: config.model,
+    prompt_cache_key: request.promptCacheKey,
     messages: toOpenAIMessages(request.messages, Boolean(config.supportsVision)),
     temperature: request.temperature ?? config.temperature ?? 0.2,
     tools: normalizeOpenAITools(request.tools),
@@ -156,12 +145,8 @@ export async function completeChat(
     if (chunk.model) model = chunk.model;
     if (chunk.usage) usage = openAIUsage(chunk.usage, usage);
     const choice = chunk.choices?.[0];
-    if (!streamed && !choice?.message) throw new Error('Incomplete OpenAI completion');
     const reason = choice?.finish_reason;
-    if (reason) {
-      if (!['stop', 'length', 'tool_calls'].includes(reason)) throw new Error('Incomplete OpenAI completion: ' + reason);
-      if (finish !== 'length') finish = reason;
-    }
+    if (reason && finish !== 'length') finish = reason;
     const delta = streamed ? choice?.delta : choice?.message;
     const thought = delta?.reasoning_content || delta?.reasoning;
     if (thought) {
@@ -183,28 +168,31 @@ export async function completeChat(
   }
 
   if (res.headers.get('content-type')?.includes('text/event-stream')) {
-    let done = false;
     for await (const chunk of events<ChatChunk>(res, 'OpenAI', request.signal)) {
-      if (chunk === '[DONE]') { done = true; break; }
+      if (chunk === '[DONE]') break;
       consume(chunk, true);
     }
-    if (!done && !finish) throw new Error('Interrupted OpenAI stream');
+    if (!finish) throw new Error('Interrupted OpenAI stream: missing finish_reason');
   } else {
     // Compatible proxies may answer a streaming request with a single JSON message.
     consume(await res.json() as ChatChunk, false);
   }
   request.signal?.throwIfAborted();
-  const toolCalls = finish === 'length' ? [] : [...calls.entries()]
+  if (!finish) throw new Error('Incomplete OpenAI completion: missing finish_reason');
+  // A filtered or vendor-specific terminal frame cannot authorize tool execution.
+  const complete = finish === 'stop' || finish === 'tool_calls';
+  const toolCalls = !complete ? [] : [...calls.entries()]
     .sort(([a], [b]) => a - b)
     .map(([, call]) => {
       if (!call.name) throw new Error('Incomplete OpenAI tool call');
       return { id: call.id, name: call.name, arguments: parseJsonArgs(call.args) };
     });
   if (finish === 'tool_calls' && !toolCalls.length) throw new Error('Missing OpenAI tool calls');
-  if (finish !== 'length' && !content && !toolCalls.length) throw new Error('Empty OpenAI completion');
+  if (complete && !content && !toolCalls.length) throw new Error('Empty OpenAI completion');
   return {
     content, reasoning: reasoning || undefined, toolCalls, model, usage,
-    finishReason: finish === 'length' ? 'length' : toolCalls.length ? 'tool_calls' : 'stop',
+    finishReason: !complete ? 'length' : toolCalls.length ? 'tool_calls' : 'stop',
+    ...(!complete && finish !== 'length' && { providerFinishReason: finish }),
     latencyMs: Math.round(performance.now() - started),
   };
 }
