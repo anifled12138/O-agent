@@ -428,3 +428,28 @@ export const approvalSettingsApi = {
     return saved;
   },
 };
+
+export interface DesktopNotificationSettingsView {
+  notifyOnTaskComplete: boolean;
+  notifyOnAskUser: boolean;
+  notifySound: boolean;
+}
+
+export const notificationSettingsApi = {
+  async get(): Promise<DomainResult<DesktopNotificationSettingsView | null>> {
+    return getDomain<DesktopNotificationSettingsView>('/api/v2/settings/notifications');
+  },
+
+  async update(patch: Partial<DesktopNotificationSettingsView>): Promise<DesktopNotificationSettingsView> {
+    const saved = await apiFetch<DesktopNotificationSettingsView>('/api/v2/settings/notifications', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+    for (const [key, value] of Object.entries(patch)) {
+      if (value !== undefined && saved[key as keyof DesktopNotificationSettingsView] !== value) {
+        throw new Error('通知设置回读不一致');
+      }
+    }
+    return saved;
+  },
+};

@@ -44,8 +44,13 @@ export async function evaluateApproval(
     return { allowed: false, args, failureClass: 'permission_denied', summary: reason, reason };
   }
   if (approvalGate) {
-    const approval = await suspended(ctx, 'waiting_approval', `等待确认执行 ${tc.name}`, () =>
-      approvalGate({ ...tc, arguments: args }, { runId, sessionId, stepIndex }));
+    const effectiveCall = { ...tc, arguments: args };
+    // Avoid emitting bogus waiting_approval status transitions when the policy already auto-allows.
+    const fastAllowed = params.canRunToolWithoutApproval?.(effectiveCall) === true;
+    const approval = fastAllowed
+      ? await approvalGate(effectiveCall, { runId, sessionId, stepIndex })
+      : await suspended(ctx, 'waiting_approval', `等待确认执行 ${tc.name}`, () =>
+          approvalGate(effectiveCall, { runId, sessionId, stepIndex }));
     if (!approval.allowed) return {
       allowed: false, args, failureClass: 'permission_denied',
       summary: `已拒绝执行 ${tc.name}`, reason: approval.reason ?? '用户拒绝了该操作',

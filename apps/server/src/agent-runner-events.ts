@@ -16,6 +16,7 @@ export type StreamEvent =
   | { type: 'run_guidance'; runId: string; stepIndex: number; reason: string; message: string }
   | { type: 'steering_injected'; runId: string; messages: SteeringMessage[] }
   | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
+  | { type: 'context_usage'; promptTokens: number; contextWindow: number }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'plan_update'; steps: PlanStep[] }
@@ -124,6 +125,12 @@ export function projectRuntimeEvents({ session, store, emit, signal }: AgentTurn
         beforeTokens: ev.beforeTokens,
         afterTokens: ev.afterTokens,
         summary: ev.summary,
+      });
+    } else if (ev.type === 'context_usage') {
+      emit({
+        type: 'context_usage',
+        promptTokens: ev.promptTokens,
+        contextWindow: ev.contextWindow,
       });
     } else if (ev.type === 'reasoning_delta' || ev.type === 'text_delta') {
       if (ev.type === 'text_delta') partialText += ev.delta;

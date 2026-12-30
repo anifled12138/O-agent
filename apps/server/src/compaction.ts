@@ -37,18 +37,31 @@ export function retainedTurns(store: HarnessStore, session: ChatSession, active:
   if (!cursor) return runtime.listTurnsBySession(session.id, -1); // SQLite LIMIT -1 means no limit.
   if (!active.length) return [];
   const db = store.getRawDb();
-  const first = db.prepare('SELECT rowid AS pos FROM turns WHERE session_id=? AND id=?')
-    .get(session.id, active[0].id);
-  const boundary = first?.pos ?? db.prepare(
+  // Prefer the first active user message (which owns the turn ID in `turns`).
+  // If a legacy cursor landed on a user message leaving its assistant reply as active[0],
+  // do NOT drag that already-compacted run's tool turns back into the active window.
+  const firstUser = active.find(m => m.role === 'user');
+  const first = firstUser
+    ? db.prepare('SELECT rowid AS pos FROM turns WHERE session_id=? AND id=?').get(session.id, firstUser.id)
+    : undefined;
+  const boundary = first?.pos ?? (!firstUser ? undefined : db.prepare(
     'SELECT rowid+1 AS pos FROM turns WHERE session_id=? AND id=?',
-  ).get(session.id, cursor)?.pos;
+  ).get(session.id, cursor)?.pos);
   if (boundary !== undefined) {
     const count = db.prepare('SELECT COUNT(*) AS n FROM turns WHERE session_id=? AND rowid>=? AND superseded_by IS NULL')
       .get(session.id, boundary);
     return runtime.listTurnsBySession(session.id, Number(count!.n));
   }
+  // If only an assistant message remains after a user-message cursor, its run was already summarized.
+  if (!firstUser && active[0].role === 'assistant') {
+    const cursorIsUserTurn = db.prepare(
+      'SELECT 1 FROM turns WHERE session_id=? AND id=? AND role=?',
+    ).get(session.id, cursor, 'user');
+    if (cursorIsUserTurn) return [];
+  }
   // Imported sessions may have messages without matching audit turns.
-  return runtime.listTurnsBySession(session.id, -1).filter(t => t.createdAt >= active[0].createdAt);
+  const anchorTime = (firstUser ?? active[0]).createdAt;
+  return runtime.listTurnsBySession(session.id, -1).filter(t => t.createdAt >= anchorTime);
 }
 function project(messages: StoredMessage[]): ChatMessage[] {
   return messages.map(m => ({
@@ -77,7 +90,9 @@ export function estimateSessionContextTokens(
     }
   }
   prompt.unshift({ role: 'system', content: systemPromptFor(session, store).text });
-  if (session.compactedSummary) prompt.push({ role: 'user', content: session.compactedSummary });
+  if (session.compactedSummary && !prompt.some(m => m.content.includes(session.compactedSummary!))) {
+    prompt.push({ role: 'user', content: session.compactedSummary });
+  }
   return { estimatedTokens: service.estimate(prompt), activeMessages, turns };
 }
 
@@ -105,7 +120,15 @@ export async function compactSessionContext(params: CompactionOptions & {
   // A short history can still contain very large messages. Keep a recent pair
   // where possible, without leaving an over-threshold prefix untouched.
   const split = findSafeCompactionSplitIndex(project(activeMessages));
-  const keep = params.keepRecentCount ?? (split > 0 ? activeMessages.length - split : 0);
+  let keep = params.keepRecentCount ?? (split > 0 ? activeMessages.length - split : 0);
+  if (params.keepRecentCount === undefined && keep > 0) {
+    // Never cut between a user turn and its assistant reply, or retainedTurns would drag
+    // the already-summarized user turn's tool history back into active context.
+    const firstKept = activeMessages[activeMessages.length - keep];
+    if (firstKept?.role === 'assistant') {
+      keep = keep + 1 < activeMessages.length ? keep + 1 : Math.max(0, keep - 1);
+    }
+  }
   const cutoff = activeMessages[activeMessages.length - keep - 1];
   if (!cutoff) return unchanged;
   const assertEligible = () => {

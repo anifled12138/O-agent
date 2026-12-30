@@ -15,10 +15,21 @@ export function estimateTextTokens(text: string): number {
 }
 
 export function estimateChatMessagesTokens(messages: ChatMessage[]): number {
+  let lastUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') {
+      lastUserIndex = i;
+      break;
+    }
+  }
   let total = 0;
-  for (const m of messages) {
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
     total += estimateTextTokens(m.content) + 16;
-    if (m.reasoning) total += estimateTextTokens(m.reasoning);
+    // Match provider wire serialization: only count reasoning for active-turn tool-call steps.
+    if (m.reasoning && m.role === 'assistant' && m.toolCalls?.length && i > lastUserIndex) {
+      total += estimateTextTokens(m.reasoning);
+    }
     if (m.toolCalls) {
       for (const tc of m.toolCalls) {
         total += estimateTextTokens(tc.name) + estimateTextTokens(JSON.stringify(tc.arguments)) + 16;

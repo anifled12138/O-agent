@@ -21,6 +21,11 @@ function toolOutputStream(tc: ToolCallRequest, emit: RunAgentParams['emit']) {
 
 const COMMAND_TOOLS = new Set(['run_command','run_async_command','run_preset']);
 const MUTATING_TOOL_NAMES = new Set(['write_file', 'edit_file', 'fs_write', 'run_command']);
+// Local workspace/process/browser tools return deterministic execution feedback to the model
+// and must never abort a run into manual ledger reconciliation on routine errors or timeouts.
+const LOCAL_RECOVERABLE_TOOLS = new Set([
+  'run_command', 'manage_process', 'start_background_command', 'browser_control',
+]);
 
 function inferMutatedPath(toolName: string, args: Record<string, unknown>): string | undefined {
   if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'fs_write') {
@@ -217,7 +222,7 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
           if (result?.timedOut) throw new Error(execRes.summary ?? 'Command timed out');
           throw new Error(`Command failed (exitCode=${result?.exitCode ?? 'unknown'}): ${detail}`);
         }
-        if (!acceptedInBackground) commandFailures.delete(commandKey);
+        if (!acceptedInBackground) commandFailures.clear();
       }
       if (tc.name === 'read_file' && typeof effectiveArgs.path === 'string') {
         const digest = (execRes.output as { digest?: string } | null)?.digest;
@@ -284,6 +289,9 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
       if (!fingerprints.has(tc)) fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'error', errMsg]));
 
       if (!dispatched) invocation.evidence!.outcome = 'not_started';
+      if (LOCAL_RECOVERABLE_TOOLS.has(tc.name) && invocation.evidence!.outcome === 'unknown') {
+        invocation.evidence!.outcome = 'confirmed_failure';
+      }
       invocation.status = 'error';
       invocation.failureClass = failureClass;
       invocation.error = errMsg;

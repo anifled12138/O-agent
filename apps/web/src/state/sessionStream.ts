@@ -4,6 +4,7 @@ import {
 } from '../api';
 import { domainFailure, getDomain } from '../services/httpClient';
 import { workspaceContextApi } from '../services/workbenchApi';
+import { dispatchDesktopNotification } from '../utils/notifications';
 import { type PendingEffect, type SessionState, type SessionParams } from './sessionState';
 import { mapRunStatusToSessionStatus, appendMessage } from './sessionTimeline';
 
@@ -39,6 +40,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
         setStreamingMsg(draft);
       }
 
+      const notifiedIds = new Set<string>();
       return (ev: ChatStreamEvent) => {
         if (activeSessionIdRef.current !== sessionId) return;
         if (ev.type === 'user_message') {
@@ -56,7 +58,20 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
             savedTokens,
             savedPercent,
           });
+          setContextStats((prev) =>
+            prev ? { ...prev, estimatedTokens: ev.afterTokens, compacted: true } : prev,
+          );
           showToast(`已自动压缩早期对话上下文（${ev.beforeTokens} -> ${ev.afterTokens} tokens，节省 ${savedPercent}%）`);
+        } else if (ev.type === 'context_usage') {
+          setContextStats((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  estimatedTokens: ev.promptTokens,
+                  contextWindow: ev.contextWindow || prev.contextWindow,
+                }
+              : prev,
+          );
         } else if (ev.type === 'run_status') {
           const nextStatus = mapRunStatusToSessionStatus(ev.status);
           const pauseReason =
@@ -108,6 +123,15 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
           setPendingApprovals((prev) =>
             prev.some((a) => a.id === ev.approval.id) ? prev : [...prev, ev.approval],
           );
+          if (!notifiedIds.has(ev.approval.id)) {
+            notifiedIds.add(ev.approval.id);
+            void dispatchDesktopNotification({
+              kind: 'ask_user',
+              title: 'O-Agent 需要确认操作',
+              body: `${ev.approval.toolName}: ${ev.approval.reason}`,
+              sessionId,
+            });
+          }
         } else if (ev.type === 'approval_resolved') {
           setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.approvalId));
           if (ev.decision === 'allow_auto' && ev.permissionProfile) {
@@ -120,6 +144,15 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
           setPendingQuestions((prev) =>
             prev.some((q) => q.id === ev.question.id) ? prev : [...prev, ev.question],
           );
+          if (!notifiedIds.has(ev.question.id)) {
+            notifiedIds.add(ev.question.id);
+            void dispatchDesktopNotification({
+              kind: 'ask_user',
+              title: 'O-Agent 等待你的回复',
+              body: ev.question.question.slice(0, 120),
+              sessionId,
+            });
+          }
         } else if (ev.type === 'question_resolved') {
           setPendingQuestions((prev) => prev.filter((q) => q.id !== ev.questionId));
         } else if (ev.type === 'tool_start') {
@@ -173,6 +206,21 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
           setMessages((prev) =>
             appendMessage(prev, ev.message),
           );
+          if (ev.runStatus !== 'cancelled') {
+            const summaryTitle =
+              ev.runStatus === 'failed'
+                ? 'O-Agent 任务执行失败'
+                : ev.runStatus === 'budget_exhausted' || ev.runStatus === 'interrupted'
+                  ? 'O-Agent 任务已暂停'
+                  : 'O-Agent 任务已完成';
+            const snippet = (ev.message.content || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+            void dispatchDesktopNotification({
+              kind: 'task_complete',
+              title: summaryTitle,
+              body: snippet || '可返回工作台查看结果。',
+              sessionId,
+            });
+          }
           void refreshGlobal();
           void loadSessionDetailRef.current(sessionId);
           // Re-check shortly in case a queued follow-up turn auto-started right after this run closed

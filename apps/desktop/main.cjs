@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, session } = require('electron');
+const { app, BrowserWindow, Notification, dialog, ipcMain, shell, session } = require('electron');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -22,6 +22,9 @@ let startupError = '';
 let showOnReady = !silent;
 
 // Enforce single desktop instance — exit immediately if another instance holds the lock
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.oagent.desktop');
+}
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.exit(0);
@@ -367,6 +370,35 @@ function registerIpcHandlers() {
       dataDir: getDataDir(),
       port: backendPort,
     };
+  });
+
+  ipcMain.handle('desktop:notify', (event, payload) => {
+    if (!isTrustedIpcSender(event)) return false;
+    if (!payload || typeof payload !== 'object') return false;
+    if (!Notification.isSupported()) return false;
+    const title = typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim() : 'O-Agent';
+    const body = typeof payload.body === 'string' ? payload.body.trim() : '';
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+    const iconPath = path.join(__dirname, 'assets', 'icon.png');
+    try {
+      const toast = new Notification({
+        title,
+        body,
+        icon: fs.existsSync(iconPath) ? iconPath : undefined,
+        // Renderer plays a clean synthesized chime when enabled to avoid double OS sounds.
+        silent: payload.silent !== false,
+      });
+      toast.on('click', () => {
+        openWorkbench();
+        if (sessionId && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('desktop:focus-session', sessionId);
+        }
+      });
+      toast.show();
+      return true;
+    } catch {
+      return false;
+    }
   });
 }
 

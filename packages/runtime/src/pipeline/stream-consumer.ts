@@ -87,6 +87,14 @@ export async function consumeModelTurn(
   const response = { ...received, usage: responseUsage(received, inputEstimate) };
   budgetTracker.recordModelRequest(response.usage);
   budgetTracker.usage.reasoningDecision = allowance.decision;
+  if (response.usage.promptTokens > 0) {
+    params.emit?.({
+      type: 'context_usage',
+      runId,
+      promptTokens: response.usage.promptTokens,
+      contextWindow: params.modelClient.config.contextWindow,
+    });
+  }
   params.kernel.events.append({
     taskId: params.sessionId, kind: 'turn.model.response',
     payload: { runId, branchId, stepIndex, stepId: currentStepId,

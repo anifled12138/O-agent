@@ -20,7 +20,14 @@ function normalizeOpenAITools(tools?: CapabilityContract[]) {
 }
 
 function toOpenAIMessages(messages: ChatMessage[], supportsVision: boolean) {
-  return messages.map((m) => {
+  let lastUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') {
+      lastUserIndex = i;
+      break;
+    }
+  }
+  return messages.map((m, idx) => {
     if (m.role === 'tool') {
       return {
         role: 'tool',
@@ -29,10 +36,13 @@ function toOpenAIMessages(messages: ChatMessage[], supportsVision: boolean) {
       };
     }
     if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      // Only attach reasoning_content for tool-call turns within the active user turn.
+      // Prior user turns' thinking chains are not required and inflate context across turns.
+      const keepReasoning = Boolean(m.reasoning) && idx > lastUserIndex;
       return {
         role: 'assistant',
         content: m.content || null,
-        ...(m.reasoning ? { reasoning_content: m.reasoning } : {}),
+        ...(keepReasoning ? { reasoning_content: m.reasoning } : {}),
         tool_calls: m.toolCalls.map((tc) => ({
           id: tc.id,
           type: 'function',

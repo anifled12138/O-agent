@@ -1,6 +1,6 @@
 import { useWorkbenchCommands } from './state/useWorkbenchCommands';
 import { LoadStatus } from './components/LoadStatus';
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { AuthGate } from './components/AuthGate';
 import { WorkbenchShell } from './layouts/WorkbenchShell';
 import { LeftSidebar } from './components/workbench/LeftSidebar';
@@ -13,6 +13,7 @@ import { useWorkbenchUI } from './state/useWorkbenchUI';
 import { useGlobalData } from './state/useGlobalData';
 import { useActiveSession } from './state/useActiveSession';
 import { useMountedUiPanels } from './state/useMountedUiPanels';
+import { loadNotificationSettings } from './utils/notifications';
 import type { MountedUiPanelView } from '@harness/api-contracts';
 
 const ToolsPage = lazy(() => import('./views/ToolsPage').then((m) => ({ default: m.ToolsPage })));
@@ -58,6 +59,24 @@ export default function App() {
     ensureSessionAndOpenDrawer, handleRunSlashCommand, handlePluginRequestChatPrompt, pluginCtx,
     activeWorkspaceName, draggingOver, setDraggingOver, handleDragOver, handleDrop,
   } = useWorkbenchCommands(ui, sess, uiPanels);
+
+  useEffect(() => {
+    if (data.initialLoaded && !data.authLocked) {
+      void loadNotificationSettings();
+    }
+  }, [data.initialLoaded, data.authLocked]);
+
+  useEffect(() => {
+    const onFocusSession = (event: Event) => {
+      const sid = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
+      if (sid) {
+        sess.setActiveSessionId(sid);
+        ui.setPage('chat');
+      }
+    };
+    window.addEventListener('desktop:focus-session', onFocusSession);
+    return () => window.removeEventListener('desktop:focus-session', onFocusSession);
+  }, [sess.setActiveSessionId, ui.setPage]);
 
   if (data.authLocked) {
     return (

@@ -1,14 +1,17 @@
 import { useState } from 'react';
-import { ShieldAlert, Check, ShieldCheck, X } from 'lucide-react';
-import type { PendingApproval } from '../api';
+import { ShieldAlert, Check, ShieldCheck, ShieldOff, X } from 'lucide-react';
+import type { PendingApproval, PermissionProfile } from '../api';
+import { approvalSettingsApi } from '../services/platformApi';
 
 export function ApprovalCard({
   approval,
   onResolve,
   allowSwitch = true,
+  permissionProfile,
 }: {
   approval: PendingApproval;
   allowSwitch?: boolean;
+  permissionProfile?: PermissionProfile;
   onResolve: (approvalId: string, decision: 'allow' | 'allow_auto' | 'deny') => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
@@ -22,6 +25,20 @@ export function ApprovalCard({
       setBusy(false);
     }
   }
+
+  async function allowAndDisableVaultGuard() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await approvalSettingsApi.update({ protectVaultFiles: false });
+      await onResolve(approval.id, 'allow');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const isVaultPromptInFullAuto =
+    permissionProfile === 'full_auto' && approval.reason.includes('密钥或数据库');
 
   const commandOrPath =
     typeof approval.args.command === 'string'
@@ -67,6 +84,17 @@ export function ApprovalCard({
           >
             <ShieldCheck className="w-3.5 h-3.5 text-zinc-500" />
             允许并切为工作区自动
+          </button>
+        )}
+        {isVaultPromptInFullAuto && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void allowAndDisableVaultGuard()}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+          >
+            <ShieldOff className="w-3.5 h-3.5 text-zinc-500" />
+            允许并关闭此类拦截
           </button>
         )}
         <button

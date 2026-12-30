@@ -290,7 +290,13 @@ export function ChatStage({
               />
               {streamingMsg && <ChatMessageCard message={streamingMsg} isStreaming pluginCtx={pluginCtx} />}
               {pendingApprovals.map((appr) => (
-                <ApprovalCard allowSwitch={permissionProfile === 'ask_every_time'} key={appr.id} approval={appr} onResolve={onResolveApproval} />
+                <ApprovalCard
+                  allowSwitch={permissionProfile === 'ask_every_time'}
+                  permissionProfile={permissionProfile}
+                  key={appr.id}
+                  approval={appr}
+                  onResolve={onResolveApproval}
+                />
               ))}
               {pendingQuestions.map((q) => (
                 <AskUserCard key={q.id} question={q} onAnswer={onAnswerQuestion} />

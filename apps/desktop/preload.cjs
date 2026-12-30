@@ -7,9 +7,16 @@ contextBridge.exposeInMainWorld('oDesktop', {
   openPath: (targetPath) => ipcRenderer.invoke('desktop:open-path', targetPath),
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', url),
   getInfo: () => ipcRenderer.invoke('desktop:info'),
+  notify: (payload) => ipcRenderer.invoke('desktop:notify', payload),
 });
 
 // Forward only the command. The existing trusted picker supplies the path.
 ipcRenderer.on('desktop:choose-workspace', () => {
   window.dispatchEvent(new Event('desktop:choose-workspace'));
+});
+
+ipcRenderer.on('desktop:focus-session', (_event, sessionId) => {
+  if (typeof sessionId === 'string' && sessionId) {
+    window.dispatchEvent(new CustomEvent('desktop:focus-session', { detail: { sessionId } }));
+  }
 });

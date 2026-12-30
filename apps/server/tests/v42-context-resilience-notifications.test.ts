@@ -1,0 +1,274 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { MockModelClient } from '@harness/provider';
+import { estimateChatMessagesTokens, runAgentRuntime } from '@harness/runtime';
+import { HarnessServerApp } from '../src/app.js';
+import type { ChatSession } from '../src/store.js';
+import { runRealAgentTurn, type StreamEvent } from '../src/agent-runner.js';
+import { compactSessionContext, estimateSessionContextTokens } from '../src/compaction.js';
+
+describe('V4.2 context bloat, local resilience & notification settings', () => {
+  const dirs: string[] = [];
+  const apps: HarnessServerApp[] = [];
+
+  afterEach(async () => {
+    while (apps.length) await apps.pop()!.shutdown();
+    while (dirs.length) await fs.rm(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  async function boot(dir?: string) {
+    const dataDir = dir ?? await fs.mkdtemp(path.join(os.tmpdir(), 'v42-fix-'));
+    if (!dir) dirs.push(dataDir);
+    const app = new HarnessServerApp({
+      dataDir,
+      runtimeId: 'v42-test',
+      runtimeName: 'v42-test',
+      runtimeKind: 'local',
+      masterSecret: 'v42-secret-key-1234567890',
+    });
+    await app.init();
+    apps.push(app);
+    return { app, dataDir };
+  }
+
+  it('excludes historical reasoning from token estimation and only counts active-turn tool reasoning', () => {
+    const bigReasoning = '思考'.repeat(5000);
+    const historicalOnly = estimateChatMessagesTokens([
+      { role: 'user', content: 'turn 1' },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning: bigReasoning,
+        toolCalls: [{ id: 'c1', name: 'read_file', arguments: { path: 'a.ts' } }],
+      },
+      { role: 'tool', toolCallId: 'c1', toolName: 'read_file', content: 'ok' },
+      { role: 'assistant', content: 'done 1', reasoning: bigReasoning },
+      { role: 'user', content: 'turn 2' },
+    ]);
+    const activeTurnTool = estimateChatMessagesTokens([
+      { role: 'user', content: 'turn 2' },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning: bigReasoning,
+        toolCalls: [{ id: 'c2', name: 'read_file', arguments: { path: 'b.ts' } }],
+      },
+    ]);
+    // Historical reasoning (>8000 tokens) must NOT inflate the estimate across user turns.
+    expect(historicalOnly).toBeLessThan(200);
+    // Active-turn tool-call reasoning IS sent on wire and counted.
+    expect(activeTurnTool).toBeGreaterThan(5000);
+  });
+
+  it('does not split user/assistant pairs on auto-compaction, never clones compactedSummary into turns, and emits live context_usage', async () => {
+    const { app, dataDir } = await boot();
+    const ws = path.join(dataDir, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    const now = new Date().toISOString();
+    const session: ChatSession = {
+      id: 'sess_v42_ctx',
+      title: 'ctx',
+      workspaceDir: ws,
+      providerId: null,
+      model: null,
+      executionNodeId: 'v42-test',
+      permissionProfile: 'full_auto' as const,
+      status: 'idle' as const,
+      planSteps: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    app.store.saveSession(session);
+
+    // Seed 2 complete user/assistant turns with audit turns
+    const payload = 'payload '.repeat(3000);
+    const t0 = new Date(Date.now() - 4000).toISOString();
+    const t1 = new Date(Date.now() - 3000).toISOString();
+    const t2 = new Date(Date.now() - 2000).toISOString();
+    const t3 = new Date(Date.now() - 1000).toISOString();
+    app.store.saveMessage({ id: 'u1', sessionId: session.id, role: 'user', content: 'first ' + payload, toolCalls: [], createdAt: t0 });
+    app.store.saveMessage({ id: 'a1', sessionId: session.id, role: 'assistant', content: 'reply 1', toolCalls: [], createdAt: t1 });
+    app.store.saveMessage({ id: 'u2', sessionId: session.id, role: 'user', content: 'second', toolCalls: [], createdAt: t2 });
+    app.store.saveMessage({ id: 'a2', sessionId: session.id, role: 'assistant', content: 'reply 2', toolCalls: [], createdAt: t3 });
+    app.store.runtime.appendTurn({ id: 'u1', runId: 'r1', sessionId: session.id, stepIndex: 0, role: 'user', content: 'first ' + payload, createdAt: t0 });
+    app.store.runtime.appendTurn({ id: 'turn_a1', runId: 'r1', sessionId: session.id, stepIndex: 1, role: 'assistant', content: 'reply 1', createdAt: t1 });
+    app.store.runtime.appendTurn({ id: 'u2', runId: 'r2', sessionId: session.id, stepIndex: 0, role: 'user', content: 'second', createdAt: t2 });
+    app.store.runtime.appendTurn({ id: 'turn_a2', runId: 'r2', sessionId: session.id, stepIndex: 1, role: 'assistant', content: 'reply 2', createdAt: t3 });
+
+    const model = new MockModelClient(() => ({
+      content: '<summary>COMPACT_UNIQUE_SUMMARY_TOKEN</summary>',
+      toolCalls: [],
+      usage: { promptTokens: 4321, completionTokens: 40, cachedPromptTokens: 1000, totalTokens: 4361 },
+      finishReason: 'stop',
+      model: 'mock',
+      latencyMs: 5,
+    }));
+    model.config.contextWindow = 10000;
+
+    const compactor = app.kernel.services.require<import('@harness/runtime').ContextCompactorService>('context.compactor');
+    const compacted = await compactSessionContext({
+      service: compactor,
+      session,
+      store: app.store,
+      messages: app.store.listMessages(session.id),
+      modelClient: model,
+    });
+    expect(compacted.compacted).toBe(true);
+    // Cutoff must land on an assistant message (a1), never mid-pair on u2!
+    expect(session.compactedUpToMessageId).toBe('a1');
+
+    // Run a follow-up turn and assert:
+    // 1. Live context_usage SSE is emitted with real promptTokens (4321)
+    // 2. Persisted user turn does NOT clone compactedSummary into SQLite
+    const events: StreamEvent[] = [];
+    const reply = await runRealAgentTurn({
+      session,
+      userContent: 'next question',
+      modelClient: model,
+      kernel: app.kernel,
+      bootstrap: app.bootstrap,
+      approvalBroker: app.approvalBroker,
+      store: app.store,
+      signal: new AbortController().signal,
+      emit: (e) => events.push(e),
+    });
+    expect(reply.run?.status).toBe('completed');
+    expect(events).toContainEqual(expect.objectContaining({ type: 'context_usage', promptTokens: 4321, contextWindow: 10000 }));
+
+    const persistedTurns = app.store.runtime.listTurnsBySession(session.id, -1);
+    const nextUserTurn = persistedTurns.find((t) => t.role === 'user' && t.content.startsWith('next question'));
+    expect(nextUserTurn).toBeTruthy();
+    expect(nextUserTurn!.content).not.toContain('COMPACT_UNIQUE_SUMMARY_TOKEN');
+
+    // Even if a legacy session already had cursor on a user message (u1), retainedTurns must not drag u1's tool turns back in.
+    const legacy = { ...session, compactedUpToMessageId: 'u1' };
+    const est = estimateSessionContextTokens(legacy, app.store.listMessages(session.id), compactor, app.store);
+    expect(est.turns.some((t) => t.id === 'turn_a1')).toBe(false);
+  });
+
+  it('never crashes into needs_reconciliation on manage_process Unknown background process or stale commandFailures, and skips fake waiting_approval in full_auto', async () => {
+    const { app, dataDir } = await boot();
+    const ws = path.join(dataDir, 'ws');
+    await fs.mkdir(ws, { recursive: true });
+    const now = new Date().toISOString();
+    const session = {
+      id: 'sess_v42_res',
+      title: 'resilience',
+      workspaceDir: ws,
+      providerId: null,
+      model: null,
+      executionNodeId: 'v42-test',
+      permissionProfile: 'full_auto' as const,
+      status: 'idle' as const,
+      planSteps: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    app.store.saveSession(session);
+
+    let step = 0;
+    const model = new MockModelClient(() => {
+      step++;
+      if (step === 1) {
+        return {
+          content: '',
+          toolCalls: [{ id: 'tc1', name: 'manage_process', arguments: { action: 'stop', processId: 'nonexistent_proc' } }],
+          usage: { promptTokens: 200, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 220 },
+          finishReason: 'tool_calls',
+          model: 'mock',
+          latencyMs: 2,
+        };
+      }
+      if (step === 2) {
+        // An exploratory failing command followed by a succeeding command on step 3
+        return {
+          content: '',
+          toolCalls: [{ id: 'tc2', name: 'run_command', arguments: { command: 'exit 1' } }],
+          usage: { promptTokens: 250, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 270 },
+          finishReason: 'tool_calls',
+          model: 'mock',
+          latencyMs: 2,
+        };
+      }
+      if (step === 3) {
+        return {
+          content: '',
+          toolCalls: [{ id: 'tc3', name: 'run_command', arguments: { command: 'echo ok' } }],
+          usage: { promptTokens: 300, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 320 },
+          finishReason: 'tool_calls',
+          model: 'mock',
+          latencyMs: 2,
+        };
+      }
+      return {
+        content: 'all handled cleanly',
+        toolCalls: [],
+        usage: { promptTokens: 320, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 340 },
+        finishReason: 'stop',
+        model: 'mock',
+        latencyMs: 2,
+      };
+    });
+
+    const events: StreamEvent[] = [];
+    const res = await runRealAgentTurn({
+      session,
+      userContent: 'clean up process and verify',
+      modelClient: model,
+      kernel: app.kernel,
+      bootstrap: app.bootstrap,
+      approvalBroker: app.approvalBroker,
+      store: app.store,
+      signal: new AbortController().signal,
+      emit: (e) => events.push(e),
+    });
+
+    expect(res.run?.status).toBe('completed');
+    expect(app.store.getSession(session.id)?.status).toBe('idle');
+    expect(app.store.runtime.pendingEffects(session.id)).toHaveLength(0);
+    // In full_auto, auto-allowed tools must never emit bogus waiting_approval status flips.
+    expect(events.some((e) => e.type === 'run_status' && e.status === 'waiting_approval')).toBe(false);
+  });
+
+  it('persists desktop notification settings across restarts and rejects invalid payloads', async () => {
+    const { app, dataDir } = await boot();
+    const get0 = await app.app.request('/api/v2/settings/notifications');
+    expect(get0.status).toBe(200);
+    expect(await get0.json()).toEqual({
+      notifyOnTaskComplete: true,
+      notifyOnAskUser: true,
+      notifySound: true,
+    });
+
+    const bad = await app.app.request('/api/v2/settings/notifications', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notifySound: 'yes' }),
+    });
+    expect(bad.status).toBe(400);
+
+    const put = await app.app.request('/api/v2/settings/notifications', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notifyOnTaskComplete: false, notifySound: false }),
+    });
+    expect(put.status).toBe(200);
+    expect(await put.json()).toEqual({
+      notifyOnTaskComplete: false,
+      notifyOnAskUser: true,
+      notifySound: false,
+    });
+
+    // Restart and verify durable persistence
+    await apps.pop()!.shutdown();
+    const reopened = await boot(dataDir);
+    const get1 = await reopened.app.app.request('/api/v2/settings/notifications');
+    expect(await get1.json()).toEqual({
+      notifyOnTaskComplete: false,
+      notifyOnAskUser: true,
+      notifySound: false,
+    });
+  });
+});

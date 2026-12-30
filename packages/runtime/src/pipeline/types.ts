@@ -17,6 +17,7 @@ export type RuntimeEvent =
   | ({ type: 'run_guidance'; runId: string; stepIndex: number } & StepGuidance)
   | { type: 'steering_injected'; runId: string; messages: SteeringMessage[] }
   | { type: 'context_compacted'; runId: string; beforeTokens: number; afterTokens: number; summary: string }
+  | { type: 'context_usage'; runId: string; promptTokens: number; contextWindow: number }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_output_delta'; toolCallId: string; toolName: string; stream: 'stdout' | 'stderr'; chunk: string }

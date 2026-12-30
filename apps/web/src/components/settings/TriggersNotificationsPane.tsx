@@ -2,6 +2,7 @@ import { LoadStatus } from '../LoadStatus';
 import { type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Bell,
   Check,
   Copy,
   FileSearch,
@@ -10,6 +11,7 @@ import {
   RefreshCw,
   Send,
   Trash2,
+  Volume2,
   Webhook,
   X,
 } from 'lucide-react';
@@ -21,7 +23,15 @@ import type {
   NotificationEventKind,
   NotificationLogEntry,
 } from '@harness/api-contracts';
-import { opsApi } from '../../services/platformApi';
+import {
+  notificationSettingsApi,
+  opsApi,
+  type DesktopNotificationSettingsView,
+} from '../../services/platformApi';
+import {
+  dispatchDesktopNotification,
+  setNotificationSettingsCache,
+} from '../../utils/notifications';
 import { copyTextToClipboard } from '../../utils/clipboard';
 
 const CHANNEL_META: Record<NotificationChannelKind, { label: string; badge: string; hint: string }> = {
@@ -68,6 +78,8 @@ export function TriggersNotificationsPane({
   const [logs, setLogs] = useState<NotificationLogEntry[]>([]);
   const [triggers, setTriggers] = useState<InboundTriggerView[]>([]);
   const [loading, setLoading] = useState(false);
+  const [localNotif, setLocalNotif] = useState<DesktopNotificationSettingsView | null>(null);
+  const [savingLocalNotif, setSavingLocalNotif] = useState(false);
 
   // Add channel form
   const [addingChannel, setAddingChannel] = useState(false);
@@ -100,10 +112,11 @@ export function TriggersNotificationsPane({
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [cRes, lRes, tRes] = await Promise.all([
+      const [cRes, lRes, tRes, nRes] = await Promise.all([
         opsApi.listChannels(),
         opsApi.listNotificationLogs(),
         opsApi.listTriggers(),
+        notificationSettingsApi.get(),
       ]);
       setLoadState(cRes);
       setLogState(lRes);
@@ -111,11 +124,41 @@ export function TriggersNotificationsPane({
       setChannels(cRes.data);
       setLogs(lRes.data);
       setTriggers(tRes.data);
+      if (nRes.source === 'live' && nRes.data) {
+        setLocalNotif(nRes.data);
+        setNotificationSettingsCache(nRes.data);
+      }
       return { channels: cRes, triggers: tRes };
     } finally {
       setLoading(false);
     }
   }, []);
+
+  async function toggleLocalNotif(key: keyof DesktopNotificationSettingsView) {
+    if (!localNotif || savingLocalNotif) return;
+    setSavingLocalNotif(true);
+    try {
+      const next = await notificationSettingsApi.update({ [key]: !localNotif[key] });
+      setLocalNotif(next);
+      setNotificationSettingsCache(next);
+      onToast('通知偏好已保存');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存通知设置失败', true);
+    } finally {
+      setSavingLocalNotif(false);
+    }
+  }
+
+  async function handleTestLocalNotif() {
+    const ok = await dispatchDesktopNotification({
+      kind: 'ask_user',
+      title: 'O-Agent 通知测试',
+      body: '后台任务完成或需要你确认时，将通过此方式提醒。',
+      force: true,
+    });
+    if (ok) onToast('已发送测试通知');
+    else onToast('测试音效已播放（若未见系统弹窗，请允许系统/浏览器通知权限）');
+  }
 
   useEffect(() => {
     void loadAll();
@@ -214,6 +257,79 @@ export function TriggersNotificationsPane({
 
   return (
     <div className="space-y-6 text-xs">
+      {/* Section 0: Local Desktop & Browser Notifications + Sound */}
+      {localNotif && (
+        <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bell className="w-4 h-4 text-zinc-500" />
+              <div>
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  桌面提醒与音效
+                </h2>
+                <p className="text-[11px] text-zinc-500">
+                  窗口在后台运行时弹出系统通知，点击通知直接切回对应会话。
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleTestLocalNotif()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+              测试通知
+            </button>
+          </div>
+
+          <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+            {(
+              [
+                {
+                  key: 'notifyOnTaskComplete' as const,
+                  title: '任务完成通知',
+                  desc: '后台任务完成、失败或暂停时提醒。',
+                },
+                {
+                  key: 'notifyOnAskUser' as const,
+                  title: '提问与审批通知',
+                  desc: '触发 Ask User 反问或需要人工审批确认时立即提醒。',
+                },
+                {
+                  key: 'notifySound' as const,
+                  title: '提醒音效',
+                  desc: '触发上述提醒时播放提示音。',
+                },
+              ]
+            ).map((item) => {
+              const enabled = localNotif[item.key];
+              return (
+                <div key={item.key} className="py-2.5 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="font-medium text-zinc-900 dark:text-zinc-100">{item.title}</div>
+                    <div className="text-[11px] text-zinc-500">{item.desc}</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={enabled}
+                    disabled={savingLocalNotif}
+                    onClick={() => void toggleLocalNotif(item.key)}
+                    className={`px-3 py-1 rounded-lg text-[11px] font-medium border transition shrink-0 disabled:opacity-40 ${
+                      enabled
+                        ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100'
+                        : 'bg-white dark:bg-zinc-900 text-zinc-500 border-zinc-200 dark:border-zinc-700'
+                    }`}
+                  >
+                    {enabled ? '已开启' : '已关闭'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Section 1: Outbound IM Channels (Feishu / Telegram / WeCom / Webhook) */}
       <section className="space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">

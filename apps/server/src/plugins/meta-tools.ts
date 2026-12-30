@@ -242,7 +242,7 @@ function buildAskUserContract(): CapabilityContract {
     name: 'ask_user',
     effectClass: 'read_only',
     description:
-      '当任务需求存在关键歧义或需要用户二选一时，弹出结构化选项卡片请用户确认，避免盲目猜测。',
+      '仅在任务存在无法通过检查工作区自主判断的重大需求歧义、缺少必要凭据或需用户做关键方案取舍时调用；常规实现细节、可自行核实的信息或常规命令推进不要打断用户。',
     tags: ['core', 'interaction'],
     inputSchema: {
       type: 'object',

@@ -166,7 +166,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       }
     }
 
-    const { latestRun, previousState, supportsVision, vision, hydratedCurrentUser, priorChatMessages,
+    const { latestRun, previousState, supportsVision, vision, hydratedCurrentUser, durableUserContent, priorChatMessages,
       contractMgr, notes, systemPrompt, userPrompt, knowledge } = await prepareTurnPrompt(params, priorMessages, userMsg, excluded, effectiveBranchId);
     const browser = () => kernel.getService<BrowserSessions>('browser.sessions');
     const additionalChecks = (): VerificationSpec[] => {
@@ -219,10 +219,10 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
         },
       );
     };
-    // Keep task goals free of injected context while replaying the exact committed input.
+    // Keep task goals free of injected context while persisting user turns without cloning compactedSummary.
     const persistence = Object.create(store.runtime) as HarnessStore['runtime'];
     persistence.appendTurn = (turn: TurnRecord) => store.runtime.appendTurn(
-      turn.id === userMsg.id && turn.role === 'user' ? { ...turn, content: hydratedCurrentUser.content } : turn,
+      turn.id === userMsg.id && turn.role === 'user' ? { ...turn, content: durableUserContent } : turn,
     );
     const result = await strategy.run({
       runId,

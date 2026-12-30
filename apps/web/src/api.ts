@@ -10,6 +10,7 @@ export interface DesktopBridge {
   openPath: (targetPath: string) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
   getInfo: () => Promise<{ isDesktop: boolean; platform: string; dataDir: string; port: number }>;
+  notify?: (payload: { title: string; body: string; sessionId?: string; silent?: boolean }) => Promise<boolean>;
 }
 
 declare global {
@@ -738,6 +739,7 @@ export type ChatStreamEvent =
   | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
   | { type: 'steering_injected'; runId: string; messages: SteeringMessageView[] }
   | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
+  | { type: 'context_usage'; promptTokens: number; contextWindow: number }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'plan_update'; steps: PlanStep[] }

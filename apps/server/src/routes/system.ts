@@ -46,6 +46,54 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
     });
   });
 
+  // Desktop & Browser notification preferences (single source of truth)
+  const notificationSettingKey = 'desktop_notifications';
+  const defaultNotificationSettings = {
+    notifyOnTaskComplete: true,
+    notifyOnAskUser: true,
+    notifySound: true,
+  };
+  const readNotificationSettings = () => {
+    const raw = ctx.store.getSetting<Partial<typeof defaultNotificationSettings> | null>(notificationSettingKey, null);
+    return {
+      notifyOnTaskComplete: typeof raw?.notifyOnTaskComplete === 'boolean' ? raw.notifyOnTaskComplete : true,
+      notifyOnAskUser: typeof raw?.notifyOnAskUser === 'boolean' ? raw.notifyOnAskUser : true,
+      notifySound: typeof raw?.notifySound === 'boolean' ? raw.notifySound : true,
+    };
+  };
+
+  app.get('/api/v2/settings/notifications', (c) => c.json(readNotificationSettings()));
+
+  app.put('/api/v2/settings/notifications', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: '无效的通知设置参数' }, 400);
+    }
+    const current = readNotificationSettings();
+    const next = { ...current };
+    for (const key of ['notifyOnTaskComplete', 'notifyOnAskUser', 'notifySound'] as const) {
+      if (body[key] !== undefined) {
+        if (typeof body[key] !== 'boolean') {
+          return c.json({ error: `${key} 必须是布尔值` }, 400);
+        }
+        next[key] = body[key];
+      }
+    }
+    const saved = ctx.store.withSessionWrite(() => {
+      ctx.store.setSetting(notificationSettingKey, next);
+      const verified = readNotificationSettings();
+      if (
+        verified.notifyOnTaskComplete !== next.notifyOnTaskComplete ||
+        verified.notifyOnAskUser !== next.notifyOnAskUser ||
+        verified.notifySound !== next.notifySound
+      ) {
+        throw new Error('通知设置回读不一致');
+      }
+      return verified;
+    });
+    return c.json(saved);
+  });
+
   // Declarative Profile Export / Import (zero secrets)
   app.get('/api/v2/profile/export', (c) => {
     const profile = exportDeclarativeProfile({
