@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
-import { Readable } from 'node:stream';
+import { Readable, Transform, pipeline } from 'node:stream';
+import { createBrotliDecompress, createGunzip } from 'node:zlib';
 
 // Resolve and validate once per socket. Connect by literal address, retaining original TLS identity.
 export async function pinnedFetch(
@@ -24,15 +25,20 @@ export async function pinnedFetch(
   init.signal.throwIfAborted();
   const headers = new Headers(init.headers);
   headers.set('host', url.host);
-  headers.set('accept-encoding', 'identity');
+  headers.set('accept-encoding', 'gzip, br');
   for (const key of ['transfer-encoding', 'connection', 'content-length', 'upgrade', 'proxy-authorization'])
     headers.delete(key);
   if (init.body) headers.set('content-length', String(Buffer.byteLength(init.body)));
   const secure = url.protocol === 'https:';
-  return new Promise<Response>((resolve, reject) => {
+  for (const [index, { address }] of records.entries()) {
+    init.signal.throwIfAborted();
+    let received = false;
+    let connected = false;
+    try {
+      return await new Promise<Response>((resolve, reject) => {
     const req = (secure ? https : http).request(
       {
-        hostname: records[0].address,
+        hostname: address,
         port: url.port || (secure ? 443 : 80),
         servername: net.isIP(host) ? undefined : host,
         agent: false,
@@ -42,6 +48,7 @@ export async function pinnedFetch(
         headers: Object.fromEntries(headers.entries()),
       },
       (res) => {
+        received = true;
         const status = res.statusCode ?? 500;
         if (status >= 300 && status < 400 && init.redirect === 'error') {
           res.destroy();
@@ -52,22 +59,53 @@ export async function pinnedFetch(
         if (empty) res.resume();
         const out = new Headers();
         for (const [k, v] of Object.entries(res.headers)) if (v) out.set(k, String(v));
+        let source: Readable = res;
+        const encoding = out.get('content-encoding')?.toLowerCase();
+        if (!empty && encoding && encoding !== 'identity') {
+          const unzip = encoding === 'gzip' ? createGunzip() : encoding === 'br' ? createBrotliDecompress() : null;
+          if (!unzip) {
+            res.destroy();
+            reject(new Error('Unsupported Content-Encoding: ' + encoding));
+            return;
+          }
+          let bytes = 0;
+          const guard = new Transform({
+            transform(chunk, _encoding, done) {
+              bytes += chunk.length;
+              if (bytes > responseBudget) done(new Error('Decompressed body exceeds memory policy'));
+              else done(null, chunk);
+            },
+          });
+          pipeline(res, unzip, guard, error => { if (error) guard.destroy(error); });
+          source = guard;
+          out.delete('content-encoding');
+          out.delete('content-length');
+        }
         resolve(
           new Response(
-            empty ? null : (Readable.toWeb(res) as unknown as ConstructorParameters<typeof Response>[0]),
+            empty ? null : (Readable.toWeb(source) as unknown as ConstructorParameters<typeof Response>[0]),
             { status, headers: out },
           ),
         );
       },
     );
+    req.on('socket', socket => socket.once('connect', () => { connected = true; }));
     req.on('error', reject);
     req.end(init.body);
-  });
+      });
+    } catch (error) {
+      init.signal.throwIfAborted();
+      // Never replay a potentially delivered write or retry a policy denial.
+      if (received || (connected && !/^(GET|HEAD)$/i.test(init.method))
+        || index === records.length - 1) throw error;
+    }
+  }
+  throw new Error('No reachable public address');
 }
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { KernelPlugin } from '../microkernel.js';
-import { makeCoreContract } from './shared.js';
+import { makeCoreContract, coreMemoryMb, inlineBudget } from './shared.js';
 
 export type WebFetchMode = 'auto' | 'deepseek' | 'direct';
 
@@ -78,8 +116,11 @@ export interface WebFetchConfig {
 }
 
 export const DEEPSEEK_FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
-const MAX_BODY_BYTES = 2 * 1024 * 1024;
-const DEFAULT_MAX_CHARS = 16_000;
+// Apply the tool manifest's heap quota to untrusted decoded bodies (including compression bombs).
+const responseBudget = coreMemoryMb * 1024 ** 2;
+// Existing web tool timeout contract, shared across all attempts.
+export const webTimeoutMs = 20_000;
+// SSRF policy bounds redirect chains even across distinct origins.
 const MAX_REDIRECTS = 5;
 
 function isPrivateIpv4(ip: string): boolean {
@@ -121,33 +162,30 @@ export function isPrivateIp(rawIp: string): boolean {
   return true;
 }
 
-async function readBodyCapped(res: Response, maxBytes: number): Promise<Buffer> {
-  if (!res.body) return Buffer.alloc(0);
+export async function readWebText(res: Response) {
+  if (!res.body) return '';
+  const charset = /charset\s*=\s*["']?([^\s;"']+)/i.exec(res.headers.get('content-type') ?? '')?.[1];
   const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+  let total = 0, text = '';
   try {
-    while (true) {
+    const decoder = new TextDecoder(charset || 'utf-8');
+    for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (!value) continue;
       total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`网页响应体积超过 ${Math.round(maxBytes / (1024 * 1024))} MiB 安全上限`);
-      }
-      chunks.push(value);
+      if (total > responseBudget) throw new Error('Response exceeds memory policy');
+      text += decoder.decode(value, { stream: true });
     }
+    return text + decoder.decode();
+  } catch (error) {
+    await reader.cancel(error);
+    throw error;
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks);
 }
 
 export async function assertPublicUrl(rawUrl: string): Promise<URL> {
-  if (rawUrl.length > 8192) {
-    throw new Error('URL 长度不能超过 8192 字符');
-  }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -209,15 +247,8 @@ async function fetchViaDeepSeek(
   targetUrl: string,
   apiKey: string,
   endpoint = DEEPSEEK_FETCH_URL,
-  maxChars = DEFAULT_MAX_CHARS,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15_000);
-  const onAbort = () => ctrl.abort();
-  signal?.addEventListener('abort', onAbort, { once: true });
-
-  try {
     const res = await fetch(endpoint, {
       method: 'POST',
       redirect: 'error',
@@ -227,20 +258,20 @@ async function fetchViaDeepSeek(
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({ url: targetUrl }),
-      signal: ctrl.signal,
+      signal,
     });
-    const buf = await readBodyCapped(res, MAX_BODY_BYTES);
+    const buf = await readWebText(res);
     if (!res.ok) {
       let detail = '';
       try {
-        const errJson = JSON.parse(buf.toString('utf8')) as { error?: { message?: string } };
+        const errJson = JSON.parse(buf) as { error?: { message?: string } };
         detail = errJson.error?.message ? `（${errJson.error.message}）` : '';
       } catch {
         // ignore
       }
       throw new Error(`DeepSeek Fetch 返回 HTTP ${res.status}${detail}`);
     }
-    const parsed = JSON.parse(buf.toString('utf8')) as { title?: string; content?: string };
+    const parsed = JSON.parse(buf) as { title?: string; content?: string };
     const content = String(parsed.content ?? '');
     return {
       url: targetUrl,
@@ -248,21 +279,11 @@ async function fetchViaDeepSeek(
       provider: 'DeepSeek Fetch',
       contentType: 'text/markdown',
       title: String(parsed.title ?? '').trim(),
-      truncated: content.length > maxChars,
-      content: content.slice(0, maxChars),
+      content,
     };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-  }
 }
 
-async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15_000);
-  const onAbort = () => ctrl.abort();
-  signal?.addEventListener('abort', onAbort, { once: true });
-  try {
+async function fetchDirect(parsed: URL, signal: AbortSignal) {
     let currentUrl = parsed;
     let res: Response | null = null;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -273,7 +294,7 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
           'User-Agent': 'O-Agent/1.0',
         },
         redirect: 'manual',
-        signal: ctrl.signal,
+        signal,
       });
       if (res.status >= 300 && res.status < 400) {
         await res.body?.cancel();
@@ -288,11 +309,11 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
     }
     if (!res) throw new Error('网页请求未能完成');
     if (!res.ok) {
+      await res.body?.cancel();
       throw new Error(`网页请求返回 HTTP ${res.status}`);
     }
-    const buf = await readBodyCapped(res, MAX_BODY_BYTES);
+    const rawText = await readWebText(res);
     const contentType = res.headers.get('content-type') ?? '';
-    const rawText = buf.toString('utf8');
     let title = '';
     let content = rawText;
     if (contentType.includes('text/html') || /^\s*<!doctype html|^\s*<html/i.test(rawText)) {
@@ -306,13 +327,8 @@ async function fetchDirect(parsed: URL, maxChars: number, signal?: AbortSignal) 
       provider: 'Direct Fetch',
       contentType,
       title,
-      truncated: content.length > maxChars,
-      content: content.slice(0, maxChars),
+      content,
     };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-  }
 }
 
 /**
@@ -333,61 +349,44 @@ export function createWebFetchPlugin(getConfig?: () => WebFetchConfig): KernelPl
           pluginId,
           effectClass: 'read_only',
           description:
-            `抓取公开网页或 JSON 接口正文并返回 Markdown / 文本。支持 DeepSeek Fetch 与本地直连回退，直连最多跟随 ${MAX_REDIRECTS} 次重定向，每跳验证公网地址。`,
+            `抓取公网正文或 JSON。支持 DeepSeek 和直连回退。直连逐跳验址，最多 ${MAX_REDIRECTS} 次重定向。`,
           inputSchema: {
             type: 'object',
             properties: {
               url: { type: 'string', description: '要读取的公开 http/https 网址' },
-              maxChars: { type: 'integer', description: '最大返回字符数，默认 16000，最大 40000' },
+              maxChars: { type: 'integer', description: '内联预算内的预览字符数，超长另存全文' },
             },
             required: ['url'],
           },
-          timeoutMs: 20000,
+          timeoutMs: webTimeoutMs,
         }),
         async (args, ctx) => {
-          const rawUrl = String(args.url ?? '').trim();
-          const parsed = await assertPublicUrl(rawUrl);
-          const maxChars = Math.min(Math.max(Number(args.maxChars ?? DEFAULT_MAX_CHARS), 500), 40_000);
+          const timeout = AbortSignal.timeout(webTimeoutMs);
+          const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+          const parsed = await assertPublicUrl(String(args.url ?? '').trim());
+          signal.throwIfAborted();
+          const budget = Math.min(inlineBudget(ctx), Number(args.maxChars ?? Infinity));
+          if (budget < 0) throw new Error('Invalid maxChars');
           const cfg: WebFetchConfig = getConfig?.() ?? { mode: 'direct' };
-
-          const dsKey = cfg.deepseekApiKey?.trim();
-          if (cfg.mode === 'deepseek') {
-            if (!dsKey) throw new Error('当前抓取模式设为 DeepSeek Fetch，但尚未配置 DeepSeek API Key');
-            const out = await fetchViaDeepSeek(
-              parsed.toString(),
-              dsKey,
-              cfg.deepseekBaseUrl || DEEPSEEK_FETCH_URL,
-              maxChars,
-              ctx.signal,
-            );
-            return {
-              output: out,
-              summary: `抓取网页 ${parsed.hostname}（DeepSeek Markdown${out.title ? `，${out.title.slice(0, 32)}` : ''}）`,
-            };
-          }
-
-          if (cfg.mode === 'auto' && dsKey) {
+          const key = cfg.deepseekApiKey?.trim();
+          if (!key && cfg.mode === 'deepseek') throw new Error('尚未配置 DeepSeek API Key');
+          let page, fallbackError: string | undefined;
+          if (key && cfg.mode !== 'direct') {
             try {
-              const out = await fetchViaDeepSeek(
-                parsed.toString(),
-                dsKey,
-                cfg.deepseekBaseUrl || DEEPSEEK_FETCH_URL,
-                maxChars,
-                ctx.signal,
-              );
-              return {
-                output: out,
-                summary: `抓取网页 ${parsed.hostname}（DeepSeek Markdown${out.title ? `，${out.title.slice(0, 32)}` : ''}）`,
-              };
-            } catch {
-              // Automatically fall back to direct SSRF-safe fetch when DeepSeek returns 404/policy block
+              page = await fetchViaDeepSeek(parsed.href, key, cfg.deepseekBaseUrl || DEEPSEEK_FETCH_URL, signal);
+            } catch (error) {
+              signal.throwIfAborted();
+              if (cfg.mode !== 'auto') throw error;
+              fallbackError = String(error);
             }
           }
-
-          const out = await fetchDirect(parsed, maxChars, ctx.signal);
+          signal.throwIfAborted();
+          page ??= await fetchDirect(parsed, signal);
+          const truncated = page.content.length > budget;
           return {
-            output: out,
-            summary: `抓取网页 ${parsed.hostname}${out.title ? `：${out.title.slice(0, 40)}` : ''}`,
+            output: { ...page, truncated, content: page.content.slice(0, budget), fallbackError },
+            artifactOutput: truncated ? page.content : undefined,
+            summary: '抓取网页 ' + parsed.hostname + ' (' + page.provider + ')',
           };
         },
       );

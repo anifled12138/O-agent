@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Ajv } from 'ajv';
 const compiled = new WeakMap<object, ReturnType<Ajv['compile']>>();
-function schemaFor(schema: object) {
+export function schemaFor(schema: object): ReturnType<Ajv['compile']> {
   const cached = compiled.get(schema);
   if (cached) return cached;
   const validate = new Ajv({
@@ -75,7 +75,7 @@ export interface KernelPlugin {
   setup: (kernel: Microkernel, scope: Scope) => void | Promise<void>;
 }
 
-export type PluginLifecycleState = 'mounted' | 'suspended' | 'unmounted';
+export type PluginLifecycleState = 'mounted' | 'suspended' | 'failed' | 'unmounted';
 
 /**
  * Per-Turn Release Lease pinning a fixed registry epoch.
@@ -176,6 +176,7 @@ export class Microkernel {
   private readonly plugins = new Map<string, Scope>();
   private readonly setupScope = new AsyncLocalStorage<Scope>();
   private readonly pluginDefs = new Map<string, KernelPlugin>();
+  private readonly pluginFailures = new Map<string, string>();
   private readonly suspendedPlugins = new Map<string, KernelPlugin>();
   private readonly hotSwapHistory: HotSwapRecord[] = [];
   private serviceRefresh: Promise<void> = Promise.resolve();
@@ -215,17 +216,20 @@ export class Microkernel {
     return this.setupScope.getStore();
   }
 
-  getPluginState(pluginId: string): PluginLifecycleState {
+  // Legacy server DTO exposes only mount state. listPluginStates includes
+  // setup failures and their causes even when there is no mounted scope.
+  getPluginState(pluginId: string): Exclude<PluginLifecycleState, 'failed'> {
     if (this.plugins.has(pluginId)) return 'mounted';
     if (this.suspendedPlugins.has(pluginId)) return 'suspended';
     return 'unmounted';
   }
 
-  listPluginStates(): Array<{ id: string; state: PluginLifecycleState; requires: string[] }> {
-    const ids = new Set([...this.plugins.keys(), ...this.suspendedPlugins.keys()]);
+  listPluginStates(): Array<{ id: string; state: PluginLifecycleState; lastError?: string; requires: string[] }> {
+    const ids = new Set([...this.plugins.keys(), ...this.suspendedPlugins.keys(), ...this.pluginFailures.keys()]);
     return Array.from(ids).map((id) => ({
       id,
-      state: this.getPluginState(id),
+      state: this.pluginFailures.has(id) ? 'failed' : this.getPluginState(id),
+      lastError: this.pluginFailures.get(id),
       requires: [...(this.pluginDefs.get(id)?.requires ?? [])],
     }));
   }
@@ -341,6 +345,7 @@ export class Microkernel {
       throw new Error(`Plugin "${plugin.id}" is already mounted`);
     }
     this.pluginDefs.set(plugin.id, plugin);
+    this.pluginFailures.delete(plugin.id);
 
     if (!this.areDependenciesSatisfied(plugin.requires)) {
       this.suspendedPlugins.set(plugin.id, plugin);
@@ -353,6 +358,7 @@ export class Microkernel {
       await this.setupScope.run(pluginScope, () => plugin.setup(this, pluginScope));
       this.plugins.set(plugin.id, pluginScope);
     } catch (err) {
+      this.pluginFailures.set(plugin.id, String(err));
       await pluginScope.dispose();
       throw err;
     }
@@ -378,9 +384,12 @@ export class Microkernel {
             await this.setupScope.run(depScope, () => waiting.setup(this, depScope));
             this.plugins.set(id, depScope);
             progressed = true;
-          } catch {
-            await depScope.dispose();
-            this.suspendedPlugins.set(id, waiting);
+          } catch (error) {
+            const { errors } = await depScope.dispose();
+            const lastError = [String(error), ...errors].join('\n');
+            this.pluginFailures.set(id, lastError);
+            this.events.append({ taskId: this.runtimeId, kind: 'run.hook_failed',
+              payload: { hook: 'plugin.resume', pluginId: id, lastError } });
           }
         }
       }
@@ -399,6 +408,7 @@ export class Microkernel {
   ): Promise<{ disposedCount: number; errors: string[]; suspendedDependents: string[] }> {
     if (!options?.keepSuspended) {
       this.suspendedPlugins.delete(pluginId);
+      this.pluginFailures.delete(pluginId);
     }
     const scope = this.plugins.get(pluginId);
     if (!scope) {

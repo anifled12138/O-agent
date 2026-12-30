@@ -116,7 +116,7 @@ function rustUses(out:Outline, spec:string) {
 
 export function rustOutline(text:string) {
   const out = new Outline();
-  const code = mask(text,/\/\/[^\n]*|\/\*[\s\S]*?\*\/|r(#+)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|#!?\[[^\]]*\]/g);
+  const code = mask(text,/\/\/[^\n]*|\/\*[\s\S]*?\*\/|r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|#!?\[[^\]]*\]/g);
   const scopes:(string|undefined)[] = [];
   for (const {stmt,line,delimiter} of headers(code,true)) {
     let container:string|undefined;

@@ -1,5 +1,8 @@
+import { buildSanitizedEnv, killProcessTree } from '@harness/kernel';
+import { constants as bufferLimits } from 'node:buffer';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { constants, promises as fs } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 export type Command = { command:string; args:string[] };
@@ -49,15 +52,21 @@ export class Rpc {
   private buf = Buffer.alloc(0);
   private pending = new Map<number,{resolve:(v:any)=>void;reject:(err:Error)=>void}>();
   private failure?: Error;
-  private timer: NodeJS.Timeout;
-  private errorListener?: (err:Error)=>void;
+  private termination?: Promise<void>;
+  private readonly closed: Promise<void>;
+  get stopped() { return !!this.failure; }
+  private readonly waiting = new Map<string, {resolve:(items:Json[])=>void; reject:(err:Error)=>void}>();
+  private readonly diagnostics = new Map<string, Json[]>();
   private abort = () => this.stop(Error('语言服务已取消'));
-  onDiagnostics?: (params:Json)=>void;
+  private key(uri:string) {
+    const value = uri.startsWith('file:') ? fileURLToPath(uri) : uri;
+    return process.platform === 'win32' ? value.toLowerCase() : value;
+  }
 
   constructor(root:string, spec:Command, private signal?:AbortSignal) {
     signal?.throwIfAborted();
-    this.child = spawn(spec.command,spec.args,{cwd:root,windowsHide:true,stdio:'pipe'});
-    this.timer = setTimeout(()=>this.stop(Error('语言服务超时')),9500);
+    this.child = spawn(spec.command,spec.args,{cwd:root,windowsHide:true,stdio:'pipe', env:buildSanitizedEnv(), detached:process.platform !== 'win32'});
+    this.closed = new Promise(resolve => this.child.once('close', () => resolve()));
     signal?.addEventListener('abort',this.abort,{once:true});
     this.child.stderr.resume();
     this.child.once('error',err=>this.stop(err));
@@ -71,17 +80,25 @@ export class Rpc {
 
   private receive(bytes:Buffer) {
     this.buf = Buffer.concat([this.buf,bytes]);
-    if (this.buf.length > 16*1024*1024) throw Error('语言服务响应过大');
     while (true) {
       const end = this.buf.indexOf('\r\n\r\n');
       if (end < 0) return;
       const length = Number(/Content-Length:\s*(\d+)/i.exec(this.buf.toString('ascii',0,end))?.[1]);
-      if (!length) throw Error('无效 LSP 帧');
+      // JSON-RPC Content-Length is a byte count and must fit a Node Buffer.
+      if (!Number.isSafeInteger(length) || !length || length > bufferLimits.MAX_LENGTH - end - 4) throw Error('无效 LSP 帧');
       const next = end+4+length;
       if (this.buf.length < next) return;
       const msg = JSON.parse(this.buf.toString('utf8',end+4,next));
       this.buf = this.buf.subarray(next);
-      if (msg.method === 'textDocument/publishDiagnostics') this.onDiagnostics?.(msg.params);
+      if (msg.method === 'textDocument/publishDiagnostics') {
+        const key = this.key(msg.params.uri);
+        const version = this.versions.get(key);
+        if (version === undefined || (msg.params.version != null && msg.params.version !== version)) continue;
+        const items = msg.params.diagnostics;
+        this.diagnostics.set(key, items);
+        this.waiting.get(key)?.resolve(items);
+        this.waiting.delete(key);
+      }
       else if (msg.method && msg.id != null) {
         const result = msg.method === 'workspace/configuration' ? msg.params.items.map(()=>null) :
           msg.method === 'workspace/applyEdit' ? {applied:false} : null;
@@ -111,34 +128,36 @@ export class Rpc {
     });
   }
 
-  published(uri:string, same:(uri:string)=>boolean) {
-    return new Promise<Json[]>((resolve,reject)=>{
-      let quiet: NodeJS.Timeout | undefined;
-      this.errorListener = err=>{ clearTimeout(quiet); reject(err); };
-      this.onDiagnostics = params=>{
-        if (params.uri!==uri && !same(params.uri)) return;
-        clearTimeout(quiet);
-        quiet = setTimeout(()=>resolve(params.diagnostics),350);
-      };
-    });
+  private readonly versions = new Map<string,number>();
+
+  track(uri: string, version: number) {
+    const key = this.key(uri);
+    this.versions.set(key, version);
+    this.diagnostics.delete(key);
+  }
+
+  published(uri: string) {
+    if (this.failure) return Promise.reject<Json[]>(this.failure);
+    const key = this.key(uri);
+    const cached = this.diagnostics.get(key);
+    if (cached) return Promise.resolve(cached);
+    return new Promise<Json[]>((resolve,reject) => this.waiting.set(key,{resolve,reject}));
   }
 
   stop(reason = Error('语言服务关闭')) {
     if (this.failure) return;
     this.failure = reason;
-    clearTimeout(this.timer);
     this.signal?.removeEventListener('abort',this.abort);
     for (const cb of this.pending.values()) cb.reject(reason);
     this.pending.clear();
-    this.errorListener?.(reason);
-    if (this.child.exitCode==null && !this.child.killed) this.child.kill();
+    for (const cb of this.waiting.values()) cb.reject(reason);
+    this.waiting.clear();
+    this.termination = killProcessTree(this.child).then(() => this.closed);
+    void this.termination.catch(error => console.error('LSP cleanup failed', error));
   }
 
   async close() {
-    if (this.failure) return;
-    try {
-      await Promise.race([this.request('shutdown',null),new Promise(resolve=>setTimeout(resolve,300))]);
-      this.notify('exit',{});
-    } finally { this.stop(); }
+    this.stop();
+    await this.termination;
   }
 }

@@ -5,15 +5,9 @@ type SymbolEntry = {name:string; kind:string; line:number; signature:string; con
 export class Outline {
   readonly symbols:SymbolEntry[] = [];
   readonly imports = new Set<string>();
-  truncated = false;
 
   add(kind:string, name:string, line:number, header:string, containerName?:string) {
-    if (this.symbols.length >= 40) {
-      this.truncated = true;
-      return;
-    }
-    const compact = header.replace(/\s+/g,' ').trim().replace(/;$/,'');
-    const signature = compact.length > 180 ? compact.slice(0,179) + '…' : compact;
+    const signature = header.replace(/\s+/g,' ').trim().replace(/;$/,'');
     this.symbols.push({kind,name,line,signature,...(containerName && {containerName})});
   }
 }

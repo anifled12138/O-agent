@@ -1,3 +1,5 @@
+export * from './process-tree.js';
+export * from './deadline.js';
 export * from './event-store.js';
 export * from './scope.js';
 export * from './service-registry.js';

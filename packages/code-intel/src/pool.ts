@@ -91,7 +91,7 @@ export class WorktreePool implements WorktreePoolService {
 
   private get(dir:string) {
     const tree = this.registry.find(path.resolve(dir));
-    if (!tree || tree.path !== path.join(path.dirname(tree.workspaceDir),'o-wt-'+tree.id)) throw Error('未知工作树');
+    if (!tree || path.relative(tree.path, path.join(path.dirname(tree.workspaceDir),'o-wt-'+tree.id)) || path.relative(tree.path, path.resolve(dir))) throw Error('未知工作树');
     return tree;
   }
 

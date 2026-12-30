@@ -119,6 +119,17 @@ it('reports host isolation honestly and blocks unattended writes without a polic
     await cleanup();
   }
 });
+it('does not create a missing workspace or register a background process when opening the log fails', async () => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const missing = path.join(ctx.workspaceDir, 'missing');
+    await expect(lease.invoke('manage_process', { action: 'start', command: 'echo ready' },
+      { ...ctx, workspaceDir: missing })).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await fs.readdir(ctx.workspaceDir)).toEqual([]);
+    expect((await lease.invoke('manage_process', { action: 'list' }, ctx)).output).toEqual({ processes: [] });
+  } finally { await cleanup(); }
+});
+
 it('streams foreground output and isolates process handles across sessions', async () => {
   const { ctx, lease, cleanup } = await fixture();
   try {
@@ -146,4 +157,55 @@ it('streams foreground output and isolates process handles across sessions', asy
   } finally {
     await cleanup();
   }
+});
+
+it('streams a large command through plain text artifacts and finds late matches', async () => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    await fs.writeFile(path.join(ctx.workspaceDir, 'generate.cjs'), [
+      "process.stdout.write('header\\n' + ('x'.repeat(1024) + '\\n').repeat(5000));",
+      "process.stdout.write('y'.repeat(2000) + 'needle-at-end\\n');",
+      "process.stderr.write('warning\\n');",
+    ].join('\n'));
+    const result = await lease.invoke('run_command', { command: 'node generate.cjs', timeoutMs: 900001 }, ctx);
+    expect(result.output).toMatchObject({ exitCode: 0, truncated: true });
+    expect(result.artifactOutput).toMatch(/^# Metadata\n[\s\S]*\n# STDOUT\nheader\r?\n/);
+    expect(result.artifactOutput).toMatch(/needle-at-end\r?\n\n# STDERR\nwarning/);
+    const file = '.o-artifacts/command.txt';
+    await fs.mkdir(path.join(ctx.workspaceDir, '.o-artifacts'));
+    await fs.writeFile(path.join(ctx.workspaceDir, file), result.artifactOutput!);
+    const result2 = await lease.invoke('grep_search', { query: 'needle-at-end', path: '.o-artifacts' }, ctx);
+    expect(result2.output).toMatchObject({ matches: [{ path: file, text: expect.stringContaining('needle-at-end') }],
+      skippedFiles: 0, readErrors: [] });
+    const bg = await lease.invoke('manage_process', { action: 'start', command: 'node generate.cjs', waitMs: 10000 }, ctx);
+    expect(bg.output).toMatchObject({ closed: true, truncated: true, exitCode: 0 });
+    const log = await fs.readFile(path.join(ctx.workspaceDir, String(bg.output.logPath)));
+    expect(bg.output.totalBytes).toBe(log.length);
+    expect(log.toString()).toContain('header');
+    expect(log.toString()).toContain('needle-at-end');
+  } finally { await cleanup(); }
+});
+
+it('scans raw bytes beyond 10 MiB with exact line cursors and rejects inverted ranges and binary data', async () => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const data = Buffer.from(('a'.repeat(1024) + '\r\n').repeat(11000) + '中文\r\nlast\n');
+    const file = path.join(ctx.workspaceDir, 'large');
+    await fs.writeFile(file, data);
+    const args = { path: 'large', startLine: 11001, endLine: 11002 };
+    const { output } = await lease.invoke('read_file', args, ctx);
+    expect(output).toMatchObject({ content: '中文\nlast', bytes: data.length, totalLines: 11003 });
+    await expect(lease.invoke('read_file', { path: 'large', startLine: 11004 }, ctx)).rejects.toThrow(/EOF/);
+    const edited = await lease.invoke('edit_file', { path: 'large', target: 'last', replacement: 'new',
+      expectedDigest: output.digest }, ctx);
+    expect((await lease.invoke('read_file', args, ctx)).output).toMatchObject({
+      content: '中文\nnew', digest: edited.output.digest,
+    });
+    await fs.writeFile(file, 'test\0binary');
+    for (const tool of ['read_file', 'write_file', 'edit_file']) {
+      await expect(lease.invoke(tool, { path: 'large', content: '', target: 'test', replacement: '' }, ctx))
+        .rejects.toThrow(/Binary/);
+    }
+    expect(await fs.readFile(file, 'utf8')).toBe('test\0binary');
+  } finally { await cleanup(); }
 });

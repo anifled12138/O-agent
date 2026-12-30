@@ -1,5 +1,6 @@
 import type { KernelPlugin } from '../microkernel.js';
-import { makeCoreContract } from './shared.js';
+import { readWebText, webTimeoutMs } from './web-fetch.js';
+import { inlineBudget, previewRows, makeCoreContract } from './shared.js';
 
 export type WebSearchProviderKind = 'deepseek' | 'exa' | 'tavily' | 'custom';
 
@@ -21,6 +22,8 @@ export interface WebSearchResultItem {
 
 export interface WebSearchResponse {
   provider: string;
+  queryTruncated?: boolean;
+  originalQuery?: string;
   query: string;
   results: WebSearchResultItem[];
 }
@@ -29,10 +32,10 @@ export const DEEPSEEK_SEARCH_URL = 'https://api.deepseek.com/v1/tools/search';
 export const EXA_SEARCH_URL = 'https://api.exa.ai/search';
 export const TAVILY_SEARCH_URL = 'https://api.tavily.com/search';
 
-const MAX_QUERY_LEN = 2048;
+// DeepSeek search request field limit, counted in Unicode code points.
 const DEEPSEEK_MAX_QUERY_CHARS = 128;
+// Shared search contract follows Tavily's max_results upper bound.
 const MAX_RESULTS = 20;
-const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 function sanitizeUrl(raw: string): string | null {
   try {
@@ -59,14 +62,8 @@ async function searchWithDeepSeek(
   signal?: AbortSignal,
 ): Promise<WebSearchResponse> {
   const safeQuery = Array.from(query).slice(0, DEEPSEEK_MAX_QUERY_CHARS).join('').trim();
-  const count = Math.min(Math.max(limit, 1), 50);
+  const count = limit;
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15_000);
-  const onAbort = () => ctrl.abort();
-  signal?.addEventListener('abort', onAbort, { once: true });
-
-  try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -79,18 +76,15 @@ async function searchWithDeepSeek(
         count,
         need_content: false,
       }),
-      signal: ctrl.signal,
+      redirect: 'error', signal,
     });
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > MAX_BODY_BYTES) {
-      throw new Error('DeepSeek Search 响应体积超过 2 MiB 上限');
-    }
+    const buf = await readWebText(res);
 
     if (!res.ok) {
       let detail = '';
       try {
-        const errJson = JSON.parse(buf.toString('utf8')) as { error?: { message?: string } };
+        const errJson = JSON.parse(buf) as { error?: { message?: string } };
         detail = errJson.error?.message ? `（${errJson.error.message}）` : '';
       } catch {
         // ignore
@@ -107,7 +101,7 @@ async function searchWithDeepSeek(
       throw new Error(`DeepSeek Search 返回 HTTP ${res.status}${detail}`);
     }
 
-    const parsed = JSON.parse(buf.toString('utf8')) as {
+    const parsed = JSON.parse(buf) as {
       results?: Array<{
         title?: string;
         url?: string;
@@ -124,13 +118,13 @@ async function searchWithDeepSeek(
     const results: WebSearchResultItem[] = [];
     for (const item of parsed.results ?? []) {
       const cleanUrl = item.url ? sanitizeUrl(item.url) : null;
-      const title = String(item.title ?? '').trim().slice(0, 4000);
+      const title = String(item.title ?? '').trim();
       if (!cleanUrl || !title) continue;
       const snippets: string[] = [];
-      if (item.summary?.trim()) snippets.push(item.summary.trim().slice(0, 3000));
-      else if (item.snippet?.trim()) snippets.push(item.snippet.trim().slice(0, 3000));
-      if (item.content?.trim() && snippets.length < 2) {
-        snippets.push(item.content.trim().slice(0, 3000));
+      if (item.summary?.trim()) snippets.push(item.summary.trim());
+      else if (item.snippet?.trim()) snippets.push(item.snippet.trim());
+      if (item.content?.trim()) {
+        snippets.push(item.content.trim());
       }
       results.push({
         title,
@@ -144,11 +138,8 @@ async function searchWithDeepSeek(
       if (results.length >= count) break;
     }
 
-    return { provider: 'DeepSeek Search', query: safeQuery, results };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-  }
+    return { provider: 'DeepSeek Search', query: safeQuery, queryTruncated: safeQuery !== query,
+      originalQuery: safeQuery !== query ? query : undefined, results };
 }
 
 /**
@@ -161,12 +152,6 @@ async function searchWithExa(
   endpoint = EXA_SEARCH_URL,
   signal?: AbortSignal,
 ): Promise<WebSearchResponse> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15_000);
-  const onAbort = () => ctrl.abort();
-  signal?.addEventListener('abort', onAbort, { once: true });
-
-  try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -176,18 +161,14 @@ async function searchWithExa(
       },
       body: JSON.stringify({
         query,
-        numResults: Math.min(limit, 10),
+        numResults: limit,
         type: 'auto',
         contents: { highlights: true },
       }),
-      redirect: 'error',
-      signal: ctrl.signal,
+      redirect: 'error', signal,
     });
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > MAX_BODY_BYTES) {
-      throw new Error('Exa Search 响应体积超过 2 MiB 上限');
-    }
+    const buf = await readWebText(res);
 
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
@@ -205,14 +186,14 @@ async function searchWithExa(
       throw new Error(`Exa Search 返回 HTTP ${res.status}`);
     }
 
-    const parsed = JSON.parse(buf.toString('utf8')) as {
+    const parsed = JSON.parse(buf) as {
       results?: Array<{ url?: string; title?: string; text?: string; highlights?: string[] }>;
     };
 
     const results: WebSearchResultItem[] = [];
     for (const item of parsed.results ?? []) {
       const cleanUrl = item.url ? sanitizeUrl(item.url) : null;
-      const title = String(item.title ?? '').trim().slice(0, 4000);
+      const title = String(item.title ?? '').trim();
       if (!cleanUrl || !title) continue;
       const candidates =
         Array.isArray(item.highlights) && item.highlights.length > 0
@@ -221,18 +202,14 @@ async function searchWithExa(
             ? [item.text]
             : [];
       const snippets = candidates
-        .map((s) => String(s).trim().slice(0, 3000))
+        .map((s) => String(s).trim())
         .filter(Boolean)
-        .slice(0, 3);
+        ;
       results.push({ title, url: cleanUrl, snippets });
       if (results.length >= limit) break;
     }
 
     return { provider: 'Exa Search', query, results };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-  }
 }
 
 /**
@@ -245,38 +222,29 @@ async function searchWithTavily(
   endpoint = TAVILY_SEARCH_URL,
   signal?: AbortSignal,
 ): Promise<WebSearchResponse> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15_000);
-  const onAbort = () => ctrl.abort();
-  signal?.addEventListener('abort', onAbort, { once: true });
-
-  try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ api_key: apiKey, query, max_results: Math.min(limit, 10) }),
-      signal: ctrl.signal,
+      body: JSON.stringify({ api_key: apiKey, query, max_results: limit }),
+      redirect: 'error', signal,
     });
     if (!res.ok) {
+      await res.body?.cancel();
       throw new Error(`Tavily Search 返回 HTTP ${res.status}`);
     }
-    const parsed = (await res.json()) as {
+    const parsed = JSON.parse(await readWebText(res)) as {
       results?: Array<{ title?: string; url?: string; content?: string }>;
     };
     const results: WebSearchResultItem[] = [];
     for (const item of parsed.results ?? []) {
       const cleanUrl = item.url ? sanitizeUrl(item.url) : null;
-      const title = String(item.title ?? '').trim().slice(0, 4000);
+      const title = String(item.title ?? '').trim();
       if (!cleanUrl || !title) continue;
-      const snippet = String(item.content ?? '').trim().slice(0, 3000);
+      const snippet = String(item.content ?? '').trim();
       results.push({ title, url: cleanUrl, snippets: snippet ? [snippet] : [] });
       if (results.length >= limit) break;
     }
     return { provider: 'Tavily Search', query, results };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-  }
 }
 
 export async function executeWebSearch(
@@ -287,8 +255,12 @@ export async function executeWebSearch(
 ): Promise<WebSearchResponse> {
   const query = rawQuery.trim();
   if (!query) throw new Error('搜索关键词 query 不能为空');
-  if (query.length > MAX_QUERY_LEN) throw new Error(`搜索关键词不能超过 ${MAX_QUERY_LEN} 字符`);
-  const limit = Math.min(Math.max(Math.floor(Number(rawLimit) || 5), 1), MAX_RESULTS);
+  if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > MAX_RESULTS)
+    throw new RangeError('limit must be between 1 and ' + MAX_RESULTS);
+  const limit = rawLimit;
+  const timeout = AbortSignal.timeout(webTimeoutMs);
+  signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  signal.throwIfAborted();
   if (!config.apiKey?.trim()) {
     throw new Error('联网搜索插件尚未配置 API Key，请先在「工具与扩展 → 基座插件 → 联网搜索」中配置或复用 DeepSeek 密钥');
   }
@@ -342,19 +314,21 @@ export function createWebSearchPlugin(getConfig: () => WebSearchConfig): KernelP
           inputSchema: {
             type: 'object',
             properties: {
-              query: { type: 'string', description: '简洁的公开网络检索词（建议 128 字以内，禁止包含隐私或密钥）' },
+              query: { type: 'string', description: '简洁的公开网络检索词（DeepSeek 截取前 128 字并标记 queryTruncated，禁止包含隐私或密钥）' },
               limit: { type: 'integer', description: '返回结果数，默认 5，最大 20' },
             },
             required: ['query'],
           },
-          timeoutMs: 20000,
+          timeoutMs: webTimeoutMs,
         }),
         async (args, ctx) => {
           const cfg = getConfig();
           const res = await executeWebSearch(cfg, String(args.query ?? ''), Number(args.limit ?? 5), ctx.signal);
+          const page = previewRows(res.results, inlineBudget(ctx));
           return {
-            output: { ...res },
-            summary: `联网搜索 "${res.query.slice(0, 32)}"（${res.results.length} 条结果 · ${res.provider}）`,
+            output: { ...res, results: page.items, truncated: page.truncated },
+            artifactOutput: page.artifactOutput,
+            summary: `联网搜索 "${res.query}"（${res.results.length} 条结果，${res.provider}）`,
           };
         },
       );

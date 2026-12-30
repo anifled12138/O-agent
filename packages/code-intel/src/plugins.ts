@@ -1,4 +1,4 @@
-import { makeCoreContract, type CapabilityExecutionContext, type KernelPlugin, type Microkernel, type Scope } from '@harness/kernel';
+import { inlineBudget, makeCoreContract, type CapabilityExecutionContext, type KernelPlugin, type Microkernel, type Scope } from '@harness/kernel';
 import type { JsonSchema } from '@harness/protocol';
 import { gitBranch, gitCommit, gitDiff, gitStatus, revertFile } from './git.js';
 import { applyPatch } from './patch.js';
@@ -19,8 +19,29 @@ function register(kernel:Microkernel, scope:Scope, pluginId:string) {
       effectClass:write?'irreversible':'read_only',inputSchema:{type:'object',properties,required,additionalProperties:false}});
     kernel.registerScopedCapability(scope,contract,async(args,ctx)=>{
       ctx.signal?.throwIfAborted();
-      const output = await run(args,ctx);
-      return {output:{...output}};
+      const result: Record<string,unknown> = {...await run(args,ctx)};
+      const { artifactOutput, ...output } = result;
+      const budget = inlineBudget(ctx);
+      const full = typeof artifactOutput === 'string' ? artifactOutput : undefined;
+      const json = JSON.stringify(output);
+      if (write || json.length <= budget) return {output,artifactOutput:full};
+      // Keep large single-file hunks and symbol lists in the artifact too.
+      // The tool preview retains the result shape and explicit counts.
+      const preview: Record<string,unknown> = {...output,truncated:true};
+      let remaining = budget;
+      for (const [key,value] of Object.entries(output)) {
+        if (Array.isArray(value)) {
+          const rows:unknown[] = [];
+          for (const item of value) {
+            remaining -= JSON.stringify(item).length + 1;
+            if (remaining < 0) break;
+            rows.push(item);
+          }
+          preview[key] = rows;
+          preview[key+'Count'] = value.length;
+        } else if (typeof value === 'string' && value.length > budget) preview[key] = value.slice(0,budget);
+      }
+      return {output:preview,artifactOutput:full ?? JSON.stringify(output,null,2)};
     });
   };
 }
@@ -29,7 +50,7 @@ export function createPatchPlugin(setup?:Setup):KernelPlugin {
   return {id:'core:patch',name:'多文件补丁',setup(kernel,scope) {
     setup?.(scope);
     register(kernel,scope,'core:patch')('apply_patch',
-      '应用 UTF-8 统一 diff，使用 --- a/path、+++ b/path、@@ 行号区块，新增或删除用 /dev/null。允许唯一上下文漂移，失败回滚。最多 100 文件。',
+      '应用 UTF-8 统一 diff，使用 --- a/path、+++ b/path、@@ 行号区块，新增或删除用 /dev/null。允许唯一上下文漂移，失败回滚。支持空文件、Git 引号路径及重命名和复制头，忽略模式变更。',
       {patch:text},['patch'],(a,c)=>applyPatch(c.workspaceDir,a.patch as string,c),true);
   }};
 }
@@ -46,13 +67,13 @@ export function createGitPlugin(registry: TreeRegistry, setup?:Setup):KernelPlug
     const tool = register(kernel,scope,'core:git');
     tool('git_status','读取 Git 分支、领先落后数以及暂存、未暂存和未跟踪文件。',{},[],
       (_,c)=>gitStatus(c.workspaceDir));
-    tool('git_diff','比较 HEAD 与工作区，返回逐文件 hunks 和行号，含未跟踪文件。大输出标记 truncated。',
+    tool('git_diff','工作区相对 HEAD 的差异和行号，含未跟踪文件。truncated 时另存完整差异。',
       {path:text},[],async(a,c)=>{
         const files = await gitDiff(c.workspaceDir,a.path as string|undefined);
         for (const f of files) c.onAccess?.('read',f.relPath);
         return {files};
       });
-    tool('git_revert_file','将单个受跟踪文件及其暂存区恢复至 HEAD，会丢弃本地修改。',{path:text},['path'],
+    tool('git_revert_file','将单个受跟踪文件及其暂存区恢复至 HEAD，会丢弃本地修改。首次提交前仅取消暂存并保留工作区内容。',{path:text},['path'],
       async(a,c)=>{
         const result = await revertFile(c.workspaceDir,a.path);
         for (const rel of result.paths) c.onAccess?.('write',rel);
@@ -72,14 +93,18 @@ export function createLspPlugin(setup?:(scope:Scope,service:LanguageService)=>vo
     scope.effect('stop language servers',()=>service.dispose());
     setup?.(scope,service);
     const tool = register(kernel,scope,'core:lsp');
-    tool('repo_map','按引用排名列出 TS/JS AST 和 Python、Go、Rust 符号。前 200 文件，每文件 ≤512000 字节、40 个符号。',{},[],
-      (_,c)=>repoMap(c.workspaceDir,rel=>c.onAccess?.('read',rel)));
-    tool('lsp_diagnostics','检查当前文件或 paths 列表的诊断，最多 4 个文件。未安装语言服务时返回不可用状态。',
+    tool('repo_map','按引用排名列出 TS/JS、Python、Go、Rust 符号。超出预览另存全图。',
+      {path:text,maxFiles:{type:'integer'},maxSymbolsPerFile:{type:'integer'}},[],
+      (a,c)=>repoMap(c.workspaceDir,rel=>c.onAccess?.('read',rel),{
+        path:a.path as string|undefined,maxFiles:a.maxFiles as number|undefined,
+        maxSymbolsPerFile:a.maxSymbolsPerFile as number|undefined,signal:c.signal,
+      }));
+    tool('lsp_diagnostics','文件诊断，区分 unavailable 和 error。超长另存。',
       {path:text,paths},[],(a,c)=>{
         const list = a.path ? [a.path as string] : a.paths as string[]|undefined;
         return service.inspect(c.workspaceDir,list,c.signal);
       });
-    tool('lsp_workspace_symbols','按名称搜索工作区符号。前 200 个源文件用于识别语言，默认返回 50 条，上限 200。行列从 1 开始，unavailable 列出不可用的服务。',
+    tool('lsp_workspace_symbols','按名称搜索工作区符号。根据项目清单和源文件识别语言，limit 控制预览。行列从 1 开始，unavailable 列出不可用的服务。',
       {query:text,limit:{type:'integer'}},['query'],
       (a,c)=>service.workspaceSymbols(c.workspaceDir,a.query as string,a.limit as number|undefined,c.signal));
     const cursor = {path:text,line:{type:'integer'},column:{type:'integer'}} satisfies Record<string,JsonSchema>;
@@ -87,7 +112,7 @@ export function createLspPlugin(setup?:(scope:Scope,service:LanguageService)=>vo
       cursor,['path','line','column'],
       (a,c)=>service.hover(c.workspaceDir,a.path as string,Number(a.line),Number(a.column),c.signal));
     for (const kind of ['definition','references'] as const) {
-      tool('lsp_'+kind,'查找工作区内'+(kind==='definition'?'定义':'引用')+'，行列从 1 开始，最多 200 个结果。',
+      tool('lsp_'+kind,'查工作区'+(kind==='definition'?'定义':'引用')+'，行列从 1 起。超长另存。',
         cursor,['path','line','column'],
         (a,c)=>service.query(c.workspaceDir,a.path as string,kind,Number(a.line),Number(a.column),c.signal));
     }
