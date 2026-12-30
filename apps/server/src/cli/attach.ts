@@ -154,7 +154,7 @@ export class LiveDesktopClient {
   ): Promise<void> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.endpoint.token) headers.Authorization = `Bearer ${this.endpoint.token}`;
-    const res = await fetch(`${this.endpoint.url}/api/v2/sessions/${encodeURIComponent(sessionId)}/messages/stream`, {
+    const res = await fetch(`${this.endpoint.url}/api/v2/sessions/${encodeURIComponent(sessionId)}/chat`, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
