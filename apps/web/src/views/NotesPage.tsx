@@ -159,9 +159,9 @@ export function NotesPage({
       >
         {/* Create Memory Card Form */}
         {creatingMem && (
-          <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/60 bg-white dark:bg-[#16161a] p-5 space-y-3 text-xs shadow-sm">
+          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#16161a] p-5 space-y-3 text-xs shadow-sm">
             <div className="flex items-center justify-between font-semibold text-sm">
-              <span>新增结构化记忆卡片</span>
+              <span>新增记忆</span>
               <button type="button" onClick={() => setCreatingMem(false)} className="text-zinc-400">
                 <X className="w-4 h-4" />
               </button>
@@ -172,31 +172,31 @@ export function NotesPage({
                 onChange={(e) => setNewMemKind(e.target.value as MemoryCardKind)}
                 className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2"
               >
-                <option value="preference">用户习惯 (preference)</option>
-                <option value="fact">项目事实 (fact)</option>
-                <option value="decision">架构决策 (decision)</option>
-                <option value="pitfall">避坑规则 (pitfall)</option>
-                <option value="sop">常用流程 (sop)</option>
+                <option value="preference">用户习惯</option>
+                <option value="fact">项目事实</option>
+                <option value="decision">架构决策</option>
+                <option value="pitfall">避坑规则</option>
+                <option value="sop">常用流程</option>
               </select>
               <select
                 value={newMemScope}
                 onChange={(e) => setNewMemScope(e.target.value as MemoryScope)}
                 className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2"
               >
-                <option value="user">用户全局 (user)</option>
-                {activeWorkspaceDir && <option value="project">项目共享 (project)</option>}
-                {activeWorkspaceDir && <option value="workspace">当前 Worktree (workspace)</option>}
+                <option value="user">用户全局</option>
+                {activeWorkspaceDir && <option value="project">项目共享</option>}
+                {activeWorkspaceDir && <option value="workspace">当前工作区</option>}
               </select>
               <input
                 value={newMemSubject}
                 onChange={(e) => setNewMemSubject(e.target.value)}
-                placeholder="主题 Subject（可选，用于冲突识别）"
+                placeholder="主题（可选）"
                 className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
               />
               <input
                 value={newMemPredicate}
                 onChange={(e) => setNewMemPredicate(e.target.value)}
-                placeholder="属性 Predicate（可选，如 framework）"
+                placeholder="属性（可选）"
                 className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
               />
             </div>
@@ -204,13 +204,13 @@ export function NotesPage({
               <input
                 value={newMemTitle}
                 onChange={(e) => setNewMemTitle(e.target.value)}
-                placeholder="记忆标题（例如：后端 HTTP 框架采用 Hono）"
+                placeholder="标题"
                 className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
               />
               <input
                 value={newMemTags}
                 onChange={(e) => setNewMemTags(e.target.value)}
-                placeholder="标签（逗号分隔，例如：backend, hono）"
+                placeholder="标签（逗号分隔）"
                 className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2"
               />
             </div>
@@ -218,7 +218,7 @@ export function NotesPage({
               value={newMemContent}
               onChange={(e) => setNewMemContent(e.target.value)}
               rows={3}
-              placeholder="记忆正文内容（落盘前会自动过滤 Bearer / Secret 等敏感凭据）..."
+              placeholder="记忆内容..."
               className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent p-3"
             />
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -227,17 +227,17 @@ export function NotesPage({
                   type="checkbox"
                   checked={newMemPinned}
                   onChange={(e) => setNewMemPinned(e.target.checked)}
-                  className="rounded"
+                  className="rounded accent-zinc-900 dark:accent-zinc-100"
                 />
-                <span>置顶为 L1 核心记忆（常驻 System Prompt 前缀，不建议勾选过多以保持在 400 Token 内）</span>
+                <span>置顶为 L1 常驻记忆</span>
               </label>
               <button
                 type="button"
                 disabled={!newMemTitle.trim() || !newMemContent.trim()}
                 onClick={() => void handleSaveMemory()}
-                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+                className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
               >
-                保存记忆卡片
+                保存
               </button>
             </div>
           </div>
@@ -307,10 +307,10 @@ export function NotesPage({
                     <button
                       type="button"
                       onClick={() => void handleDecideInbox(item.id, 'accept')}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium"
                     >
                       <Check className="w-3.5 h-3.5" />
-                      一键采纳转正
+                      采纳
                     </button>
                   </div>
                 )}

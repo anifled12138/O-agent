@@ -141,10 +141,10 @@ export function ToolTabs({
               type="button"
               disabled={migratingLegacy}
               onClick={() => void handleMigrateLegacyTools()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 font-medium disabled:opacity-40"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 font-medium disabled:opacity-40"
             >
               <ArrowUpCircle className="w-3.5 h-3.5" />
-              {migratingLegacy ? '升级中...' : '升级旧工具为插件包'}
+              {migratingLegacy ? '升级中...' : '升级旧工具'}
             </button>
           )}
 

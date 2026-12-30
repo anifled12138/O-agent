@@ -14,7 +14,7 @@ const BrowserPane = lazy(() => import('../BrowserPane'));
 const TABS: Array<{ id: BuiltinDrawerTab; label: string; icon: typeof Globe }> = [
   { id: 'changes', label: '变更', icon: GitCompareArrows },
   { id: 'browser', label: '浏览器', icon: Globe },
-  { id: 'tasks', label: '进程与代理', icon: Terminal },
+  { id: 'tasks', label: '进程', icon: Terminal },
   { id: 'insights', label: '洞察', icon: Activity },
 ];
 
@@ -119,8 +119,8 @@ export function RightDrawer({
                 onClick={() => onSelectTab(tabKey)}
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition ${
                   active
-                    ? 'bg-indigo-600 text-white shadow-2xs'
-                    : 'bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40'
+                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-2xs'
+                    : 'bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                 }`}
                 title={`${panel.pluginName} (${panel.pluginId} v${panel.version})`}
               >

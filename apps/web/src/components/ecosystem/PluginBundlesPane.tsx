@@ -342,7 +342,7 @@ export function PluginBundlesPane({
                 type="button"
                 disabled={!importJson.trim() || busyAction}
                 onClick={() => void handlePreviewImport()}
-                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+                className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
               >
                 {busyAction ? '校验中...' : '校验权限并安装'}
               </button>
@@ -444,7 +444,7 @@ export function PluginBundlesPane({
                       diff: selected.pendingUpgrade!.permissionDiff,
                     })
                   }
-                  className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-medium shrink-0"
+                  className="px-3.5 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium shrink-0"
                 >
                   查看权限 Diff 并审批
                 </button>
@@ -520,8 +520,8 @@ export function PluginBundlesPane({
                 <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-4 space-y-3 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-900 dark:text-zinc-100">
-                      <Database className="w-4 h-4 text-indigo-500" />
-                      插件私有 KV 存储空间
+                      <Database className="w-4 h-4 text-zinc-500" />
+                      插件私有 KV 存储
                     </span>
                     <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
                       {formatBytes(selected.kvBytesUsed)} / {formatBytes(selected.kvQuotaBytes)}
@@ -529,7 +529,7 @@ export function PluginBundlesPane({
                   </div>
                   <div className="h-2 rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">
                     <div
-                      className="h-full bg-indigo-500 rounded-full"
+                      className="h-full bg-zinc-900 dark:bg-zinc-100 rounded-full"
                       style={{
                         width: `${Math.min(100, Math.max(2, (selected.kvBytesUsed / Math.max(1, selected.kvQuotaBytes)) * 100))}%`,
                       }}
@@ -569,7 +569,7 @@ export function PluginBundlesPane({
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">{p.title}</span>
                         <div className="flex items-center gap-1.5">
-                          <span className="px-2 py-0.5 rounded bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 font-mono text-[10px]">
+                          <span className="px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 font-mono text-[10px]">
                             slot: {p.slot}
                           </span>
                           <span className="px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 font-mono text-[10px]">

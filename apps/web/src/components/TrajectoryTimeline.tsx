@@ -83,12 +83,12 @@ function formatTokens(n: number): string {
 }
 
 const TONE_BADGE: Record<NonNullable<TimelineNode['statusTone']>, string> = {
-  emerald: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
-  indigo: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
-  amber: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
-  rose: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
-  violet: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
-  sky: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
+  emerald: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  indigo: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300',
+  amber: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
+  rose: 'bg-rose-500/12 text-rose-700 dark:text-rose-300',
+  violet: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300',
+  sky: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300',
   zinc: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300',
 };
 
@@ -103,41 +103,41 @@ function NodeIcon({ node }: { node: TimelineNode }) {
       );
     case 'assistant':
       return (
-        <span className={`${base} bg-indigo-500/15 text-indigo-600 dark:text-indigo-300`}>
+        <span className={`${base} bg-zinc-200/90 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200`}>
           <Sparkles className="w-3.5 h-3.5" />
         </span>
       );
     case 'tool_ok':
       return (
-        <span className={`${base} bg-emerald-500/15 text-emerald-600 dark:text-emerald-400`}>
+        <span className={`${base} bg-zinc-100 dark:bg-zinc-800 text-emerald-600 dark:text-emerald-400`}>
           <Wrench className="w-3.5 h-3.5" />
         </span>
       );
     case 'tool_err':
       return (
-        <span className={`${base} bg-rose-500/15 text-rose-600 dark:text-rose-400`}>
+        <span className={`${base} bg-rose-500/12 text-rose-600 dark:text-rose-400`}>
           <AlertTriangle className="w-3.5 h-3.5" />
         </span>
       );
     case 'branch':
       return (
-        <span className={`${base} bg-violet-500/15 text-violet-600 dark:text-violet-300`}>
+        <span className={`${base} bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200`}>
           <GitBranch className="w-3.5 h-3.5" />
         </span>
       );
     case 'verification':
       return node.statusTone === 'emerald' ? (
-        <span className={`${base} bg-emerald-500/15 text-emerald-600 dark:text-emerald-400`}>
+        <span className={`${base} bg-emerald-500/12 text-emerald-600 dark:text-emerald-400`}>
           <ShieldCheck className="w-3.5 h-3.5" />
         </span>
       ) : (
-        <span className={`${base} bg-rose-500/15 text-rose-600 dark:text-rose-400`}>
+        <span className={`${base} bg-rose-500/12 text-rose-600 dark:text-rose-400`}>
           <ShieldAlert className="w-3.5 h-3.5" />
         </span>
       );
     case 'async_task':
       return (
-        <span className={`${base} bg-sky-500/15 text-sky-600 dark:text-sky-300`}>
+        <span className={`${base} bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200`}>
           <Cpu className="w-3.5 h-3.5" />
         </span>
       );
@@ -551,8 +551,8 @@ export function TrajectoryTimeline({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索工具、文件路径、报错或分支..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs focus:outline-none focus:border-indigo-500"
+              placeholder="搜索工具、文件或分支..."
+              className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-500"
             />
           </div>
         </div>
@@ -586,7 +586,7 @@ export function TrajectoryTimeline({
                       <div
                         className={`flex-1 min-w-0 rounded-xl border p-3 transition ${
                           isSelected
-                            ? 'border-indigo-500/70 bg-indigo-50/40 dark:bg-indigo-950/25 shadow-2xs'
+                            ? 'border-zinc-900 dark:border-zinc-200 bg-zinc-50 dark:bg-zinc-800/70 shadow-2xs'
                             : 'border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 hover:border-zinc-300 dark:hover:border-zinc-700'
                         }`}
                       >
@@ -624,12 +624,12 @@ export function TrajectoryTimeline({
                           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-zinc-400 font-mono">
                             {node.durationMs !== undefined && <span>{node.durationMs}ms</span>}
                             {node.branchId && node.branchId !== 'main' && (
-                              <span className="px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-600 dark:text-violet-300">
+                              <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                                 分支 {node.branchId.slice(0, 10)}
                               </span>
                             )}
                             {node.artifactRelPath && (
-                              <span className="text-indigo-500 dark:text-indigo-400">含关联产物</span>
+                              <span className="text-zinc-500 dark:text-zinc-400">含产物</span>
                             )}
                           </div>
                         )}
@@ -694,8 +694,8 @@ export function TrajectoryTimeline({
                         }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
                       >
-                        <FileCode2 className="w-3.5 h-3.5 text-indigo-500" />
-                        打开关联产物
+                        <FileCode2 className="w-3.5 h-3.5 text-zinc-500" />
+                        打开产物
                       </button>
                     )}
                   </div>

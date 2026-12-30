@@ -90,25 +90,20 @@ export function SettingsPage({
   }, [section, activePluginSettingsPanel]);
 
   const navItems: Array<{ id: BuiltinSettingsSection; label: string; icon: typeof KeyRound }> = [
-    { id: 'models', label: '模型与供应商', icon: KeyRound },
-    { id: 'devices', label: '连接设备', icon: Server },
-    { id: 'automations', label: '定时自动化', icon: Clock },
-    { id: 'notifications', label: '通知与触发器', icon: Bell },
-    { id: 'ops', label: '运行监控', icon: Cpu },
-    { id: 'backup', label: '备份与迁移', icon: Archive },
-    { id: 'eval', label: '评测与健康', icon: Activity },
+    { id: 'models', label: '模型', icon: KeyRound },
+    { id: 'devices', label: '设备', icon: Server },
+    { id: 'automations', label: '定时', icon: Clock },
+    { id: 'notifications', label: '通知', icon: Bell },
+    { id: 'ops', label: '监控', icon: Cpu },
+    { id: 'backup', label: '备份', icon: Archive },
+    { id: 'eval', label: '评测', icon: Activity },
   ];
 
   return (
     <div className="max-w-5xl w-full mx-auto px-6 py-7 space-y-6">
       {/* Header + Clean Section Switcher */}
       <div className="space-y-3">
-        <div>
-          <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">设置与平台运维</h1>
-          <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-0.5">
-            管理多模型供应商、桌面/云端设备互联、飞书/Telegram/企业微信通知与入站触发器、模型用量与缓存命中统计以及一键备份轮换。
-          </p>
-        </div>
+        <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">设置</h1>
 
         <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-xs w-fit max-w-full">
           {navItems.map(({ id, label, icon: Icon }) => (
@@ -137,8 +132,8 @@ export function SettingsPage({
                 onClick={() => setSection(key)}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
                   section === key
-                    ? 'bg-indigo-600 text-white shadow-2xs'
-                    : 'text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/10'
+                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-2xs'
+                    : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-zinc-800'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />

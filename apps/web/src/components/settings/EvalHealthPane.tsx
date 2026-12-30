@@ -56,7 +56,7 @@ export function EvalHealthPane({
     <div className="space-y-5">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold">部署环境体检与 E2E 黄金闭环评测</span>
+          <span className="text-sm font-semibold">环境体检与评测</span>
         </div>
         <button
           type="button"
@@ -123,10 +123,10 @@ export function EvalHealthPane({
                   type="button"
                   disabled={runningSuiteId === suite.id}
                   onClick={() => void handleRunSuite(suite.id)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  {runningSuiteId === suite.id ? '运行中...' : '立即运行基准'}
+                  {runningSuiteId === suite.id ? '运行中...' : '运行评测'}
                 </button>
               )}
             </div>

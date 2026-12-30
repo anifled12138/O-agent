@@ -90,7 +90,7 @@ export function McpInspector({
                               : 'bg-zinc-300 dark:bg-zinc-700'
                         }`}
                       />
-                      <Plug className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <Plug className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                       <span className="text-xs font-medium truncate">{m.name}</span>
                     </span>
                     <span className="text-[10px] font-mono text-zinc-400 shrink-0">

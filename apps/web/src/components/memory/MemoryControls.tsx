@@ -98,10 +98,7 @@ export function MemoryControls({
     <>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
-          <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">记忆与知识中心</h1>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            四层记忆与双时间轴知识库：L1 置顶核心习惯受 400 Token 预算保护不破坏 KV Cache，L2 项目知识与避坑规则按需两段式召回。
-          </p>
+          <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">记忆与知识</h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -133,10 +130,10 @@ export function MemoryControls({
               type="button"
               disabled={migratingNotes}
               onClick={() => void handleMigrateLegacyNotes()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-950/20 font-medium disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 bg-zinc-50 dark:bg-zinc-900 font-medium disabled:opacity-40"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              {migratingNotes ? '归并中...' : `归并 ${notes.length} 条旧笔记`}
+              {migratingNotes ? '归并中...' : `归并旧笔记 (${notes.length})`}
             </button>
           )}
           {memSource?.source === 'live' && (
@@ -152,7 +149,7 @@ export function MemoryControls({
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium"
             >
               <Plus className="w-3.5 h-3.5" />
-              新增记忆卡片
+              新增记忆
             </button>
           )}
         </div>
@@ -163,30 +160,25 @@ export function MemoryControls({
         <LoadStatus label="长期记忆" state={memSource} retry={loadMemoryData} />
       ) : (
         <div className="rounded-2xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-2.5">
-            <Pin className="w-4 h-4 text-emerald-500 shrink-0" />
-            <div>
-              <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                L1 常驻核心记忆快照 ({pinnedL1.length} 条置顶)
-              </span>
-              <span className="text-zinc-500 ml-2">
-                仅置顶项进入稳定 System Prompt 前缀，按 ID 确定性排序，零时间戳扰动
-              </span>
-            </div>
+          <div className="flex items-center gap-2">
+            <Pin className="w-4 h-4 text-zinc-500 shrink-0" />
+            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+              L1 常驻记忆 ({pinnedL1.length})
+            </span>
           </div>
           <div className="flex items-center gap-2.5 tabular-nums">
             <span
               className={`font-mono font-medium ${
                 l1EstimatedTokens > L1_TOKEN_BUDGET
                   ? 'text-amber-600 dark:text-amber-400'
-                  : 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-zinc-600 dark:text-zinc-300'
               }`}
             >
-              约 {l1EstimatedTokens} / {L1_TOKEN_BUDGET} Tokens
+              {l1EstimatedTokens} / {L1_TOKEN_BUDGET} tok
             </span>
             <div className="w-24 h-1.5 rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">
               <div
-                className={`h-full ${l1EstimatedTokens > L1_TOKEN_BUDGET ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                className={`h-full ${l1EstimatedTokens > L1_TOKEN_BUDGET ? 'bg-amber-500' : 'bg-zinc-900 dark:bg-zinc-100'}`}
                 style={{ width: `${Math.min(100, (l1EstimatedTokens / L1_TOKEN_BUDGET) * 100)}%` }}
               />
             </div>

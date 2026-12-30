@@ -31,8 +31,8 @@ export function OnboardingModal({
       >
         <div className="px-6 py-4 border-b border-zinc-100 dark:border-zinc-800 flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-semibold">
-            <Sparkles className="w-4 h-4 text-indigo-500" />
-            <span>欢迎使用 O-Agent 任务工作台</span>
+            <Sparkles className="w-4 h-4 text-zinc-500" />
+            <span>快速开始</span>
           </div>
           <button
             type="button"
@@ -65,16 +65,16 @@ export function OnboardingModal({
           {step === 0 && (
             <div className="space-y-3 text-xs leading-6 text-zinc-600 dark:text-zinc-300">
               <div className="flex items-center gap-2 text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                <KeyRound className="w-4 h-4 text-indigo-500" />
-                <span>第一步：接入你的大模型 API 或本机模型</span>
+                <KeyRound className="w-4 h-4 text-zinc-500" />
+                <span>连接模型</span>
               </div>
               <p>
-                支持 DeepSeek、OpenAI、Anthropic、Gemini 以及本机 Ollama / LM Studio / vLLM。密钥采用 AES-256-GCM 加密保存在本地 SQLite 中。
+                支持 DeepSeek、OpenAI、Anthropic、Gemini 与本机 Ollama / LM Studio，密钥加密存储于本地。
               </p>
               {hasProviders ? (
-                <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-medium">
-                  <CheckCircle2 className="w-4 h-4" />
-                  已检测到可用模型配置，可以直接开始对话
+                <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 font-medium">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  已配置可用模型
                 </div>
               ) : (
                 <button
@@ -83,9 +83,9 @@ export function OnboardingModal({
                     onClose();
                     onGoSettings();
                   }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium"
                 >
-                  前往配置模型密钥
+                  配置模型
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               )}
@@ -95,8 +95,8 @@ export function OnboardingModal({
           {step === 1 && (
             <div className="space-y-3 text-xs leading-6 text-zinc-600 dark:text-zinc-300">
               <div className="flex items-center gap-2 text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                <Shield className="w-4 h-4 text-emerald-500" />
-                <span>第二步：选择默认工具执行权限</span>
+                <Shield className="w-4 h-4 text-zinc-500" />
+                <span>默认权限</span>
               </div>
               <div className="space-y-2">
                 {PERMISSION_PROFILES.map(value => (
@@ -106,14 +106,12 @@ export function OnboardingModal({
                     onClick={() => onChangePermission(value)}
                     className={`w-full text-left rounded-xl border p-3 transition ${
                       defaultPermission === value
-                        ? value === 'full_auto'
-                          ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/40'
-                          : 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-500/10'
-                        : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-900'
+                        ? 'border-zinc-900 dark:border-zinc-100 bg-zinc-50 dark:bg-zinc-900'
+                        : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-900/60'
                     }`}
                   >
                     <div className="font-medium text-zinc-900 dark:text-zinc-100">{permissionLabels[value]}</div>
-                    <div className={`text-[11px] mt-0.5 ${value === 'full_auto' ? 'text-amber-800 dark:text-amber-300' : 'text-zinc-500'}`}>
+                    <div className="text-[11px] mt-0.5 text-zinc-500 dark:text-zinc-400">
                       {permissionDescriptions[value]}
                     </div>
                   </button>
@@ -125,18 +123,15 @@ export function OnboardingModal({
           {step === 2 && (
             <div className="space-y-3 text-xs leading-6 text-zinc-600 dark:text-zinc-300">
               <div className="flex items-center gap-2 text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                <Globe className="w-4 h-4 text-sky-500" />
-                <span>第三步：用快捷键驾驭极简工作台</span>
+                <Globe className="w-4 h-4 text-zinc-500" />
+                <span>快捷操作</span>
               </div>
               <ul className="space-y-2">
                 <li className="rounded-xl bg-zinc-50 dark:bg-zinc-900/80 px-3 py-2">
-                  <strong className="text-zinc-900 dark:text-zinc-100">输入 @ 与 /</strong> — 在对话框直接引用工作区文件、技能和经验知识，或输入 <code className="font-mono">/diff</code>、<code className="font-mono">/browser</code> 快速展开右侧面板。
+                  <strong className="text-zinc-900 dark:text-zinc-100">@ 与 /</strong> 引用文件技能，或 <code className="font-mono">/diff</code>、<code className="font-mono">/browser</code> 展开面板。
                 </li>
                 <li className="rounded-xl bg-zinc-50 dark:bg-zinc-900/80 px-3 py-2">
-                  <strong className="text-zinc-900 dark:text-zinc-100">按 Ctrl + K</strong> — 随时唤起全局命令面板，快速切换会话和抽屉面板。
-                </li>
-                <li className="rounded-xl bg-zinc-50 dark:bg-zinc-900/80 px-3 py-2">
-                  <strong className="text-zinc-900 dark:text-zinc-100">按需展开右侧工作台</strong> — 日常保持干净对话流，需要时展开变更审阅、实时浏览器、并发子代理与演进洞察。
+                  <strong className="text-zinc-900 dark:text-zinc-100">Ctrl + K</strong> 快速搜索命令与切换会话。
                 </li>
               </ul>
             </div>
@@ -169,9 +164,9 @@ export function OnboardingModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
+                className="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium"
               >
-                开始使用
+                开始
               </button>
             )}
           </div>

@@ -61,16 +61,16 @@ export function CommandPalette({
 
   const actions = useMemo<PaletteAction[]>(() => {
     const base: PaletteAction[] = [
-      { id: 'new-chat', group: '快速操作', label: '新建任务会话', icon: Plus, run: onNewChat },
-      { id: 'drawer-changes', group: '右侧工作台', label: '打开变更审阅与文件', hint: '/diff', icon: GitCompareArrows, run: () => onOpenDrawerTab('changes') },
-      { id: 'drawer-browser', group: '右侧工作台', label: '打开实时浏览器预览', hint: '/browser', icon: Globe, run: () => onOpenDrawerTab('browser') },
-      { id: 'drawer-tasks', group: '右侧工作台', label: '打开进程与多代理监控', hint: '/tasks', icon: Terminal, run: () => onOpenDrawerTab('tasks') },
-      { id: 'drawer-insights', group: '右侧工作台', label: '打开契约与演进洞察', hint: '/insights', icon: Activity, run: () => onOpenDrawerTab('insights') },
-      { id: 'nav-tools', group: '导航视图', label: '工具、插件、子代理与 A2A 生态', icon: Wrench, run: () => onSelectPage('tools') },
-      { id: 'nav-notes', group: '导航视图', label: '记忆与领域知识库', icon: BookOpen, run: () => onSelectPage('notes') },
-      { id: 'nav-settings', group: '导航视图', label: '模型供应商、设备与评测设置', icon: Settings, run: () => onSelectPage('settings') },
-      { id: 'toggle-theme', group: '外观与引导', label: dark ? '切换为浅色主题' : '切换为深色主题', icon: dark ? Sun : Moon, run: onToggleDark },
-      { id: 'onboarding', group: '外观与引导', label: '打开快速上手引导', icon: Compass, run: onOpenOnboarding },
+      { id: 'new-chat', group: '操作', label: '新建会话', icon: Plus, run: onNewChat },
+      { id: 'drawer-changes', group: '面板', label: '变更与文件', hint: '/diff', icon: GitCompareArrows, run: () => onOpenDrawerTab('changes') },
+      { id: 'drawer-browser', group: '面板', label: '浏览器', hint: '/browser', icon: Globe, run: () => onOpenDrawerTab('browser') },
+      { id: 'drawer-tasks', group: '面板', label: '进程与代理', hint: '/tasks', icon: Terminal, run: () => onOpenDrawerTab('tasks') },
+      { id: 'drawer-insights', group: '面板', label: '契约与洞察', hint: '/insights', icon: Activity, run: () => onOpenDrawerTab('insights') },
+      { id: 'nav-tools', group: '页面', label: '扩展与插件', icon: Wrench, run: () => onSelectPage('tools') },
+      { id: 'nav-notes', group: '页面', label: '记忆与知识', icon: BookOpen, run: () => onSelectPage('notes') },
+      { id: 'nav-settings', group: '页面', label: '设置', icon: Settings, run: () => onSelectPage('settings') },
+      { id: 'toggle-theme', group: '外观', label: dark ? '浅色主题' : '深色主题', icon: dark ? Sun : Moon, run: onToggleDark },
+      { id: 'onboarding', group: '外观', label: '快速引导', icon: Compass, run: onOpenOnboarding },
     ];
 
     const q = query.trim().toLowerCase();
@@ -149,7 +149,7 @@ export function CommandPalette({
                 onClose();
               }
             }}
-            placeholder="搜索命令、面板或任务会话..."
+            placeholder="搜索命令或会话..."
             className="flex-1 bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
             autoFocus
           />
@@ -174,7 +174,7 @@ export function CommandPalette({
                   }}
                   className={`w-full flex items-center justify-between gap-3 px-4 py-2 text-left text-xs transition ${
                     i === idx
-                      ? 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-200'
+                      ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100'
                       : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
                   }`}
                 >

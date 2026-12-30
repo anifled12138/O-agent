@@ -49,7 +49,7 @@ export function MemoryHistoryDrawer({ title, historyRows, busy, onClose, onResto
                 type="button"
                 disabled={busy}
                 onClick={() => void onRestore(row.version)}
-                className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline"
+                className="inline-flex items-center gap-1 text-zinc-700 dark:text-zinc-200 hover:underline font-medium"
               >
                 <RotateCcw className="w-3 h-3" />
                 恢复此版

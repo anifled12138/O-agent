@@ -74,10 +74,10 @@ export function A2APeersPane({
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">A2A 开放多智能体协议</h2>
+            <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">A2A 外部代理</h2>
           </div>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-            对外通过 `/.well-known/agent-card.json` 暴露 O-Agent 能力，并接入外部标准 A2A 代理进行跨系统任务委派。
+            通过 `/.well-known/agent-card.json` 暴露能力或接入外部 A2A 代理。
           </p>
         </div>
 
@@ -136,7 +136,7 @@ export function A2APeersPane({
               type="button"
               disabled={!url.trim()}
               onClick={() => void handleAdd()}
-              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+              className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
             >
               发现并连接
             </button>

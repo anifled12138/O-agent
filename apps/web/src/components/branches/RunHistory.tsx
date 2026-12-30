@@ -13,16 +13,16 @@ const RUN_STATUS_META: Record<
 > = {
   created: { label: '已创建', badgeClass: 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300' },
   queued: { label: '排队中', badgeClass: 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300' },
-  running: { label: '执行中', badgeClass: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300' },
-  waiting_approval: { label: '等待审批', badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
-  waiting_user: { label: '等待回复', badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
-  paused: { label: '已暂停', badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
-  verifying: { label: '验证中', badgeClass: 'bg-violet-500/15 text-violet-700 dark:text-violet-300' },
-  completed: { label: '已完成', badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' },
-  budget_exhausted: { label: '预算耗尽', badgeClass: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
-  needs_reconciliation: { label: '待核实外部操作', badgeClass: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
-  interrupted: { label: '已中断', badgeClass: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
-  failed: { label: '执行失败', badgeClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300' },
+  running: { label: '运行中', badgeClass: 'bg-zinc-900/10 text-zinc-900 dark:bg-zinc-100/15 dark:text-zinc-100' },
+  waiting_approval: { label: '待确认', badgeClass: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  waiting_user: { label: '待回复', badgeClass: 'bg-zinc-900/10 text-zinc-700 dark:bg-zinc-100/15 dark:text-zinc-200' },
+  paused: { label: '已暂停', badgeClass: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  verifying: { label: '验证中', badgeClass: 'bg-zinc-900/10 text-zinc-700 dark:bg-zinc-100/15 dark:text-zinc-200' },
+  completed: { label: '已完成', badgeClass: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' },
+  budget_exhausted: { label: '已暂停', badgeClass: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  needs_reconciliation: { label: '待核实', badgeClass: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  interrupted: { label: '已中断', badgeClass: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  failed: { label: '失败', badgeClass: 'bg-rose-500/12 text-rose-700 dark:text-rose-300' },
   cancelled: { label: '已取消', badgeClass: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-500' },
 };
 
@@ -189,7 +189,7 @@ export function RunHistory({
                     className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-zinc-50 dark:bg-zinc-950 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition text-[11px]"
                   >
                     <span className="inline-flex items-center gap-1.5 truncate text-zinc-700 dark:text-zinc-300">
-                      <FileCode2 className="w-3 h-3 text-indigo-500 shrink-0" />
+                      <FileCode2 className="w-3 h-3 text-zinc-500 shrink-0" />
                       <span className="truncate">{art.name}</span>
                     </span>
                     <span className="font-mono text-[10px] text-zinc-400 shrink-0">

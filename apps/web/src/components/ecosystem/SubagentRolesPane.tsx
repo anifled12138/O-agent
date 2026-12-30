@@ -86,10 +86,10 @@ export function SubagentRolesPane({
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">子代理角色库</h2>
+            <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">子代理角色</h2>
           </div>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-            为调研、编码、审查、测试配置独立的执行模式（只读或独立 Git Worktree 可写隔离）、工具白名单与模型推理策略。
+            配置只读或独立 Worktree 可写子代理角色与工具白名单。
           </p>
         </div>
 
@@ -162,7 +162,7 @@ export function SubagentRolesPane({
               type="button"
               disabled={!name.trim()}
               onClick={() => void handleSave()}
-              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+              className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
             >
               保存角色
             </button>
@@ -182,14 +182,8 @@ export function SubagentRolesPane({
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">{role.name}</span>
                 <div className="flex items-center gap-1.5">
-                  <span
-                    className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
-                      role.mode === 'writable_worktree'
-                        ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300'
-                        : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-500'
-                    }`}
-                  >
-                    {role.mode === 'writable_worktree' ? '可写 Worktree' : '只读调研'}
+                  <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                    {role.mode === 'writable_worktree' ? '可写 Worktree' : '只读'}
                   </span>
                   {!role.builtIn && (
                     <button
@@ -215,8 +209,11 @@ export function SubagentRolesPane({
                 ))}
               </div>
               <div className="pt-1 border-t border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between text-[11px] text-zinc-400 tabular-nums">
-                <span>上限 {role.maxSteps} 步 / {Math.round(role.timeoutMs / 1000)}s</span>
-                <span>默认推理: {role.defaultEffort || '跟随主模型'}</span>
+                <span>
+                  {role.maxSteps ? `上限 ${role.maxSteps} 步` : '步数不限'}
+                  {role.timeoutMs ? ` / ${Math.round(role.timeoutMs / 1000)}s` : ''}
+                </span>
+                <span>推理: {role.defaultEffort || '跟随主模型'}</span>
               </div>
             </div>
           ))}

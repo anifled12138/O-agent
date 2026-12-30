@@ -24,8 +24,8 @@ export type Frame = {
 };
 
 const button = 'inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium hover:bg-zinc-200 dark:hover:bg-zinc-800 disabled:opacity-40';
-const primary = button + ' bg-indigo-600 text-white hover:bg-indigo-500 dark:hover:bg-indigo-500';
-const field = 'min-w-0 flex-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 px-3 py-2 text-xs outline-none focus:border-indigo-500';
+const primary = button + ' bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200';
+const field = 'min-w-0 flex-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 px-3 py-2 text-xs outline-none focus:border-zinc-400 dark:focus:border-zinc-500';
 
 export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; onEnabled: () => Promise<void>}) {
   const [frame,setFrame] = useState<Frame>();
@@ -100,21 +100,21 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
         {frame ? frame.cloud ? '服务器浏览器' : '本机浏览器' : '连接浏览器服务'}
       </div>
       {frame?.open && <div className="flex items-center gap-1">
-        <span className="flex items-center gap-1 text-xs"><span className={'h-1.5 w-1.5 rounded-full '+(agent ? 'bg-indigo-500' : 'bg-emerald-500')}/>{agent ? 'Agent 操作中' : '你在操作'}</span>
+        <span className="flex items-center gap-1 text-xs"><span className={'h-1.5 w-1.5 rounded-full '+(agent ? 'bg-zinc-900 dark:bg-zinc-100 animate-pulse' : 'bg-emerald-500')}/>{agent ? 'Agent 操作中' : '人工控制'}</span>
         <button className={button} disabled={busy} title="结束并清除本次浏览数据" onClick={()=>void send('close')}><Power size={14}/>结束</button>
       </div>}
     </div>
     {error && <div role="alert" className="break-words rounded-lg bg-amber-50 dark:bg-amber-950/30 p-3 text-xs leading-5 text-amber-800 dark:text-amber-300">{error}</div>}
     {frame && !frame.enabled && <div className="py-12 text-center space-y-4">
       <Globe className="mx-auto text-zinc-400" size={32} strokeWidth={1.5}/>
-      <h3 className="text-sm font-medium">在对话旁测试网页</h3>
-      <p className="mx-auto max-w-64 text-xs text-zinc-500 leading-5">启用插件后，每个会话独立打开浏览器。你可以先操作页面，再把控制权交给 Agent。</p>
-      <button disabled={busy} className={primary} onClick={()=>void send('enable')}>启用浏览器插件</button>
+      <h3 className="text-sm font-medium">实时浏览器</h3>
+      <p className="mx-auto max-w-64 text-xs text-zinc-500 leading-5">启用后可与 Agent 协作调试页面。</p>
+      <button disabled={busy} className={primary} onClick={()=>void send('enable')}>启用浏览器</button>
     </div>}
     {frame?.enabled && <>
       {frame.open && <div className="flex items-center gap-1 overflow-x-auto pb-1">
         {frame.tabs?.map(tab=><div key={tab.id} className={'flex items-center min-w-24 shrink-0 max-w-44 rounded-lg text-xs '+(tab.active ?
-          'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200':'bg-zinc-100 dark:bg-zinc-900')}>
+          'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900':'bg-zinc-100 dark:bg-zinc-900')}>
           <button className="truncate px-2 py-2" type="button" title={tab.url} aria-pressed={tab.active}
             disabled={agent || busy} onClick={()=>void send('switch_tab',{tabId:tab.id})}>#{tab.id} {tab.url.replace(/^https?:\/\//,'')}</button>
           {(frame.tabs?.length ?? 0)>1 && <button disabled={busy || agent} type="button" className="px-2"
@@ -216,7 +216,7 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
           <input type="checkbox" checked={shareImage} onChange={e=>{setShareImage(e.target.checked);setVisionId(frame.vision?.id);}}/>
           允许截图发给支持视觉的主模型{frame.vision ? '，纯文本模型使用 '+frame.vision.label+' 辅助读图（另计费）' : '，纯文本模型使用已启用的本地 OCR'}
         </label>}
-        {agent && frame.shareImage && <p className="text-xs text-indigo-500">已授权截图，接管后停止共享</p>}
+        {agent && frame.shareImage && <p className="text-xs text-zinc-500">已授权截图共享</p>}
         <div className="flex flex-wrap items-center gap-3 border-t border-zinc-200 dark:border-zinc-800 pt-3">
           <button disabled={busy} className={primary} onClick={()=>void send(agent?'take':'grant',{shareImage,visionId:shareImage ? visionId : undefined})}>
             {agent ? <><Hand size={14}/>人工接管</> : <><Bot size={14}/>交给 Agent</>}

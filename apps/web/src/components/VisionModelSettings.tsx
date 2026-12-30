@@ -45,14 +45,13 @@ export function VisionModelSettings({ enabled, refresh }: {enabled:boolean;refre
         {settings?.choices.map(c=><option key={c.endpoint} value={c.endpoint}>{c.label}</option>)}
       </select>
       <button type="button" disabled={enabled || busy || !settings}
-        className="rounded-lg px-3 bg-indigo-600 text-white disabled:opacity-40" onClick={()=>void save()}>保存</button>
+        className="rounded-lg px-3.5 bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-xs font-medium disabled:opacity-40" onClick={()=>void save()}>保存</button>
     </div>
     <div className="text-xs leading-5 text-zinc-500 space-y-1">
-      {settings?.unavailable && <p className="text-amber-600">已选模型不可用或服务地址已改变，请重新选择。</p>}
-      {!settings?.choices.length && settings && <p>请先在模型设置中启用支持图片输入的模型。</p>}
-      {enabled && <p>如需更换读图模型，请先停用此插件。</p>}
-      <p>启用后，纯文本主模型的新图片将发给所选服务。浏览器截图还需单独勾选授权。读图服务只接收图片和固定提示，主模型接收文字描述。</p>
-      <p>每轮最多 4 次，每次最多输出 1024 Token。辅助请求可能单独计费。</p>
+      {settings?.unavailable && <p className="text-amber-600">已选模型不可用，请重新选择。</p>}
+      {!settings?.choices.length && settings && <p>请先在设置中启用支持视觉的模型。</p>}
+      {enabled && <p>更换模型前请先停用此插件。</p>}
+      <p>主模型为纯文本时，由所选模型辅助识图并返回文字描述。</p>
     </div>
     {notice && <p role="status" className="text-xs">{notice}</p>}
   </section>;

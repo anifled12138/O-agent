@@ -111,7 +111,7 @@ export function ModelRowEditor({
     <div
       className={`rounded-xl border transition ${
         expanded
-          ? 'border-indigo-400 dark:border-indigo-500/60 bg-white dark:bg-zinc-900 shadow-xs'
+          ? 'border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-900 shadow-xs'
           : model.enabled
             ? 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900'
             : 'border-transparent bg-zinc-50/70 dark:bg-zinc-950/60 hover:border-zinc-200 dark:hover:border-zinc-800'
@@ -154,17 +154,17 @@ export function ModelRowEditor({
                 {formatContext(model.contextWindow)}
               </span>
               {model.supportsVision && (
-                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-500/15 text-sky-600 dark:text-sky-300">
+                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                   <Eye className="w-2.5 h-2.5" /> 视觉
                 </span>
               )}
               {model.supportsReasoning && (
-                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-500/15 text-violet-600 dark:text-violet-300">
+                <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                   <Brain className="w-2.5 h-2.5" /> 思考
                 </span>
               )}
               {isDefault && model.enabled && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium">
                   默认
                 </span>
               )}
@@ -199,7 +199,7 @@ export function ModelRowEditor({
             title="测试此模型连通性"
           >
             {testState?.status === 'testing' ? (
-              <Loader2 className="w-3 h-3 animate-spin text-indigo-500" />
+              <Loader2 className="w-3 h-3 animate-spin text-zinc-600 dark:text-zinc-300" />
             ) : (
               <Zap className="w-3 h-3" />
             )}
@@ -222,7 +222,7 @@ export function ModelRowEditor({
             onClick={() => (expanded ? setExpanded(false) : openEditor())}
             className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition ${
               expanded
-                ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 font-medium'
+                ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium'
                 : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
             }`}
             title="修改模型 ID、别名、上下文窗口与能力"
@@ -287,7 +287,7 @@ export function ModelRowEditor({
                 {local ? '本地预算' : '预算预设'}
                 {presets.map(p => <button key={p.label} type="button"
                   aria-pressed={Number(draftCtx) === p.context && output == null && ratio === p.ratio}
-                  className="px-2 py-1 rounded-md bg-zinc-100 dark:bg-zinc-800 aria-pressed:bg-indigo-600 aria-pressed:text-white"
+                  className="px-2 py-1 rounded-md bg-zinc-100 dark:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-900"
                   title={'窗口 ' + p.context + ' / 原生输出上限 / 压缩 ' + p.ratio + '%'}
                   onClick={()=>{ setDraftCtx(String(p.context)); setPolicy({...policy, maxTokens: undefined, compressAt: p.ratio}); }}>
                   {p.label}
@@ -343,17 +343,16 @@ export function ModelRowEditor({
             {draftReasoning && policy.effort === 'auto' && <p>自动模式按任务复杂度与重试情况动态选择思考强度。</p>}
             {!invalid && <p>留空单次输出上限时将由模型按自身原生能力输出，不会人为截断。</p>}
             <div className="flex flex-wrap items-center gap-2">
-              <button type="button" className="rounded-md border px-2 py-1 text-indigo-600 dark:text-indigo-300 disabled:opacity-40"
+              <button type="button" className="rounded-md border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
                 disabled={testState?.status === 'testing' || draftId !== model.id} onClick={() => onProbe({ probeVision: false, apply: false })}>
-                检测工具与推理
+                探测能力
               </button>
-              <button type="button" className="rounded-md border border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/30 px-2 py-1 text-indigo-700 dark:text-indigo-300 font-medium disabled:opacity-40"
+              <button type="button" className="rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 px-2.5 py-1 text-zinc-900 dark:text-zinc-100 font-medium hover:bg-zinc-200/70 dark:hover:bg-zinc-700 disabled:opacity-40 transition"
                 disabled={testState?.status === 'testing' || draftId !== model.id} onClick={() => onProbe({ probeVision: true, apply: true })}>
-                全量探测并同步能力
+                全量探测并同步
               </button>
-              <span>发送小体积探测请求（含 1x1 视觉校验），可自动同步验证结果。</span>
             </div>
-            {invalid && <p role="alert" className="text-amber-600">请检查上下文窗口、输出上限、10–99% 压缩阈值或任务 Token 预算。</p>}
+            {invalid && <p role="alert" className="text-amber-600">请检查窗口、输出上限、10–99% 阈值或预算。</p>}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex items-center gap-4 text-xs text-zinc-600 dark:text-zinc-300">
@@ -363,9 +362,9 @@ export function ModelRowEditor({
                   disabled={limits?.vision === false}
                   checked={draftVision}
                   onChange={(e) => setDraftVision(e.target.checked)}
-                  className="rounded accent-indigo-600"
+                  className="rounded accent-zinc-900 dark:accent-zinc-100"
                 />
-                支持图片输入 (Vision)
+                支持视觉
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
@@ -373,9 +372,9 @@ export function ModelRowEditor({
                   disabled={limits?.reasoning === false}
                   checked={draftReasoning}
                   onChange={(e) => setDraftReasoning(e.target.checked)}
-                  className="rounded accent-indigo-600"
+                  className="rounded accent-zinc-900 dark:accent-zinc-100"
                 />
-                支持思考过程 (Reasoning)
+                支持思考
               </label>
             </div>
 
@@ -391,10 +390,10 @@ export function ModelRowEditor({
                 type="button"
                 onClick={applyEdit}
                 disabled={!draftId.trim() || invalid}
-                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40"
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-xs font-medium disabled:opacity-40"
               >
                 <Check className="w-3.5 h-3.5" />
-                应用修改
+                应用
               </button>
             </div>
           </div>

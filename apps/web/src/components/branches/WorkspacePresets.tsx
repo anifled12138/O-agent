@@ -99,8 +99,8 @@ export function WorkspacePresets({
     <section className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-100">
-          <Wand2 className="w-3.5 h-3.5 text-violet-500" />
-          预设脚本 &amp; 轨迹结晶
+          <Wand2 className="w-3.5 h-3.5 text-zinc-500" />
+          预设与轨迹结晶
         </span>
         <button
           type="button"
@@ -155,20 +155,20 @@ export function WorkspacePresets({
             .map((c) => (
               <div
                 key={c.id}
-                className="rounded-lg border border-violet-200/70 dark:border-violet-900/50 bg-violet-50/40 dark:bg-violet-950/20 p-2 space-y-1.5"
+                className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-2 space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-1.5">
                   <span className="font-medium text-[11px] text-zinc-800 dark:text-zinc-200 truncate">
                     {c.title}
                   </span>
-                  <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                    预计 {formatTokens(c.roi.netUtilityTokens)} tok
+                  <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
+                    省 {formatTokens(c.roi.netUtilityTokens)} tok
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-[10px] text-zinc-500">
                   <span>
-                    {c.roi.observations?.preset ? '已校准 / ' + c.roi.observations.preset + ' 次预设调用 / ' : ''}
-                    重复 {c.occurrences} 次 / {c.recommendedForm === 'preset_script' ? '预设脚本' : 'Skill 工作流'}
+                    {c.roi.observations?.preset ? '已校准 / ' + c.roi.observations.preset + ' 次 / ' : ''}
+                    重复 {c.occurrences} 次
                   </span>
                   {c.status === 'materialized' ? (
                     <span className="text-emerald-600 dark:text-emerald-400 font-medium">已沉淀</span>
@@ -177,9 +177,9 @@ export function WorkspacePresets({
                       <button
                         type="button"
                         onClick={() => void handleMaterializeCandidate(c.id)}
-                        className="px-2 py-0.5 rounded bg-violet-600 hover:bg-violet-500 text-white font-medium transition"
+                        className="px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium transition"
                       >
-                        沉淀入库
+                        沉淀
                       </button>
                       <button
                         type="button"
@@ -197,8 +197,8 @@ export function WorkspacePresets({
         </div>
       ) : (
         sources.presets?.source === 'live' && sources.candidates?.source === 'live' && presets.length === 0 && (
-          <div className="text-[11px] text-zinc-400 leading-relaxed py-1">
-            可在工作区 `.o-agent/presets.json` 预设高频脚本，或点击「扫描轨迹」按 ROI 自动提炼重复操作。
+          <div className="text-[11px] text-zinc-400 py-1">
+            暂无预设，可点击「扫描轨迹」提炼重复操作。
           </div>
         )
       )}

@@ -241,7 +241,7 @@ export function DiffReviewPane({
             <LoadStatus label="LSP 诊断" state={diagnosticState} retry={loadDiffData} />
             <div className="px-3 py-2 bg-zinc-50/70 dark:bg-zinc-900/50 border-b border-zinc-200/70 dark:border-zinc-800/80 flex items-center justify-between gap-2 text-[11px]">
               <span className="inline-flex items-center gap-1.5 font-mono text-zinc-700 dark:text-zinc-300 truncate">
-                <GitBranch className="w-3 h-3 text-indigo-500 shrink-0" />
+                <GitBranch className="w-3 h-3 text-zinc-500 shrink-0" />
                 <span className="truncate">
                   {status && !status.isGitRepo ? '非 Git 仓库' : status?.branch || 'HEAD'}
                 </span>
@@ -369,8 +369,8 @@ export function DiffReviewPane({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleCommit();
                   }}
-                  placeholder="输入提交信息，一键 Commit..."
-                  className="flex-1 min-w-0 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1.5 text-xs focus:outline-none focus:border-indigo-500"
+                  placeholder="提交说明..."
+                  className="flex-1 min-w-0 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1.5 text-xs focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-500"
                 />
                 <button
                   type="button"

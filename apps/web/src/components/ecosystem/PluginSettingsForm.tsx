@@ -117,7 +117,7 @@ export function PluginSettingsForm({
                   type="checkbox"
                   checked={Boolean(values[field.key])}
                   onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.checked }))}
-                  className="mt-0.5 w-4 h-4 rounded accent-indigo-600"
+                  className="mt-0.5 w-4 h-4 rounded accent-zinc-900 dark:accent-zinc-100"
                 />
               </label>
             );

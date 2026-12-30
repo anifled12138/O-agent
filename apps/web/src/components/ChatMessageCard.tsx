@@ -151,23 +151,23 @@ function MemoryRecallPill({
   }
 
   return (
-    <div className="rounded-xl border border-indigo-200/70 dark:border-indigo-900/50 bg-indigo-50/40 dark:bg-indigo-950/20 text-xs overflow-hidden">
+    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/50 text-xs overflow-hidden">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/5 transition"
+        className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50 transition"
       >
         <span className="inline-flex items-center gap-1.5 font-medium">
-          <Brain className="w-3.5 h-3.5" />
+          <Brain className="w-3.5 h-3.5 text-zinc-500" />
           {summary.zeroRecallOnly
-            ? '本轮记忆检索: 零召回 (0 额外 Token)'
-            : `本轮使用了 ${summary.count} 条长期记忆`}
+            ? '记忆零召回'
+            : `使用 ${summary.count} 条记忆`}
         </span>
         {summary.items.length > 0 &&
           (open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />)}
       </button>
       {open && summary.items.length > 0 && (
-        <div className="border-t border-indigo-200/60 dark:border-indigo-900/40 px-3 py-2 space-y-1.5 bg-white/70 dark:bg-zinc-950/50">
+        <div className="border-t border-zinc-200/80 dark:border-zinc-800 px-3 py-2 space-y-1.5 bg-white dark:bg-zinc-950/60">
           {summary.items.map((item) => (
             <div key={item.id} className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -320,19 +320,19 @@ function ToolCallRow({
       >
         <div className="flex items-center gap-2 min-w-0">
           {tool.status === 'running' ? (
-            <Loader2 className="w-3.5 h-3.5 text-indigo-500 animate-spin shrink-0" />
+            <Loader2 className="w-3.5 h-3.5 text-zinc-600 dark:text-zinc-300 animate-spin shrink-0" />
           ) : tool.status === 'error' ? (
             <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
           ) : (
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
           )}
           <Wrench className="w-3 h-3 text-zinc-400 shrink-0" />
           <span className="font-medium text-zinc-800 dark:text-zinc-200 truncate">
             {tool.summary || toolFriendlyLabel(tool.name)}
           </span>
           {liveStream.length > 0 && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-medium shrink-0">
-              实时输出
+            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 font-medium shrink-0">
+              输出中
             </span>
           )}
         </div>
@@ -356,7 +356,7 @@ function ToolCallRow({
                 <span className="truncate">
                   {typeof tool.args.command === 'string' ? `$ ${tool.args.command}` : tool.name}
                 </span>
-                <span className="text-indigo-400 shrink-0 ml-2">streaming</span>
+                <span className="text-zinc-400 shrink-0 ml-2">streaming</span>
               </div>
               <pre
                 ref={livePreRef}
@@ -482,7 +482,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
     return (
       <div className="group flex flex-col items-end gap-1.5">
         {editing ? (
-          <div className="w-full max-w-[85%] rounded-2xl border border-indigo-400 dark:border-indigo-500/60 bg-white dark:bg-zinc-900 p-3 space-y-2 shadow-sm">
+          <div className="w-full max-w-[85%] rounded-2xl border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-900 p-3 space-y-2 shadow-sm">
             <textarea
               value={editText}
               onChange={(e) => setEditText(e.target.value)}
@@ -491,7 +491,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none"
             />
             <div className="flex items-center justify-between text-xs">
-              <span className="text-[11px] text-zinc-400">重发将自动恢复此步之前的工作区文件快照</span>
+              <span className="text-[11px] text-zinc-400">重发将回退此步文件快照</span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -535,9 +535,9 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-600 dark:text-zinc-300"
                     >
                       {att.kind === 'image' ? (
-                        <ImageIcon className="w-3.5 h-3.5 text-sky-500" />
+                        <ImageIcon className="w-3.5 h-3.5 text-zinc-500" />
                       ) : (
-                        <FileText className="w-3.5 h-3.5 text-indigo-500" />
+                        <FileText className="w-3.5 h-3.5 text-zinc-500" />
                       )}
                       <span className="truncate max-w-[180px]">{att.name}</span>
                     </span>
@@ -589,7 +589,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             className="w-full px-3 py-2 flex items-center justify-between text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
           >
             <span className="inline-flex items-center gap-1.5 font-medium">
-              <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+              <Sparkles className="w-3.5 h-3.5 text-zinc-500" />
               思考过程
             </span>
             {showThinking ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
@@ -623,7 +623,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                     href={href}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="text-indigo-600 dark:text-indigo-400 underline underline-offset-2 hover:opacity-80"
+                    className="text-zinc-900 dark:text-zinc-100 underline decoration-zinc-400 underline-offset-2 hover:decoration-zinc-900 dark:hover:decoration-zinc-100"
                   >
                     {children}
                   </a>

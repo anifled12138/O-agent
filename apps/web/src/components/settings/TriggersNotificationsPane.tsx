@@ -26,24 +26,24 @@ import { copyTextToClipboard } from '../../utils/clipboard';
 
 const CHANNEL_META: Record<NotificationChannelKind, { label: string; badge: string; hint: string }> = {
   feishu: {
-    label: '飞书机器人',
-    badge: 'bg-sky-500/12 text-sky-700 dark:text-sky-300',
-    hint: '支持飞书群自定义机器人 Webhook 与 HMAC-SHA256 加签密钥，推送带状态色与审批按钮的交互卡片；反向发任务可配置下方 Webhook 触发器（支持飞书 url_verification 与 event_id 防重放）。',
+    label: '飞书',
+    badge: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300',
+    hint: '飞书自定义机器人 Webhook（可选 HMAC 加签）。',
   },
   telegram: {
-    label: 'Telegram Bot',
-    badge: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
-    hint: '填写 @BotFather 签发的 Bot Token 与 Chat ID，支持移动端即时提醒与一次性审批链接；反向指令可在下方 Webhook 触发器配置 X-Telegram-Bot-Api-Secret-Token 验签。',
+    label: 'Telegram',
+    badge: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300',
+    hint: '填写 Bot Token 与 Chat ID。',
   },
   wecom: {
-    label: '企业微信 / 微信推送',
-    badge: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
-    hint: '支持企业微信群机器人 Webhook 或兼容微信推送网关，稳定无风控；反向 Webhook 使用 X-OAgent-Signature 验签与防重放。',
+    label: '企业微信',
+    badge: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300',
+    hint: '企业微信群机器人 Webhook。',
   },
   webhook: {
-    label: '通用 Webhook',
+    label: 'Webhook',
     badge: 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300',
-    hint: '向自建接口发送带 X-OAgent-Signature 签名的标准 JSON 事件载荷。',
+    hint: '发送带 HMAC 签名的 JSON 回调。',
   },
 };
 
@@ -220,11 +220,11 @@ export function TriggersNotificationsPane({
           <div>
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                IM 通知与远程审批渠道（飞书 / Telegram / 企业微信）
+                通知与远程审批
               </h2>
             </div>
             <p className="text-zinc-500 mt-0.5">
-              无人值守任务完成、异常或触发高危操作审批时，自动推送摘要卡片与 15 分钟一次性签名审批链接。
+              任务完成、异常或需确认时自动推送消息。
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -263,7 +263,7 @@ export function TriggersNotificationsPane({
                   onClick={() => setChKind(k)}
                   className={`px-3 py-2 rounded-xl border text-left font-medium transition ${
                     chKind === k
-                      ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-200'
+                      ? 'border-zinc-900 dark:border-zinc-100 bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
                       : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400'
                   }`}
                 >
@@ -369,9 +369,9 @@ export function TriggersNotificationsPane({
                     : !chWebhookUrl.trim() || (chKind === 'webhook' && !chSecret.trim()))
                 }
                 onClick={() => void handleSaveChannel()}
-                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+                className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
               >
-                加密保存渠道
+                保存渠道
               </button>
             </div>
           </div>
@@ -386,7 +386,7 @@ export function TriggersNotificationsPane({
               <div className="flex items-start justify-between gap-2">
                 <div className="space-y-1 min-w-0">
                   <div className="flex items-center gap-2">
-                    <MessageCircle className="w-4 h-4 text-indigo-500 shrink-0" />
+                    <MessageCircle className="w-4 h-4 text-zinc-500 shrink-0" />
                     <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 truncate">{ch.name}</span>
                     <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium shrink-0 ${CHANNEL_META[ch.kind].badge}`}>
                       {CHANNEL_META[ch.kind].label}
@@ -477,10 +477,10 @@ export function TriggersNotificationsPane({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-              入站事件触发器（Webhook / GitHub / 文件监听）
+              入站触发器
             </h2>
             <p className="text-zinc-500 mt-0.5">
-              通过 HMAC-SHA256 签名校验与 5 分钟防重放窗口，让 GitHub 事件、外部流水线或工作区文件变更自动唤醒 Agent。
+              通过 Webhook 或文件监听自动触发 Agent。
             </p>
           </div>
           <button
@@ -590,7 +590,7 @@ export function TriggersNotificationsPane({
                 type="button"
                 disabled={!trName.trim() || !trPrompt.trim()}
                 onClick={() => void handleSaveTrigger()}
-                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+                className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
               >
                 创建触发器
               </button>
@@ -607,9 +607,9 @@ export function TriggersNotificationsPane({
               <div className="space-y-1 min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   {t.kind === 'file_watch' ? (
-                    <FileSearch className="w-4 h-4 text-amber-500 shrink-0" />
+                    <FileSearch className="w-4 h-4 text-zinc-500 shrink-0" />
                   ) : (
-                    <Webhook className="w-4 h-4 text-indigo-500 shrink-0" />
+                    <Webhook className="w-4 h-4 text-zinc-500 shrink-0" />
                   )}
                   <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">{t.name}</span>
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
@@ -618,7 +618,7 @@ export function TriggersNotificationsPane({
                   <span className="text-[10px] text-zinc-400 tabular-nums">已触发 {t.triggerCount} 次</span>
                 </div>
                 {t.webhookPath && (
-                  <div className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400">
+                  <div className="font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
                     POST {t.webhookPath} (HMAC-SHA256)
                   </div>
                 )}

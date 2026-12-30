@@ -14,11 +14,11 @@ import type { MemoryCardKind, MemoryRecord } from '@harness/api-contracts';
 import { memoryApi, type MemoryVersionSnapshot } from '../../services/workbenchApi';
 
 const KIND_BADGES: Record<string, { label: string; cls: string }> = {
-  preference: { label: '用户习惯', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' },
-  fact: { label: '项目事实', cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300' },
-  decision: { label: '架构决策', cls: 'bg-violet-500/12 text-violet-700 dark:text-violet-300' },
-  pitfall: { label: '避坑规则', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
-  sop: { label: '常用流程', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' },
+  preference: { label: '习惯', cls: 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300' },
+  fact: { label: '事实', cls: 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300' },
+  decision: { label: '决策', cls: 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300' },
+  pitfall: { label: '避坑', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  sop: { label: '流程', cls: 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300' },
 };
 
 const SCOPE_LABELS: Record<string, string> = {
@@ -214,11 +214,11 @@ export function MemoryCardItem({
                 setSuperseding((v) => !v);
                 setEditing(false);
               }}
-              title="用新事实替代该记忆（保留双时间轴历史）"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-500 hover:text-indigo-600 dark:hover:text-indigo-400"
+              title="用新事实替代该记忆"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
             >
               <ArrowRightLeft className="w-3 h-3" />
-              <span>替代升级</span>
+              <span>替代</span>
             </button>
           )}
           <button
@@ -290,7 +290,7 @@ export function MemoryCardItem({
           {memory.content}
         </p>
       ) : (
-        <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 p-3 space-y-2">
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/60 p-3 space-y-2">
           <div className="grid sm:grid-cols-3 gap-2">
             <select
               value={editKind}
@@ -329,30 +329,30 @@ export function MemoryCardItem({
               type="button"
               disabled={busy || !editTitle.trim() || !editContent.trim()}
               onClick={() => void handleSaveEdit()}
-              className="px-3 py-1 rounded-lg bg-indigo-600 text-white font-medium disabled:opacity-40"
+              className="px-3 py-1 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
             >
-              保存修改
+              保存
             </button>
           </div>
         </div>
       )}
 
       {superseding && (
-        <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20 p-3 space-y-2">
-          <div className="font-medium text-amber-800 dark:text-amber-200">
-            替代升级（旧事实自动归档并保留双时间轴追溯链路）
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/60 p-3 space-y-2">
+          <div className="font-medium text-zinc-800 dark:text-zinc-200">
+            替代旧记忆（原记录自动归档）
           </div>
           <input
             value={supTitle}
             onChange={(e) => setSupTitle(e.target.value)}
-            placeholder="新事实标题"
+            placeholder="新标题"
             className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5"
           />
           <textarea
             value={supContent}
             onChange={(e) => setSupContent(e.target.value)}
             rows={3}
-            placeholder="写下新的生效事实或迁移后的决策..."
+            placeholder="输入更新后的内容..."
             className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-2.5"
           />
           <div className="flex justify-end gap-2">
@@ -363,9 +363,9 @@ export function MemoryCardItem({
               type="button"
               disabled={busy || !supContent.trim()}
               onClick={() => void handleSupersede()}
-              className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium disabled:opacity-40"
+              className="px-3 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
             >
-              确认替代升级
+              确认替代
             </button>
           </div>
         </div>

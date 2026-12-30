@@ -56,7 +56,7 @@ export function PermissionDiffModal({
                     <ArrowRight className="w-3 h-3" />
                   </>
                 )}
-                <span className="text-indigo-600 dark:text-indigo-400 font-semibold">v{targetVersion}</span>
+                <span className="text-zinc-900 dark:text-zinc-100 font-semibold">v{targetVersion}</span>
               </div>
             </div>
           </div>
@@ -160,9 +160,7 @@ export function PermissionDiffModal({
             type="button"
             disabled={busy}
             onClick={onApprove}
-            className={`px-4 py-2 rounded-xl font-medium text-white disabled:opacity-40 ${
-              diff.hasEscalation ? 'bg-amber-600 hover:bg-amber-500' : 'bg-indigo-600 hover:bg-indigo-500'
-            }`}
+            className="px-4 py-2 rounded-xl font-medium bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 disabled:opacity-40"
           >
             {busy ? '正在切换版本...' : diff.hasEscalation ? `批准扩权并切换至 v${targetVersion}` : `升级至 v${targetVersion}`}
           </button>

@@ -20,12 +20,12 @@ import { agentsApi, dagApi, type DagGraph, type DagNodeView } from '../../servic
 
 const DAG_STATUS_BADGE: Record<DagNodeView['status'], { label: string; cls: string }> = {
   pending: { label: '待执行', cls: 'bg-zinc-200/70 dark:bg-zinc-800 text-zinc-500' },
-  running: { label: '运行中', cls: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300' },
-  done: { label: '已完成', cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' },
-  failed: { label: '失败', cls: 'bg-rose-500/15 text-rose-600 dark:text-rose-300' },
-  interrupted: { label: '已中断', cls: 'bg-orange-500/15 text-orange-700 dark:text-orange-300' },
-  skipped: { label: '已跳过', cls: 'bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300' },
-  invalidated: { label: '待重跑', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
+  running: { label: '运行中', cls: 'bg-zinc-900/10 text-zinc-900 dark:bg-zinc-100/15 dark:text-zinc-100' },
+  done: { label: '完成', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' },
+  failed: { label: '失败', cls: 'bg-rose-500/12 text-rose-600 dark:text-rose-300' },
+  interrupted: { label: '中断', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  skipped: { label: '跳过', cls: 'bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300' },
+  invalidated: { label: '待重跑', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
 };
 
 export function TasksAgentsPane({
@@ -174,7 +174,7 @@ export function TasksAgentsPane({
   return (
     <div className="flex-1 overflow-y-auto p-3 space-y-4">
       <div className="flex items-center justify-between">
-        <span className="text-[11px] font-medium text-zinc-500">并发子代理、后台进程与预设脚本</span>
+        <span className="text-[11px] font-medium text-zinc-500">子代理与后台进程</span>
         <button
           type="button"
           onClick={() => void loadAll()}
@@ -189,8 +189,8 @@ export function TasksAgentsPane({
         <section className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-3">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
             <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold">
-              <Network className="w-3.5 h-3.5 text-indigo-500" />
-              ReAct-DAG 节点执行进度
+              <Network className="w-3.5 h-3.5 text-zinc-500" />
+              DAG 节点
             </h3>
             <span className="text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
               {nodes.filter(n => n.status === 'done').length}/{nodes.length} 已完成
@@ -205,7 +205,7 @@ export function TasksAgentsPane({
               return (
                 <li key={node.id} aria-busy={editingNode === node.id} className="py-2 last:pb-0 space-y-1.5 text-xs">
                   <div className="flex items-start gap-2">
-                    <code className="shrink-0 max-w-1/3 truncate text-indigo-600 dark:text-indigo-300" title={node.id}>
+                    <code className="shrink-0 max-w-1/3 truncate text-zinc-500 dark:text-zinc-400" title={node.id}>
                       {node.id}
                     </code>
                     <span className="flex-1 min-w-0 font-medium break-words">{node.title}</span>
@@ -226,9 +226,9 @@ export function TasksAgentsPane({
                     {ms != null && <span>{ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`}</span>}
                     <div className="ml-auto flex gap-1">
                       <button type="button" disabled={dagBusy}
-                        title="下次运行时重试此节点，并重新执行依赖它的后续节点"
+                        title="下次运行时重试此节点"
                         onClick={() => void handleNode(node, 'retry')}
-                        className="py-1 px-1.5 rounded text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/10 disabled:opacity-40">
+                        className="py-1 px-1.5 rounded text-zinc-800 dark:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 disabled:opacity-40">
                         重试
                       </button>
                       <button type="button" disabled={dagBusy || node.status === 'done' || node.status === 'skipped'}
@@ -259,15 +259,15 @@ export function TasksAgentsPane({
       <section className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
-            <Bot className="w-3.5 h-3.5 text-indigo-500" />
-            <span>并发多代理 Subagents</span>
+            <Bot className="w-3.5 h-3.5 text-zinc-500" />
+            <span>子代理</span>
           </div>
         </div>
 
         {subagentSource?.source !== 'live' ? (
           <LoadStatus label="子代理任务" state={subagentSource} retry={loadAll} />
         ) : subagents.length === 0 ? (
-          <div className="text-[11px] text-zinc-400 py-2">当前会话尚未派发并发子代理</div>
+          <div className="text-[11px] text-zinc-400 py-2">暂无子代理任务</div>
         ) : (
           <div className="space-y-2">
             {subagents.map((t) => {
@@ -292,26 +292,20 @@ export function TasksAgentsPane({
                         <ChevronRight className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                       )}
                       <span className="truncate">{t.roleName}</span>
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
-                          t.mode === 'writable_worktree'
-                            ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300'
-                            : 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-500'
-                        }`}
-                      >
-                        {t.mode === 'writable_worktree' ? '可写隔离' : '只读调研'}
+                      <span className="text-[10px] px-1.5 py-0.5 rounded shrink-0 bg-zinc-200/80 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                        {t.mode === 'writable_worktree' ? '可写隔离' : '只读'}
                       </span>
                     </button>
                     <div className="inline-flex items-center gap-1.5 shrink-0">
                       <span
                         className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
                           isActive
-                            ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                            ? 'bg-zinc-900/10 text-zinc-900 dark:bg-zinc-100/15 dark:text-zinc-100'
                             : t.status === 'completed'
-                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                               : t.status === 'cancelled'
                                 ? 'bg-zinc-200 dark:bg-zinc-800 text-zinc-500'
-                                : 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                                : 'bg-rose-500/12 text-rose-600 dark:text-rose-300'
                         }`}
                       >
                         {t.status}
@@ -335,7 +329,7 @@ export function TasksAgentsPane({
                     {t.modelUsed && <span>{t.modelUsed}</span>}
                     <span>{t.steps} 步 / {t.toolCalls} 工具</span>
                     {t.branchName && (
-                      <span className="inline-flex items-center gap-0.5 text-indigo-500">
+                      <span className="inline-flex items-center gap-0.5 text-zinc-600 dark:text-zinc-300">
                         <GitBranch className="w-2.5 h-2.5" />
                         {t.branchName}
                       </span>
@@ -380,14 +374,14 @@ export function TasksAgentsPane({
       {/* Section 2: Live Background Async Tasks & Daemons */}
       <section className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-3 space-y-2.5">
         <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
-          <Terminal className="w-3.5 h-3.5 text-sky-500" />
-          <span>后台命令与异步任务 ({asyncTasks.length})</span>
+          <Terminal className="w-3.5 h-3.5 text-zinc-500" />
+          <span>后台进程 ({asyncTasks.length})</span>
         </div>
 
         {taskState?.source !== 'live' ? (
           <LoadStatus label="异步任务" state={taskState} retry={loadAll} />
         ) : asyncTasks.length === 0 ? (
-          <div className="text-[11px] text-zinc-400 py-2">暂无运行中或历史后台进程</div>
+          <div className="text-[11px] text-zinc-400 py-2">暂无后台进程</div>
         ) : (
           <div className="space-y-2">
             {asyncTasks.slice(0, 10).map((task) => (
@@ -432,15 +426,15 @@ export function TasksAgentsPane({
       {/* Section 3: Deterministic Workspace Presets */}
       <section className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-3 space-y-2.5">
         <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
-          <Wand2 className="w-3.5 h-3.5 text-emerald-500" />
-          <span>工作区预设脚本 ({presets.length})</span>
+          <Wand2 className="w-3.5 h-3.5 text-zinc-500" />
+          <span>预设脚本 ({presets.length})</span>
         </div>
 
         {presetState?.source !== 'live' ? (
           <LoadStatus label="预设脚本" state={presetState} retry={loadAll} />
         ) : presets.length === 0 ? (
           <div className="text-[11px] text-zinc-400 py-2">
-            未检测到 `.o-agent/presets.json` 预设，可在「洞察」面板从高频轨迹中一键结晶。
+            暂无 `.o-agent/presets.json` 预设
           </div>
         ) : (
           <div className="space-y-1.5">

@@ -48,19 +48,19 @@ export function BranchList({
   }
 
   return (
-    <section ref={branchRef} tabIndex={-1} aria-label="探索分支管理" className="scroll-mt-3 focus-visible:outline-indigo-500 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
+    <section ref={branchRef} tabIndex={-1} aria-label="探索分支管理" className="scroll-mt-3 focus-visible:outline-zinc-500 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-100">
-          <GitBranch className="w-3.5 h-3.5 text-indigo-500" />
-          探索分支（MVCC 隔离）
+          <GitBranch className="w-3.5 h-3.5 text-zinc-500" />
+          探索分支
         </span>
         {session.activeBranchId ? (
-          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-medium">
-            分支隔离中
+          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-medium">
+            隔离中
           </span>
         ) : (
           <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
-            main 主分支
+            main
           </span>
         )}
       </div>
@@ -85,8 +85,8 @@ export function BranchList({
         />
       ) : (
         <div className="space-y-2">
-          <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
-            高风险重构或试错前可开启探索分支，文件改动、新工具与定时任务均受 MVCC 暂存隔离保护。
+          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+            试错重构前开启隔离分支，支持一键合并或回滚。
           </p>
           <div className="flex items-center gap-1.5">
             <input
@@ -96,8 +96,8 @@ export function BranchList({
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter') void handleOpenBranch();
               }}
-              placeholder="分支名称（如：尝试重构认证模块）"
-              className="flex-1 min-w-0 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+              placeholder="分支名称"
+              className="flex-1 min-w-0 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-zinc-400"
             />
             <button
               type="button"

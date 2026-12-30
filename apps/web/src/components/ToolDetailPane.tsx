@@ -22,7 +22,7 @@ export function tierMeta(tier: ToolItem['tier']): { text: string; cls: string } 
     case 'L1_FRAGMENT':
       return { text: '临时脚本 L1', cls: 'bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300' };
     case 'L2_CAPSULE':
-      return { text: '已验证 L2', cls: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300' };
+      return { text: 'L2', cls: 'bg-zinc-200/80 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200' };
     case 'L3_RELEASE':
       return { text: '正式插件 L3', cls: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300' };
   }
@@ -291,7 +291,7 @@ export function ToolDetailPane({
               type="button"
               disabled={busy}
               onClick={() => void handlePromote()}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40 transition"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-xs font-medium disabled:opacity-40 transition"
             >
               <ArrowUpCircle className="w-3.5 h-3.5" />
               {tool.tier === 'L1_FRAGMENT' ? '固化为 L2 工具' : '升级为 L3 插件'}
@@ -367,7 +367,7 @@ export function ToolDetailPane({
                   onChange={(e) => setCode(e.target.value)}
                   rows={10}
                   spellCheck={false}
-                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-emerald-300 p-3.5 text-xs font-mono leading-relaxed focus:outline-none focus:border-indigo-500"
+                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-zinc-200 p-3.5 text-xs font-mono leading-relaxed focus:outline-none focus:border-zinc-400"
                 />
               </div>
 
@@ -417,7 +417,7 @@ export function ToolDetailPane({
                   type="button"
                   disabled={testing}
                   onClick={() => void handleRunTest()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40 transition"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-xs font-medium disabled:opacity-40 transition"
                 >
                   {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
                   运行测试

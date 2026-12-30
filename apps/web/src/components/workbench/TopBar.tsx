@@ -19,21 +19,21 @@ import type { PageKey, RightDrawerTab } from '../../state/useWorkbenchUI';
 import { TopbarPluginWidgets } from '../plugins/PluginSlotHost';
 
 const SESSION_STATUS_BADGE: Partial<Record<ChatSession['status'], { label: string; className: string }>> = {
-  running: { label: '执行中', className: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300' },
-  verifying: { label: '验证中', className: 'bg-violet-500/12 text-violet-600 dark:text-violet-300' },
-  waiting_approval: { label: '待审批', className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
-  waiting_user: { label: '待回复', className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
-  waiting_async: { label: '后台运行中', className: 'bg-sky-500/15 text-sky-600 dark:text-sky-300' },
-  budget_exhausted: { label: '预算已达上限', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
-  needs_reconciliation: { label: '待核实操作', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
-  interrupted: { label: '已中断', className: 'bg-amber-500/20 text-amber-800 dark:text-amber-200' },
-  error: { label: '异常', className: 'bg-rose-500/15 text-rose-700 dark:text-rose-300' },
+  running: { label: '运行中', className: 'bg-zinc-900/8 text-zinc-700 dark:bg-zinc-100/12 dark:text-zinc-200' },
+  verifying: { label: '验证中', className: 'bg-zinc-900/8 text-zinc-700 dark:bg-zinc-100/12 dark:text-zinc-200' },
+  waiting_approval: { label: '待确认', className: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  waiting_user: { label: '待回复', className: 'bg-zinc-900/8 text-zinc-700 dark:bg-zinc-100/12 dark:text-zinc-200' },
+  waiting_async: { label: '后台运行', className: 'bg-zinc-900/8 text-zinc-700 dark:bg-zinc-100/12 dark:text-zinc-200' },
+  budget_exhausted: { label: '已暂停', className: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  needs_reconciliation: { label: '待核实', className: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  interrupted: { label: '已中断', className: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  error: { label: '异常', className: 'bg-rose-500/12 text-rose-700 dark:text-rose-300' },
 };
 
 const DRAWER_BUTTONS: Array<{ id: RightDrawerTab; label: string; icon: typeof Globe }> = [
   { id: 'changes', label: '变更', icon: GitCompareArrows },
   { id: 'browser', label: '浏览器', icon: Globe },
-  { id: 'tasks', label: '进程与代理', icon: Terminal },
+  { id: 'tasks', label: '进程', icon: Terminal },
   { id: 'insights', label: '洞察', icon: Activity },
 ];
 
@@ -112,8 +112,8 @@ export function TopBar({
         {page === 'plugin' && activePluginTitle && (
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-[13px] font-semibold tracking-tight truncate">{activePluginTitle}</span>
-            <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 font-medium">
-              动态扩展面板
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 font-medium">
+              扩展
             </span>
           </div>
         )}
@@ -124,12 +124,12 @@ export function TopBar({
               <button
                 type="button"
                 onClick={onManageBranch}
-                className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-indigo-100 text-indigo-800 hover:bg-indigo-200 dark:bg-indigo-500/25 dark:text-indigo-200 dark:hover:bg-indigo-500/35 px-2.5 py-1 text-[11px] font-semibold focus-visible:outline-2 focus-visible:outline-indigo-500"
-                title={`管理探索分支 ${activeSession.activeBranchId}`}
+                className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 px-2.5 py-1 text-[11px] font-medium focus-visible:outline-2 focus-visible:outline-zinc-500"
+                title={`管理分支 ${activeSession.activeBranchId}`}
               >
                 <GitBranch className="size-3.5" />
-                探索分支中
-                <span className="font-mono font-medium">{activeSession.activeBranchId.slice(-6)}</span>
+                分支
+                <span className="font-mono">{activeSession.activeBranchId.slice(-6)}</span>
               </button>
             )}
             <span className="text-[13px] font-semibold tracking-tight truncate max-w-[200px] sm:max-w-[260px]">
@@ -153,9 +153,9 @@ export function TopBar({
                 className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800/90 text-[11px] tabular-nums text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-700/70 transition shrink-0"
                 title="查看任务计划与 DAG 检查点"
               >
-                <ListChecks className="w-3 h-3 text-indigo-500" />
+                <ListChecks className="w-3 h-3 text-zinc-500 dark:text-zinc-400" />
                 <span>
-                  {doneSteps}/{totalSteps} 步骤
+                  {doneSteps}/{totalSteps}
                 </span>
               </button>
             )}
@@ -179,7 +179,7 @@ export function TopBar({
                   <button
                     type="button"
                     onClick={() => void onSaveWorkspace(wsInput).then(() => setEditingWs(false))}
-                    className="text-xs text-indigo-600 dark:text-indigo-400 px-1.5 font-medium"
+                    className="text-xs text-zinc-900 dark:text-zinc-100 px-1.5 font-medium"
                   >
                     保存
                   </button>
@@ -276,15 +276,15 @@ export function TopBar({
         {activeSession && nodes.length > 1 ? (
           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-100 dark:bg-zinc-900 text-[11px] text-zinc-700 dark:text-zinc-200 border border-zinc-200/70 dark:border-zinc-800">
             {activeNode?.kind === 'cloud' ? (
-              <Cloud className="w-3 h-3 text-sky-500 shrink-0" />
+              <Cloud className="w-3 h-3 text-zinc-500 shrink-0" />
             ) : (
-              <Laptop className="w-3 h-3 text-emerald-500 shrink-0" />
+              <Laptop className="w-3 h-3 text-zinc-500 shrink-0" />
             )}
             <select
               value={activeSession.executionNodeId}
               onChange={(e) => void onSwitchNode(e.target.value)}
               className="bg-transparent text-[11px] focus:outline-none cursor-pointer"
-              title="切换当前会话工具执行节点"
+              title="切换执行节点"
             >
               {nodes.map((n) => (
                 <option key={n.nodeId} value={n.nodeId} disabled={n.status === 'offline'}>
@@ -297,12 +297,12 @@ export function TopBar({
         ) : (
           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-100/90 dark:bg-zinc-900 text-[11px] text-zinc-600 dark:text-zinc-300">
             {activeNode?.kind === 'cloud' ? (
-              <Cloud className="w-3 h-3 text-sky-500" />
+              <Cloud className="w-3 h-3 text-zinc-500" />
             ) : (
-              <Laptop className="w-3 h-3 text-emerald-500" />
+              <Laptop className="w-3 h-3 text-zinc-500" />
             )}
             <span className="hidden sm:inline max-w-[120px] truncate">
-              {activeNode?.name ?? (health?.runtime.kind === 'cloud' ? '云端服务' : '本机桌面')}
+              {activeNode?.name ?? (health?.runtime.kind === 'cloud' ? '云端' : '本机')}
             </span>
           </div>
         )}

@@ -306,9 +306,9 @@ export function SandboxIframeHost({
         </span>
         <div className="flex items-center gap-1.5 shrink-0">
           {status === 'loading' && (
-            <span className="inline-flex items-center gap-1 text-indigo-500">
+            <span className="inline-flex items-center gap-1 text-zinc-500">
               <Loader2 className="w-3 h-3 animate-spin" />
-              握手中
+              连接中
             </span>
           )}
           <button

@@ -11,9 +11,9 @@ export const DiffHunks = memo(function DiffHunks({ diff }: { diff: GitFileDiff }
       {total > DIFF_PAGE && (
         <div className="sticky top-0 flex justify-between bg-white dark:bg-zinc-900 px-2 py-1 text-xs">
           <span>已显示 {total - hidden} / {total} 行</span>
-          <button type="button" className="text-indigo-600 dark:text-indigo-300"
+          <button type="button" className="text-zinc-700 dark:text-zinc-200 hover:underline font-medium"
             onClick={() => setLimit(hidden ? Infinity : DIFF_PAGE)}>
-            {hidden ? '展开全部' : '收起差异'}
+            {hidden ? '展开全部' : '收起'}
           </button>
         </div>
       )}
@@ -53,9 +53,9 @@ export const DiffHunks = memo(function DiffHunks({ diff }: { diff: GitFileDiff }
         </div>
       ))}
       {hidden > 0 && (
-        <button type="button" className="block mx-auto px-3 py-2 text-xs text-indigo-600 dark:text-indigo-300"
+        <button type="button" className="block mx-auto px-3 py-2 text-xs text-zinc-600 dark:text-zinc-300 hover:underline"
           onClick={() => setLimit(current => current + DIFF_PAGE)}>
-          加载接下来的 {Math.min(hidden, DIFF_PAGE)} 行
+          展开更多 ({Math.min(hidden, DIFF_PAGE)})
         </button>
       )}
       {diff.truncated && (

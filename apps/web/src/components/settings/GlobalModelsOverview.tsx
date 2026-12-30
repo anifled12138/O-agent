@@ -118,11 +118,11 @@ export function GlobalModelsOverview({
         <div className="flex items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-              <Layers className="w-4 h-4 text-indigo-500" />
-              全部已启用模型总览 ({ordered.length})
+              <Layers className="w-4 h-4 text-zinc-500" />
+              已启用模型 ({ordered.length})
             </h2>
             <p className="text-xs text-zinc-400 mt-0.5">
-              这里汇总了所有 API 渠道中已开启的模型，列表顺序即对话框左下角模型下拉框的展示顺序。
+              列表顺序即对话框模型菜单顺序
             </p>
           </div>
         </div>
@@ -156,8 +156,8 @@ export function GlobalModelsOverview({
                       <button
                         type="button"
                         onClick={() => onJumpToProvider(entry.providerId)}
-                        className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 transition"
-                        title="点击跳转到该 API 供应商配置"
+                        className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-300/70 dark:hover:bg-zinc-700 transition"
+                        title="跳转到该供应商配置"
                       >
                         {entry.providerName}
                         <ExternalLink className="w-2.5 h-2.5" />
@@ -166,12 +166,12 @@ export function GlobalModelsOverview({
                         {formatContext(entry.model.contextWindow)}
                       </span>
                       {entry.model.supportsVision && (
-                        <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-500/15 text-sky-600 dark:text-sky-300">
+                        <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                           <Eye className="w-2.5 h-2.5" /> 视觉
                         </span>
                       )}
                       {entry.model.supportsReasoning && (
-                        <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-500/15 text-violet-600 dark:text-violet-300">
+                        <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                           <Brain className="w-2.5 h-2.5" /> 思考
                         </span>
                       )}
@@ -221,11 +221,11 @@ export function GlobalModelsOverview({
                     type="button"
                     onClick={() => void handleTest(entry)}
                     disabled={testingKey === entry.key}
-                    className="p-1.5 rounded-lg text-zinc-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition"
+                    className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition"
                     title="测试连通性"
                   >
                     {testingKey === entry.key ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-600 dark:text-zinc-300" />
                     ) : (
                       <Zap className="w-3.5 h-3.5" />
                     )}

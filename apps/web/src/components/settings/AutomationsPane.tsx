@@ -124,9 +124,9 @@ export function AutomationsPane({
     <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">定时自动化任务 (Cron)</h2>
+          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">定时任务</h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-            按 5 段 Cron 表达式定期唤醒助手执行巡检、检索、报告生成或自举工具任务，并在专属会话中保留完整执行记录。
+            按 Cron 表达式定时自动执行任务。
           </p>
         </div>
         <button
@@ -177,7 +177,7 @@ export function AutomationsPane({
                 onClick={() => setCron(p.expr)}
                 className={`px-2 py-0.5 rounded-lg border text-[11px] transition ${
                   cron === p.expr
-                    ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300'
+                    ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
                     : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
                 }`}
               >
@@ -209,7 +209,7 @@ export function AutomationsPane({
               type="button"
               disabled={busyId === 'create' || !name.trim() || !prompt.trim()}
               onClick={() => void handleCreate()}
-              className="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+              className="px-4 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
             >
               保存并启用
             </button>
@@ -235,7 +235,7 @@ export function AutomationsPane({
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                      <Clock className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                       <span className="font-semibold text-zinc-900 dark:text-zinc-100">{job.name}</span>
                       <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                         {job.cronExpression}

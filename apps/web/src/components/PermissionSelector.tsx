@@ -95,10 +95,8 @@ export function PermissionSelector({
                 }}
                 className={`w-full text-left px-2.5 py-2 rounded-xl flex items-start justify-between gap-2 transition ${
                   active
-                    ? isFull
-                      ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
-                      : 'bg-indigo-50/80 dark:bg-indigo-950/40 text-zinc-900 dark:text-zinc-100'
-                    : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800/80'
+                    ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100'
+                    : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60'
                 }`}
               >
                 <div className="flex items-start gap-2 min-w-0">
@@ -107,7 +105,7 @@ export function PermissionSelector({
                       isFull
                         ? 'text-amber-600 dark:text-amber-400'
                         : active
-                          ? 'text-indigo-600 dark:text-indigo-400'
+                          ? 'text-zinc-900 dark:text-zinc-100'
                           : 'text-zinc-400'
                     }`}
                   />
@@ -119,11 +117,7 @@ export function PermissionSelector({
                   </div>
                 </div>
                 {active && (
-                  <Check
-                    className={`w-4 h-4 mt-0.5 shrink-0 ${
-                      isFull ? 'text-amber-600 dark:text-amber-400' : 'text-indigo-600 dark:text-indigo-400'
-                    }`}
-                  />
+                  <Check className="w-4 h-4 mt-0.5 shrink-0 text-zinc-900 dark:text-zinc-100" />
                 )}
               </button>
             );

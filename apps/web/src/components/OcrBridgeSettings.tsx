@@ -68,8 +68,8 @@ export function OcrBridgeSettings({
     <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-5 space-y-4 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-2 font-semibold text-zinc-800 dark:text-zinc-100">
-          <Eye className="w-4 h-4 text-indigo-500" />
-          本地 OCR 识别引擎与语言设置
+          <Eye className="w-4 h-4 text-zinc-500" />
+          本地 OCR 引擎
         </span>
         {settings && (
           <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
@@ -114,7 +114,7 @@ export function OcrBridgeSettings({
       </div>
 
       <p className="text-[11px] text-zinc-400 leading-relaxed">
-        当主模型不支持图像输入且未启用独立视觉模型（或独立视觉模型调用失败）时，系统自动使用所选本地 OCR 引擎识别上传图片与浏览器截图。常用语言示例：<code className="font-mono">auto</code>（跟随系统）、<code className="font-mono">zh-Hans</code>（Windows 中文）、<code className="font-mono">chi_sim+eng</code>（Tesseract 中英）、<code className="font-mono">ch</code>（PaddleOCR）。
+        主模型不支持视觉时自动识别图片与截图。语言示例：<code className="font-mono">auto</code>、<code className="font-mono">zh-Hans</code>、<code className="font-mono">chi_sim+eng</code>、<code className="font-mono">ch</code>。
       </p>
 
       <div className="flex items-center justify-between gap-2">

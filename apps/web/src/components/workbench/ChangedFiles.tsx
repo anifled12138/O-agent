@@ -5,7 +5,7 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   added: { label: 'A', cls: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10' },
   modified: { label: 'M', cls: 'text-amber-600 dark:text-amber-400 bg-amber-500/10' },
   deleted: { label: 'D', cls: 'text-rose-600 dark:text-rose-400 bg-rose-500/10' },
-  renamed: { label: 'R', cls: 'text-sky-600 dark:text-sky-400 bg-sky-500/10' },
+  renamed: { label: 'R', cls: 'text-zinc-600 dark:text-zinc-300 bg-zinc-500/10' },
   untracked: { label: 'U', cls: 'text-zinc-500 bg-zinc-500/10' },
   conflicted: { label: '!', cls: 'text-rose-700 bg-rose-500/20' },
 };
@@ -31,9 +31,9 @@ export function ChangedFiles({
           <button
             type="button"
             onClick={() => setSubMode('files')}
-            className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline"
+            className="text-[11px] text-zinc-700 dark:text-zinc-200 underline underline-offset-2"
           >
-            切换到「工作区文件」查看文件
+            查看工作区文件
           </button>
         </div>
       ) : status?.files.length === 0 ? (

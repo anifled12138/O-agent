@@ -217,7 +217,7 @@ export function McpServerPane({
                 type="button"
                 disabled={busy || !name.trim()}
                 onClick={() => void handleCreate()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
               >
                 <Plus className="w-3.5 h-3.5" />
                 {busy ? '连接并发现工具中...' : '连接并挂载'}
@@ -236,7 +236,7 @@ export function McpServerPane({
       <div className="max-w-2xl space-y-5">
         <div className="flex items-start justify-between gap-4 pb-4 border-b border-zinc-200 dark:border-zinc-800">
           <div className="flex items-start gap-3">
-            <div className="p-2.5 rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-300">
+            <div className="p-2.5 rounded-2xl bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
               <Plug className="w-5 h-5" />
             </div>
             <div className="space-y-1">
@@ -319,7 +319,7 @@ export function McpServerPane({
                   className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-3 space-y-1"
                 >
                   <div className="flex items-center gap-2 font-mono text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                    <Wrench className="w-3.5 h-3.5 text-indigo-500" />
+                    <Wrench className="w-3.5 h-3.5 text-zinc-500" />
                     {t.registeredName}
                   </div>
                   <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">{t.description}</p>

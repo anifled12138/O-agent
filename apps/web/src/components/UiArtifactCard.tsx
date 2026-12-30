@@ -11,7 +11,7 @@ function buildSandboxedSrcDoc(rawHtml: string, isDark: boolean): string {
       --muted: ${isDark ? '#a1a1aa' : '#71717a'};
       --border: ${isDark ? '#27272a' : '#e4e4e7'};
       --surface: ${isDark ? '#18181b' : '#f4f4f5'};
-      --accent: #6366f1;
+      --accent: ${isDark ? '#f4f4f5' : '#18181b'};
     }
     * { box-sizing: border-box; }
     html, body {
@@ -70,10 +70,10 @@ export function UiArtifactCard({ artifact }: { artifact: UiArtifactPayload }) {
     <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-white dark:bg-zinc-950">
       <div className="px-3 py-1.5 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 flex items-center justify-between gap-2 text-[11px]">
         <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-200 truncate">
-          <Sparkles className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+          <Sparkles className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
           <span className="truncate">{artifact.title}</span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-300">
-            沙箱视图
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+            视图
           </span>
         </span>
         <div className="flex items-center gap-1 shrink-0 text-zinc-400">
@@ -105,7 +105,7 @@ export function UiArtifactCard({ artifact }: { artifact: UiArtifactPayload }) {
       </div>
 
       {showCode ? (
-        <pre className="p-3 text-[11px] font-mono text-emerald-300 bg-zinc-950 overflow-auto max-h-96 whitespace-pre-wrap">
+        <pre className="p-3 text-[11px] font-mono text-zinc-200 bg-zinc-950 overflow-auto max-h-96 whitespace-pre-wrap">
           {artifact.html}
         </pre>
       ) : (

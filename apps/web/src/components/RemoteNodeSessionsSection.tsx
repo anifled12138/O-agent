@@ -73,7 +73,7 @@ export function RemoteNodeSessionsSection({
           className="inline-flex items-center gap-1.5 min-w-0 hover:text-zinc-800 dark:hover:text-zinc-200 transition"
         >
           {open ? <ChevronDown className="w-3 h-3 shrink-0" /> : <ChevronRight className="w-3 h-3 shrink-0" />}
-          <Laptop className="w-3 h-3 text-emerald-500 shrink-0" />
+          <Laptop className="w-3 h-3 text-zinc-500 shrink-0" />
           <span className="truncate">{remoteNode.name}</span>
         </button>
         <button
@@ -108,8 +108,8 @@ export function RemoteNodeSessionsSection({
                     type="button"
                     disabled={pullingKey !== null}
                     onClick={() => void pull(rs.id, 'remote_control')}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40 transition"
-                    title="拉取聊天记录并继续直接远程操作桌面端原工作区"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/80 dark:hover:bg-zinc-700 disabled:opacity-40 transition"
+                    title="拉取记录并继续远程操作原工作区"
                   >
                     {pullingKey === `${rs.id}:remote_control` ? (
                       <Loader2 className="w-2.5 h-2.5 animate-spin" />
@@ -122,8 +122,8 @@ export function RemoteNodeSessionsSection({
                     type="button"
                     disabled={pullingKey !== null}
                     onClick={() => void pull(rs.id, 'cloud_copy')}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 disabled:opacity-40 transition"
-                    title="把聊天记录、工作区文件与工具完整复制到云端运行（电脑关机也可继续）"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/80 dark:hover:bg-zinc-700 disabled:opacity-40 transition"
+                    title="复制会话与文件到云端运行"
                   >
                     {pullingKey === `${rs.id}:cloud_copy` ? (
                       <Loader2 className="w-2.5 h-2.5 animate-spin" />

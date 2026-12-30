@@ -185,11 +185,8 @@ export function RuntimeOpsPane({
         <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden">
           <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-2 font-semibold">
-              <Layers className="w-4 h-4 text-indigo-500" />
-              <span>可插拔运行时引擎策略 ({runtimeStrategies.strategies.length})</span>
-            </span>
-            <span className="text-[11px] text-zinc-500">
-              在「工具与插件」启用 Codex CLI Worker 插件后，将自动热挂载 external-codex-cli 策略
+              <Layers className="w-4 h-4 text-zinc-500" />
+              <span>运行时引擎 ({runtimeStrategies.strategies.length})</span>
             </span>
           </div>
           <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
@@ -204,34 +201,34 @@ export function RuntimeOpsPane({
                         {strategy.id}
                       </span>
                       {strategy.capabilities?.streaming && (
-                        <span className="px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-700 dark:text-sky-300 text-[10px]">
-                          流式输出
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 text-[10px]">
+                          流式
                         </span>
                       )}
                       {strategy.capabilities?.parallelNodes && (
-                        <span className="px-1.5 py-0.5 rounded bg-violet-500/12 text-violet-700 dark:text-violet-300 text-[10px]">
-                          DAG 并行图
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 text-[10px]">
+                          DAG 并行
                         </span>
                       )}
                       {strategy.capabilities?.externalWorker && (
-                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px]">
-                          外部工作节点
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 text-[10px]">
+                          外部节点
                         </span>
                       )}
                     </div>
                     <p className="text-[11px] text-zinc-500 leading-relaxed">{strategy.description}</p>
                   </div>
                   {active ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium shrink-0">
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium shrink-0">
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      当前默认
+                      默认
                     </span>
                   ) : (
                     <button
                       type="button"
                       disabled={switchingStrategy === strategy.id}
                       onClick={() => void handleSelectStrategy(strategy.id)}
-                      className="px-3 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:border-indigo-400 font-medium disabled:opacity-40 shrink-0"
+                      className="px-3 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:border-zinc-400 font-medium disabled:opacity-40 shrink-0"
                     >
                       {switchingStrategy === strategy.id ? '切换中...' : '设为默认'}
                     </button>
@@ -299,9 +296,8 @@ export function RuntimeOpsPane({
       {metrics && (
         <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden">
           <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center gap-2">
-            <ChartColumn className="w-4 h-4 text-emerald-500" />
+            <ChartColumn className="w-4 h-4 text-zinc-500" />
             <h3 className="font-semibold">近 7 天模型用量</h3>
-            <span className="text-zinc-500 dark:text-zinc-400">命中率 = 缓存命中 Token ÷ 输入 Token</span>
           </div>
           {metrics.usageByModel.length === 0 ? (
             <p className="p-5 text-center text-zinc-500">近 7 天没有运行记录</p>
@@ -345,8 +341,8 @@ export function RuntimeOpsPane({
         <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden">
           <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 flex items-center justify-between">
             <span className="inline-flex items-center gap-2 font-semibold">
-              <Cpu className="w-4 h-4 text-indigo-500" />
-              <span>活跃子进程与防泄漏巡检 ({metrics.subprocesses.length})</span>
+              <Cpu className="w-4 h-4 text-zinc-500" />
+              <span>活跃子进程 ({metrics.subprocesses.length})</span>
             </span>
           </div>
           {metrics.subprocesses.length === 0 ? (
@@ -394,8 +390,8 @@ export function RuntimeOpsPane({
       <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden">
         <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-2 font-semibold">
-            <ScrollText className="w-4 h-4 text-sky-500" />
-            <span>脱敏运行日志</span>
+            <ScrollText className="w-4 h-4 text-zinc-500" />
+            <span>运行日志</span>
           </span>
           <div className="flex items-center gap-2">
             <select
@@ -436,7 +432,7 @@ export function RuntimeOpsPane({
                   {log.level}
                 </span>
                 <span className="text-zinc-400 shrink-0">{new Date(log.timestamp).toLocaleTimeString()}</span>
-                <span className="text-indigo-600 dark:text-indigo-400 shrink-0">[{log.module}]</span>
+                <span className="text-zinc-500 dark:text-zinc-400 shrink-0">[{log.module}]</span>
                 <span className="text-zinc-700 dark:text-zinc-300 break-all">{log.message}</span>
               </div>
             ))

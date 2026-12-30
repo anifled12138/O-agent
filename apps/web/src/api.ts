@@ -151,15 +151,15 @@ export interface ToolCallTrace {
 }
 
 export const permissionLabels: Record<PermissionProfile, string> = {
-  workspace_auto: '工作区自动（推荐）',
+  workspace_auto: '工作区自动',
   full_auto: '完全免审',
   ask_every_time: '每次确认',
 };
 
 export const permissionDescriptions: Record<PermissionProfile, string> = {
-  workspace_auto: '全盘只读与工作区内可逆修改自动放行，工作区外写入、终端命令与外部工具需确认',
-  full_auto: '所有读写、跨目录操作、终端命令与外部工具零弹窗放行（可在运行监控中开关密钥库保护）',
-  ask_every_time: '全盘只读放行，修改文件、执行命令与外部调用前逐一确认',
+  workspace_auto: '工作区内修改自动放行，命令与越界写入需确认',
+  full_auto: '读写、命令与外部工具免确认自动执行',
+  ask_every_time: '仅只读放行，写入与命令逐次确认',
 };
 
 export interface MessageAttachment {

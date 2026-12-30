@@ -172,7 +172,7 @@ export function WikiHistory({
                     disabled={
                       busy || !title.trim() || !content.trim() || title.trim().length + content.trim().length + 8 > 3000
                     }
-                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40"
+                    className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-xs font-medium disabled:opacity-40"
                   >
                     保存笔记
                   </button>
@@ -226,7 +226,7 @@ export function WikiHistory({
                       ) : null}
                       <button
                         type="button"
-                        className="ml-auto text-indigo-600 dark:text-indigo-300"
+                        className="ml-auto text-zinc-700 dark:text-zinc-200 hover:underline font-medium"
                         onClick={() => {
                           openEditor(n);
                           document.getElementById('knowledge-top')?.scrollIntoView();
@@ -255,7 +255,7 @@ export function WikiHistory({
                           <p className="my-2 whitespace-pre-wrap break-words">{old.content}</p>
                           <button
                             type="button"
-                            className="text-indigo-600 dark:text-indigo-300"
+                            className="text-zinc-800 dark:text-zinc-200 hover:underline font-medium"
                             onClick={() => void revisions(n.id, old.version)}
                           >
                             恢复这一版及启用状态

@@ -235,8 +235,8 @@ export function SubstratePluginPane({
                 <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
                   {plugin.id}
                 </span>
-                <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-700 dark:text-sky-300">
-                  可插拔 / 可替换
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                  可插拔
                 </span>
                 {plugin.lifecycleState === 'suspended' && (
                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
@@ -295,8 +295,8 @@ export function SubstratePluginPane({
           <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-                <KeyRound className="w-4 h-4 text-indigo-500" />
-                搜索引擎与密钥配置
+                <KeyRound className="w-4 h-4 text-zinc-500" />
+                搜索引擎与密钥
               </div>
               {ws?.configured ? (
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
@@ -464,7 +464,7 @@ export function SubstratePluginPane({
                   onClick={() => void handleSaveWebFetch(opt.key)}
                   className={`text-left rounded-xl border p-3 transition space-y-0.5 ${
                     fetchMode === opt.key
-                      ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30'
+                      ? 'border-zinc-900 dark:border-zinc-100 bg-zinc-100/70 dark:bg-zinc-800/70'
                       : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 hover:border-zinc-300 dark:hover:border-zinc-700'
                   }`}
                 >
@@ -506,7 +506,7 @@ export function SubstratePluginPane({
                   onClick={() => void handleSaveTerminal({ sandboxMode: opt.key })}
                   className={`text-left rounded-xl border p-3 transition space-y-1 ${
                     termMode === opt.key
-                      ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30'
+                      ? 'border-zinc-900 dark:border-zinc-100 bg-zinc-100/70 dark:bg-zinc-800/70'
                       : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950'
                   }`}
                 >

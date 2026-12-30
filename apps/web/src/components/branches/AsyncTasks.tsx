@@ -29,8 +29,8 @@ export function AsyncTasks({
     <section className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-100">
-          <Cpu className="w-3.5 h-3.5 text-sky-500" />
-          异步任务与并行子代理
+          <Cpu className="w-3.5 h-3.5 text-zinc-500" />
+          后台异步任务
         </span>
         <span className="text-[10px] text-zinc-400">
           运行中 {asyncTasks.filter((t) => t.status === 'running').length}
@@ -40,8 +40,8 @@ export function AsyncTasks({
       {sources.tasks?.source !== 'live' ? (
         <LoadStatus label="异步任务" state={sources.tasks} retry={loadAll} />
       ) : asyncTasks.length === 0 ? (
-        <div className="text-[11px] text-zinc-400 leading-relaxed py-1">
-          长耗时命令自动转后台、并行异步子代理与定时唤醒任务会实时显示在此处，完成后自动唤醒主 Agent（无需轮询）。
+        <div className="text-[11px] text-zinc-400 py-1">
+          暂无后台异步任务
         </div>
       ) : (
         <div className="space-y-1.5">
@@ -63,11 +63,11 @@ export function AsyncTasks({
                   <span
                     className={`text-[10px] px-1.5 py-0.5 rounded-full ${
                       t.status === 'running'
-                        ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                        ? 'bg-zinc-900/10 text-zinc-900 dark:bg-zinc-100/15 dark:text-zinc-100'
                         : t.status === 'completed'
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                           : t.status === 'failed'
-                            ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                            ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
                             : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-500'
                     }`}
                   >
@@ -99,7 +99,7 @@ export function AsyncTasks({
                   <button
                     type="button"
                     onClick={() => onOpenArtifactFile(t.logRelPath!)}
-                    className="text-indigo-600 dark:text-indigo-400 hover:underline"
+                    className="text-zinc-700 dark:text-zinc-300 hover:underline"
                   >
                     查看日志
                   </button>

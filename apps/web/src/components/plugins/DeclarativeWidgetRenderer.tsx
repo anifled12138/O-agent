@@ -201,8 +201,8 @@ export function DeclarativeWidgetRenderer({
       })}
 
       {lastSummary && (
-        <div className="rounded-xl border border-indigo-200/70 dark:border-indigo-800/60 bg-indigo-50/40 dark:bg-indigo-950/20 p-3 space-y-1.5">
-          <div className="font-medium text-indigo-800 dark:text-indigo-200">{lastSummary}</div>
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 p-3 space-y-1.5">
+          <div className="font-medium text-zinc-900 dark:text-zinc-100">{lastSummary}</div>
           {lastOutput !== null && lastOutput !== undefined && (
             <pre className="text-[11px] font-mono text-zinc-600 dark:text-zinc-300 overflow-x-auto max-h-36 whitespace-pre-wrap">
               {typeof lastOutput === 'string' ? lastOutput : JSON.stringify(lastOutput, null, 2)}

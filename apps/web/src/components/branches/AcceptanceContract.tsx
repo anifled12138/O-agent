@@ -80,25 +80,25 @@ export function AcceptanceContract({
         <section className="rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-3 space-y-2 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-100">
-              <ClipboardCheck className="w-3.5 h-3.5 text-emerald-500" />
-              任务验收契约
+              <ClipboardCheck className="w-3.5 h-3.5 text-zinc-500" />
+              验收契约
             </span>
             <div className="flex items-center gap-1">
               {contract && !editingContract && (
                 <span
                   className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
                     contract.status === 'satisfied'
-                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
                       : contract.status === 'violated'
-                        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                        : 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                        ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                        : 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300'
                   }`}
                 >
                   {contract.status === 'satisfied'
                     ? '已达标'
                     : contract.status === 'violated'
-                      ? '曾触发拦截'
-                      : '强制生效中'}
+                      ? '曾拦截'
+                      : '生效中'}
                 </span>
               )}
               <button
@@ -116,20 +116,20 @@ export function AcceptanceContract({
               <input
                 value={contractGoal}
                 onChange={(e) => setContractGoal(e.target.value)}
-                placeholder="交付目标（如：修复登录鉴权并补全单测）"
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+                placeholder="交付目标"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-zinc-400"
               />
               <input
                 value={contractForbidden}
                 onChange={(e) => setContractForbidden(e.target.value)}
-                placeholder="禁止修改路径（逗号分隔，如：migrations, .env）"
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+                placeholder="禁止修改路径（逗号分隔）"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-zinc-400"
               />
               <input
                 value={contractReqFiles}
                 onChange={(e) => setContractReqFiles(e.target.value)}
-                placeholder="必需交付文件（逗号分隔，如：src/auth.ts, tests/auth.test.ts）"
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-indigo-500"
+                placeholder="必需交付文件（逗号分隔）"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-zinc-400"
               />
               <div className="space-y-1 text-[11px]">
                 <label htmlFor="check-url">浏览器验收（可选）</label>
@@ -145,8 +145,8 @@ export function AcceptanceContract({
                 value={contractCmds}
                 onChange={(e) => setContractCmds(e.target.value)}
                 rows={2}
-                placeholder="交付验证命令（每行一条，如：npm run typecheck）"
-                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] font-mono focus:outline-none focus:border-indigo-500 resize-none"
+                placeholder="验证命令（每行一条）"
+                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px] font-mono focus:outline-none focus:border-zinc-400 resize-none"
               />
               <div className="flex items-center justify-between">
                 {contract ? (
@@ -192,8 +192,8 @@ export function AcceptanceContract({
               )}
             </div>
           ) : (
-            <div className="text-[11px] text-zinc-400 leading-relaxed">
-              可设定禁改目录、必需交付文件和验收命令，Runtime 写入前硬拦截、交付前强制校验，杜绝虚假完成。
+            <div className="text-[11px] text-zinc-400">
+              可设定禁改目录、必需文件与验证命令，交付前自动校验。
             </div>
           )}
         </section>

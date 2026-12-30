@@ -166,12 +166,12 @@ export function TopbarPluginWidgets({
             onClick={() => onClickWidget(w)}
             className={`h-7 inline-flex items-center gap-1 px-2 rounded-lg border text-[11px] font-medium transition ${
               active
-                ? 'border-indigo-400 dark:border-indigo-500 bg-indigo-50/90 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-200'
+                ? 'border-zinc-900 dark:border-zinc-100 bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
                 : 'border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
             }`}
             title={`${w.pluginName} (${w.pluginId} v${w.version})`}
           >
-            <Icon className="w-3 h-3 text-indigo-500 shrink-0" />
+            <Icon className="w-3 h-3 opacity-75 shrink-0" />
             <span className="max-w-[110px] truncate">{w.title}</span>
           </button>
         );

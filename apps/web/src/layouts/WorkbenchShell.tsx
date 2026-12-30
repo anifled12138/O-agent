@@ -25,7 +25,7 @@ export function WorkbenchShell({
   onDrop?: (e: DragEvent<HTMLDivElement>) => void;
 }) {
   return (
-    <div className="h-screen w-screen overflow-hidden flex bg-white dark:bg-[#111114] text-zinc-900 dark:text-zinc-100 antialiased selection:bg-indigo-500/20">
+    <div className="h-screen w-screen overflow-hidden flex bg-white dark:bg-[#111114] text-zinc-900 dark:text-zinc-100 antialiased selection:bg-zinc-900/15 dark:selection:bg-zinc-100/20">
       {sidebarOpen && (
         <>
           <div
@@ -46,10 +46,10 @@ export function WorkbenchShell({
             onDrop={onDrop}
           >
             {draggingOver && (
-              <div className="absolute inset-3 z-40 rounded-2xl border-2 border-dashed border-indigo-500/80 bg-indigo-50/90 dark:bg-indigo-950/85 backdrop-blur-xs flex flex-col items-center justify-center gap-2 pointer-events-none">
-                <Upload className="w-7 h-7 text-indigo-500" />
-                <div className="text-sm font-medium text-indigo-700 dark:text-indigo-200">
-                  释放文件或截图以附加到当前对话
+              <div className="absolute inset-3 z-40 rounded-2xl border-2 border-dashed border-zinc-400 dark:border-zinc-600 bg-zinc-50/90 dark:bg-zinc-900/90 backdrop-blur-xs flex flex-col items-center justify-center gap-2 pointer-events-none">
+                <Upload className="w-6 h-6 text-zinc-700 dark:text-zinc-200" />
+                <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
+                  松开以附加文件
                 </div>
               </div>
             )}

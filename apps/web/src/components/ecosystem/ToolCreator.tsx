@@ -136,9 +136,9 @@ export function ToolCreator({
       <div className="max-w-2xl mx-auto space-y-5">
         <div className="flex items-center justify-between">
           <div>
-            <h2 id="tool-creator-title" className="text-base font-semibold text-zinc-900 dark:text-zinc-100">新建扩展工具插件包</h2>
+            <h2 id="tool-creator-title" className="text-base font-semibold text-zinc-900 dark:text-zinc-100">新建扩展工具</h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-              创建后自动通过 AST 安全审计与沙箱试跑，直接纳入统一 PluginBundle 版本管理（支持多版本归档、权限 Diff 与一键回滚）。
+              自动通过安全审计与沙箱试跑并纳入插件包版本管理。
             </p>
           </div>
           <button
@@ -158,16 +158,16 @@ export function ToolCreator({
             onClick={() => applyTemplate('L1_FRAGMENT')}
             className={`text-left rounded-xl border p-3.5 transition space-y-1 ${
               newTier === 'L1_FRAGMENT'
-                ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/30'
+                ? 'border-zinc-900 dark:border-zinc-100 bg-zinc-50 dark:bg-zinc-900'
                 : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700'
             }`}
           >
             <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-              <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+              <Sparkles className="w-3.5 h-3.5 text-zinc-500" />
               纯函数工具 (L1)
             </div>
             <p className="text-[11px] text-zinc-500 leading-relaxed">
-              零 I/O 隔离 Worker，适合数据清洗、文本解析、指标统计与格式转换。
+              零 I/O 隔离 Worker，适合数据与文本处理。
             </p>
           </button>
           <button
@@ -175,16 +175,16 @@ export function ToolCreator({
             onClick={() => applyTemplate('L3_RELEASE')}
             className={`text-left rounded-xl border p-3.5 transition space-y-1 ${
               newTier === 'L3_RELEASE'
-                ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/30'
+                ? 'border-zinc-900 dark:border-zinc-100 bg-zinc-50 dark:bg-zinc-900'
                 : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700'
             }`}
           >
             <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+              <ShieldCheck className="w-3.5 h-3.5 text-zinc-500" />
               受控插件 (L3 Broker)
             </div>
             <p className="text-[11px] text-zinc-500 leading-relaxed">
-              通过零信任代理访问白名单内的工作区文件或 HTTPS 接口（自动防越界/SSRF）。
+              按白名单访问工作区文件或 HTTPS 接口。
             </p>
           </button>
         </div>
@@ -219,7 +219,7 @@ export function ToolCreator({
             onChange={(e) => setCode(e.target.value)}
             rows={8}
             spellCheck={false}
-            className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-emerald-300 p-3.5 text-xs font-mono leading-relaxed"
+            className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-zinc-200 p-3.5 text-xs font-mono leading-relaxed"
           />
         </div>
 
@@ -280,9 +280,9 @@ export function ToolCreator({
             type="button"
             disabled={busy || !name.trim()}
             onClick={() => void handleCreate()}
-            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-40 transition"
+            className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-xs font-medium disabled:opacity-40 transition"
           >
-            {busy ? '正在沙箱测试...' : '测试并安装为插件包'}
+            {busy ? '测试中...' : '测试并安装'}
           </button>
         </div>
       </div>

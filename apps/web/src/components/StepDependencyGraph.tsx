@@ -67,7 +67,7 @@ function computeAffectedDownstream(steps: PlanStep[], selectedId: string | null)
 
 export function StepStatusIcon({ status }: { status: PlanStep['status'] }) {
   if (status === 'done') return <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />;
-  if (status === 'in_progress') return <Loader2 className="w-4 h-4 text-indigo-500 animate-spin shrink-0" />;
+  if (status === 'in_progress') return <Loader2 className="w-4 h-4 text-zinc-700 dark:text-zinc-200 animate-spin shrink-0" />;
   if (status === 'failed') return <XCircle className="w-4 h-4 text-rose-500 shrink-0" />;
   if (status === 'invalidated') return <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />;
   return <Circle className="w-4 h-4 text-zinc-300 dark:text-zinc-700 shrink-0" />;
@@ -94,8 +94,7 @@ export function StepDependencyGraph({
   return (
     <div className="space-y-3">
       <div className="rounded-xl bg-zinc-100/70 dark:bg-zinc-900/70 px-3 py-2 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
-        点击任意步骤节点可查看其<span className="text-sky-600 dark:text-sky-400 font-medium mx-0.5">上游依赖</span>与
-        <span className="text-amber-600 dark:text-amber-400 font-medium mx-0.5">下游影响范围</span>；修改步骤时仅重跑受影响分支。
+        点击步骤查看上游依赖与受影响下游
       </div>
 
       <div className="space-y-2">
@@ -126,11 +125,11 @@ export function StepDependencyGraph({
                       onClick={() => onSelectStep(step.id)}
                       className={`w-full text-left rounded-xl border p-2.5 transition space-y-1.5 ${
                         isSelected
-                          ? 'bg-indigo-50/70 dark:bg-indigo-950/40 border-indigo-400 dark:border-indigo-500 ring-1 ring-indigo-500/20'
+                          ? 'bg-zinc-100 dark:bg-zinc-800/80 border-zinc-900 dark:border-zinc-200 ring-1 ring-zinc-900/15 dark:ring-zinc-100/20'
                           : isDownstream
-                            ? 'bg-amber-50/60 dark:bg-amber-950/25 border-amber-300 dark:border-amber-600/50'
+                            ? 'bg-amber-50/50 dark:bg-amber-950/20 border-amber-300/80 dark:border-amber-600/50'
                             : isUpstream
-                              ? 'bg-sky-50/60 dark:bg-sky-950/25 border-sky-300 dark:border-sky-600/50'
+                              ? 'bg-zinc-50 dark:bg-zinc-900 border-zinc-400 dark:border-zinc-600'
                               : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700'
                       }`}
                     >
@@ -145,7 +144,7 @@ export function StepDependencyGraph({
 
                       <div className="flex flex-wrap items-center gap-1 text-[10px]">
                         {(step.revision ?? 1) > 1 && (
-                          <span className="px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 font-mono">
+                          <span className="px-1.5 py-0.5 rounded bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 font-mono">
                             v{step.revision}
                           </span>
                         )}
@@ -161,7 +160,7 @@ export function StepDependencyGraph({
                           </span>
                         )}
                         {isUpstream && (
-                          <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300">
+                          <span className="px-1.5 py-0.5 rounded bg-zinc-200/80 dark:bg-zinc-700 text-zinc-700 dark:text-zinc-200">
                             上游
                           </span>
                         )}

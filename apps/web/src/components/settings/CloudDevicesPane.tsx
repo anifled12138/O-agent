@@ -186,22 +186,22 @@ export function CloudDevicesPane({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                  连接云端服务器（远程控桌面 & 上下文接管）
+                  连接云端
                 </h2>
                 {state === 'connected' ? (
-                  <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium">
+                  <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium">
                     <CheckCircle2 className="w-3 h-3" />
                     已连接{cloudLink?.cloudNodeName ? ` (${cloudLink.cloudNodeName})` : ''}
                   </span>
                 ) : state === 'connecting' ? (
-                  <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-medium">
+                  <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 font-medium">
                     <Loader2 className="w-3 h-3 animate-spin" />
                     连接中
                   </span>
                 ) : state === 'error' ? (
-                  <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 font-medium">
+                  <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-600 dark:text-rose-300 font-medium">
                     <AlertCircle className="w-3 h-3" />
-                    连接异常
+                    异常
                   </span>
                 ) : (
                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
@@ -209,8 +209,8 @@ export function CloudDevicesPane({
                   </span>
                 )}
               </div>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 leading-relaxed">
-                开启后桌面端会自动与云端保持安全长连接（含心跳保活与断线自动重连）：离开电脑时可通过云端网页远程操作本机工作区，或一键将本地会话与文件推送到云端继续执行。
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+                连接后可在云端远程操控本机工作区并同步会话。
               </p>
               {cloudLink && (cloudLink.lastConnectedAt || (cloudLink.reconnectCount ?? 0) > 0) && (
                 <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] font-mono text-zinc-400 tabular-nums">
@@ -307,10 +307,10 @@ export function CloudDevicesPane({
                 type="button"
                 disabled={loadingRemote}
                 onClick={() => void loadRemoteSessions()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/60 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 text-xs font-medium hover:bg-indigo-100/70 dark:hover:bg-indigo-950/50 transition"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loadingRemote ? 'animate-spin' : ''}`} />
-                查看云端会话并拉回本地
+                拉取云端会话
               </button>
             )}
           </div>
@@ -337,7 +337,7 @@ export function CloudDevicesPane({
                       type="button"
                       disabled={pullingId === rs.id}
                       onClick={() => void pullSession(rs.id)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium shrink-0 disabled:opacity-40 transition"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-[11px] font-medium shrink-0 disabled:opacity-40 transition"
                     >
                       {pullingId === rs.id ? (
                         <Loader2 className="w-3 h-3 animate-spin" />
@@ -358,11 +358,11 @@ export function CloudDevicesPane({
       <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">当前可用执行节点</h2>
+            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">执行节点</h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
               {runtimeKind === 'cloud'
-                ? '在本地桌面端「设置与设备 → 连接设备」填入本服务器地址即可免命令行接入，接入后可在对话顶部直接切换为远程操控桌面。'
-                : '本机节点可直接读写本地工作区；连接云端后，在云端网页里也可以看到本机并远程调度。'}
+                ? '在桌面端填入本服务器地址即可接入。'
+                : '本机与已连接的云端执行节点。'}
             </p>
           </div>
           <button
@@ -382,9 +382,9 @@ export function CloudDevicesPane({
               className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 flex items-start gap-3"
             >
               {n.kind === 'cloud' ? (
-                <Cloud className="w-4 h-4 text-sky-500 mt-0.5 shrink-0" />
+                <Cloud className="w-4 h-4 text-zinc-500 mt-0.5 shrink-0" />
               ) : (
-                <Laptop className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
+                <Laptop className="w-4 h-4 text-zinc-500 mt-0.5 shrink-0" />
               )}
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100 flex items-center justify-between gap-2">
@@ -416,10 +416,10 @@ export function CloudDevicesPane({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-              事件链审计与声明式 Profile
+              审计与 Profile 配置
             </h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-              所有内核与对话事件均按 SHA-256 链式哈希落盘；支持一键导出/导入不含密钥的完整插件与工具配置包。
+              导出或导入不含密钥的插件与工具配置。
             </p>
           </div>
           <div className="flex items-center gap-2">

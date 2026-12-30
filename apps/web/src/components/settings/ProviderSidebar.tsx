@@ -28,17 +28,17 @@ export function ProviderSidebar({
         onClick={onSelectOverview}
         className={`w-full text-left rounded-2xl border px-3.5 py-3 transition flex items-center justify-between gap-2 ${
           mode === 'overview'
-            ? 'border-indigo-400 dark:border-indigo-500/60 bg-indigo-50/70 dark:bg-indigo-500/15 shadow-2xs'
+            ? 'border-zinc-900 dark:border-zinc-200 bg-zinc-100/80 dark:bg-zinc-800 shadow-2xs'
             : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800/60'
         }`}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <Layers className="w-4 h-4 text-indigo-500 shrink-0" />
+          <Layers className="w-4 h-4 text-zinc-600 dark:text-zinc-300 shrink-0" />
           <div className="min-w-0">
             <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-              全部已启用模型
+              已启用模型
             </div>
-            <div className="text-[11px] text-zinc-400 truncate">跨渠道总览与排序</div>
+            <div className="text-[11px] text-zinc-400 truncate">排序与总览</div>
           </div>
         </div>
         <span className="font-mono text-xs px-2 py-0.5 rounded-full bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 shrink-0">
@@ -64,9 +64,9 @@ export function ProviderSidebar({
 
         <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2 space-y-1">
           {mode === 'create' && (
-            <div className="rounded-xl px-3 py-2.5 bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/40 text-xs font-medium text-indigo-700 dark:text-indigo-300 flex items-center gap-2">
+            <div className="rounded-xl px-3 py-2.5 bg-zinc-100 dark:bg-zinc-800 border border-zinc-300 dark:border-zinc-700 text-xs font-medium text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
               <KeyRound className="w-3.5 h-3.5 shrink-0" />
-              新建供应商（未保存）
+              新建供应商
             </div>
           )}
 

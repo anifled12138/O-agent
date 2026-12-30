@@ -499,15 +499,15 @@ export function ProviderDetailPane({
               {isCreatingNew ? '新建模型供应商' : name}
             </h2>
             {dirty && (
-              <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
-                有未保存修改
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 font-medium">
+                未保存
               </span>
             )}
           </div>
           <p className="text-xs text-zinc-400 mt-0.5">
             {isCreatingNew
-              ? '填好 API 地址和密钥后，点「从接口拉取模型」勾选要展示的模型，再保存'
-              : '已保存供应商的模型开关与参数修改会自动保存；改 URL/密钥后请点右侧保存'}
+              ? '填写地址与密钥后拉取模型并保存'
+              : '模型开关自动保存，修改地址或密钥后请保存'}
           </p>
         </div>
 
@@ -526,14 +526,10 @@ export function ProviderDetailPane({
             type="button"
             onClick={handleSave}
             disabled={saving || enabledCount === 0}
-            className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-medium transition disabled:opacity-40 ${
-              dirty
-                ? 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs'
-                : 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90'
-            }`}
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-medium transition disabled:opacity-40 bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 shadow-xs"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-            保存配置
+            保存
           </button>
         </div>
       </div>
@@ -689,10 +685,10 @@ export function ProviderDetailPane({
               type="button"
               onClick={handleFetchModels}
               disabled={fetching}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 border border-indigo-200 dark:border-indigo-500/30 text-indigo-700 dark:text-indigo-300 font-medium transition disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200/80 dark:hover:bg-zinc-700 border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 font-medium transition disabled:opacity-40"
             >
               {fetching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-              从接口拉取模型
+              拉取模型
             </button>
             {missingUpstreamCount > 0 && (
               <button

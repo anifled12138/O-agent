@@ -9,7 +9,7 @@ type Action = 'commit' | 'abort';
 const button = 'inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 font-medium disabled:opacity-50 disabled:cursor-not-allowed';
 const muted = 'text-zinc-600 dark:text-zinc-400';
 const danger = 'text-rose-700 dark:text-rose-300';
-const merge = 'bg-emerald-700 hover:bg-emerald-800 text-white';
+const merge = 'bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900';
 
 function staged(view: BranchPreviewView) {
   return {
@@ -24,7 +24,7 @@ function FileList({ diff, rollback }: { diff: BranchFileDiff; rollback: boolean 
   if (!diff.totalChanged) return <p className={muted}>{rollback ? '没有需要还原的文件' : '没有文件变更'}</p>;
   const groups = [
     { label: rollback ? '恢复' : '新增', files: diff.added, color: 'text-emerald-700 dark:text-emerald-300' },
-    { label: rollback ? '还原' : '修改', files: diff.modified, color: 'text-indigo-700 dark:text-indigo-300' },
+    { label: rollback ? '还原' : '修改', files: diff.modified, color: 'text-zinc-700 dark:text-zinc-300' },
     { label: '删除', files: diff.deleted, color: danger },
   ];
   return (
@@ -83,20 +83,20 @@ function ImpactDialog({ action, title, view, busy, streaming, onCancel, onSubmit
             <p className={muted}>验证通过后，主线将保留下列文件变更和合并摘要。暂存工具和笔记将全局生效，定时任务将启用。</p>
           )}
           {abort && view.branchCheckpoints.length > 0 && (
-            <section className="rounded-lg bg-indigo-50 dark:bg-indigo-950/40 p-3 space-y-2">
-              <h3 className="font-semibold">保留分支，只回退工作区文件</h3>
+            <section className="rounded-lg bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 p-3 space-y-2">
+              <h3 className="font-semibold">保留分支，仅回退文件</h3>
               {checkpoint && view.checkpointDiff ? <>
-                <p>{new Date(checkpoint.createdAt).toLocaleString()} / {checkpoint.fileCount} 个文件 / 保留对话和暂存资产</p>
+                <p>{new Date(checkpoint.createdAt).toLocaleString()} / {checkpoint.fileCount} 个文件</p>
                 <details>
-                  <summary className="cursor-pointer">查看这次回退会影响的 {view.checkpointDiff.totalChanged} 个文件</summary>
+                  <summary className="cursor-pointer">查看受影响的 {view.checkpointDiff.totalChanged} 个文件</summary>
                   <FileList diff={view.checkpointDiff} rollback />
                 </details>
               </> : (
-                <p>没有可安全回退的不同快照。检查点可能与当前文件相同，或工作区有外部修改。</p>
+                <p>暂无可回退的检查点。</p>
               )}
               <button type="button" disabled={disabled || !checkpoint || !view.checkpointDiff} onClick={() => onSubmit('restore')}
-                className={`${button} bg-indigo-600 hover:bg-indigo-700 text-white w-full`}>
-                <Undo2 className="size-4 shrink-0" />仅回退到分支内上一个检查点（保留分支）
+                className={`${button} bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 w-full`}>
+                <Undo2 className="size-4 shrink-0" />回退到上一个检查点
               </button>
             </section>
           )}
@@ -205,22 +205,22 @@ export function ActiveBranchCard({ branch, session, streaming, onRefresh, onToas
   const assets = preview && staged(preview);
   return (
     <div className="space-y-2.5">
-      <div className="rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-900/60 p-2.5 space-y-2">
+      <div className="rounded-lg bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 p-2.5 space-y-2">
         <div className="flex gap-2 items-center justify-between">
-          <strong className="break-all text-indigo-900 dark:text-indigo-200">{branch.title}</strong>
+          <strong className="break-all text-zinc-900 dark:text-zinc-100">{branch.title}</strong>
           <button type="button" disabled={loading || busy} onClick={() => void load()}
-            className="inline-flex shrink-0 items-center gap-1 text-indigo-700 dark:text-indigo-300 hover:underline">
+            className="inline-flex shrink-0 items-center gap-1 text-zinc-600 dark:text-zinc-300 hover:underline">
             <RefreshCw className={`size-3 ${loading ? 'motion-safe:animate-spin' : ''}`} />刷新
           </button>
         </div>
         {branch.recoveryIssue && <p className="break-all text-amber-700 dark:text-amber-300">撤销尚未完成。{branch.recoveryIssue}。请核对文件后重试放弃。</p>}
         <div aria-live="polite" className="space-y-1.5 tabular-nums">
           {error && <p role="alert" className={danger}>{error}</p>}
-          {loading && <p className={muted}>正在读取最新预览…</p>}
+          {loading && <p className={muted}>加载预览…</p>}
           {diff && (diff.available ? (
             <div className="flex flex-wrap gap-x-3">
               <span className="text-emerald-700 dark:text-emerald-300">新增 {diff.added.length}</span>
-              <span className="text-indigo-700 dark:text-indigo-300">修改 {diff.modified.length}</span>
+              <span className="text-zinc-700 dark:text-zinc-300">修改 {diff.modified.length}</span>
               <span className={danger}>删除 {diff.deleted.length}</span>
             </div>
           ) : <p className={`break-all ${danger}`}>文件变更未知。{diff.reason}</p>)}

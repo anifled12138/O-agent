@@ -137,7 +137,7 @@ export function ModelEffortPopover({
           <span
             className={`shrink-0 px-1.5 py-0.5 rounded-md text-[11px] font-medium ${
               effort
-                ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                ? 'bg-zinc-900/10 text-zinc-900 dark:bg-zinc-100/15 dark:text-zinc-100'
                 : 'text-zinc-500 dark:text-zinc-400'
             }`}
           >
@@ -163,7 +163,7 @@ export function ModelEffortPopover({
                   <Zap className="w-4 h-4" />
                 </span>
                 <div className="text-center min-w-0 flex-1">
-                  <div className="text-base font-semibold text-indigo-600 dark:text-indigo-400 leading-tight">
+                  <div className="text-base font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
                     {activeLabel}
                   </div>
                   <button
@@ -194,7 +194,7 @@ export function ModelEffortPopover({
                   {/* Active filled bar */}
                   <div
                     aria-hidden="true"
-                    className="absolute left-1 top-1 bottom-1 rounded-full bg-indigo-500 dark:bg-indigo-500 transition-all duration-150"
+                    className="absolute left-1 top-1 bottom-1 rounded-full bg-zinc-900 dark:bg-zinc-100 transition-all duration-150"
                     style={{
                       width:
                         efforts.length <= 1
@@ -211,7 +211,7 @@ export function ModelEffortPopover({
                           idx === activeIdx
                             ? 'opacity-0'
                             : idx < activeIdx
-                              ? 'bg-white/60'
+                              ? 'bg-white/60 dark:bg-zinc-900/50'
                               : 'bg-zinc-400/70 dark:bg-zinc-500'
                         }`}
                       />
@@ -220,7 +220,7 @@ export function ModelEffortPopover({
                   {/* Floating thumb circle */}
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute top-1 z-20 w-6 h-6 rounded-full bg-white shadow-md ring-1 ring-black/5 transition-all duration-150"
+                    className="pointer-events-none absolute top-1 z-20 w-6 h-6 rounded-full bg-white dark:bg-zinc-900 shadow-md ring-1 ring-black/10 dark:ring-white/15 transition-all duration-150"
                     style={{
                       left:
                         efforts.length <= 1
@@ -257,7 +257,7 @@ export function ModelEffortPopover({
                         onClick={() => onEffort(lv)}
                         className={`text-[11px] px-1 py-0.5 rounded transition ${
                           isSelected
-                            ? 'text-indigo-600 dark:text-indigo-400 font-semibold'
+                            ? 'text-zinc-900 dark:text-zinc-100 font-semibold'
                             : 'text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'
                         }`}
                       >
@@ -269,28 +269,28 @@ export function ModelEffortPopover({
               </div>
 
               {recommendation && (
-                <div className="flex items-center justify-between gap-2 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-800/50 px-2.5 py-1.5 text-[11px]">
-                  <span className="text-indigo-700 dark:text-indigo-300 truncate">
-                    建议: {effortNames[recommendation.effort] ?? recommendation.effort} ({recommendation.reason})
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 px-2.5 py-1.5 text-[11px]">
+                  <span className="text-zinc-600 dark:text-zinc-300 truncate">
+                    建议 {effortNames[recommendation.effort] ?? recommendation.effort} ({recommendation.reason})
                   </span>
                   {recommendation.effort !== effectiveEffort && !disabled && (
                     <button
                       type="button"
                       onClick={() => onEffort(recommendation.effort)}
-                      className="shrink-0 px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition"
+                      className="shrink-0 px-2 py-0.5 rounded-md bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium transition"
                     >
-                      采纳
+                      应用
                     </button>
                   )}
                 </div>
               )}
 
               <div className="pt-1 border-t border-zinc-100 dark:border-zinc-800/90 flex items-center justify-between text-[11px] text-zinc-400">
-                <span>{effort ? '仅对本次发送生效' : '当前使用模型默认档位'}</span>
+                <span>{effort ? '本次生效' : '默认档位'}</span>
                 <button
                   type="button"
                   onClick={() => setPanelView('models')}
-                  className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                  className="text-zinc-700 dark:text-zinc-200 hover:underline font-medium"
                 >
                   切换模型 ({orderedModels.length})
                 </button>
@@ -300,23 +300,23 @@ export function ModelEffortPopover({
             <div className="p-2 space-y-1">
               <div className="px-2.5 py-1.5 flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800/80">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-                  <Cpu className="w-3.5 h-3.5 text-indigo-500" />
-                  选择对话模型
+                  <Cpu className="w-3.5 h-3.5 text-zinc-500" />
+                  模型
                 </span>
                 {hasReasoning && (
                   <button
                     type="button"
                     onClick={() => setPanelView('effort')}
-                    className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline"
+                    className="text-[11px] text-zinc-600 dark:text-zinc-300 hover:underline"
                   >
-                    调整思考强度
+                    思考强度
                   </button>
                 )}
               </div>
 
               {orderedModels.length === 0 ? (
                 <div className="px-3 py-6 text-center text-xs text-zinc-400">
-                  暂未配置可用模型，请前往设置添加供应商
+                  暂无可用模型
                 </div>
               ) : (
                 <div className="max-h-64 overflow-y-auto space-y-0.5 py-1">
@@ -341,8 +341,8 @@ export function ModelEffortPopover({
                         }}
                         className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition ${
                           isSelected
-                            ? 'bg-indigo-50/80 dark:bg-indigo-950/40 text-zinc-900 dark:text-zinc-100'
-                            : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800/80'
+                            ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100'
+                            : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60'
                         }`}
                       >
                         <div className="min-w-0 flex-1">
@@ -352,13 +352,13 @@ export function ModelEffortPopover({
                             </span>
                             {supportsR && (
                               <Sparkles
-                                className="w-3 h-3 text-indigo-500 shrink-0"
+                                className="w-3 h-3 text-zinc-400 shrink-0"
                                 aria-label="支持深度思考"
                               />
                             )}
                             {entry.model.supportsVision && (
                               <Eye
-                                className="w-3 h-3 text-sky-500 shrink-0"
+                                className="w-3 h-3 text-zinc-400 shrink-0"
                                 aria-label="支持视觉"
                               />
                             )}
@@ -371,7 +371,7 @@ export function ModelEffortPopover({
                           </div>
                         </div>
                         {isSelected && (
-                          <Check className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                          <Check className="w-4 h-4 text-zinc-900 dark:text-zinc-100 shrink-0" />
                         )}
                       </button>
                     );

@@ -51,8 +51,8 @@ export const MessageHistory = memo(function MessageHistory({ messages, scrollRef
     <>
       {hidden > 0 && (
         <button type="button" onClick={loadEarlier}
-          className="block mx-auto rounded-lg px-3 py-2 text-xs text-indigo-600 hover:bg-indigo-500/10 dark:text-indigo-300">
-          加载更早消息（还有 {hidden} 条）
+          className="block mx-auto rounded-lg px-3 py-1.5 text-xs text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-zinc-800/80 transition">
+          加载更早消息 ({hidden})
         </button>
       )}
       {visible.map((message) => (
@@ -61,7 +61,7 @@ export const MessageHistory = memo(function MessageHistory({ messages, scrollRef
           data-message-id={message.id}
           data-user-query-id={message.role === 'user' ? message.id : undefined}
           className={`scroll-mt-6 rounded-2xl transition-shadow duration-300 ${
-            flashId === message.id ? 'ring-2 ring-indigo-400/70 dark:ring-indigo-500/60' : ''
+            flashId === message.id ? 'ring-2 ring-zinc-400/70 dark:ring-zinc-500/70' : ''
           }`}
         >
           <ChatMessageCard message={message} {...actions} />

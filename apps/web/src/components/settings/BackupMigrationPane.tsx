@@ -105,13 +105,13 @@ export function BackupMigrationPane({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <Archive className="w-4 h-4 text-indigo-500" />
+              <Archive className="w-4 h-4 text-zinc-500" />
               <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                全量一致性备份与跨端迁移（Desktop / Linux Cloud）
+                全量备份与迁移
               </h2>
             </div>
             <p className="text-zinc-500">
-              在线执行 SQLite WAL 一致性快照并归档 <code className="font-mono">plugins/</code> 与全文件 SHA-256 清单，支持无损迁移至新机器。
+              在线备份数据库与插件目录并校验完整性。
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -179,14 +179,13 @@ export function BackupMigrationPane({
       {/* Section 2: Atomic Master Secret Rotation */}
       <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3.5">
         <div className="flex items-start gap-2.5">
-          <KeyRound className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+          <KeyRound className="w-5 h-5 text-zinc-500 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-              主密钥原子轮换（SecretVault Key Rotation）
+              主密钥轮换
             </h2>
             <p className="text-zinc-500 leading-relaxed">
-              当你需要更换 <code className="font-mono">HARNESS_MASTER_SECRET</code> 时，请先将旧密钥放入环境变量{' '}
-              <code className="font-mono">HARNESS_FALLBACK_MASTER_SECRETS</code> 并重启服务，随后点击下方按钮，系统会在单个 SQLite 事务中原子重加密全部模型 Key、MCP、A2A、飞书/TG/微信渠道及插件密钥，并逐条回读验证；完成后即可安全移除旧密钥。
+              更新 <code className="font-mono">HARNESS_MASTER_SECRET</code> 并保留旧密钥于 <code className="font-mono">HARNESS_FALLBACK_MASTER_SECRETS</code> 后，点击重加密全部凭据。
             </p>
           </div>
         </div>
@@ -204,7 +203,7 @@ export function BackupMigrationPane({
             type="button"
             disabled={rotating}
             onClick={() => void handleRotateVault()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-medium disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
           >
             <KeyRound className="w-3.5 h-3.5" />
             {rotating ? '正在原子重加密...' : '执行主密钥原子轮换'}

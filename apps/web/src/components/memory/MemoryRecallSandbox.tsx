@@ -76,9 +76,8 @@ export function MemoryRecallSandbox({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Search className="w-4 h-4 text-indigo-500" />
-          <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">两段式召回与时间回溯调试</span>
-          <span className="text-[11px] text-zinc-500">支持中文二元分词、驼峰标识符与双时间轴 asOf 查询</span>
+          <Search className="w-4 h-4 text-zinc-500" />
+          <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">召回调试</span>
         </div>
         <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-900">
           <button
@@ -142,10 +141,10 @@ export function MemoryRecallSandbox({
           type="button"
           disabled={loading || (!query.trim() && !(mode === 'history' && asOf.trim()))}
           onClick={() => void handleRunRecall()}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium disabled:opacity-40"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
         >
           <Sparkles className="w-3.5 h-3.5" />
-          {loading ? '检索中...' : '测试召回'}
+          {loading ? '检索中...' : '检索'}
         </button>
       </div>
 
@@ -158,8 +157,8 @@ export function MemoryRecallSandbox({
                   零召回 (0 额外 Token)
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 font-medium">
-                  命中 {result.items.length} 条 (总匹配 {result.totalMatched})
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 font-medium">
+                  命中 {result.items.length} / {result.totalMatched}
                 </span>
               )}
               <span className="text-[11px] text-zinc-400">模式: {result.mode}</span>
@@ -185,18 +184,18 @@ export function MemoryRecallSandbox({
                           {KIND_LABELS[item.kind] ?? item.kind}
                         </span>
                         <span className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">{item.title}</span>
-                        <span className="font-mono text-[10px] text-indigo-600 dark:text-indigo-400 tabular-nums">
-                          相关性 {item.score}
+                        <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                          {item.score}
                         </span>
                       </div>
                       <button
                         type="button"
                         disabled={readingId === item.id}
                         onClick={() => void handleReadDetail(item.id)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:border-indigo-400"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:border-zinc-400"
                       >
                         <Eye className="w-3 h-3" />
-                        {detail ? '已加载正文' : readingId === item.id ? '读取中...' : '按需展开正文 (read)'}
+                        {detail ? '已展开' : readingId === item.id ? '读取中...' : '展开正文'}
                       </button>
                     </div>
                     {detail && (
@@ -208,7 +207,7 @@ export function MemoryRecallSandbox({
                           <span>作用域: {detail.scope}</span>
                           <span>生效自: {new Date(detail.validFrom).toLocaleDateString()}</span>
                           {detail.links.length > 0 && (
-                            <span className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400">
+                            <span className="inline-flex items-center gap-1 text-zinc-600 dark:text-zinc-300">
                               <Link2 className="w-3 h-3" />
                               关联 {detail.links.length} 条
                             </span>
