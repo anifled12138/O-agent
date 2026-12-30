@@ -30,10 +30,8 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
   } = state;
 
   const handleNewChat = useCallback(() => {
-    if (streaming) {
-      showToast('当前回复正在生成中，请先停止或等待完成');
-      return;
-    }
+    // Never block starting a new task while another session is running in the background;
+    // switching activeSessionId detaches the old SSE viewer without stopping the backend run.
     const pref = composerDefaultsRef.current;
     if (pref.providerId && pref.model) {
       setSelectedProviderId(pref.providerId);
@@ -41,26 +39,37 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
       setTurnEffort(resolveEffortForModel(pref.providerId, pref.model, pref));
     }
     const existingEmpty = sessions.find(
-      (s) => (s.messageCount ?? 0) === 0 && s.planSteps.length === 0 && s.title === '新对话',
+      (s) =>
+        s.id !== activeSessionId &&
+        s.status === 'idle' &&
+        (s.messageCount ?? 0) === 0 &&
+        s.planSteps.length === 0 &&
+        s.title === '新对话',
     );
     if (existingEmpty) {
       setActiveSessionId(existingEmpty.id);
       setPage('chat');
       return;
     }
+    if (activeSessionId === null) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setStreaming(false);
+      setStreamingMsg(null);
+    }
     setActiveSessionId(null);
     setMessages([]);
     setAttachments([]);
     setPendingApprovals([]);
+    setPendingQuestions([]);
     setContextStats(null);
     setRightOpen(false);
     setPage('chat');
   }, [
-    streaming,
+    activeSessionId,
     sessions,
     setPage,
     setRightOpen,
-    showToast,
     composerDefaultsRef,
     resolveEffortForModel,
     setSelectedProviderId,
@@ -70,7 +79,11 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     setMessages,
     setAttachments,
     setPendingApprovals,
+    setPendingQuestions,
     setContextStats,
+    abortRef,
+    setStreaming,
+    setStreamingMsg,
   ]);
 
   const createNewSession = useCallback(

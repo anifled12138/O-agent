@@ -42,6 +42,7 @@ const LazyFallback = (
 export default function App() {
   const [branchFocus, setBranchFocus] = useState<string | null>(null);
   const [openTopbarWidgetKey, setOpenTopbarWidgetKey] = useState<string | null>(null);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<'models' | 'devices' | undefined>(undefined);
 
   const ui = useWorkbenchUI();
   const data = useGlobalData(ui.maybePromptOnboarding);
@@ -235,7 +236,10 @@ export default function App() {
             dark={ui.dark}
             sidebarPanels={sidebarPanels}
             activePluginPage={ui.activePluginPage}
-            onSelectPage={ui.setPage}
+            onSelectPage={(nextPage) => {
+              if (nextPage === 'settings') setSettingsInitialSection('models');
+              ui.setPage(nextPage);
+            }}
             onSelectPluginPage={ui.openPluginPage}
             onSelectSession={(sid) => {
               sess.setActiveSessionId(sid);
@@ -272,6 +276,10 @@ export default function App() {
             activePluginTitle={activeSidebarPlugin?.title ?? activeClientExtSidebarPage?.title ?? null}
             onToggleSidebar={() => ui.setSidebarOpen((v) => !v)}
             onSelectPage={ui.setPage}
+            onOpenCloudSettings={() => {
+              setSettingsInitialSection('devices');
+              ui.setPage('settings');
+            }}
             onOpenDrawerTab={ui.openDrawerTab}
             onManageBranch={() => {
               setBranchFocus(sess.activeSession?.activeBranchId ?? null);
@@ -352,6 +360,7 @@ export default function App() {
             )}
             {ui.page === 'settings' && (
               <SettingsPage
+                initialSection={settingsInitialSection}
                 providers={data.providers}
                 modelOrder={data.modelOrder}
                 nodes={data.nodes}

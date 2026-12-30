@@ -132,7 +132,7 @@ export function LeftSidebar({
       data-oa-region="sidebar"
       className="oa-sidebar-surface fixed md:relative inset-y-0 left-0 z-40 md:z-10 w-[260px] shrink-0 border-r border-zinc-200/90 dark:border-zinc-800/90 bg-[#f7f7f8] dark:bg-[#0b0b0e] flex flex-col"
     >
-      {/* Brand Logo + New Task (Unified Frameless Titlebar Region) */}
+      {/* Brand Logo + Search Icon (Unified Frameless Titlebar Region) */}
       <div
         data-oa-region="sidebar-header"
         className={`oa-titlebar-drag select-none h-12 px-3 ${isMacDesktop ? 'pl-[76px]' : ''} flex items-center justify-between shrink-0`}
@@ -150,28 +150,24 @@ export function LeftSidebar({
         </button>
         <button
           type="button"
-          onClick={onNewChat}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition shadow-2xs"
+          onClick={onOpenCommandPalette}
+          aria-label="搜索"
+          title="搜索 (Ctrl K)"
+          className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition"
         >
-          <Plus className="w-3.5 h-3.5" />
-          新任务
+          <Search className="w-4 h-4" />
         </button>
       </div>
 
-      {/* Command Palette Trigger */}
+      {/* Primary New Task Button */}
       <div className="px-2.5 pb-2 shrink-0">
         <button
           type="button"
-          onClick={onOpenCommandPalette}
-          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-zinc-900/80 border border-zinc-200/80 dark:border-zinc-800/90 text-xs text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:border-zinc-300 dark:hover:border-zinc-700 transition"
+          onClick={onNewChat}
+          className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/85 dark:bg-zinc-900/85 border border-zinc-200/85 dark:border-zinc-800/90 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 transition shadow-2xs"
         >
-          <span className="inline-flex items-center gap-1.5 truncate">
-            <Search className="w-3.5 h-3.5 shrink-0" />
-            <span>搜索</span>
-          </span>
-          <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 shrink-0">
-            Ctrl K
-          </kbd>
+          <Plus className="w-3.5 h-3.5 shrink-0" />
+          <span>新任务</span>
         </button>
       </div>
 

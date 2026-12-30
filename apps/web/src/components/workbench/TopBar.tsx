@@ -1,8 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Check,
+  ChevronDown,
   Cloud,
   CloudUpload,
+  Copy,
   FolderOpen,
   GitBranch,
   GitCompareArrows,
@@ -11,6 +14,7 @@ import {
   Laptop,
   ListChecks,
   PanelLeft,
+  Radio,
   Terminal,
 } from 'lucide-react';
 import type { MountedUiPanelView } from '@harness/api-contracts';
@@ -53,6 +57,7 @@ export function TopBar({
   activePluginTitle = null,
   onToggleSidebar,
   onSelectPage,
+  onOpenCloudSettings,
   onOpenDrawerTab,
   onManageBranch,
   onOpenTimeline,
@@ -75,6 +80,7 @@ export function TopBar({
   activePluginTitle?: string | null;
   onToggleSidebar: () => void;
   onSelectPage?: (page: PageKey) => void;
+  onOpenCloudSettings?: () => void;
   onOpenDrawerTab: (tab: RightDrawerTab) => void;
   onManageBranch: () => void;
   onOpenTimeline: () => void;
@@ -85,6 +91,11 @@ export function TopBar({
 }) {
   const [editingWs, setEditingWs] = useState(false);
   const [wsInput, setWsInput] = useState('');
+  const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
+  const [hoverTip, setHoverTip] = useState<{ label: string; centerX: number; top: number } | null>(null);
+  const [tipVisible, setTipVisible] = useState(false);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const deviceMenuRef = useRef<HTMLDivElement | null>(null);
   const isWinDesktop = Boolean(
     typeof window !== 'undefined' && window.oDesktop?.isDesktop && window.oDesktop.platform === 'win32',
   );
@@ -92,9 +103,41 @@ export function TopBar({
     typeof window !== 'undefined' && window.oDesktop?.isDesktop && window.oDesktop.platform === 'darwin',
   );
 
+  useEffect(() => {
+    if (!deviceMenuOpen) return;
+    function onDocMouseDown(e: MouseEvent) {
+      if (deviceMenuRef.current && !deviceMenuRef.current.contains(e.target as Node)) {
+        setDeviceMenuOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setDeviceMenuOpen(false);
+    }
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [deviceMenuOpen]);
+
+  function showIconTip(target: HTMLElement, label: string) {
+    const rect = target.getBoundingClientRect();
+    const hostRect = headerRef.current?.getBoundingClientRect();
+    const centerX = rect.left - (hostRect?.left ?? 0) + rect.width / 2;
+    const top = rect.bottom - (hostRect?.top ?? 0) + 6;
+    setHoverTip({ label, centerX, top });
+    setTipVisible(true);
+  }
+
+  function hideIconTip() {
+    setTipVisible(false);
+  }
+
   const activeNode = nodes.find((n) => n.nodeId === (activeSession?.executionNodeId ?? health?.runtime.nodeId));
   const doneSteps = activeSession?.planSteps.filter((s) => s.status === 'done').length ?? 0;
   const totalSteps = activeSession?.planSteps.length ?? 0;
+  const isCloudConnected = health?.runtime.kind === 'local' && cloudLink?.state === 'connected';
 
   async function handlePickWorkspace() {
     if (!activeSession) return;
@@ -109,8 +152,9 @@ export function TopBar({
 
   return (
     <header
+      ref={headerRef}
       data-oa-region="topbar"
-      className={`oa-header-surface oa-titlebar-drag select-none h-12 px-3.5 ${
+      className={`oa-header-surface oa-titlebar-drag relative z-20 select-none h-12 px-3.5 ${
         isWinDesktop ? 'pr-[140px]' : ''
       } ${!sidebarOpen && isMacDesktop ? 'pl-[76px]' : ''} border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-[#f7f7f8] dark:bg-[#0b0b0e]`}
     >
@@ -236,8 +280,14 @@ export function TopBar({
         )}
       </div>
 
-      {/* Right: Workbench Drawer Quick Tabs + Runtime Node */}
-      <div className="flex items-center gap-1.5 min-w-0 max-w-full overflow-x-auto">
+      {/* Right: Icon-only Workbench Actions + Sliding Hover Label + Device/Cloud Popover */}
+      <div
+        className="flex items-center gap-1 shrink-0"
+        onMouseLeave={hideIconTip}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) hideIconTip();
+        }}
+      >
         {onClickTopbarWidget && (
           <TopbarPluginWidgets
             widgets={topbarWidgets}
@@ -247,97 +297,202 @@ export function TopBar({
         )}
 
         {page === 'chat' && activeSession && (
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-zinc-100/90 dark:bg-zinc-900 border border-zinc-200/70 dark:border-zinc-800">
+          <div className="inline-flex items-center gap-0.5">
             {DRAWER_BUTTONS.map(({ id, label, icon: Icon }) => {
               const active = rightOpen && rightTab === id;
               return (
                 <button
                   key={id}
                   type="button"
+                  aria-label={label}
+                  aria-pressed={active}
                   onClick={() => onOpenDrawerTab(id)}
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition ${
+                  onMouseEnter={(e) => showIconTip(e.currentTarget, label)}
+                  onFocus={(e) => showIconTip(e.currentTarget, label)}
+                  className={`inline-flex items-center justify-center w-9 h-9 rounded-lg transition ${
                     active
-                      ? 'bg-white dark:bg-zinc-800 text-zinc-950 dark:text-white shadow-2xs'
-                      : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                      ? 'bg-zinc-200/85 dark:bg-zinc-800 text-zinc-950 dark:text-white'
+                      : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70'
                   }`}
-                  title={`打开右侧「${label}」面板`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span className="hidden xl:inline">{label}</span>
+                  <Icon className="w-[17px] h-[17px] stroke-[1.75]" />
                 </button>
               );
             })}
-          </div>
-        )}
-
-        {page === 'chat' && activeSession && (
-          <>
             <button
               type="button"
+              aria-label="执行轨迹"
+              aria-pressed={timelineOpen}
               onClick={onOpenTimeline}
-              className={`p-1.5 rounded-lg border transition ${
+              onMouseEnter={(e) => showIconTip(e.currentTarget, '执行轨迹')}
+              onFocus={(e) => showIconTip(e.currentTarget, '执行轨迹')}
+              className={`inline-flex items-center justify-center w-9 h-9 rounded-lg transition ${
                 timelineOpen
-                  ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-100'
-                  : 'border-zinc-200/80 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                  ? 'bg-zinc-200/85 dark:bg-zinc-800 text-zinc-950 dark:text-white'
+                  : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70'
               }`}
-              title="执行轨迹时间轴"
             >
-              <History className="w-3.5 h-3.5" />
+              <History className="w-[17px] h-[17px] stroke-[1.75]" />
             </button>
-            <button
-              type="button"
-              onClick={() => void onHandoff()}
-              className="hidden md:inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800 text-[11px] text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-              title={
-                health?.runtime.kind === 'local' && cloudLink?.state === 'connected'
-                  ? '同步对话与工作区至云端'
-                  : '复制会话与工作区快照'
-              }
-            >
-              <CloudUpload className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">
-                {health?.runtime.kind === 'local' && cloudLink?.state === 'connected' ? '推云端' : '复制'}
-              </span>
-            </button>
-          </>
+          </div>
         )}
 
-        {/* Desktop / Cloud Runtime Indicator */}
-        {activeSession && nodes.length > 1 ? (
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-100 dark:bg-zinc-900 text-[11px] text-zinc-700 dark:text-zinc-200 border border-zinc-200/70 dark:border-zinc-800">
+        {/* Unified Device / Cloud Sync / Remote Control Menu */}
+        <div ref={deviceMenuRef} className="relative ml-0.5">
+          <button
+            type="button"
+            aria-label="设备与云端同步"
+            aria-expanded={deviceMenuOpen}
+            onClick={() => {
+              hideIconTip();
+              setDeviceMenuOpen((v) => !v);
+            }}
+            onMouseEnter={hideIconTip}
+            className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full text-[11px] font-medium transition border ${
+              deviceMenuOpen
+                ? 'bg-zinc-200/90 dark:bg-zinc-800 text-zinc-950 dark:text-white border-zinc-300 dark:border-zinc-700'
+                : 'bg-white/75 dark:bg-zinc-900/85 text-zinc-700 dark:text-zinc-200 border-zinc-200/80 dark:border-zinc-800 hover:bg-zinc-200/60 dark:hover:bg-zinc-800'
+            }`}
+          >
             {activeNode?.kind === 'cloud' ? (
-              <Cloud className="w-3 h-3 text-zinc-500 shrink-0" />
+              <Cloud className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" />
             ) : (
-              <Laptop className="w-3 h-3 text-zinc-500 shrink-0" />
-            )}
-            <select
-              value={activeSession.executionNodeId}
-              onChange={(e) => void onSwitchNode(e.target.value)}
-              className="bg-transparent text-[11px] focus:outline-none cursor-pointer"
-              title="切换执行节点"
-            >
-              {nodes.map((n) => (
-                <option key={n.nodeId} value={n.nodeId} disabled={n.status === 'offline'}>
-                  {n.name}
-                  {n.status === 'offline' ? ' (离线)' : ''}
-                </option>
-              ))}
-            </select>
-          </div>
-        ) : (
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-100/90 dark:bg-zinc-900 text-[11px] text-zinc-600 dark:text-zinc-300">
-            {activeNode?.kind === 'cloud' ? (
-              <Cloud className="w-3 h-3 text-zinc-500" />
-            ) : (
-              <Laptop className="w-3 h-3 text-zinc-500" />
+              <Laptop className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" />
             )}
             <span className="hidden sm:inline max-w-[120px] truncate">
               {activeNode?.name ?? (health?.runtime.kind === 'cloud' ? '云端' : '本机')}
             </span>
-          </div>
-        )}
-        <ExtensionOutlet region="topbar-actions" position="after" className="inline-flex items-center gap-1.5" />
+            <ChevronDown
+              className={`w-3 h-3 text-zinc-400 shrink-0 transition-transform ${deviceMenuOpen ? 'rotate-180' : ''}`}
+            />
+          </button>
+
+          {deviceMenuOpen && (
+            <div
+              role="menu"
+              aria-label="设备、推送与远程控制"
+              className="absolute right-0 top-full mt-2 z-50 w-64 rounded-2xl border border-zinc-200/90 dark:border-zinc-700/80 bg-white dark:bg-[#18181d] shadow-2xl p-1.5 text-xs space-y-1"
+            >
+              <div className="px-2.5 pt-1 pb-0.5 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                执行设备与远程控制
+              </div>
+              {nodes.length > 0 ? (
+                <div className="space-y-0.5">
+                  {nodes.map((n) => {
+                    const isCurrent = n.nodeId === (activeSession?.executionNodeId ?? health?.runtime.nodeId);
+                    const offline = n.status === 'offline';
+                    return (
+                      <button
+                        key={n.nodeId}
+                        type="button"
+                        role="menuitem"
+                        disabled={offline || !activeSession}
+                        onClick={() => {
+                          setDeviceMenuOpen(false);
+                          if (!isCurrent && activeSession) void onSwitchNode(n.nodeId);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left transition ${
+                          isCurrent
+                            ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 font-medium'
+                            : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60'
+                        } disabled:opacity-50`}
+                      >
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          {n.kind === 'cloud' ? (
+                            <Cloud className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          ) : (
+                            <Laptop className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          )}
+                          <span className="min-w-0">
+                            <span className="block truncate">{n.name}</span>
+                            <span className="block text-[10px] text-zinc-400">
+                              {offline ? '离线' : n.kind === 'cloud' ? '云端节点' : '本机桌面'}
+                            </span>
+                          </span>
+                        </span>
+                        {isCurrent && <Check className="w-3.5 h-3.5 text-zinc-900 dark:text-zinc-100 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="px-2.5 py-1.5 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center gap-2">
+                  <Laptop className="w-3.5 h-3.5 shrink-0" />
+                  <span>当前为本机独立运行</span>
+                </div>
+              )}
+
+              <div className="border-t border-zinc-100 dark:border-zinc-800 my-1" />
+
+              {activeSession && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setDeviceMenuOpen(false);
+                    void onHandoff();
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-left text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70 transition"
+                >
+                  {isCloudConnected ? (
+                    <CloudUpload className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  )}
+                  <span className="min-w-0">
+                    <span className="block font-medium">
+                      {isCloudConnected ? '推送对话至云端' : '复制会话与工作区快照'}
+                    </span>
+                    <span className="block text-[10px] text-zinc-400">
+                      {isCloudConnected ? '同步当前上下文和文件到云端接续' : '云端未连接，创建本地独立副本'}
+                    </span>
+                  </span>
+                </button>
+              )}
+
+              {onOpenCloudSettings && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setDeviceMenuOpen(false);
+                    onOpenCloudSettings();
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-left text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70 transition"
+                >
+                  <Radio className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  <span className="min-w-0">
+                    <span className="block font-medium">远程控制与云端配置</span>
+                    <span className="block text-[10px] text-zinc-400">
+                      {cloudLink?.state === 'connected' ? '云端隧道已连接' : '配置云端地址或配对远端设备'}
+                    </span>
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <ExtensionOutlet region="topbar-actions" position="after" className="inline-flex items-center gap-1" />
       </div>
+
+      {/* Shared Sliding Centered Hover Tooltip below TopBar icons */}
+      {hoverTip && (
+        <div
+          role="tooltip"
+          aria-hidden={!tipVisible}
+          style={{
+            left: 0,
+            top: hoverTip.top,
+            transform: `translate3d(${hoverTip.centerX}px, 0, 0) translateX(-50%)`,
+          }}
+          className={`absolute z-50 pointer-events-none whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-lg transition-[transform,opacity] duration-150 ease-out ${
+            tipVisible ? 'opacity-100' : 'opacity-0'
+          }`}
+        >
+          {hoverTip.label}
+        </div>
+      )}
     </header>
   );
 }

@@ -67,6 +67,15 @@ function formatK(n: number): string {
   return String(n);
 }
 
+function formatTotalWindow(n: number): string {
+  if (n >= 950_000) {
+    const m = n / 1_000_000;
+    return Math.abs(m - Math.round(m)) < 0.08 ? `${Math.round(m)}M` : `${m.toFixed(1)}M`;
+  }
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(n);
+}
+
 export function MinimalComposer({
   input,
   onInputChange,
@@ -100,7 +109,7 @@ export function MinimalComposer({
   workspaceFiles,
   workspaceContext,
   notes,
-  runtimeKind,
+  runtimeKind: _runtimeKind,
   onRunSlashCommand,
 }: {
   input: string;
@@ -346,11 +355,22 @@ export function MinimalComposer({
     }
   }
 
-  const ratio =
-    contextStats && contextStats.contextWindow > 0
-      ? Math.min(1, contextStats.estimatedTokens / contextStats.contextWindow)
-      : 0;
-  const pct = Math.round(ratio * 100);
+  const totalWindow = contextStats?.contextWindow || currentModel?.contextWindow || 0;
+  const estimatedUsed = contextStats?.estimatedTokens ?? 0;
+  const ratio = totalWindow > 0 ? Math.min(1, Math.max(0, estimatedUsed / totalWindow)) : 0;
+  const remainingRatio = Math.max(0, Math.min(1, 1 - ratio));
+  const remainingPct = Math.round(remainingRatio * 100);
+  const ringRadius = 13.5;
+  const ringCircumference = 2 * Math.PI * ringRadius;
+  // Open-bottom 270-degree circular gauge (90-degree gap at the bottom)
+  const ringArcLen = ringCircumference * 0.75;
+  const remainingArcLen = ringArcLen * remainingRatio;
+  const ringStrokeClass =
+    remainingPct <= 10
+      ? 'stroke-rose-500'
+      : remainingPct <= 25
+        ? 'stroke-amber-500'
+        : 'stroke-zinc-900 dark:stroke-zinc-100';
 
   return (
     <div className="px-4 pb-4 pt-1.5 shrink-0">
@@ -514,7 +534,169 @@ export function MinimalComposer({
               <ExtensionOutlet region="composer-toolbar" position="after" />
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2">
+              {totalWindow > 0 && (
+                <div ref={compactMenuRef} className="relative flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => setCompactOpen((v) => !v)}
+                    aria-expanded={compactOpen}
+                    aria-label={`上下文总量 ${formatTotalWindow(totalWindow)}，剩余 ${remainingPct}%`}
+                    title={`上下文剩余 ${remainingPct}%（已用 ${formatK(estimatedUsed)} / 总计 ${formatTotalWindow(totalWindow)}），点击管理压缩`}
+                    className={`relative inline-flex items-center justify-center w-8 h-8 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800/80 transition ${
+                      compacting ? 'animate-pulse' : ''
+                    }`}
+                  >
+                    <svg
+                      viewBox="0 0 36 36"
+                      className="w-8 h-8 overflow-visible"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        cx="18"
+                        cy="18"
+                        r={ringRadius}
+                        fill="none"
+                        strokeWidth="2.6"
+                        strokeLinecap="round"
+                        strokeDasharray={`${ringArcLen} ${ringCircumference}`}
+                        transform="rotate(135 18 18)"
+                        className="stroke-zinc-200 dark:stroke-zinc-700/80"
+                      />
+                      <circle
+                        cx="18"
+                        cy="18"
+                        r={ringRadius}
+                        fill="none"
+                        strokeWidth="2.6"
+                        strokeLinecap="round"
+                        strokeDasharray={`${remainingArcLen} ${ringCircumference}`}
+                        transform="rotate(135 18 18)"
+                        className={`${ringStrokeClass} transition-[stroke-dasharray] duration-300`}
+                      />
+                    </svg>
+                    <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-[8.5px] font-semibold font-mono tracking-tighter text-zinc-700 dark:text-zinc-200 select-none">
+                      {formatTotalWindow(totalWindow)}
+                    </span>
+                  </button>
+                  {compactOpen && (
+                    <div className="absolute bottom-full right-0 z-30 mb-2 w-72 rounded-2xl border border-zinc-200/90 bg-white p-3.5 text-xs text-zinc-700 shadow-2xl dark:border-zinc-700/80 dark:bg-[#18181d] dark:text-zinc-200 space-y-3">
+                      <div className="flex items-center justify-between text-[11px] tabular-nums">
+                        <span className="text-zinc-500 dark:text-zinc-400">
+                          剩余 {remainingPct}%
+                        </span>
+                        <span className="font-mono text-zinc-700 dark:text-zinc-200">
+                          {formatK(estimatedUsed)} / {formatTotalWindow(totalWindow)}
+                        </span>
+                      </div>
+
+                      {/* 3-Tier Context Budget Presets */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium">自动压缩</span>
+                          {compressAt != null && (
+                            <button
+                              type="button"
+                              disabled={savingCompressAt}
+                              onClick={() => onCompressAt(null)}
+                              className="text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                            >
+                              重置
+                            </button>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {BUDGET_PRESETS.map((preset) => {
+                            const active = draftThreshold === preset.ratio;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                disabled={savingCompressAt}
+                                aria-pressed={active}
+                                title={preset.title}
+                                onClick={() => {
+                                  setDraftThreshold(preset.ratio);
+                                  onCompressAt(preset.ratio);
+                                }}
+                                className={`rounded-xl py-1.5 px-2 text-center font-medium transition border ${
+                                  active
+                                    ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-100 shadow-2xs'
+                                    : 'bg-zinc-50 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                                } disabled:opacity-40`}
+                              >
+                                <div>{preset.label}</div>
+                                <div className={`text-[10px] font-mono ${active ? 'opacity-75' : 'text-zinc-400'}`}>
+                                  {preset.ratio}%
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Fine-grained Slider */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-zinc-500 dark:text-zinc-400">阈值</span>
+                          <span className="font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+                            {draftThreshold}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="当前会话压缩阈值"
+                          min={10}
+                          max={99}
+                          step={1}
+                          disabled={savingCompressAt}
+                          value={draftThreshold}
+                          onChange={e => setDraftThreshold(Number(e.target.value))}
+                          onPointerUp={() => { if (draftThreshold !== threshold) onCompressAt(draftThreshold); }}
+                          onKeyUp={() => { if (draftThreshold !== threshold) onCompressAt(draftThreshold); }}
+                          onBlur={() => { if (draftThreshold !== threshold) onCompressAt(draftThreshold); }}
+                          className="w-full accent-zinc-900 dark:accent-zinc-100 cursor-pointer"
+                        />
+                        <div className="flex justify-between text-[10px] text-zinc-400 tabular-nums">
+                          <span>10%</span>
+                          <span>默认 {modelThreshold}%</span>
+                          <span>99%</span>
+                        </div>
+                      </div>
+
+                      {lastCompactSavings && (
+                        <div className="rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 px-2.5 py-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 tabular-nums">
+                          上次节省 {lastCompactSavings.savedPercent}% ({formatK(lastCompactSavings.beforeTokens)} -&gt; {formatK(lastCompactSavings.afterTokens)})
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5 pt-0.5 border-t border-zinc-100 dark:border-zinc-800">
+                        <input
+                          type="text"
+                          value={compactFocus}
+                          onChange={(e) => setCompactFocus(e.target.value)}
+                          placeholder="保留重点（可选）"
+                          className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-500"
+                        />
+                        <button
+                          type="button"
+                          disabled={!canCompact || compacting || streaming}
+                          onClick={() => {
+                            const f = compactFocus.trim() || undefined;
+                            setCompactFocus('');
+                            setCompactOpen(false);
+                            onCompact(f);
+                          }}
+                          className="w-full rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 py-2 font-medium hover:opacity-90 disabled:opacity-40 transition"
+                        >
+                          {compacting ? '压缩中…' : '立即压缩'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {streaming ? (
                 <>
                   {input.trim() && !compactCommand && onSteer && (
@@ -583,153 +765,6 @@ export function MinimalComposer({
                 </button>
               )}
             </div>
-          </div>
-        </div>
-
-        {/* Clean Micro Telemetry Strip (zero middle dots) */}
-        <div data-oa-region="composer-telemetry" className="flex flex-wrap items-center justify-between gap-2 px-1.5 pt-1.5 text-[11px] text-zinc-400">
-          <div className="flex items-center gap-3 tabular-nums">
-            <ExtensionOutlet region="composer-telemetry" position="before" />
-            <span>{runtimeKind === 'cloud' ? '云端' : '本机'}</span>
-            {workspaceContext.rulesFile && (
-              <span
-                className="text-zinc-500 dark:text-zinc-400"
-                title={
-                  workspaceContext.rulesTruncated
-                    ? `规则文件共 ${workspaceContext.rulesBytes ?? 0} 字节，已附带文件路径指针供 Agent 按需分段读取`
-                    : undefined
-                }
-              >
-                {workspaceContext.rulesFile}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2.5 tabular-nums">
-            {contextStats && (
-              <div ref={compactMenuRef} className="relative">
-                <button
-                  type="button"
-                  onClick={() => setCompactOpen((v) => !v)}
-                  aria-expanded={compactOpen}
-                  className="inline-flex cursor-pointer select-none items-center gap-1.5 hover:text-zinc-700 dark:hover:text-zinc-200"
-                  title="上下文占用与压缩设置"
-                >
-                  <span className="w-12 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
-                    <span className={`block h-full rounded-full ${pct >= threshold ? 'bg-amber-500' : 'bg-zinc-900 dark:bg-zinc-100'}`}
-                      style={{ width: `${pct}%` }} />
-                  </span>
-                  {formatK(contextStats.estimatedTokens)} / {formatK(contextStats.contextWindow)} ({pct}%)
-                  <Minimize2 className={`w-3 h-3 ${compacting ? 'animate-spin' : ''}`} />
-                </button>
-                {compactOpen && (
-                <div className="absolute bottom-full right-0 z-30 mb-2 w-72 rounded-2xl border border-zinc-200/90 bg-white p-3.5 text-xs text-zinc-700 shadow-2xl dark:border-zinc-700/80 dark:bg-[#18181d] dark:text-zinc-200 space-y-3">
-                  {/* 3-Tier Context Budget Presets */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium">自动压缩</span>
-                      {compressAt != null && (
-                        <button
-                          type="button"
-                          disabled={savingCompressAt}
-                          onClick={() => onCompressAt(null)}
-                          className="text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                        >
-                          重置
-                        </button>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {BUDGET_PRESETS.map((preset) => {
-                        const active = draftThreshold === preset.ratio;
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            disabled={savingCompressAt}
-                            aria-pressed={active}
-                            title={preset.title}
-                            onClick={() => {
-                              setDraftThreshold(preset.ratio);
-                              onCompressAt(preset.ratio);
-                            }}
-                            className={`rounded-xl py-1.5 px-2 text-center font-medium transition border ${
-                              active
-                                ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-100 shadow-2xs'
-                                : 'bg-zinc-50 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                            } disabled:opacity-40`}
-                          >
-                            <div>{preset.label}</div>
-                            <div className={`text-[10px] font-mono ${active ? 'opacity-75' : 'text-zinc-400'}`}>
-                              {preset.ratio}%
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Fine-grained Slider (commits on release to avoid PATCH spam) */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-zinc-500 dark:text-zinc-400">阈值</span>
-                      <span className="font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
-                        {draftThreshold}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      aria-label="当前会话压缩阈值"
-                      min={10}
-                      max={99}
-                      step={1}
-                      disabled={savingCompressAt}
-                      value={draftThreshold}
-                      onChange={e => setDraftThreshold(Number(e.target.value))}
-                      onPointerUp={() => { if (draftThreshold !== threshold) onCompressAt(draftThreshold); }}
-                      onKeyUp={() => { if (draftThreshold !== threshold) onCompressAt(draftThreshold); }}
-                      onBlur={() => { if (draftThreshold !== threshold) onCompressAt(draftThreshold); }}
-                      className="w-full accent-zinc-900 dark:accent-zinc-100 cursor-pointer"
-                    />
-                    <div className="flex justify-between text-[10px] text-zinc-400 tabular-nums">
-                      <span>10%</span>
-                      <span>默认 {modelThreshold}%</span>
-                      <span>99%</span>
-                    </div>
-                  </div>
-
-                  {lastCompactSavings && (
-                    <div className="rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 px-2.5 py-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 tabular-nums">
-                      上次节省 {lastCompactSavings.savedPercent}% ({formatK(lastCompactSavings.beforeTokens)} -&gt; {formatK(lastCompactSavings.afterTokens)})
-                    </div>
-                  )}
-
-                  <div className="space-y-1.5 pt-0.5 border-t border-zinc-100 dark:border-zinc-800">
-                    <input
-                      type="text"
-                      value={compactFocus}
-                      onChange={(e) => setCompactFocus(e.target.value)}
-                      placeholder="保留重点（可选）"
-                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-500"
-                    />
-                    <button
-                      type="button"
-                      disabled={!canCompact || compacting || streaming}
-                      onClick={() => {
-                        const f = compactFocus.trim() || undefined;
-                        setCompactFocus('');
-                        setCompactOpen(false);
-                        onCompact(f);
-                      }}
-                      className="w-full rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 py-2 font-medium hover:opacity-90 disabled:opacity-40 transition"
-                    >
-                      {compacting ? '压缩中…' : '立即压缩'}
-                    </button>
-                  </div>
-                </div>
-                )}
-              </div>
-            )}
           </div>
         </div>
       </div>

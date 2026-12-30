@@ -27,12 +27,11 @@ export async function activate(ctx) {
     return el;
   };
   let current = await ctx.host.apiFetch(url);
-  let sync, removeClass, resetTokens, removeAction, media, action;
+  let sync, removeClass, resetTokens, media;
   const background = node('div');
   background.className = 'oa-wp-layer';
   const shade = node('div');
   ctx.mount('background', background);
-  ctx.addStyle('.oa-wp-quick {font:inherit;font-size:12px;opacity:.75;padding:4px 8px;border-radius:8px} .oa-wp-quick:hover{opacity:1}');
   function paint() {
     if (ctx.signal.aborted) return;
     const { settings: s, mediaUrl, mediaKind } = current;
@@ -42,9 +41,6 @@ export async function activate(ctx) {
       if (removeClass) ctx.setTokens({ '--oa-surface-alpha': null, '--oa-sidebar-alpha': null });
       removeClass?.();
       removeClass = undefined;
-      if (action) action.hidden = true;
-      removeAction?.();
-      removeAction = undefined;
       background.replaceChildren();
       media = undefined;
       return;
@@ -68,14 +64,6 @@ export async function activate(ctx) {
     media.style.objectFit = s.wallpaperFit;
     media.style.filter = 'blur(' + s.wallpaperBlur + 'px)';
     shade.style.background = 'rgba(0,0,0,' + s.wallpaperDim + ')';
-    if (!removeAction) {
-      action = button('', () => current.mediaKind === 'video'
-        ? save({ wallpaperMuted: !current.settings.wallpaperMuted }) : toggle());
-      action.className = 'oa-wp-quick';
-      removeAction = ctx.mount('topbar-actions', action);
-    }
-    action.hidden = false;
-    action.textContent = video ? (s.wallpaperMuted ? '取消静音' : '静音') : '关闭壁纸';
   }
   async function save(patch) {
     current = await ctx.host.apiFetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' },

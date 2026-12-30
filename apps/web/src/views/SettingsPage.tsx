@@ -44,6 +44,7 @@ type SettingsSection =
   | `ext:${string}`;
 
 export function SettingsPage({
+  initialSection,
   providers,
   modelOrder,
   nodes,
@@ -65,6 +66,7 @@ export function SettingsPage({
   onRefresh,
   onToast,
 }: {
+  initialSection?: BuiltinSettingsSection;
   providers: ProviderItem[];
   modelOrder: string[];
   nodes: RuntimeNodeInfo[];
@@ -86,10 +88,14 @@ export function SettingsPage({
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
-  const [section, setSection] = useState<SettingsSection>('models');
+  const [section, setSection] = useState<SettingsSection>(initialSection ?? 'models');
   const [mode, setMode] = useState<ProviderSidebarMode>(providers.length > 0 ? 'overview' : 'create');
   const [selectedId, setSelectedId] = useState<string | null>(providers[0]?.id ?? null);
   const extSnapshot = useExtensionRegistry();
+
+  useEffect(() => {
+    if (initialSection) setSection(initialSection);
+  }, [initialSection]);
 
   const totalEnabledModels = useMemo(
     () => buildOrderedEnabledModels(providers, modelOrder).length,
