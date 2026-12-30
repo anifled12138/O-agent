@@ -1,6 +1,7 @@
 import { defaultPreview, notificationBatch, taskNotification } from './task-notification.js';
 import type { DatabaseSync } from 'node:sqlite';
-import { newId } from '@harness/protocol';
+import { SteeringError, type SteeringPatch, type InterruptInput } from '@harness/runtime';
+import { newId, type SteeringMessage } from '@harness/protocol';
 
 export type AsyncTaskKind = 'command' | 'subagent' | 'timer';
 export type AsyncTaskStatus = 'running' | 'completed' | 'failed' | 'killed' | 'interrupted';
@@ -47,6 +48,8 @@ export interface InboxEventRecord {
   kind: InboxEventKind;
   message: string;
   deliveredAt?: string;
+  revision?: number;
+  priority?: number;
   createdAt: string;
 }
 
@@ -101,6 +104,11 @@ export class AsyncTaskStore {
       );
       CREATE INDEX IF NOT EXISTS idx_session_inbox_pending ON session_inbox(session_id, delivered_at, created_at);
     `);
+    const inboxColumns = this.db.prepare('PRAGMA table_info(session_inbox)').all();
+    for (const [name, initial] of Object.entries({ revision: 1, priority: 0 })) {
+      if (!inboxColumns.some(c => c.name === name))
+        this.db.exec(`ALTER TABLE session_inbox ADD COLUMN ${name} INTEGER NOT NULL DEFAULT ${initial}`);
+    }
     const columns = this.db.prepare('PRAGMA table_info(async_tasks)').all();
     for (const name of ['sandbox_backend', 'cwd']) {
       if (!columns.some(c => c.name === name)) this.db.exec('ALTER TABLE async_tasks ADD COLUMN ' + name + ' TEXT');
@@ -279,18 +287,112 @@ export class AsyncTaskStore {
       sourceTaskId: String(r.source_task_id),
       kind: String(r.kind) as InboxEventKind,
       message: String(r.message),
+      revision: Number(r.revision), priority: Number(r.priority),
       deliveredAt: r.delivered_at ? String(r.delivered_at) : undefined,
       createdAt: String(r.created_at),
     }));
   }
 
+  private mutateInbox<T>(write: () => T): T {
+    this.db.exec('SAVEPOINT inbox_mutation');
+    try {
+      const result = write();
+      this.db.exec('RELEASE inbox_mutation');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK TO inbox_mutation; RELEASE inbox_mutation');
+      throw error;
+    }
+  }
+
+  private userItem(row: Record<string, unknown>): SteeringMessage {
+    return {
+      id: String(row.id), sessionId: String(row.session_id), source: 'user',
+      runId: row.source_task_id ? String(row.source_task_id) : undefined,
+      mode: row.kind === 'follow_up' ? 'follow_up' : 'steer', content: String(row.message),
+      createdAt: String(row.created_at), revision: Number(row.revision), priority: Number(row.priority),
+    };
+  }
+
+  listUserPendingSteering(sessionId: string): SteeringMessage[] {
+    return this.db.prepare(`SELECT * FROM session_inbox WHERE session_id=? AND delivered_at IS NULL
+      AND kind IN ('steer','follow_up') ORDER BY priority DESC, rowid ASC`).all(sessionId).map(row => this.userItem(row));
+  }
+
+  private pendingUser(sessionId: string, id: string, expectedRevision?: number) {
+    const row = this.db.prepare(`SELECT * FROM session_inbox WHERE session_id=? AND id=?
+      AND kind IN ('steer','follow_up')`).get(sessionId, id);
+    if (!row) throw new SteeringError('NOT_FOUND', 'No such user input');
+    if (row.delivered_at !== null || (expectedRevision !== undefined && row.revision !== expectedRevision))
+      throw new SteeringError('CONFLICT', 'Steering already delivered or revision changed');
+    return this.userItem(row);
+  }
+
+  private verifyUser(item: SteeringMessage) {
+    const saved = this.pendingUser(item.sessionId, item.id, item.revision);
+    if (saved.content !== item.content || saved.mode !== item.mode || saved.priority !== item.priority ||
+        saved.createdAt !== item.createdAt || saved.runId !== item.runId) throw new Error('Steering readback failed');
+    return saved;
+  }
+
+  private insertUser(item: SteeringMessage) {
+    this.db.prepare(`INSERT INTO session_inbox
+      (id,session_id,source_task_id,kind,message,created_at,priority) VALUES(?,?,?,?,?,?,?)`)
+      .run(item.id, item.sessionId, item.runId ?? '', item.mode, item.content, item.createdAt, item.priority ?? 0);
+    return this.verifyUser({ ...item, revision: 1, priority: item.priority ?? 0 });
+  }
+
+  private replaceUser(item: SteeringMessage) {
+    const result = this.db.prepare(`UPDATE session_inbox SET message=?,kind=?,priority=?,revision=revision+1
+      WHERE session_id=? AND id=? AND delivered_at IS NULL AND kind IN ('steer','follow_up') AND revision=?`)
+      .run(item.content, item.mode, item.priority!, item.sessionId, item.id, item.revision!);
+    if (result.changes !== 1) throw new SteeringError('CONFLICT', 'Steering changed');
+    return this.verifyUser({ ...item, revision: item.revision! + 1 });
+  }
+
+  updateUserSteering(sessionId: string, id: string, patch: SteeringPatch) {
+    return this.mutateInbox(() => {
+      const item = this.pendingUser(sessionId, id, patch.expectedRevision);
+      const content = (patch.content ?? item.content).trim();
+      const mode = patch.mode ?? item.mode;
+      if (!content || (mode !== 'steer' && mode !== 'follow_up')) throw new Error('Invalid steering patch');
+      return this.replaceUser({ ...item, content, mode, priority: mode === 'steer' ? 0 : item.priority });
+    });
+  }
+
+  deleteUserSteering(sessionId: string, id: string, expectedRevision?: number) {
+    this.mutateInbox(() => {
+      const item = this.pendingUser(sessionId, id, expectedRevision);
+      const result = this.db.prepare(`DELETE FROM session_inbox WHERE session_id=? AND id=? AND revision=?
+        AND delivered_at IS NULL AND kind IN ('steer','follow_up')`).run(sessionId, id, item.revision!);
+      if (result.changes !== 1) throw new SteeringError('CONFLICT', 'Steering changed');
+      if (this.db.prepare('SELECT id FROM session_inbox WHERE id=?').get(id)) throw new Error('Steering deletion failed');
+    });
+  }
+
+  promoteOrEnqueueInterrupt(sessionId: string, input: InterruptInput) {
+    return this.mutateInbox(() => {
+      const top = this.db.prepare(`SELECT COALESCE(MAX(priority),0) AS highest FROM session_inbox
+        WHERE session_id=? AND delivered_at IS NULL AND kind IN ('steer','follow_up')`).get(sessionId)!;
+      const priority = Number(top.highest) + 1;
+      if (input.existingSteerId !== undefined) {
+        const item = this.pendingUser(sessionId, input.existingSteerId, input.expectedRevision);
+        return this.replaceUser({ ...item, mode: 'follow_up', priority });
+      }
+      const content = input.content?.trim();
+      if (!content) throw new Error('Empty interrupt');
+      return this.insertUser({ id: newId('steer'), sessionId, content, priority, mode: 'follow_up',
+        createdAt: new Date().toISOString() });
+    });
+  }
+
   steeringInbox(): import('@harness/runtime').SteeringInbox {
     return {
-      push: item => {
-        this.db.prepare(`INSERT INTO session_inbox
-          (id,session_id,source_task_id,kind,message,created_at) VALUES(?,?,?,?,?,?)`)
-          .run(item.id, item.sessionId, item.runId ?? '', item.mode, item.content, item.createdAt);
-      },
+      push: item => this.mutateInbox(() => this.insertUser(item)),
+      listUserPending: id => this.listUserPendingSteering(id),
+      update: (session, id, patch) => this.updateUserSteering(session, id, patch),
+      remove: (session, id, revision) => this.deleteUserSteering(session, id, revision),
+      promotePriorityFollowUp: (id, input) => this.promoteOrEnqueueInterrupt(id, input),
       pending: sessionId => {
         const rows = this.listPendingInbox(sessionId);
         const messages = notificationBatch(rows, this.previewBudget);
@@ -298,21 +400,24 @@ export class AsyncTaskStore {
           const user = row.kind === 'steer' || row.kind === 'follow_up';
           return {
             id: row.id, sessionId, createdAt: row.createdAt, source: user ? 'user' : 'async',
+            revision: row.revision, priority: row.priority,
             runId: user && row.sourceTaskId ? row.sourceTaskId : undefined,
             mode: row.kind === 'follow_up' ? 'follow_up' : 'steer',
             content: user ? row.message : '[后台异步通知]\n' + messages[index],
           };
         });
       },
-      accept: (sessionId, ids, writeTurn) => {
+      accept: (sessionId, ids, writeTurn, revisions) => {
         this.db.exec('SAVEPOINT inbox_accept');
         try {
           const ack = this.db.prepare(
-            'UPDATE session_inbox SET delivered_at=? WHERE id=? AND session_id=? AND delivered_at IS NULL',
+            `UPDATE session_inbox SET delivered_at=? WHERE id=? AND session_id=? AND delivered_at IS NULL
+              AND revision=COALESCE(?,revision)`,
           );
           const now = new Date().toISOString();
           for (const id of ids) {
-            if (ack.run(now, id, sessionId).changes !== 1) throw new Error('Inbox entry already delivered');
+            if (ack.run(now, id, sessionId, revisions?.get(id) ?? null).changes !== 1)
+              throw new SteeringError('CONFLICT', 'Inbox entry already delivered or changed');
           }
           writeTurn();
           this.db.exec('RELEASE inbox_accept');
@@ -322,8 +427,11 @@ export class AsyncTaskStore {
         }
       },
       clearUserMessages: sessionId => {
-        this.db.prepare(`DELETE FROM session_inbox WHERE session_id=? AND delivered_at IS NULL
-          AND kind IN ('steer','follow_up')`).run(sessionId);
+        this.mutateInbox(() => {
+          this.db.prepare(`DELETE FROM session_inbox WHERE session_id=? AND delivered_at IS NULL
+            AND kind IN ('steer','follow_up')`).run(sessionId);
+          if (this.listUserPendingSteering(sessionId).length) throw new Error('Queue clear failed');
+        });
       },
     };
   }

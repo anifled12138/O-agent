@@ -320,6 +320,9 @@ export interface SteeringMessageView {
   content: string;
   createdAt: string;
   consumedAt?: string;
+  revision?: number;
+  priority?: number;
+  source?: 'user' | 'async';
 }
 
 export interface RunRecordView {
@@ -767,6 +770,7 @@ export type ChatStreamEvent =
   | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
   | { type: 'run_guidance'; runId: string; stepIndex: number; reason: string; message: string }
   | { type: 'steering_injected'; runId: string; messages: SteeringMessageView[] }
+  | { type: 'steering_queue_updated'; pending: SteeringMessageView[] }
   | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { type: 'context_usage'; promptTokens: number; contextWindow: number }
   | { type: 'reasoning_delta'; delta: string }

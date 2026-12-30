@@ -227,6 +227,8 @@ export interface VerificationReport {
 }
 
 export interface SteeringMessage {
+  revision?: number;
+  priority?: number;
   source?: 'async' | 'user';
   id: string;
   sessionId: string;

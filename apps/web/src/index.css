@@ -41,6 +41,14 @@ html.dark {
   }
 }
 
+/* Reserve the same space for the conversation rail in history and composer. */
+.oa-chat-gutter {
+  @apply px-4 md:pl-11;
+}
+.oa-chat-footer {
+  margin-right: var(--oa-chat-scrollbar, 0px);
+}
+
 /* Clean Markdown Typography */
 .prose-chat h1 { font-size: 1.25rem; font-weight: 600; margin: 1rem 0 0.5rem; }
 .prose-chat h2 { font-size: 1.1rem; font-weight: 600; margin: 0.9rem 0 0.4rem; }

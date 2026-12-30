@@ -87,6 +87,17 @@ export function TasksAgentsPane({
     void loadAll();
   }, [loadAll, session.updatedAt, session.status]);
 
+  useEffect(() => {
+    const onTaskChanged = (event: Event) => {
+      const sid = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
+      if (!sid || sid === session.id) {
+        void loadAll({ silent: true });
+      }
+    };
+    window.addEventListener('oagent:async-task-changed', onTaskChanged);
+    return () => window.removeEventListener('oagent:async-task-changed', onTaskChanged);
+  }, [session.id, loadAll]);
+
   const hasActiveWork =
     subagents.some((t) => t.status === 'running' || t.status === 'queued') ||
     asyncTasks.some((t) => t.status === 'running') ||

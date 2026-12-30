@@ -115,7 +115,8 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
       messages,
       isRunning: ctx.runManager.isRunning(session.id),
       lastPauseReason,
-      pendingSteering: ctx.runManager.listPendingSteering(session.id),
+      pendingSteering: ctx.runManager.listUserPendingSteering(session.id),
+      activeRunId: ctx.runManager.getActiveRunId(session.id) ?? null,
       pendingApprovals: ctx.approvalBroker.listBySession(session.id),
       pendingEffects: ctx.store.runtime
         .pendingEffects(session.id)

@@ -2,6 +2,7 @@ import { computeDigest, newId, type ModelUsage, type RunRecord, type RunStatus,
   isTerminalRunStatus, type RunBudget, type TerminalRunStatus, type VerificationReport } from '@harness/protocol';
 import { createInitialTaskState } from './context-manager.js';
 import { runVerificationGate } from './failure-verifier.js';
+import { consumeSteering, publishSteering, steeringContent } from './pipeline/prompt-assembler.js';
 import { acquireRunLease } from './pipeline/run-lifecycle.js';
 import { verificationEvidence, verificationFailureDigest } from './pipeline/verification-loop.js';
 import type { RuntimeHookRegistry } from './hooks.js';
@@ -159,8 +160,20 @@ export async function runDagTurn(
     await previous;
     try { return await invoke(); } finally { release(); }
   };
+  // Parent owns the inbox. A node sees all guidance committed before its launch.
+  const guidance: string[] = [];
   const nodeArtifacts = new Map<string, Set<string>>();
   const runNode: DagExecution['runNode'] = async (id, stepId, userPrompt, budget) => {
+    signal.throwIfAborted();
+    const items = consumeSteering(params, runId, branchId, base.stepIndex, () => stepId);
+    if (items.length) {
+      for (const item of items) {
+        if (item.source !== 'async') taskState.constraints.push(item.content);
+        guidance.push(steeringContent(item));
+      }
+      taskState.updatedAt = now();
+      publishSteering(params, runId, items);
+    }
     const paths = new Set<string>();
     nodeArtifacts.set(id, paths);
     const local = nodePersistence(persistence, runId, id, paths);
@@ -190,7 +203,8 @@ export async function runDagTurn(
         },
         kernel: nodeKernel(params, runId, stepId), persistence: local, hooks: nodeHooks(hooks),
         signal, budget, toolExecutor, resolveStepId: () => stepId, excludeKernelTools: excluded,
-        priorMessages: [], initialTaskState: undefined, userPrompt, userMessage: undefined, userMessageId: undefined, initialGuidance: undefined,
+        priorMessages: guidance.map(content => ({ role: 'user', content })),
+        initialTaskState: undefined, userPrompt, userMessage: undefined, userMessageId: undefined, initialGuidance: undefined,
         onContextReady: undefined, inboxIds: undefined, steeringQueue: undefined,
         verifiers: undefined, additionalChecks: undefined,
         emit(event) {

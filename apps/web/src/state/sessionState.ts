@@ -17,6 +17,7 @@ import {
   type PermissionProfile,
   type ProviderItem,
   type RuntimeNodeInfo,
+  type SteeringMessageView,
   type WorkspaceFile,
 } from '../api';
 import { type DomainState } from '../services/httpClient';
@@ -82,7 +83,8 @@ export function useSessionState({ sessions, providers, modelOrder }: SessionPara
 
   const [streaming, setStreaming] = useState(false);
   const [streamingMsg, setStreamingMsg] = useState<ChatMessageItem | null>(null);
-  const [pendingSteerCount, setPendingSteerCount] = useState(0);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [pendingSteering, setPendingSteering] = useState<SteeringMessageView[]>([]);
   const [lastRecoveryReport, setLastRecoveryReport] = useState<ContextRecoveryReport | null>(null);
   const [lastCompactSavings, setLastCompactSavings] = useState<CompactSavingsView | null>(null);
 
@@ -218,8 +220,8 @@ export function useSessionState({ sessions, providers, modelOrder }: SessionPara
     setUploadingFiles, compacting, setCompacting, selectedProviderId, setSelectedProviderId,
     selectedModel, setSelectedModel, turnEffort, setTurnEffort, composerDefaults,
     persistComposerDefaults, resolveEffortForModel, defaultPermission,
-    setDefaultPermission, streaming, setStreaming, streamingMsg, setStreamingMsg, pendingSteerCount,
-    setPendingSteerCount, lastRecoveryReport, setLastRecoveryReport, lastCompactSavings,
+    setDefaultPermission, streaming, setStreaming, streamingMsg, setStreamingMsg, activeRunId,
+    setActiveRunId, pendingSteering, setPendingSteering, lastRecoveryReport, setLastRecoveryReport, lastCompactSavings,
     setLastCompactSavings, sessionFailure, setSessionFailure, workspaceFiles, setWorkspaceFiles,
     workspaceContext, setWorkspaceContext, abortRef, reconnectAbortRef, activeSessionIdRef,
     skipResetForSessionRef, loadSeqRef, creatingSessionRef, selectedModelRef, composerDefaultsRef, activeSession,

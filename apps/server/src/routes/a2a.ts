@@ -76,9 +76,10 @@ export function submit(ctx: ServerRouteContext, content: string, messageId = new
   const first = db.saveTask({ id: newId('task'), messageId, sessionId: id, direction: 'inbound',
     prompt, state: 'submitted', createdAt: now, updatedAt: now });
   let task = first;
-  ctx.runManager.startRun(id, async ({ signal, emit }) => {
+  ctx.runManager.startRun(id, async ({ signal, emit, runId }) => {
     try {
       const result = await runRealAgentTurn({
+        runId,
         session, userContent: prompt, interactive: false, budget: normalizeRunBudget(),
         modelClient: delegatedPromptClient(ctx.resolveModelClient(session.providerId, session.model), prompt),
         kernel: ctx.kernel, store: ctx.store, bootstrap: ctx.bootstrap, toolManager: ctx.toolManager,

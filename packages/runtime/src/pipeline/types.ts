@@ -65,6 +65,8 @@ export interface RunAgentParams {
   /** Synchronous host write inside the same transaction as admission. */
   persistInboxMessage?: () => void;
   onInboxAccepted?: () => void;
+  /** Synchronous bubble write inside inbox acceptance. Publish only after commit. */
+  onSteeringConsumed?: (item: SteeringMessage) => unknown;
   steeringQueue?: SteeringQueue;
   hooks?: RuntimeHookRegistry;
   verifiers?: VerificationSpec[];

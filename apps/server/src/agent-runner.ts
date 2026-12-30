@@ -30,6 +30,7 @@ export type { AgentTurnOutput, StreamEvent } from './agent-runner-events.js';
 export { runIsolatedSubagentTurn, type CustomSubagentDispatcher } from './plugins/meta-tools.js';
 
 export interface AgentTurnParams {
+  runId?: string;
   session: ChatSession;
   runtimeStrategyId?: string;
   userContent: string;
@@ -94,7 +95,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
   if (params.runtimeStrategyId !== undefined && params.runtimeStrategyId !== runtimeStrategyId) {
     throw new Error(`Runtime strategy not registered: ${params.runtimeStrategyId}`);
   }
-  const runId = newId('run');
+  const runId = params.runId ?? newId('run');
   const effectiveBranchId = branchId ?? session.activeBranchId ?? undefined;
   const excluded = excludedRunTools(params);
   const persisted = store.getSession(session.id);
@@ -119,7 +120,10 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
   };
   let checkpointId: string | undefined;
   const unbind = runContexts(kernel).bind(runId, run);
+  let releaseClaim: (() => void) | undefined;
   try {
+    if (!params.initialGuidance && params.inboxIds?.length)
+      releaseClaim = steeringQueue?.claimFollowUp(session.id, params.inboxIds[0], userContent);
     // 1. Save user message (strip large dataUrl from DB when relPath exists on disk)
     const storedAttachments = (attachments ?? []).map((a) => ({
       ...a,
@@ -133,6 +137,14 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       attachments: storedAttachments.length > 0 ? storedAttachments : undefined,
       toolCalls: [],
       createdAt: now,
+    };
+    const bubbles = new Map<string, StoredMessage>();
+    const persistUser = (message: StoredMessage) => {
+      store.saveMessage(message);
+      const saved = store.listMessages(session.id).at(-1);
+      if (saved?.id !== message.id || saved.role !== 'user' || saved.content !== message.content ||
+          saved.createdAt !== message.createdAt || saved.toolCalls.length) throw new Error('User message readback failed');
+      return saved;
     };
     if (!params.inboxIds?.length) {
       store.saveMessage(userMsg);
@@ -249,8 +261,19 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       userMessageId: userMsg.id,
       inboxIds: params.inboxIds,
       initialGuidance: params.initialGuidance,
-      persistInboxMessage: params.initialGuidance ? undefined : () => store.saveMessage(userMsg),
-      onInboxAccepted: params.initialGuidance ? undefined : () => emit({ type: 'user_message', message: userMsg }),
+      persistInboxMessage: params.initialGuidance ? undefined : () => persistUser(userMsg),
+      onSteeringConsumed(item) {
+        const saved = persistUser({ id: item.id, sessionId: session.id, role: 'user', content: item.content,
+          toolCalls: [], createdAt: item.consumedAt ?? new Date().toISOString() });
+        bubbles.set(item.id, saved);
+        return saved;
+      },
+      onInboxAccepted: params.initialGuidance ? undefined : () => {
+        releaseClaim?.();
+        releaseClaim = undefined;
+        emit({ type: 'user_message', message: userMsg });
+        if (steeringQueue) emit({ type: 'steering_queue_updated', pending: steeringQueue.listUserPending(session.id) });
+      },
       systemPrompt,
       knowledge: [...knowledge, ...notes.map(n => ({
         kind: 'wiki' as const, id: n.id, version: String(n.version ?? 1), digest: computeDigest([n.title, n.content]),
@@ -312,7 +335,18 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
         return { output: result.output, summary: result.summary ?? `远程执行 ${tc.name}` };
       } : undefined,
       signal,
-      emit: onEvent,
+      emit(event) {
+        // The runtime emits this event only after releasing inbox_accept.
+        if (event.type === 'steering_injected') {
+          for (const item of event.messages) {
+            const message = bubbles.get(item.id);
+            if (message) emit({ type: 'user_message', message });
+            bubbles.delete(item.id);
+          }
+          if (steeringQueue) emit({ type: 'steering_queue_updated', pending: steeringQueue.listUserPending(session.id) });
+        }
+        onEvent(event);
+      },
     });
 
     const combinedUsage: ModelUsage = {
@@ -377,6 +411,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
   } catch (err) {
     return onError(err, runId, runtimeStrategyId, checkpointId);
   } finally {
+    releaseClaim?.();
     unbind();
   }
 }

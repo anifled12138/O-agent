@@ -59,7 +59,7 @@ export function useActiveSession(params: SessionParams) {
     defaultPermission: state.defaultPermission,
     streaming: state.streaming,
     streamingMsg: state.streamingMsg,
-    pendingSteerCount: state.pendingSteerCount,
+    pendingSteering: state.pendingSteering,
     lastRecoveryReport: state.lastRecoveryReport,
     lastCompactSavings: state.lastCompactSavings,
     workspaceFiles: state.workspaceFiles,

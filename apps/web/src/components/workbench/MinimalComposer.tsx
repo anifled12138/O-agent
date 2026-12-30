@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type Keyboar
 import {
   ArrowUp,
   BookOpen,
+  Check,
   CornerDownRight,
   FileCode2,
   FileText,
@@ -12,10 +13,13 @@ import {
   Loader2,
   Minimize2,
   Paperclip,
+  Pencil,
   Sparkles,
   Square,
   Terminal,
+  Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   buildOrderedEnabledModels,
@@ -24,6 +28,7 @@ import {
   type MessageAttachment,
   type PermissionProfile,
   type ProviderItem,
+  type SteeringMessageView,
   type WorkspaceFile,
 } from '../../api';
 import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
@@ -105,7 +110,10 @@ export function MinimalComposer({
   onSend,
   onStop,
   onSteer,
-  pendingSteerCount = 0,
+  pendingSteering = [],
+  onUpdateSteer,
+  onDeleteSteer,
+  onPromoteInterruptSteer,
   workspaceFiles,
   workspaceContext,
   notes,
@@ -139,8 +147,14 @@ export function MinimalComposer({
   streaming: boolean;
   onSend: () => void;
   onStop: () => void;
-  onSteer?: (content: string, mode: 'steer' | 'follow_up') => Promise<void>;
-  pendingSteerCount?: number;
+  onSteer?: (content: string, mode: 'steer' | 'follow_up' | 'interrupt') => Promise<boolean>;
+  pendingSteering?: SteeringMessageView[];
+  onUpdateSteer?: (
+    steerId: string,
+    patch: { content?: string; mode?: 'steer' | 'follow_up'; expectedRevision?: number },
+  ) => Promise<boolean>;
+  onDeleteSteer?: (steerId: string) => Promise<boolean>;
+  onPromoteInterruptSteer?: (steerId: string, expectedRevision?: number) => Promise<boolean>;
   workspaceFiles: WorkspaceFile[];
   workspaceContext: WorkspaceProjectContextView;
   notes: ExperienceNote[];
@@ -153,7 +167,18 @@ export function MinimalComposer({
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [compactFocus, setCompactFocus] = useState('');
   const [compactOpen, setCompactOpen] = useState(false);
+  const [submittingSteer, setSubmittingSteer] = useState(false);
+  const [editingSteerId, setEditingSteerId] = useState<string | null>(null);
+  const [editingSteerText, setEditingSteerText] = useState('');
+  const [busySteerId, setBusySteerId] = useState<string | null>(null);
   const extSnapshot = useExtensionRegistry();
+
+  useEffect(() => {
+    if (editingSteerId && !pendingSteering.some((item) => item.id === editingSteerId)) {
+      setEditingSteerId(null);
+      setEditingSteerText('');
+    }
+  }, [editingSteerId, pendingSteering]);
 
   const orderedModels = useMemo(
     () => buildOrderedEnabledModels(providers, modelOrder),
@@ -310,6 +335,43 @@ export function MinimalComposer({
     }
   }
 
+  async function submitSteering(mode: 'steer' | 'follow_up' | 'interrupt') {
+    const text = input.trim();
+    if (!text || !onSteer || submittingSteer) return;
+    setSubmittingSteer(true);
+    try {
+      const ok = await onSteer(text, mode);
+      if (ok) {
+        onInputChange('');
+      }
+    } finally {
+      setSubmittingSteer(false);
+    }
+  }
+
+  async function saveSteerEdit(item: SteeringMessageView) {
+    const nextText = editingSteerText.trim();
+    if (!nextText || !onUpdateSteer || busySteerId) return;
+    if (nextText === item.content) {
+      setEditingSteerId(null);
+      setEditingSteerText('');
+      return;
+    }
+    setBusySteerId(item.id);
+    try {
+      const ok = await onUpdateSteer(item.id, {
+        content: nextText,
+        expectedRevision: item.revision,
+      });
+      if (ok) {
+        setEditingSteerId(null);
+        setEditingSteerText('');
+      }
+    } finally {
+      setBusySteerId(null);
+    }
+  }
+
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (compactCommand && e.key === 'Enter' && !e.shiftKey) {
@@ -344,11 +406,7 @@ export function MinimalComposer({
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       if (streaming) {
-        const text = input.trim();
-        if (text && onSteer) {
-          onInputChange('');
-          void onSteer(text, 'steer');
-        }
+        void submitSteering(e.ctrlKey || e.metaKey ? 'interrupt' : 'steer');
       } else {
         onSend();
       }
@@ -373,7 +431,7 @@ export function MinimalComposer({
         : 'stroke-zinc-900 dark:stroke-zinc-100';
 
   return (
-    <div className="px-4 pb-4 pt-1.5 shrink-0">
+    <div className="oa-chat-gutter oa-chat-footer pb-4 shrink-0">
       <div className="relative max-w-3xl mx-auto">
         {/* Floating @ Mention / Slash Command Menu */}
         {popupMode && (
@@ -438,6 +496,185 @@ export function MinimalComposer({
           </div>
         )}
 
+        {/* Pending Steering Queue Card */}
+        {pendingSteering.length > 0 && (
+          <div
+            data-oa-region="composer-steering-queue"
+            className="mb-2 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white/95 dark:bg-[#17171b]/95 shadow-xs overflow-hidden"
+          >
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-zinc-100 dark:border-zinc-800/80 text-[11px] text-zinc-500 dark:text-zinc-400">
+              <span className="font-medium text-zinc-700 dark:text-zinc-200 tabular-nums">
+                待执行队列 ({pendingSteering.length})
+              </span>
+              <span className="truncate">
+                插话将在当前工具步结束后注入，点击标签可切换模式
+              </span>
+            </div>
+            <div className="divide-y divide-zinc-100 dark:divide-zinc-800/70 max-h-44 overflow-y-auto">
+              {pendingSteering.map((item) => {
+                const isEditing = editingSteerId === item.id;
+                const isBusy = busySteerId === item.id;
+                const isSteerMode = item.mode === 'steer';
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-2 px-3 py-2 text-xs text-zinc-700 dark:text-zinc-200"
+                  >
+                    <button
+                      type="button"
+                      disabled={isBusy || !onUpdateSteer}
+                      onClick={async () => {
+                        if (!onUpdateSteer || busySteerId) return;
+                        setBusySteerId(item.id);
+                        try {
+                          await onUpdateSteer(item.id, {
+                            mode: isSteerMode ? 'follow_up' : 'steer',
+                            expectedRevision: item.revision,
+                          });
+                        } finally {
+                          setBusySteerId(null);
+                        }
+                      }}
+                      title={
+                        isSteerMode
+                          ? '当前：插话（下个检查点注入），点击切换为排队'
+                          : '当前：排队（本轮完成后执行），点击切换为插话'
+                      }
+                      className={`shrink-0 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium border transition ${
+                        isSteerMode
+                          ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-100'
+                          : 'bg-zinc-100 text-zinc-700 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-200 dark:border-zinc-700'
+                      } disabled:opacity-50`}
+                    >
+                      {isSteerMode ? (
+                        <CornerDownRight className="w-3 h-3" />
+                      ) : (
+                        <ListPlus className="w-3 h-3" />
+                      )}
+                      {isSteerMode ? '插话' : '排队'}
+                    </button>
+
+                    <div className="min-w-0 flex-1">
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          value={editingSteerText}
+                          autoFocus
+                          disabled={isBusy}
+                          onChange={(e) => setEditingSteerText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              void saveSteerEdit(item);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setEditingSteerId(null);
+                              setEditingSteerText('');
+                            }
+                          }}
+                          className="w-full rounded-md border border-zinc-300 dark:border-zinc-600 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-500"
+                        />
+                      ) : (
+                        <p className="truncate leading-snug text-zinc-800 dark:text-zinc-100" title={item.content}>
+                          {item.content}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="shrink-0 flex items-center gap-1">
+                      {isEditing ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isBusy || !editingSteerText.trim()}
+                            onClick={() => void saveSteerEdit(item)}
+                            aria-label="保存修改"
+                            title="保存修改"
+                            className="p-1 rounded-md text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setEditingSteerId(null);
+                              setEditingSteerText('');
+                            }}
+                            aria-label="取消编辑"
+                            title="取消编辑"
+                            className="p-1 rounded-md text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {streaming && onPromoteInterruptSteer && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={async () => {
+                                if (busySteerId) return;
+                                setBusySteerId(item.id);
+                                try {
+                                  await onPromoteInterruptSteer(item.id, item.revision);
+                                } finally {
+                                  setBusySteerId(null);
+                                }
+                              }}
+                              title="打断当前步骤并立即执行这条消息"
+                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 disabled:opacity-40 transition"
+                            >
+                              <Zap className="w-3 h-3" />
+                              立即执行
+                            </button>
+                          )}
+                          {onUpdateSteer && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setEditingSteerId(item.id);
+                                setEditingSteerText(item.content);
+                              }}
+                              aria-label="编辑队列消息"
+                              title="编辑"
+                              className="p-1 rounded-md text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {onDeleteSteer && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={async () => {
+                                if (busySteerId) return;
+                                setBusySteerId(item.id);
+                                try {
+                                  await onDeleteSteer(item.id);
+                                } finally {
+                                  setBusySteerId(null);
+                                }
+                              }}
+                              aria-label="撤回队列消息"
+                              title="撤回"
+                              className="p-1 rounded-md text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Composer Card */}
         <div
           data-oa-region="composer"
@@ -490,7 +727,7 @@ export function MinimalComposer({
             rows={2}
             placeholder={
               streaming
-                ? '输入补充说明，Enter 插话...'
+                ? '输入补充说明，Enter 插话，Ctrl+Enter 立即打断...'
                 : '输入任务，@ 引用，/ 指令...'
             }
             className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none px-1 overflow-y-auto leading-relaxed"
@@ -703,36 +940,35 @@ export function MinimalComposer({
                     <>
                       <button
                         type="button"
-                        onClick={() => {
-                          const t = input.trim();
-                          if (!t) return;
-                          onInputChange('');
-                          void onSteer(t, 'steer');
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-xs font-medium transition"
+                        disabled={submittingSteer}
+                        onClick={() => void submitSteering('interrupt')}
+                        title="打断当前生成并立即处理新问题 (Ctrl+Enter)"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 text-xs font-medium disabled:opacity-40 transition"
+                      >
+                        <Zap className="w-3.5 h-3.5" />
+                        立即打断
+                      </button>
+                      <button
+                        type="button"
+                        disabled={submittingSteer}
+                        onClick={() => void submitSteering('steer')}
+                        title="在当前工具步结束后插话注入 (Enter)"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-100 text-xs font-medium disabled:opacity-40 transition"
                       >
                         <CornerDownRight className="w-3.5 h-3.5" />
                         插话
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          const t = input.trim();
-                          if (!t) return;
-                          onInputChange('');
-                          void onSteer(t, 'follow_up');
-                        }}
-                        className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 text-xs font-medium transition"
+                        disabled={submittingSteer}
+                        onClick={() => void submitSteering('follow_up')}
+                        title="等待本轮完成后再顺序执行"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-100/80 hover:bg-zinc-200/80 dark:bg-zinc-800/70 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300 text-xs font-medium disabled:opacity-40 transition"
                       >
                         <ListPlus className="w-3.5 h-3.5" />
                         排队
                       </button>
                     </>
-                  )}
-                  {pendingSteerCount > 0 && (
-                    <span className="text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400 font-medium px-1">
-                      待注入 {pendingSteerCount}
-                    </span>
                   )}
                   <button
                     type="button"

@@ -25,6 +25,7 @@ export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void)
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const [modelOrder, setModelOrder] = useState<string[]>([]);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [plugins, setPlugins] = useState<SubstratePluginInfo[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerStatusView[]>([]);
   const [tools, setTools] = useState<ToolItem[]>([]);
@@ -62,6 +63,7 @@ export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void)
       setProviders(p.providers);
       setModelOrder(p.modelOrder ?? []);
       setSessions(s.sessions);
+      setSessionsLoaded(true);
       setPlugins(pl.data?.plugins ?? []);
       setMcpServers(mcps.data?.servers ?? []);
       setTools(t.tools);
@@ -93,6 +95,7 @@ export function useGlobalData(onInitialLoaded?: (hasProviders: boolean) => void)
     modelOrder,
     setModelOrder,
     sessions,
+    sessionsLoaded,
     setSessions,
     plugins,
     mcpServers,

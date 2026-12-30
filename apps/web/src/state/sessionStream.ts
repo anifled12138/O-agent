@@ -19,7 +19,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
     setPendingApprovals, setPendingQuestions, setEffects, setAttachments,
     setSelectedProviderId, setSelectedModel, setTurnEffort, resolveEffortForModel,
     streaming, setStreaming, setStreamingMsg,
-    setPendingSteerCount, setLastRecoveryReport, setLastCompactSavings, setSessionFailure,
+    setActiveRunId, setPendingSteering, setLastRecoveryReport, setLastCompactSavings, setSessionFailure,
     setWorkspaceFiles, setWorkspaceContext, abortRef, reconnectAbortRef, activeSessionIdRef,
     skipResetForSessionRef, loadSeqRef, activeSession,
   } = state;
@@ -45,11 +45,9 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
       return (ev: ChatStreamEvent) => {
         if (activeSessionIdRef.current !== sessionId) return;
         if (ev.type === 'user_message') {
-          if (!options?.isReconnect) {
-            setMessages((prev) =>
-              appendMessage(prev, ev.message),
-            );
-          }
+          // appendMessage deduplicates strictly by message ID, so newly injected mid-turn
+          // steering bubbles also appear immediately on reconnected SSE streams.
+          setMessages((prev) => appendMessage(prev, ev.message));
         } else if (ev.type === 'context_compacted') {
           const savedTokens = Math.max(0, ev.beforeTokens - ev.afterTokens);
           const savedPercent = ev.beforeTokens > 0 ? Math.round((savedTokens / ev.beforeTokens) * 100) : 0;
@@ -74,6 +72,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
               : prev,
           );
         } else if (ev.type === 'run_status') {
+          setActiveRunId(ev.runId);
           const nextStatus = mapRunStatusToSessionStatus(ev.status);
           const pauseReason =
             ev.status === 'budget_exhausted' || ev.status === 'interrupted'
@@ -97,8 +96,14 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
             showToast(ev.message.trim());
           }
         } else if (ev.type === 'steering_injected') {
-          setPendingSteerCount((c) => Math.max(0, c - ev.messages.length));
-          showToast(`已实时注入 ${ev.messages.length} 条插话引导约束`);
+          const consumedIds = new Set(ev.messages.map((m) => m.id));
+          setPendingSteering((prev) => prev.filter((item) => !consumedIds.has(item.id)));
+          const userCount = ev.messages.filter((m) => m.source !== 'async').length;
+          if (userCount > 0) {
+            showToast(`已实时注入 ${userCount} 条插话引导`);
+          }
+        } else if (ev.type === 'steering_queue_updated') {
+          setPendingSteering(Array.isArray(ev.pending) ? ev.pending : []);
         } else if (ev.type === 'verification_completed') {
           if (ev.report.status === 'passed') {
             showToast(`交付验证通过：${ev.report.summary}`);
@@ -113,8 +118,10 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
         } else if (ev.type === 'artifact_created') {
           // Silent internal spill to .o-artifacts/ — AI already receives the pointer in tool output
         } else if (ev.type === 'async_task_started') {
+          window.dispatchEvent(new CustomEvent('oagent:async-task-changed', { detail: { sessionId, task: ev.task } }));
           showToast(`后台异步任务已启动：${ev.task.title}`);
         } else if (ev.type === 'async_task_completed') {
+          window.dispatchEvent(new CustomEvent('oagent:async-task-changed', { detail: { sessionId, task: ev.task } }));
           showToast(
             `后台任务「${ev.task.title}」已${ev.task.status === 'completed' ? '完成' : ev.task.status}`,
             ev.task.status === 'failed',
@@ -231,12 +238,14 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
           }
           void refreshGlobal();
           void loadSessionDetailRef.current(sessionId);
-          // Re-check shortly in case a queued follow-up turn auto-started right after this run closed
-          setTimeout(() => {
-            if (activeSessionIdRef.current === sessionId && !abortRef.current && !reconnectAbortRef.current) {
-              void loadSessionDetailRef.current(sessionId);
-            }
-          }, 350);
+          // Re-check shortly so queued follow-ups or immediate interrupt replacement runs auto-attach cleanly
+          for (const delayMs of [160, 500]) {
+            setTimeout(() => {
+              if (activeSessionIdRef.current === sessionId && !abortRef.current && !reconnectAbortRef.current) {
+                void loadSessionDetailRef.current(sessionId);
+              }
+            }, delayMs);
+          }
         } else if (ev.type === 'error') {
           showToast(ev.error, true);
         }
@@ -254,6 +263,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
             session: ChatSession;
             messages: ChatMessageItem[];
             isRunning?: boolean;
+            activeRunId?: string | null;
             lastPauseReason?: string;
             pendingApprovals?: PendingApproval[];
             pendingEffects?: PendingEffect[];
@@ -269,10 +279,11 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
         setPendingApprovals(res.pendingApprovals ?? []);
         setEffects({ session: id, rows: res.pendingEffects ?? [] });
         setPendingQuestions(res.pendingQuestions ?? []);
+        setActiveRunId(res.activeRunId ?? null);
         if (Array.isArray(res.pendingSteering)) {
-          setPendingSteerCount(res.pendingSteering.length);
+          setPendingSteering(res.pendingSteering.filter((item) => item.source !== 'async'));
         } else if (!res.isRunning) {
-          setPendingSteerCount(0);
+          setPendingSteering([]);
         }
         setContextStats(res.contextStats ?? null);
         setSessionFailure([filesRes, wsCtx].find(result => result.source !== 'live'));
@@ -327,7 +338,8 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
     reconnectAbortRef.current = null;
     setStreaming(false);
     setStreamingMsg(null);
-    setPendingSteerCount(0);
+    setActiveRunId(null);
+    setPendingSteering([]);
     setLastRecoveryReport(null);
     setLastCompactSavings(null);
     setAttachments([]);

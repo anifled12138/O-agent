@@ -14,6 +14,7 @@ export type StreamEvent =
   | { type: 'checkpoint'; checkpointId: string }
   | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
   | { type: 'run_guidance'; runId: string; stepIndex: number; reason: string; message: string }
+  | { type: 'steering_queue_updated'; pending: SteeringMessage[] }
   | { type: 'steering_injected'; runId: string; messages: SteeringMessage[] }
   | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { type: 'context_usage'; promptTokens: number; contextWindow: number }

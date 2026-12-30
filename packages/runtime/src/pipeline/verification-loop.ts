@@ -111,6 +111,7 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
         transitionTo('failed', decision.reason);
         return;
       }
+      // Inputs arriving after this check become continuations at normal run cleanup.
       const steeringPending = params.steeringQueue?.listPending(params.sessionId).some(m => m.mode === 'steer');
       if (steeringPending || decision?.action === 'continue') {
         // Fresh user input takes precedence over plugin continuations.

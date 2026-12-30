@@ -12,6 +12,7 @@ import type {
   PendingQuestion,
   PermissionProfile,
   ProviderItem,
+  SteeringMessageView,
   WorkspaceFile,
 } from '../../api';
 import type { CompactSavingsView, PendingEffect } from '../../state/useActiveSession';
@@ -37,7 +38,7 @@ const STARTER_PROMPTS = [
 ];
 
 export function ChatStage({
-  initialLoaded,
+  showWelcome,
   providers,
   modelOrder,
   activeSession,
@@ -69,7 +70,10 @@ export function ChatStage({
   onSend,
   onStop,
   onSteer,
-  pendingSteerCount,
+  onUpdateSteer,
+  onDeleteSteer,
+  onPromoteInterruptSteer,
+  pendingSteering,
   onEditResend,
   onRewind,
   onFork,
@@ -85,7 +89,7 @@ export function ChatStage({
   onOpenOnboarding,
   onRunSlashCommand,
 }: {
-  initialLoaded: boolean;
+  showWelcome: boolean;
   providers: ProviderItem[];
   modelOrder: string[];
   activeSession: ChatSession | null;
@@ -118,8 +122,14 @@ export function ChatStage({
   savingCompressAt: boolean;
   onSend: (overrideText?: string, options?: { taskMode?: 'continue' | 'new' }) => void;
   onStop: () => void;
-  onSteer: (content: string, mode: 'steer' | 'follow_up') => Promise<void>;
-  pendingSteerCount: number;
+  onSteer: (content: string, mode: 'steer' | 'follow_up' | 'interrupt') => Promise<boolean>;
+  onUpdateSteer?: (
+    steerId: string,
+    patch: { content?: string; mode?: 'steer' | 'follow_up'; expectedRevision?: number },
+  ) => Promise<boolean>;
+  onDeleteSteer?: (steerId: string) => Promise<boolean>;
+  onPromoteInterruptSteer?: (steerId: string, expectedRevision?: number) => Promise<boolean>;
+  pendingSteering: SteeringMessageView[];
   onEditResend: (messageId: string, newContent: string) => void;
   onRewind: (messageId: string) => void;
   onFork: (messageId: string) => void;
@@ -137,10 +147,24 @@ export function ChatStage({
   onRunSlashCommand: (commandId: string) => void;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const [showCompactedSummary, setShowCompactedSummary] = useState(false);
   const [jumpTarget, setJumpTarget] = useState<{ id: string; nonce: number } | null>(null);
+
+  // The history owns the scrollbar. Match its usable width without clipping composer popovers.
+  useLayoutEffect(() => {
+    const history = scrollRef.current!;
+    const stage = stageRef.current!;
+    const syncWidth = () => {
+      stage.style.setProperty('--oa-chat-scrollbar', `${history.offsetWidth - history.clientWidth}px`);
+    };
+    syncWidth();
+    const observer = new ResizeObserver(syncWidth);
+    observer.observe(history);
+    return () => observer.disconnect();
+  }, []);
 
   const handleJumpToMessage = useCallback((messageId: string) => {
     stickToBottomRef.current = false;
@@ -168,7 +192,7 @@ export function ChatStage({
   ]);
 
   return (
-    <div className="flex-1 flex flex-col min-h-0">
+    <div ref={stageRef} className="flex-1 flex flex-col min-h-0">
       <div className="relative flex-1 min-h-0 flex flex-col">
         <ConversationRail
           messages={messages}
@@ -181,7 +205,7 @@ export function ChatStage({
             const el = e.currentTarget;
             stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
           }}
-          className="flex-1 overflow-y-auto px-4 md:pl-11 py-6"
+          className="oa-chat-gutter flex-1 overflow-y-auto pt-6"
         >
         <div className="max-w-3xl mx-auto space-y-6">
           {activeSession?.compactedSummary && (
@@ -215,7 +239,7 @@ export function ChatStage({
             </div>
           )}
 
-          {messages.length === 0 && !streamingMsg ? (
+          {showWelcome && !activeSession && messages.length === 0 && !streamingMsg ? (
             <div className="pt-14 pb-6 space-y-8 text-center">
               <div className="space-y-2">
                 <div className="w-10 h-10 rounded-2xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center mx-auto shadow-xs">
@@ -229,7 +253,7 @@ export function ChatStage({
                 </p>
               </div>
 
-              {initialLoaded && providers.length === 0 ? (
+              {providers.length === 0 ? (
                 <div className="max-w-sm mx-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-5 text-left space-y-3">
                   <div className="flex items-center gap-2 text-sm font-medium text-zinc-900 dark:text-zinc-100">
                     <KeyRound className="w-4 h-4 text-zinc-500" />
@@ -302,8 +326,8 @@ export function ChatStage({
               ))}
             </>
           )}
-          <div ref={bottomRef} />
         </div>
+          <div ref={bottomRef} className="h-2" />
         </div>
       </div>
 
@@ -311,7 +335,7 @@ export function ChatStage({
       {activeSession &&
         !streaming &&
         (activeSession.status === 'budget_exhausted' || activeSession.status === 'interrupted') && (
-          <div className="px-4 pt-2 shrink-0">
+          <div className="oa-chat-gutter oa-chat-footer pb-2 shrink-0">
             <div className="max-w-3xl mx-auto rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 px-3.5 py-2 flex items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2 text-zinc-700 dark:text-zinc-300 min-w-0">
                 <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
@@ -368,7 +392,10 @@ export function ChatStage({
           onSend={() => onSend()}
           onStop={onStop}
           onSteer={onSteer}
-          pendingSteerCount={pendingSteerCount}
+          onUpdateSteer={onUpdateSteer}
+          onDeleteSteer={onDeleteSteer}
+          onPromoteInterruptSteer={onPromoteInterruptSteer}
+          pendingSteering={pendingSteering}
           workspaceFiles={workspaceFiles}
           workspaceContext={workspaceContext}
           notes={notes}

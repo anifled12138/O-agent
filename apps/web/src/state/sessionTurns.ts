@@ -1,6 +1,6 @@
 import { useCallback } from 'react';
 import {
-  apiFetch, streamChatTurn, streamStepRewrite, type ChatMessageItem, type ChatSession, type ChatStreamEvent, type MessageAttachment,
+  apiFetch, streamChatTurn, streamStepRewrite, type ChatMessageItem, type ChatSession, type ChatStreamEvent, type MessageAttachment, type SteeringMessageView,
 } from '../api';
 import { type SessionState, type SessionParams } from './sessionState';
 import { type SessionStream } from './sessionStream';
@@ -26,7 +26,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     setInput, attachments, setAttachments, setUploadingFiles, selectedProviderId, selectedModel,
     setSelectedProviderId, setSelectedModel, turnEffort, setTurnEffort, composerDefaultsRef,
     resolveEffortForModel, defaultPermission, streaming, setStreaming, setStreamingMsg,
-    setPendingSteerCount, abortRef, activeSessionIdRef, skipResetForSessionRef, creatingSessionRef, activeSession,
+    activeRunId, setPendingSteering, abortRef, activeSessionIdRef, skipResetForSessionRef, creatingSessionRef, activeSession,
   } = state;
 
   const handleNewChat = useCallback(() => {
@@ -382,25 +382,143 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     }
   }, [activeSessionId, loadSessionDetail, showToast]);
 
-  const handleSteer = useCallback(
-    async (content: string, mode: 'steer' | 'follow_up') => {
-      if (!activeSessionId || !content.trim()) return;
-      try {
-        const res = await apiFetch<{ ok: boolean; pending: unknown[] }>(
-          `/api/v2/sessions/${activeSessionId}/steer`,
-          { method: 'POST', body: JSON.stringify({ content: content.trim(), mode }) },
-        );
-        setPendingSteerCount(res.pending?.length ?? 0);
-        showToast(
-          mode === 'steer'
-            ? '已发送插话引导，将在下一步安全边界立即生效'
-            : '已加入续跑队列，当前任务完成后自动接续执行',
-        );
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err), true);
+  const scheduleReplacementAttach = useCallback(
+    (sessionId: string) => {
+      for (const delayMs of [180, 550, 1100]) {
+        setTimeout(() => {
+          if (activeSessionIdRef.current === sessionId && !abortRef.current) {
+            void loadSessionDetail(sessionId);
+          }
+        }, delayMs);
       }
     },
-    [activeSessionId, showToast],
+    [activeSessionIdRef, abortRef, loadSessionDetail],
+  );
+
+  const handleSteer = useCallback(
+    async (content: string, mode: 'steer' | 'follow_up' | 'interrupt'): Promise<boolean> => {
+      const clean = content.trim();
+      if (!activeSessionId || !clean) return false;
+      const targetSessionId = activeSessionId;
+      try {
+        const res = await apiFetch<{ ok: boolean; pending?: SteeringMessageView[]; delivery?: string }>(
+          `/api/v2/sessions/${targetSessionId}/steer`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              content: clean,
+              mode,
+              ...(mode === 'interrupt' && activeRunId ? { expectedRunId: activeRunId } : {}),
+            }),
+          },
+        );
+        if (activeSessionIdRef.current === targetSessionId) {
+          setPendingSteering((res.pending ?? []).filter((item) => item.source !== 'async'));
+        }
+        if (mode === 'interrupt') {
+          showToast('已请求立即打断当前生成，马上切入你的新提问');
+          scheduleReplacementAttach(targetSessionId);
+        } else {
+          showToast(
+            mode === 'steer'
+              ? '已加入插话队列，将在下一步安全边界注入'
+              : '已加入续跑队列，当前任务完成后自动执行',
+          );
+        }
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        if (activeSessionIdRef.current === targetSessionId) {
+          void loadSessionDetail(targetSessionId);
+        }
+        return false;
+      }
+    },
+    [activeSessionId, activeRunId, activeSessionIdRef, setPendingSteering, showToast, loadSessionDetail, scheduleReplacementAttach],
+  );
+
+  const handleUpdateSteer = useCallback(
+    async (
+      steerId: string,
+      patch: { content?: string; mode?: 'steer' | 'follow_up'; expectedRevision?: number },
+    ): Promise<boolean> => {
+      if (!activeSessionId) return false;
+      const targetSessionId = activeSessionId;
+      try {
+        const res = await apiFetch<{ ok: boolean; pending?: SteeringMessageView[] }>(
+          `/api/v2/sessions/${targetSessionId}/steer/${encodeURIComponent(steerId)}`,
+          { method: 'PATCH', body: JSON.stringify(patch) },
+        );
+        if (activeSessionIdRef.current === targetSessionId) {
+          setPendingSteering((res.pending ?? []).filter((item) => item.source !== 'async'));
+        }
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        if (activeSessionIdRef.current === targetSessionId) {
+          void loadSessionDetail(targetSessionId);
+        }
+        return false;
+      }
+    },
+    [activeSessionId, activeSessionIdRef, setPendingSteering, showToast, loadSessionDetail],
+  );
+
+  const handleDeleteSteer = useCallback(
+    async (steerId: string): Promise<boolean> => {
+      if (!activeSessionId) return false;
+      const targetSessionId = activeSessionId;
+      try {
+        const res = await apiFetch<{ ok: boolean; pending?: SteeringMessageView[] }>(
+          `/api/v2/sessions/${targetSessionId}/steer/${encodeURIComponent(steerId)}`,
+          { method: 'DELETE' },
+        );
+        if (activeSessionIdRef.current === targetSessionId) {
+          setPendingSteering((res.pending ?? []).filter((item) => item.source !== 'async'));
+        }
+        showToast('已撤回该条待执行消息');
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        if (activeSessionIdRef.current === targetSessionId) {
+          void loadSessionDetail(targetSessionId);
+        }
+        return false;
+      }
+    },
+    [activeSessionId, activeSessionIdRef, setPendingSteering, showToast, loadSessionDetail],
+  );
+
+  const handlePromoteInterruptSteer = useCallback(
+    async (steerId: string, expectedRevision?: number): Promise<boolean> => {
+      if (!activeSessionId) return false;
+      const targetSessionId = activeSessionId;
+      try {
+        const res = await apiFetch<{ ok: boolean; pending?: SteeringMessageView[] }>(
+          `/api/v2/sessions/${targetSessionId}/steer/${encodeURIComponent(steerId)}/interrupt`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              ...(activeRunId ? { expectedRunId: activeRunId } : {}),
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            }),
+          },
+        );
+        if (activeSessionIdRef.current === targetSessionId) {
+          setPendingSteering((res.pending ?? []).filter((item) => item.source !== 'async'));
+        }
+        showToast('已请求立即打断当前生成，马上执行该条提问');
+        scheduleReplacementAttach(targetSessionId);
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        if (activeSessionIdRef.current === targetSessionId) {
+          void loadSessionDetail(targetSessionId);
+        }
+        return false;
+      }
+    },
+    [activeSessionId, activeRunId, activeSessionIdRef, setPendingSteering, showToast, loadSessionDetail, scheduleReplacementAttach],
   );
 
   const handleEditResend = useCallback(
@@ -429,6 +547,6 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
   return {
     handleNewChat, createNewSession, handleAddFiles, handleSend, handleRewriteStep,
     handleRollbackStep, resolveEffect, handleResolveApproval, handleAnswerQuestion, handleStop,
-    handleSteer, handleEditResend,
+    handleSteer, handleUpdateSteer, handleDeleteSteer, handlePromoteInterruptSteer, handleEditResend,
   };
 }

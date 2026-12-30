@@ -1,11 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { newId, sha256Hex, type CapabilityContract, type ChatMessage, type KnowledgeUse, type TurnRecord } from '@harness/protocol';
+import { newId, sha256Hex, type CapabilityContract, type ChatMessage, type KnowledgeUse, type SteeringMessage, type TurnRecord } from '@harness/protocol';
 import type { TurnLease } from '@harness/kernel';
 import { hydrateTurnsToMessages, restoredAnchor, estimateChatMessagesTokens } from '../context-manager.js';
 import { schemaTokens } from '../token-estimator.js';
 export { schemaTokens } from '../token-estimator.js';
 import { TokenCalibration, requestBudget } from '../request-budget.js';
-import type { Conversation, RunContext, StepContext } from './types.js';
+import type { Conversation, RunAgentParams, RunContext, StepContext } from './types.js';
 
 const knowledgeByMessage = new WeakMap<ChatMessage, KnowledgeUse[]>();
 
@@ -128,15 +128,32 @@ export function startConversation({ params, runRecord: { id: runId }, branchId, 
   };
 }
 
-export function injectSteering(ctx: RunContext, stepIndex: number, conversation: Conversation) {
-  const { params, runRecord: { id: runId }, branchId, getActiveStepId, monitor, taskState } = ctx;
-  const steered = params.steeringQueue?.drainSteering(params.sessionId, s => {
+export function consumeSteering(params: RunAgentParams, runId: string, branchId: string, stepIndex: number,
+  getStepId: () => string) {
+  return params.steeringQueue?.drainSteering(params.sessionId, s => {
     params.persistence?.appendTurn({
-      id: newId('turn'), runId, sessionId: params.sessionId, stepIndex,
-      stepId: getActiveStepId(), branchId, role: s.source === 'async' ? 'guidance' : 'steering', content: s.content,
+      id: s.id, runId, sessionId: params.sessionId, stepIndex,
+      stepId: getStepId(), branchId, role: s.source === 'async' ? 'guidance' : 'steering', content: s.content,
       createdAt: s.consumedAt ?? new Date().toISOString(),
     });
+    if (s.source !== 'async') params.onSteeringConsumed?.(s);
   }) ?? [];
+}
+
+export function steeringContent(s: SteeringMessage) {
+  return s.source === 'async' ? s.content : `[用户在执行期间补充的新约束/引导]\n${s.content}`;
+}
+
+export function publishSteering(params: RunAgentParams, runId: string, messages: SteeringMessage[]) {
+  params.emit?.({ type: 'steering_injected', runId, messages });
+  params.kernel.events.append({
+    taskId: params.sessionId, kind: 'run.steered', payload: { runId, count: messages.length },
+  });
+}
+
+export function injectSteering(ctx: RunContext, stepIndex: number, conversation: Conversation) {
+  const { params, runRecord: { id: runId }, branchId, getActiveStepId, monitor, taskState } = ctx;
+  const steered = consumeSteering(params, runId, branchId, stepIndex, getActiveStepId);
   if (steered.length > 0) {
     monitor.resetSequence();
     for (const s of steered) {
@@ -146,16 +163,11 @@ export function injectSteering(ctx: RunContext, stepIndex: number, conversation:
       }
       conversation.messages.push({
         role: 'user',
-        content: s.source === 'async' ? s.content : `[用户在执行期间补充的新约束/引导]\n${s.content}`,
+        content: steeringContent(s),
       });
     }
     taskState.updatedAt = new Date().toISOString();
-    params.emit?.({ type: 'steering_injected', runId, messages: steered });
-    params.kernel.events.append({
-      taskId: params.sessionId,
-      kind: 'run.steered',
-      payload: { runId, count: steered.length },
-    });
+    publishSteering(params, runId, steered);
   }
 }
 

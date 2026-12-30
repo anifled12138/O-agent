@@ -388,7 +388,7 @@ export default function App() {
             )}
             {ui.page === 'chat' && (
               <ChatStage
-                initialLoaded={data.initialLoaded}
+                showWelcome={data.sessionsLoaded && data.sessions.length === 0}
                 providers={data.providers}
                 modelOrder={data.modelOrder}
                 activeSession={sess.activeSession}
@@ -424,7 +424,10 @@ export default function App() {
                 onSend={(override, opts) => void sess.handleSend(override, undefined, opts)}
                 onStop={() => void sess.handleStop()}
                 onSteer={sess.handleSteer}
-                pendingSteerCount={sess.pendingSteerCount}
+                onUpdateSteer={sess.handleUpdateSteer}
+                onDeleteSteer={sess.handleDeleteSteer}
+                onPromoteInterruptSteer={sess.handlePromoteInterruptSteer}
+                pendingSteering={sess.pendingSteering}
                 onEditResend={sess.handleEditResend}
                 onRewind={sess.handleRewind}
                 onFork={sess.handleFork}

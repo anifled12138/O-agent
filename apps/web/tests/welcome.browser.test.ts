@@ -1,0 +1,73 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { resolve } from 'node:path';
+import { getRequestListener } from '@hono/node-server';
+import { chromium } from 'playwright-core';
+import { expect, it } from 'vitest';
+import { HarnessServerApp } from '../../server/src/app.js';
+
+it.runIf(process.env.HARNESS_BROWSER_UI === '1')('shows task suggestions only with zero saved sessions', async () => {
+  const server = new HarnessServerApp({
+    dataDir: ':memory:', runtimeId: 'welcome', runtimeName: 'Welcome', runtimeKind: 'local',
+    masterSecret: 'test', webDistDir: resolve('apps/web/dist'),
+  });
+  await server.init();
+  const listener = createServer(getRequestListener(server.app.fetch));
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const browser = await chromium.launch({ executablePath: process.env.HARNESS_BROWSER_PATH, chromiumSandbox: true });
+  try {
+    const addr = listener.address();
+    if (!addr || typeof addr === 'string') throw Error('Missing port');
+    const host = 'http://127.0.0.1:' + addr.port;
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const create = (path: string, data: object) => page.request.post(host + '/api/v2/' + path, { data });
+    await create('providers', {
+      id: 'demo', kind: 'openai', name: 'demo', baseUrl: host + '/v1', apiKey: 'fake', model: 'demo',
+      models: [{ id: 'demo', enabled: true }],
+    });
+    const heading = page.getByRole('heading', { name: '开始新任务' });
+    const suggestions = page.getByText(/^(梳理架构|开发自测|自举工具)$/);
+    await page.goto(host);
+    await heading.waitFor();
+    expect(await suggestions.count()).toBe(3);
+    const { session } = await (await create('sessions', { title: 'Existing conversation' })).json();
+    server.store.saveMessage({
+      id: 'long-answer', sessionId: session.id, role: 'assistant', toolCalls: [],
+      content: 'Long enough to scroll.\n\n'.repeat(80), createdAt: new Date().toISOString(),
+    });
+    await page.reload();
+    await page.getByText('Existing conversation', { exact: true }).first().click();
+    const message = page.locator('[data-oa-region="chat-message"]');
+    const composer = page.locator('[data-oa-region="composer"]');
+    await message.waitFor();
+    for (const width of [1440, 960, 420]) {
+      await page.setViewportSize({ width, height: 800 });
+      await message.evaluate(async el => {
+        el.scrollIntoView({ block: 'end' });
+        const scroller = el.closest('.overflow-y-auto')!;
+        scroller.scrollTop = scroller.scrollHeight;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      const history = (await message.boundingBox())!;
+      const input = (await composer.boundingBox())!;
+      expect(input.x).toBeCloseTo(history.x);
+      expect(input.width).toBeCloseTo(history.width);
+      expect(input.y - history.y - history.height).toBeCloseTo(8, 0);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole('button', { name: '新任务', exact: true }).click();
+    await message.waitFor({ state: 'detached' });
+    expect(await heading.count()).toBe(0);
+    expect(await suggestions.count()).toBe(0);
+    expect(await page.getByText(/引用文件.*快捷指令/).count()).toBe(0);
+    await page.locator('textarea:visible').first().fill('draft');
+    await page.getByLabel('删除会话 Existing conversation').click();
+    await heading.waitFor();
+    expect(await suggestions.count()).toBe(3);
+  } finally {
+    await browser.close();
+    listener.close();
+    await server.shutdown();
+  }
+}, 45000);

@@ -135,9 +135,10 @@ export abstract class ServerBootstrap {
       let finalReply = '';
       let finalRunStatus: import('@harness/protocol').RunStatus | undefined;
       let runError: unknown = null;
-      const activeRun = this.runManager.startRun(session.id, async ({ signal, emit }) => {
+      const activeRun = this.runManager.startRun(session.id, async ({ signal, emit, runId }) => {
         try {
           const msg = await runRealAgentTurn({
+            runId,
             session: session!,
             userContent: job.prompt,
             modelClient,
@@ -234,9 +235,10 @@ export abstract class ServerBootstrap {
       if (!session || this.store.runtime.pendingEffects(sessionId).length || this.store.runtime.getActiveLease(sessionId) ||
           (wakeup && !this.kernel.services.has('async.coordinator'))) return;
       const modelClient = this.resolveModelClient(session.providerId, session.model);
-      this.runManager.startRun(sessionId, async ({ signal, emit }) => {
+      this.runManager.startRun(sessionId, async ({ signal, emit, runId }) => {
         if (wakeup) emit({ type: 'wakeup_triggered', sessionId, summary: '后台任务通知 ' + inboxIds.length });
         await runRealAgentTurn({
+          runId,
           interactive: true,
           ...(wakeup && { taskMode: 'continue' as const, initialGuidance: content }),
           session,

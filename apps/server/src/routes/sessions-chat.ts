@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { newId, type MessageAttachment } from '@harness/protocol';
 import { safeResolveReal } from '@harness/kernel';
-import { normalizeRunBudget, type ContextCompactorService } from '@harness/runtime';
+import { SteeringError, normalizeRunBudget, type ContextCompactorService } from '@harness/runtime';
 import type { ApprovalDecision } from '../approval.js';
 import { compactSessionContext, parseCompactionOptions } from '../compaction.js';
 import { runRealAgentTurn } from '../agent-runner.js';
@@ -59,8 +59,9 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
 
 
     try {
-      ctx.runManager.startRun(session.id, async ({ signal, emit }) => {
+      ctx.runManager.startRun(session.id, async ({ signal, emit, runId }) => {
         await runRealAgentTurn({
+          runId,
           interactive: true,
           session,
           budget,
@@ -256,23 +257,62 @@ export function registerSessionControls(app: Hono, ctx: ServerRouteContext): voi
     return c.json({ status: requested ? 'stop_requested' : 'idle' });
   });
 
-  // Inject real-time steering guidance or queue a follow-up instruction
-  app.post('/api/v2/sessions/:id/steer', async (c) => {
-    const id = c.req.param('id');
-    const session = ctx.store.getSession(id);
-    if (!session) return c.json({ error: '会话不存在' }, 404);
-    const body = (await c.req.json()) as { content?: string; mode?: 'steer' | 'follow_up' };
-    const content = String(body.content ?? '').trim();
-    if (!content) return c.json({ error: '引导指令内容不能为空' }, 400);
-    const mode = body.mode === 'follow_up' ? 'follow_up' : 'steer';
-    const running = ctx.runManager.isRunning(id);
-    if (!running && mode === 'follow_up') return c.json({ error: 'Session is idle' }, 409);
-    const item = ctx.runManager.steer(id, content, mode);
-    return c.json({
-      ok: true,
-      item,
-      pending: ctx.runManager.listPendingSteering(id),
-      delivery: !running ? 'queued_for_resume' : mode === 'steer' ? 'next_step' : 'after_run',
-    });
-  });
+  const mutate = (action: 'enqueue' | 'edit' | 'delete' | 'interrupt') => async (c: Context) => {
+    const id = c.req.param('id')!;
+    const steerId = c.req.param('steerId')!;
+    if (!ctx.store.getSession(id)) return c.json({ error: 'Session not found' }, 404);
+    const raw = await c.req.text();
+    let body: Record<string, unknown>;
+    try {
+      body = raw ? JSON.parse(raw) : {};
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json({ error: 'Invalid body' }, 400);
+    const { expectedRunId, content } = body;
+    const query = c.req.query('expectedRevision');
+    const expectedRevision = body.expectedRevision === undefined && action === 'delete' && query !== undefined
+      ? Number(query) : body.expectedRevision;
+    if (expectedRevision !== undefined && (typeof expectedRevision !== 'number' ||
+        !Number.isSafeInteger(expectedRevision) || expectedRevision < 1))
+      return c.json({ error: 'Invalid expectedRevision' }, 400);
+    if (expectedRunId !== undefined && (typeof expectedRunId !== 'string' || !expectedRunId.trim()))
+      return c.json({ error: 'Invalid expectedRunId' }, 400);
+    if (content !== undefined && (typeof content !== 'string' || !content.trim()))
+      return c.json({ error: 'Invalid content' }, 400);
+
+    const manager = ctx.runManager;
+    try {
+      if (action === 'delete') {
+        manager.steeringQueue.remove(id, steerId, expectedRevision);
+        return c.json({ ok: true, deletedId: steerId, pending: manager.broadcastQueue(id) });
+      }
+      if (action === 'interrupt') {
+        return c.json({ ok: true, ...manager.interruptRun(id, { existingSteerId: steerId, expectedRevision, expectedRunId }) });
+      }
+      const mode = body.mode === undefined && action === 'enqueue' ? 'steer' : body.mode;
+      if (action === 'edit') {
+        if ((mode !== undefined && mode !== 'steer' && mode !== 'follow_up') ||
+            (mode === undefined && content === undefined)) return c.json({ error: 'Invalid patch' }, 400);
+        const item = manager.steeringQueue.update(id, steerId, { content, mode, expectedRevision });
+        return c.json({ ok: true, item, pending: manager.broadcastQueue(id) });
+      }
+      if (typeof content !== 'string') return c.json({ error: 'Missing content' }, 400);
+      if (mode === 'interrupt') return c.json({ ok: true, ...manager.interruptRun(id, { content, expectedRunId }) });
+      if (mode !== 'steer' && mode !== 'follow_up') return c.json({ error: 'Invalid mode' }, 400);
+      const running = manager.isRunning(id);
+      if (!running && mode === 'follow_up') return c.json({ error: 'Session is idle' }, 409);
+      const item = manager.steer(id, content, mode);
+      return c.json({ ok: true, item, pending: manager.listUserPendingSteering(id),
+        delivery: !running ? 'queued_for_resume' : mode === 'steer' ? 'next_step' : 'after_run' });
+    } catch (error) {
+      if (error instanceof SteeringError)
+        return c.json({ error: error.message, code: error.code }, error.code === 'NOT_FOUND' ? 404 : 409);
+      throw error;
+    }
+  };
+  app.post('/api/v2/sessions/:id/steer', mutate('enqueue'));
+  app.patch('/api/v2/sessions/:id/steer/:steerId', mutate('edit'));
+  app.delete('/api/v2/sessions/:id/steer/:steerId', mutate('delete'));
+  app.post('/api/v2/sessions/:id/steer/:steerId/interrupt', mutate('interrupt'));
 }

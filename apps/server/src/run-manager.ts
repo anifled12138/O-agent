@@ -1,11 +1,17 @@
-import type { SteeringMessage } from '@harness/protocol';
-import { SteeringQueue } from '@harness/runtime';
+import { newId, type SteeringMessage } from '@harness/protocol';
+import { SteeringQueue, SteeringError, type InterruptInput } from '@harness/runtime';
 import type { StreamEvent } from './agent-runner.js';
 
 type EventListener = (event: StreamEvent, index: number) => void;
 const REPLAY_BYTES = 16 * 1024;
 
+export type StopIntent =
+  | { kind: 'user_stop' }
+  | { kind: 'interrupt'; inboxId: string; targetRunId: string }
+  | { kind: 'shutdown' };
+
 interface ActiveRun {
+  runId: string;
   sessionId: string;
   abortController: AbortController;
   events: StreamEvent[];
@@ -14,7 +20,7 @@ interface ActiveRun {
   subscribers: Set<EventListener>;
   emit?: (ev: StreamEvent) => void;
   finished: boolean;
-  stoppedByUser: boolean;
+  stopIntent?: StopIntent;
   startedAt: string;
   promise: Promise<void>;
 }
@@ -117,7 +123,39 @@ export class ActiveRunManager {
   }
 
   steer(sessionId: string, content: string, mode: 'steer' | 'follow_up' = 'steer'): SteeringMessage {
-    return this.steeringQueue.enqueue({ sessionId, mode, content });
+    const item = this.steeringQueue.enqueue({ sessionId, mode, content });
+    this.broadcastQueue(sessionId);
+    return item;
+  }
+
+  getActiveRunId(sessionId: string) {
+    const run = this.runs.get(sessionId);
+    return run && !run.finished ? run.runId : undefined;
+  }
+
+  listUserPendingSteering(sessionId: string) {
+    return this.steeringQueue.listUserPending(sessionId);
+  }
+
+  broadcastQueue(sessionId: string) {
+    const pending = this.listUserPendingSteering(sessionId);
+    this.broadcastEvent(sessionId, { type: 'steering_queue_updated', pending });
+    return pending;
+  }
+
+  interruptRun(sessionId: string, input: InterruptInput & { expectedRunId?: string }) {
+    const run = this.runs.get(sessionId);
+    if (!run || run.finished || run.stopIntent ||
+        (input.expectedRunId !== undefined && input.expectedRunId !== run.runId))
+      throw new SteeringError('CONFLICT', 'Session idle, stopping or active run changed');
+    const item = this.steeringQueue.promoteToPriorityFollowUp(sessionId, input);
+    run.stopIntent = { kind: 'interrupt', inboxId: item.id, targetRunId: run.runId };
+    try {
+      const pending = this.broadcastQueue(sessionId);
+      return { item, pending, interruptedRunId: run.runId, delivery: 'interrupting' as const };
+    } finally {
+      run.abortController.abort();
+    }
   }
 
   listPendingSteering(sessionId: string): SteeringMessage[] {
@@ -126,7 +164,7 @@ export class ActiveRunManager {
 
   startRun(
     sessionId: string,
-    executor: (ctx: { signal: AbortSignal; emit: (ev: StreamEvent) => void }) => Promise<void>,
+    executor: (ctx: { runId: string; signal: AbortSignal; emit: (ev: StreamEvent) => void }) => Promise<void>,
   ): ActiveRun {
     const existing = this.runs.get(sessionId);
     if (this.reserved.has(sessionId) || (existing && !existing.finished)) {
@@ -142,7 +180,7 @@ export class ActiveRunManager {
       cursors: [],
       subscribers: new Set(),
       finished: false,
-      stoppedByUser: false,
+      runId: newId('run'),
       startedAt: new Date().toISOString(),
       promise: Promise.resolve(),
     };
@@ -194,7 +232,7 @@ export class ActiveRunManager {
 
     run.emit = emit;
     this.runs.set(sessionId, run);
-    run.promise = executor({ signal: abortController.signal, emit })
+    run.promise = executor({ runId: run.runId, signal: abortController.signal, emit })
       .catch(error => {
         runFailed = true;
         console.error('Run executor failed', sessionId, error);
@@ -208,7 +246,16 @@ export class ActiveRunManager {
           }
         }, 30_000).unref?.();
 
-        if (!run.stoppedByUser && !runFailed) this.resumePending(sessionId);
+        if (run.stopIntent?.kind === 'interrupt') {
+          this.resumePending(sessionId);
+        } else if (!run.stopIntent && !runFailed) {
+          // Only normal completion converts late input. Idle steering waits for explicit resume.
+          for (const item of this.listUserPendingSteering(sessionId)) {
+            if (item.mode === 'steer')
+              this.steeringQueue.update(sessionId, item.id, { mode: 'follow_up', expectedRevision: item.revision });
+          }
+          this.resumePending(sessionId);
+        }
       });
 
     return run;
@@ -219,7 +266,7 @@ export class ActiveRunManager {
     this.followUpDispatcher = undefined;
     const active = [...this.runs.values()].filter(run => !run.finished);
     for (const run of active) {
-      run.stoppedByUser = true;
+      run.stopIntent = { kind: 'shutdown' };
       run.abortController.abort();
     }
     await Promise.all(active.map(run => run.promise));
@@ -228,10 +275,14 @@ export class ActiveRunManager {
   stopRun(sessionId: string): boolean {
     this.suspend(sessionId, true);
     const run = this.runs.get(sessionId);
-    if (!run || run.finished) return false;
-    run.stoppedByUser = true;
     this.steeringQueue.clear(sessionId);
-    run.abortController.abort();
+    if (!run || run.finished) return false;
+    run.stopIntent = { kind: 'user_stop' };
+    try {
+      this.broadcastQueue(sessionId);
+    } finally {
+      run.abortController.abort();
+    }
     return true;
   }
 

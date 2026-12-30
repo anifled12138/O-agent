@@ -245,10 +245,11 @@ export function registerSessionSteps(app: Hono, ctx: ServerRouteContext): void {
 
 
       try {
-        ctx.runManager.startRun(session.id, async ({ signal, emit }) => {
+        ctx.runManager.startRun(session.id, async ({ signal, emit, runId }) => {
           emit({ type: 'plan_update', steps: session.planSteps });
           emit({ type: 'recovery_applied', report: recovery.report });
           await runRealAgentTurn({
+            runId,
             interactive: true,
             session,
             userContent: prepared.rewritePrompt,
