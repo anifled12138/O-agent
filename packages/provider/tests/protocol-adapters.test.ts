@@ -233,6 +233,48 @@ describe('OpenAI Responses', () => {
     expect(requests.at(-1)?.body).not.toHaveProperty('prompt_cache_key');
   });
 
+  it('omits prompt_cache_key on openai-compatible/deepseek and strips rejected optional fields on HTTP 400', async () => {
+    const { client, requests } = await serve((res, req) => {
+      if ('prompt_cache_key' in req.body) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          error: { message: 'The request contains an unsupported or invalid field', type: 'invalid_request_error', code: 'invalid_request', param: 'prompt_cache_key' },
+        }));
+        return;
+      }
+      if ('reasoning_effort' in req.body) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          error: { message: 'Unsupported field', type: 'invalid_request_error', param: 'reasoning_effort' },
+        }));
+        return;
+      }
+      json(res, chat);
+    });
+
+    // Non-openai kinds never send OpenAI-proprietary prompt_cache_key
+    await client({ kind: 'openai-compatible', model: 'glm-5.2' }).complete({ ...input, promptCacheKey: 'sess-1' });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].body).not.toHaveProperty('prompt_cache_key');
+
+    // Even if an openai proxy rejects prompt_cache_key or reasoning_effort with 400, strip & remember cleanly
+    const strictClient = client({
+      kind: 'openai',
+      model: 'strict-proxy-model',
+      limits: { reasoning: true, efforts: ['low', 'medium', 'high'] },
+      effort: 'medium',
+    });
+    const res1 = await strictClient.complete({ ...input, promptCacheKey: 'sess-2' });
+    expect(res1.content).toBe('ok');
+    const beforeSecond = requests.length;
+    const res2 = await strictClient.complete({ ...input, promptCacheKey: 'sess-2' });
+    expect(res2.content).toBe('ok');
+    // Second request remembers unsupported fields and succeeds on the very first attempt
+    expect(requests.length - beforeSecond).toBe(1);
+    expect(requests.at(-1)?.body).not.toHaveProperty('prompt_cache_key');
+    expect(requests.at(-1)?.body).not.toHaveProperty('reasoning_effort');
+  });
+
   it('retains all deltas and malformed arguments on an incomplete stream', async () => {
     const { responses } = await serve(res => sse(res, text,
       { type: 'response.reasoning_summary_text.delta', delta: 'thought' }, added, args('{"x":'),

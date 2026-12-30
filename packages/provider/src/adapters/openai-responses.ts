@@ -87,9 +87,9 @@ export async function completeResponses(
   const started = performance.now();
   const generation: Record<string, unknown> = { temperature: request.temperature ?? config.temperature };
   applyGeneration(generation, config, request.maxTokens, request.effort);
-  const body = {
+  const body: Record<string, unknown> = {
     model: config.model,
-    prompt_cache_key: request.promptCacheKey,
+    ...(config.kind === 'openai' && request.promptCacheKey ? { prompt_cache_key: request.promptCacheKey } : {}),
     input: responseInput(config, request),
     tools: request.tools?.map(t => ({
       type: 'function', name: t.name, description: t.description, parameters: t.inputSchema, strict: false,
