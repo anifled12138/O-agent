@@ -97,7 +97,7 @@ export function TopBar({
   }
 
   return (
-    <header className="min-h-12 py-1 flex-wrap px-3.5 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-white/90 dark:bg-[#111114]/90 backdrop-blur-xs">
+    <header className="oa-header-surface min-h-12 py-1 flex-wrap px-3.5 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-white/90 dark:bg-[#111114]/90 backdrop-blur-xs">
       {/* Left: Sidebar toggle + Session context */}
       <div className="flex items-center gap-2 min-w-0">
         <button

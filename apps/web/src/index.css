@@ -40,3 +40,30 @@
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.25); border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(128, 128, 128, 0.45); }
+
+/* Native upgrade-proof wallpaper frosted translucency */
+html.oa-has-wallpaper .oa-shell-root {
+  background-color: transparent !important;
+}
+html.oa-has-wallpaper .oa-stage-surface {
+  background-color: rgba(255, 255, 255, var(--oa-surface-alpha, 0.88));
+}
+html.dark.oa-has-wallpaper .oa-stage-surface {
+  background-color: rgba(17, 17, 20, var(--oa-surface-alpha, 0.88));
+}
+html.oa-has-wallpaper .oa-sidebar-surface {
+  background-color: rgba(247, 247, 248, var(--oa-sidebar-alpha, 0.92)) !important;
+  backdrop-filter: blur(12px);
+}
+html.dark.oa-has-wallpaper .oa-sidebar-surface {
+  background-color: rgba(11, 11, 14, var(--oa-sidebar-alpha, 0.92)) !important;
+  backdrop-filter: blur(12px);
+}
+html.oa-has-wallpaper .oa-header-surface {
+  background-color: rgba(255, 255, 255, var(--oa-surface-alpha, 0.88)) !important;
+  backdrop-filter: blur(12px);
+}
+html.dark.oa-has-wallpaper .oa-header-surface {
+  background-color: rgba(17, 17, 20, var(--oa-surface-alpha, 0.88)) !important;
+  backdrop-filter: blur(12px);
+}

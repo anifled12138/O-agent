@@ -83,7 +83,7 @@ export function LeftSidebar({
   onToast: (msg: string, err?: boolean) => void;
 }) {
   return (
-    <aside className="fixed md:static inset-y-0 left-0 z-40 w-[260px] shrink-0 border-r border-zinc-200/90 dark:border-zinc-800/90 bg-[#f7f7f8] dark:bg-[#0b0b0e] flex flex-col">
+    <aside className="oa-sidebar-surface fixed md:relative inset-y-0 left-0 z-40 md:z-10 w-[260px] shrink-0 border-r border-zinc-200/90 dark:border-zinc-800/90 bg-[#f7f7f8] dark:bg-[#0b0b0e] flex flex-col">
       {/* Brand + New Task */}
       <div className="h-12 px-3 flex items-center justify-between shrink-0">
         <button

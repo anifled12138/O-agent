@@ -19,7 +19,6 @@ import {
 } from 'lucide-react';
 import {
   buildOrderedEnabledModels,
-  effortChoices,
   type ContextStats,
   type ExperienceNote,
   type MessageAttachment,
@@ -78,6 +77,7 @@ export function MinimalComposer({
   selectedProviderId,
   selectedModel,
   effort,
+  effortByModel,
   onEffort,
   onSelectModel,
   permissionProfile,
@@ -112,6 +112,7 @@ export function MinimalComposer({
   selectedProviderId: string;
   selectedModel: string;
   effort: string;
+  effortByModel?: Record<string, string>;
   onEffort: (value: string) => void;
   onSelectModel: (providerId: string, modelId: string) => void;
   permissionProfile: PermissionProfile;
@@ -177,11 +178,6 @@ export function MinimalComposer({
     if (!streaming && !compacting) onInputChange('');
     onCompact(compactCommand?.[1]?.trim());
   }
-  const efforts = currentModel?.supportsReasoning ? effortChoices(currentModel.limits?.efforts) : undefined;
-
-  useEffect(() => {
-    if (effort && !efforts?.includes(effort)) onEffort('');
-  }, [effort, efforts, onEffort]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -486,7 +482,7 @@ export function MinimalComposer({
                 selectedProviderId={selectedProviderId}
                 selectedModel={selectedModel}
                 effort={effort}
-                promptText={input}
+                effortByModel={effortByModel}
                 disabled={streaming}
                 onSelectModel={onSelectModel}
                 onEffort={onEffort}

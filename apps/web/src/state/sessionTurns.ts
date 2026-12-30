@@ -24,7 +24,8 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     activeSessionId, setActiveSessionId, setMessages, setContextStats, pendingApprovals,
     setPendingApprovals, pendingQuestions, setPendingQuestions, setResolvingEffect, input,
     setInput, attachments, setAttachments, setUploadingFiles, selectedProviderId, selectedModel,
-    turnEffort, setTurnEffort, defaultPermission, streaming, setStreaming, setStreamingMsg,
+    setSelectedProviderId, setSelectedModel, turnEffort, setTurnEffort, composerDefaultsRef,
+    resolveEffortForModel, defaultPermission, streaming, setStreaming, setStreamingMsg,
     setPendingSteerCount, abortRef, activeSessionIdRef, skipResetForSessionRef, creatingSessionRef, activeSession,
   } = state;
 
@@ -32,6 +33,12 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     if (streaming) {
       showToast('当前回复正在生成中，请先停止或等待完成');
       return;
+    }
+    const pref = composerDefaultsRef.current;
+    if (pref.providerId && pref.model) {
+      setSelectedProviderId(pref.providerId);
+      setSelectedModel(pref.model);
+      setTurnEffort(resolveEffortForModel(pref.providerId, pref.model, pref));
     }
     const existingEmpty = sessions.find(
       (s) => (s.messageCount ?? 0) === 0 && s.planSteps.length === 0 && s.title === '新对话',
@@ -48,7 +55,23 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     setContextStats(null);
     setRightOpen(false);
     setPage('chat');
-  }, [streaming, sessions, setPage, setRightOpen, showToast]);
+  }, [
+    streaming,
+    sessions,
+    setPage,
+    setRightOpen,
+    showToast,
+    composerDefaultsRef,
+    resolveEffortForModel,
+    setSelectedProviderId,
+    setSelectedModel,
+    setTurnEffort,
+    setActiveSessionId,
+    setMessages,
+    setAttachments,
+    setPendingApprovals,
+    setContextStats,
+  ]);
 
   const createNewSession = useCallback(
     async (initialTitle?: string, options?: { skipResetEffect?: boolean }): Promise<ChatSession> => {
@@ -159,8 +182,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
           baseDispatch(ev);
         };
 
-        const effortToSend = turnEffort || undefined;
-        setTurnEffort('');
+        const effortToSend = turnEffort && turnEffort !== 'auto' ? turnEffort : undefined;
         await streamChatTurn(
           session.id,
           {

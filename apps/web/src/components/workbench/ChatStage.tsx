@@ -55,6 +55,7 @@ export function ChatStage({
   selectedProviderId,
   selectedModel,
   turnEffort,
+  effortByModel,
   onTurnEffort,
   onSelectModel,
   permissionProfile,
@@ -104,6 +105,7 @@ export function ChatStage({
   selectedProviderId: string;
   selectedModel: string;
   turnEffort: string;
+  effortByModel?: Record<string, string>;
   onTurnEffort: (val: string) => void;
   onSelectModel: (providerId: string, modelId: string) => void;
   permissionProfile: PermissionProfile;
@@ -348,6 +350,7 @@ export function ChatStage({
           selectedProviderId={selectedProviderId}
           selectedModel={selectedModel}
           effort={turnEffort}
+          effortByModel={effortByModel}
           onEffort={onTurnEffort}
           onSelectModel={onSelectModel}
           permissionProfile={permissionProfile}

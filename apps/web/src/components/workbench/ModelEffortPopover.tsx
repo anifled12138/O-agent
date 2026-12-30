@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Cpu, Eye, RotateCcw, Sparkles, Zap } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Cpu, Eye, Sparkles, Zap } from 'lucide-react';
 import {
   effortChoices,
   effortNames,
+  recommendedEffortForModel,
   type EnabledModelEntry,
 } from '../../api';
 
@@ -12,39 +13,12 @@ function formatCtx(n: number): string {
   return String(n);
 }
 
-const RANKED_EFFORTS = ['on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-
-function adviseEffort(prompt: string, available: string[]): { effort: string; reason: string } | null {
-  const text = prompt.trim();
-  if (text.length < 8 || available.length === 0) return null;
-  const levels = RANKED_EFFORTS.filter((e) => available.includes(e));
-  if (levels.length === 0) return null;
-  const complex =
-    text.length >= 600 ||
-    /重构|架构|多步|证明|迁移|\b(refactor|architecture|prove|migration)\b/i.test(text);
-  const debug = /排查|排障|调试|根因|报错|\b(debug|diagnose|troubleshoot)\b/i.test(text);
-  const plan = /规划|计划|方案|设计|\b(plan|design)\b/i.test(text);
-  const impl = text.length > 80 || /实现|修复|编写|编码|分析|测试|\b(implement|fix|analyze|code|build)\b/i.test(text);
-  const [target, reason] = debug
-    ? ['high', '排障定位']
-    : complex
-      ? ['high', '复杂架构任务']
-      : plan
-        ? ['high', '方案规划']
-        : impl
-          ? ['medium', '编码与分析']
-          : ['low', '简单问询'];
-  const ceiling = RANKED_EFFORTS.indexOf(target);
-  const picked = levels.filter((e) => RANKED_EFFORTS.indexOf(e) <= ceiling).at(-1) ?? levels[0];
-  return picked ? { effort: picked, reason } : null;
-}
-
 export function ModelEffortPopover({
   orderedModels,
   selectedProviderId,
   selectedModel,
   effort,
-  promptText = '',
+  effortByModel = {},
   disabled = false,
   onSelectModel,
   onEffort,
@@ -53,7 +27,7 @@ export function ModelEffortPopover({
   selectedProviderId: string;
   selectedModel: string;
   effort: string;
-  promptText?: string;
+  effortByModel?: Record<string, string>;
   disabled?: boolean;
   onSelectModel: (providerId: string, modelId: string) => void;
   onEffort: (value: string) => void;
@@ -71,21 +45,18 @@ export function ModelEffortPopover({
   );
   const hasReasoning = efforts.length > 0;
 
-  // Build ordered slider stops: model default (if not explicitly in list) or exact efforts list
-  const effectiveEffort = effort || currentModel?.effort || efforts[0] || '';
+  const recommended = useMemo(() => recommendedEffortForModel(currentModel), [currentModel]);
+  const effectiveEffort =
+    effort && efforts.includes(effort)
+      ? effort
+      : recommended && efforts.includes(recommended)
+        ? recommended
+        : efforts[0] ?? '';
   const activeIdx = Math.max(
     0,
     efforts.findIndex((lv) => lv === effectiveEffort),
   );
-  const activeLabel = effort
-    ? effortNames[effort] ?? effort
-    : currentModel?.effort
-      ? effortNames[currentModel.effort] ?? currentModel.effort
-      : '默认';
-  const recommendation = useMemo(
-    () => (hasReasoning ? adviseEffort(promptText, efforts) : null),
-    [hasReasoning, promptText, efforts],
-  );
+  const activeLabel = effectiveEffort ? effortNames[effectiveEffort] ?? effectiveEffort : '';
 
   useEffect(() => {
     if (!open) return;
@@ -133,14 +104,8 @@ export function ModelEffortPopover({
         <span className="truncate">
           {currentModel ? currentModel.displayName || currentModel.id : '未配置模型'}
         </span>
-        {hasReasoning && (
-          <span
-            className={`shrink-0 px-1.5 py-0.5 rounded-md text-[11px] font-medium ${
-              effort
-                ? 'bg-zinc-900/10 text-zinc-900 dark:bg-zinc-100/15 dark:text-zinc-100'
-                : 'text-zinc-500 dark:text-zinc-400'
-            }`}
-          >
+        {hasReasoning && activeLabel && (
+          <span className="shrink-0 px-1.5 py-0.5 rounded-md text-[11px] font-medium bg-zinc-900/8 text-zinc-800 dark:bg-zinc-100/12 dark:text-zinc-200">
             {activeLabel}
           </span>
         )}
@@ -157,19 +122,26 @@ export function ModelEffortPopover({
         >
           {panelView === 'effort' && hasReasoning ? (
             <div className="p-4 space-y-3.5">
-              {/* Codex-style Header: icon | Effort Title + Model switcher link | Reset */}
+              {/* Header: Effort level + switch model */}
               <div className="flex items-start justify-between gap-2">
-                <span className="p-1.5 rounded-lg text-zinc-400" title="单次思考强度调节">
+                <span className="p-1.5 rounded-lg text-zinc-400" title="思考强度">
                   <Zap className="w-4 h-4" />
                 </span>
                 <div className="text-center min-w-0 flex-1">
-                  <div className="text-base font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
-                    {activeLabel}
+                  <div className="inline-flex items-center gap-1.5 justify-center">
+                    <span className="text-base font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
+                      {activeLabel}
+                    </span>
+                    {effectiveEffort === recommended && (
+                      <span className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
+                        推荐
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
                     onClick={() => setPanelView('models')}
-                    className="mt-0.5 inline-flex items-center gap-0.5 text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition max-w-full"
+                    className="mt-0.5 mx-auto flex items-center justify-center gap-0.5 text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition max-w-full"
                   >
                     <span className="truncate">
                       {currentModel?.displayName || currentModel?.id}
@@ -177,21 +149,12 @@ export function ModelEffortPopover({
                     <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                   </button>
                 </div>
-                <button
-                  type="button"
-                  disabled={!effort || disabled}
-                  onClick={() => onEffort('')}
-                  title="恢复模型默认思考强度"
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-30 transition"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                </button>
+                <span className="w-7 shrink-0" aria-hidden="true" />
               </div>
 
               {/* Tactile Pill Track Slider */}
               <div className="space-y-2">
                 <div className="relative h-8 rounded-full bg-zinc-100 dark:bg-zinc-800 p-1 flex items-center select-none">
-                  {/* Active filled bar */}
                   <div
                     aria-hidden="true"
                     className="absolute left-1 top-1 bottom-1 rounded-full bg-zinc-900 dark:bg-zinc-100 transition-all duration-150"
@@ -202,7 +165,6 @@ export function ModelEffortPopover({
                           : `calc(${sliderPct}% * (100% - 28px) / 100% + 24px)`,
                     }}
                   />
-                  {/* Stop dots */}
                   <div className="relative z-10 w-full flex items-center justify-between px-2.5 pointer-events-none">
                     {efforts.map((lv, idx) => (
                       <span
@@ -217,7 +179,6 @@ export function ModelEffortPopover({
                       />
                     ))}
                   </div>
-                  {/* Floating thumb circle */}
                   <div
                     aria-hidden="true"
                     className="pointer-events-none absolute top-1 z-20 w-6 h-6 rounded-full bg-white dark:bg-zinc-900 shadow-md ring-1 ring-black/10 dark:ring-white/15 transition-all duration-150"
@@ -228,10 +189,9 @@ export function ModelEffortPopover({
                           : `calc(${sliderPct}% * (100% - 32px) / 100% + 4px)`,
                     }}
                   />
-                  {/* Accessible range input */}
                   <input
                     type="range"
-                    aria-label="本次思考强度"
+                    aria-label="思考强度"
                     min={0}
                     max={Math.max(0, efforts.length - 1)}
                     step={1}
@@ -245,7 +205,6 @@ export function ModelEffortPopover({
                   />
                 </div>
 
-                {/* Clickable Effort Labels Row */}
                 <div className="flex items-center justify-between gap-1 px-0.5">
                   {efforts.map((lv, idx) => {
                     const isSelected = idx === activeIdx;
@@ -268,25 +227,8 @@ export function ModelEffortPopover({
                 </div>
               </div>
 
-              {recommendation && (
-                <div className="flex items-center justify-between gap-2 rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 px-2.5 py-1.5 text-[11px]">
-                  <span className="text-zinc-600 dark:text-zinc-300 truncate">
-                    建议 {effortNames[recommendation.effort] ?? recommendation.effort} ({recommendation.reason})
-                  </span>
-                  {recommendation.effort !== effectiveEffort && !disabled && (
-                    <button
-                      type="button"
-                      onClick={() => onEffort(recommendation.effort)}
-                      className="shrink-0 px-2 py-0.5 rounded-md bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium transition"
-                    >
-                      应用
-                    </button>
-                  )}
-                </div>
-              )}
-
-              <div className="pt-1 border-t border-zinc-100 dark:border-zinc-800/90 flex items-center justify-between text-[11px] text-zinc-400">
-                <span>{effort ? '本次生效' : '默认档位'}</span>
+              <div className="pt-1.5 border-t border-zinc-100 dark:border-zinc-800/90 flex items-center justify-between text-[11px] text-zinc-400">
+                <span>新对话将沿用此选择</span>
                 <button
                   type="button"
                   onClick={() => setPanelView('models')}
@@ -322,18 +264,24 @@ export function ModelEffortPopover({
                 <div className="max-h-64 overflow-y-auto space-y-0.5 py-1">
                   {orderedModels.map((entry) => {
                     const isSelected = entry.key === selectedKey;
-                    const supportsR = Boolean(entry.model.supportsReasoning);
+                    const modelEfforts = entry.model.supportsReasoning
+                      ? effortChoices(entry.model.limits?.efforts) ?? []
+                      : [];
+                    const savedForModel = effortByModel[entry.key];
+                    const displayEffort =
+                      isSelected && effectiveEffort
+                        ? effectiveEffort
+                        : savedForModel && modelEfforts.includes(savedForModel)
+                          ? savedForModel
+                          : recommendedEffortForModel(entry.model);
+                    const effortLabel = displayEffort ? effortNames[displayEffort] ?? displayEffort : '';
                     return (
                       <button
                         key={entry.key}
                         type="button"
                         onClick={() => {
                           onSelectModel(entry.providerId, entry.model.id);
-                          const nextHasReasoning = Boolean(
-                            entry.model.supportsReasoning &&
-                              effortChoices(entry.model.limits?.efforts)?.length,
-                          );
-                          if (nextHasReasoning) {
+                          if (modelEfforts.length > 0) {
                             setPanelView('effort');
                           } else {
                             setOpen(false);
@@ -350,7 +298,12 @@ export function ModelEffortPopover({
                             <span className="text-xs font-medium truncate">
                               {entry.model.displayName || entry.model.id}
                             </span>
-                            {supportsR && (
+                            {effortLabel && (
+                              <span className="text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0">
+                                {effortLabel}
+                              </span>
+                            )}
+                            {entry.model.supportsReasoning && !effortLabel && (
                               <Sparkles
                                 className="w-3 h-3 text-zinc-400 shrink-0"
                                 aria-label="支持深度思考"
@@ -370,9 +323,11 @@ export function ModelEffortPopover({
                             </span>
                           </div>
                         </div>
-                        {isSelected && (
+                        {isSelected ? (
                           <Check className="w-4 h-4 text-zinc-900 dark:text-zinc-100 shrink-0" />
-                        )}
+                        ) : modelEfforts.length > 0 ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                        ) : null}
                       </button>
                     );
                   })}

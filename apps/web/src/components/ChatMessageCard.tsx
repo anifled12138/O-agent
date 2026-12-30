@@ -12,7 +12,6 @@ import {
   RotateCcw,
   GitFork,
   BookmarkPlus,
-  Wrench,
   Sparkles,
   Pencil,
   FileText,
@@ -28,11 +27,21 @@ import { DiffViewer } from './DiffViewer';
 import { UiArtifactCard } from './UiArtifactCard';
 import { PluginSlotHost } from './plugins/PluginSlotHost';
 
+function formatDurationCompact(ms?: number): string {
+  if (ms === undefined || ms < 0) return '';
+  if (ms < 1000) return `${ms}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
+}
+
 function CodeFenceBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <div className="my-2.5 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950 text-zinc-100">
-      <div className="px-3 py-1.5 bg-zinc-900/90 border-b border-zinc-800 flex items-center justify-between text-[11px] text-zinc-400">
+    <div className="my-2.5 rounded-xl overflow-hidden border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/90 text-zinc-800 dark:text-zinc-100">
+      <div className="px-3 py-1.5 bg-zinc-100/80 dark:bg-zinc-800/70 border-b border-zinc-200/80 dark:border-zinc-800 flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
         <span className="font-mono uppercase tracking-wider">{language || 'code'}</span>
         <button
           type="button"
@@ -43,14 +52,14 @@ function CodeFenceBlock({ language, code }: { language: string; code: string }) 
               setTimeout(() => setCopied(false), 1600);
             });
           }}
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-zinc-800 hover:text-zinc-100 transition"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-700/70 hover:text-zinc-900 dark:hover:text-zinc-100 transition"
           title="复制代码"
         >
-          {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+          {copied ? <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-3 h-3" />}
           <span>{copied ? '已复制' : '复制'}</span>
         </button>
       </div>
-      <pre className="p-3 m-0 overflow-x-auto text-[12.5px] leading-relaxed font-mono bg-transparent border-0">
+      <pre className="p-3 m-0 overflow-x-auto text-[12.5px] leading-relaxed font-mono bg-transparent border-0 text-zinc-800 dark:text-zinc-100">
         <code>{code}</code>
       </pre>
     </div>
@@ -151,7 +160,7 @@ function MemoryRecallPill({
   }
 
   return (
-    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/50 text-xs overflow-hidden">
+    <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 text-xs overflow-hidden">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -159,15 +168,13 @@ function MemoryRecallPill({
       >
         <span className="inline-flex items-center gap-1.5 font-medium">
           <Brain className="w-3.5 h-3.5 text-zinc-500" />
-          {summary.zeroRecallOnly
-            ? '记忆零召回'
-            : `使用 ${summary.count} 条记忆`}
+          {summary.zeroRecallOnly ? '记忆零召回' : `使用 ${summary.count} 条记忆`}
         </span>
         {summary.items.length > 0 &&
           (open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />)}
       </button>
       {open && summary.items.length > 0 && (
-        <div className="border-t border-zinc-200/80 dark:border-zinc-800 px-3 py-2 space-y-1.5 bg-white dark:bg-zinc-950/60">
+        <div className="border-t border-zinc-200/80 dark:border-zinc-800 px-3 py-2 space-y-1.5 bg-white/80 dark:bg-zinc-950/60">
           {summary.items.map((item) => (
             <div key={item.id} className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -283,55 +290,47 @@ function extractCommandOutput(name: string, output: unknown): CommandOutputSumma
   };
 }
 
-function ToolCallRow({
-  tool,
-  pluginCtx,
-}: {
-  tool: ToolCallTrace;
-  pluginCtx?: MessagePluginHostContext;
-}) {
+/**
+ * Level 2 -> Level 3 individual tool/command step row.
+ * Always collapsed by default so command outputs never flood the conversation stream.
+ */
+function ToolStepRow({ tool }: { tool: ToolCallTrace }) {
   const diff = extractDiff(tool.output);
-  const uiArtifact = extractUiArtifact(tool.output);
   const cmdOut = extractCommandOutput(tool.name, tool.output);
   const liveStream = tool.status === 'running' ? tool.streamOutput ?? '' : '';
-  const matchedPanels =
-    tool.status === 'done' && pluginCtx?.matchToolCards ? pluginCtx.matchToolCards(tool.name) : [];
-  const hasRichCard = Boolean(diff || uiArtifact || matchedPanels.length > 0 || liveStream.length > 0);
-  const [open, setOpen] = useState(hasRichCard);
+  const [open, setOpen] = useState(false);
   const livePreRef = useRef<HTMLPreElement | null>(null);
 
-  // Auto-expand when diff, UI artifact, or live command stream arrives asynchronously
-  useEffect(() => {
-    if (hasRichCard) setOpen(true);
-  }, [hasRichCard]);
-
-  // Keep live terminal output pinned to tail without scrolling outer chat container
   useEffect(() => {
     const el = livePreRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [liveStream]);
+    if (el && open) el.scrollTop = el.scrollHeight;
+  }, [liveStream, open]);
 
   return (
-    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 overflow-hidden text-xs">
+    <div className="text-xs">
       <button
         type="button"
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50 transition"
+        className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition ${
+          open
+            ? 'bg-zinc-100/90 dark:bg-zinc-800/80 text-zinc-900 dark:text-zinc-100'
+            : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100/75 dark:hover:bg-zinc-800/55'
+        }`}
       >
         <div className="flex items-center gap-2 min-w-0">
           {tool.status === 'running' ? (
-            <Loader2 className="w-3.5 h-3.5 text-zinc-600 dark:text-zinc-300 animate-spin shrink-0" />
+            <Loader2 className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 animate-spin shrink-0" />
           ) : tool.status === 'error' ? (
             <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
           ) : (
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600/90 dark:text-emerald-400/90 shrink-0" />
           )}
-          <Wrench className="w-3 h-3 text-zinc-400 shrink-0" />
-          <span className="font-medium text-zinc-800 dark:text-zinc-200 truncate">
+          <span className="truncate font-normal text-zinc-700 dark:text-zinc-200">
             {tool.summary || toolFriendlyLabel(tool.name)}
           </span>
           {liveStream.length > 0 && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 font-medium shrink-0">
+            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-200/80 dark:bg-zinc-700/80 text-zinc-600 dark:text-zinc-300 shrink-0">
               输出中
             </span>
           )}
@@ -343,114 +342,216 @@ function ToolCallRow({
               <span className="text-rose-600 dark:text-rose-400">-{diff.removed}</span>
             </span>
           )}
-          {tool.durationMs !== undefined && <span className="font-mono text-[11px]">{tool.durationMs}ms</span>}
+          {tool.durationMs !== undefined && (
+            <span className="font-mono text-[11px] tabular-nums">{formatDurationCompact(tool.durationMs)}</span>
+          )}
           {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
         </div>
       </button>
 
+      {/* Level 3: Detailed command output / diff / JSON (soft light & dark neutral surface) */}
       {open && (
-        <div className="border-t border-zinc-200 dark:border-zinc-800 px-3 py-2.5 space-y-2.5 bg-white dark:bg-zinc-950/70">
+        <div className="mt-1.5 mb-2 ml-2 space-y-2">
           {liveStream.length > 0 && (
-            <div className="rounded-lg border border-zinc-800 bg-zinc-950 text-zinc-100 overflow-hidden">
-              <div className="px-2.5 py-1 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between text-[10px] font-mono text-zinc-400">
+            <div className="rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/90 text-zinc-800 dark:text-zinc-100 overflow-hidden">
+              <div className="px-2.5 py-1.5 bg-zinc-100/80 dark:bg-zinc-800/70 border-b border-zinc-200/80 dark:border-zinc-800 flex items-center justify-between text-[11px] font-mono text-zinc-600 dark:text-zinc-400">
                 <span className="truncate">
                   {typeof tool.args.command === 'string' ? `$ ${tool.args.command}` : tool.name}
                 </span>
-                <span className="text-zinc-400 shrink-0 ml-2">streaming</span>
+                <span className="text-zinc-500 dark:text-zinc-400 shrink-0 ml-2">streaming</span>
               </div>
               <pre
                 ref={livePreRef}
-                className="p-2.5 m-0 max-h-48 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-zinc-200"
+                className="p-2.5 m-0 max-h-56 overflow-auto font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-zinc-700 dark:text-zinc-200"
               >
                 {liveStream}
               </pre>
             </div>
           )}
           {diff && <DiffViewer diff={diff} />}
-          {uiArtifact && <UiArtifactCard artifact={uiArtifact} />}
-          {matchedPanels.map((panel) => (
-            <div
-              key={`${panel.pluginId}:${panel.panelId}`}
-              className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 overflow-hidden"
-            >
-              <PluginSlotHost
-                panel={panel}
-                dark={Boolean(pluginCtx?.dark)}
-                sessionId={pluginCtx?.sessionId}
-                sessionTitle={pluginCtx?.sessionTitle}
-                workspaceName={pluginCtx?.workspaceName}
-                inlineAutoHeight
-                toolPayload={tool.output}
-                onToast={pluginCtx?.onToast ?? (() => {})}
-                onOpenWorkspaceFile={pluginCtx?.onOpenWorkspaceFile}
-                onRequestChatPrompt={pluginCtx?.onRequestChatPrompt}
-                onReportCrash={pluginCtx?.onReportPanelCrash ?? (() => {})}
-                onResetQuarantine={pluginCtx?.onResetPanelQuarantine ?? (() => {})}
-              />
-            </div>
-          ))}
           {cmdOut && liveStream.length === 0 && (
-            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-zinc-100 overflow-hidden">
-              <div className="px-2.5 py-1.5 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between gap-2 text-[11px] font-mono">
-                <span className="text-zinc-300 truncate">
+            <div className="rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/90 text-zinc-800 dark:text-zinc-100 overflow-hidden">
+              <div className="px-2.5 py-1.5 bg-zinc-100/80 dark:bg-zinc-800/70 border-b border-zinc-200/80 dark:border-zinc-800 flex items-center justify-between gap-2 text-[11px] font-mono">
+                <span className="text-zinc-700 dark:text-zinc-300 truncate">
                   $ {cmdOut.command || String(tool.args.command ?? '')}
                 </span>
                 <span className="flex items-center gap-1.5 shrink-0">
                   {cmdOut.timedOut && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px]">
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px]">
                       超时 {cmdOut.timeoutMs ? `${cmdOut.timeoutMs}ms` : ''}
                     </span>
                   )}
                   {cmdOut.truncated && (
-                    <span className="px-1.5 py-0.5 rounded bg-zinc-700 text-zinc-300 text-[10px]">
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-200/90 dark:bg-zinc-700 text-zinc-600 dark:text-zinc-300 text-[10px]">
                       已截断
                     </span>
                   )}
                   <span
                     className={`px-1.5 py-0.5 rounded text-[10px] ${
                       cmdOut.exitCode === 0
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'bg-rose-500/20 text-rose-300'
+                        ? 'bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/18 dark:text-emerald-300'
+                        : 'bg-rose-500/12 text-rose-700 dark:bg-rose-500/18 dark:text-rose-300'
                     }`}
                   >
                     exit {cmdOut.exitCode ?? '?'}
                   </span>
                 </span>
               </div>
-              {(cmdOut.stdout || cmdOut.stderr) ? (
-                <pre className="p-2.5 m-0 max-h-56 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-zinc-200">
+              {cmdOut.stdout || cmdOut.stderr ? (
+                <pre className="p-2.5 m-0 max-h-60 overflow-auto font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-zinc-700 dark:text-zinc-200">
                   {[cmdOut.stdout, cmdOut.stderr ? `[stderr]\n${cmdOut.stderr}` : '']
                     .filter(Boolean)
                     .join('\n')}
                 </pre>
               ) : (
-                <div className="px-2.5 py-2 text-[11px] font-mono text-zinc-500">(无标准输出)</div>
+                <div className="px-2.5 py-2 text-[11px] font-mono text-zinc-400">(无标准输出)</div>
               )}
             </div>
           )}
-          {!diff && !uiArtifact && !cmdOut && matchedPanels.length === 0 && liveStream.length === 0 && (
-            <div>
-              <div className="text-[11px] text-zinc-400 mb-1">参数</div>
-              <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
-                {JSON.stringify(tool.args, null, 2)}
-              </pre>
+          {!diff && !cmdOut && liveStream.length === 0 && (
+            <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/70 p-2.5 space-y-2">
+              <div>
+                <div className="text-[11px] text-zinc-400 mb-1">参数</div>
+                <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
+                  {JSON.stringify(tool.args, null, 2)}
+                </pre>
+              </div>
+              {tool.output !== undefined && (
+                <div>
+                  <div className="text-[11px] text-zinc-400 mb-1">返回结果</div>
+                  <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-56 whitespace-pre-wrap">
+                    {typeof tool.output === 'string' ? tool.output : JSON.stringify(tool.output, null, 2)}
+                  </pre>
+                </div>
+              )}
             </div>
           )}
           {tool.error && (
-            <div className="text-rose-600 dark:text-rose-400 text-[11px] font-mono whitespace-pre-wrap break-words">
+            <div className="rounded-lg bg-rose-50/90 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-900/50 px-2.5 py-2 text-rose-700 dark:text-rose-300 text-[11px] font-mono whitespace-pre-wrap break-words">
               {tool.error}
-            </div>
-          )}
-          {!diff && !uiArtifact && !cmdOut && matchedPanels.length === 0 && tool.output !== undefined && (
-            <div>
-              <div className="text-[11px] text-zinc-400 mb-1">返回结果</div>
-              <pre className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 overflow-x-auto max-h-56 whitespace-pre-wrap">
-                {typeof tool.output === 'string' ? tool.output : JSON.stringify(tool.output, null, 2)}
-              </pre>
             </div>
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * Level 1 -> Level 2 -> Level 3 progressive disclosure container for a turn's tool calls.
+ * Level 1 is collapsed by default to keep conversation focus clean.
+ */
+function ToolExecutionGroup({
+  toolCalls,
+  pluginCtx,
+}: {
+  toolCalls: ToolCallTrace[];
+  pluginCtx?: MessagePluginHostContext;
+}) {
+  const [groupOpen, setGroupOpen] = useState(false);
+
+  const runningCall = toolCalls.find((tc) => tc.status === 'running');
+  const errorCount = toolCalls.filter((tc) => tc.status === 'error').length;
+  const doneCount = toolCalls.filter((tc) => tc.status !== 'running').length;
+  const totalDurationMs = toolCalls.reduce((sum, tc) => sum + (tc.durationMs ?? 0), 0);
+  const durationLabel = totalDurationMs > 0 ? formatDurationCompact(totalDurationMs) : '';
+
+  // Surface explicit interactive UI artifacts & mounted plugin tool-cards outside the collapsed trace
+  const surfacedArtifacts: Array<{ key: string; artifact: UiArtifactPayload }> = [];
+  const surfacedPanels: Array<{ key: string; panel: MountedUiPanelView; payload: unknown }> = [];
+  for (const tc of toolCalls) {
+    const artifact = extractUiArtifact(tc.output);
+    if (artifact) surfacedArtifacts.push({ key: `${tc.id}:artifact`, artifact });
+    if (tc.status === 'done' && pluginCtx?.matchToolCards) {
+      for (const panel of pluginCtx.matchToolCards(tc.name)) {
+        surfacedPanels.push({
+          key: `${tc.id}:${panel.pluginId}:${panel.panelId}`,
+          panel,
+          payload: tc.output,
+        });
+      }
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      <MemoryRecallPill toolCalls={toolCalls} onToast={pluginCtx?.onToast} />
+
+      <div>
+        {/* Level 1: Quiet outer task execution summary bar (collapsed by default) */}
+        <button
+          type="button"
+          aria-expanded={groupOpen}
+          onClick={() => setGroupOpen((v) => !v)}
+          className="inline-flex items-center gap-2 py-1 px-1.5 -ml-1.5 rounded-lg text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100/80 dark:hover:bg-zinc-800/60 transition max-w-full"
+        >
+          {runningCall ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-500 dark:text-zinc-400 shrink-0" />
+          ) : errorCount > 0 ? (
+            <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500 shrink-0" />
+          )}
+          <span className="truncate font-medium">
+            {runningCall
+              ? `正在执行 ${runningCall.summary || toolFriendlyLabel(runningCall.name)}`
+              : `已执行 ${toolCalls.length} 个步骤`}
+          </span>
+          {runningCall && (
+            <span className="font-mono text-[11px] text-zinc-400 tabular-nums shrink-0">
+              {doneCount}/{toolCalls.length}
+            </span>
+          )}
+          {!runningCall && durationLabel && (
+            <span className="font-mono text-[11px] text-zinc-400 tabular-nums shrink-0">
+              {durationLabel}
+            </span>
+          )}
+          {errorCount > 0 && (
+            <span className="text-[11px] text-rose-500 shrink-0">{errorCount} 失败</span>
+          )}
+          {groupOpen ? (
+            <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+          )}
+        </button>
+
+        {/* Level 2: Compact list of individual steps (each row collapsed by default) */}
+        {groupOpen && (
+          <div className="mt-1.5 pl-2.5 ml-1 border-l border-zinc-200/90 dark:border-zinc-800 space-y-0.5">
+            {toolCalls.map((tc) => (
+              <ToolStepRow key={tc.id} tool={tc} />
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Interactive UI cards remain directly accessible */}
+      {surfacedArtifacts.map(({ key, artifact }) => (
+        <UiArtifactCard key={key} artifact={artifact} />
+      ))}
+      {surfacedPanels.map(({ key, panel, payload }) => (
+        <div
+          key={key}
+          className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 overflow-hidden"
+        >
+          <PluginSlotHost
+            panel={panel}
+            dark={Boolean(pluginCtx?.dark)}
+            sessionId={pluginCtx?.sessionId}
+            sessionTitle={pluginCtx?.sessionTitle}
+            workspaceName={pluginCtx?.workspaceName}
+            inlineAutoHeight
+            toolPayload={payload}
+            onToast={pluginCtx?.onToast ?? (() => {})}
+            onOpenWorkspaceFile={pluginCtx?.onOpenWorkspaceFile}
+            onRequestChatPrompt={pluginCtx?.onRequestChatPrompt}
+            onReportCrash={pluginCtx?.onReportPanelCrash ?? (() => {})}
+            onResetQuarantine={pluginCtx?.onResetPanelQuarantine ?? (() => {})}
+          />
+        </div>
+      ))}
     </div>
   );
 }
@@ -545,7 +646,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                 )}
               </div>
             )}
-            <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 px-4 py-2.5 text-[14px] leading-relaxed shadow-sm whitespace-pre-wrap">
+            <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-100/95 dark:bg-zinc-800/85 border border-zinc-200/80 dark:border-zinc-700/70 text-zinc-900 dark:text-zinc-100 px-4 py-2.5 text-[14px] leading-relaxed shadow-2xs whitespace-pre-wrap">
               {message.content}
             </div>
             <div className="flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
@@ -582,7 +683,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   return (
     <div className="group flex flex-col gap-2.5">
       {message.reasoning && (
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/50 text-xs">
+        <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/75 dark:bg-zinc-900/50 text-xs">
           <button
             type="button"
             onClick={() => setShowThinking((v) => !v)}
@@ -603,12 +704,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       )}
 
       {message.toolCalls.length > 0 && (
-        <div className="space-y-1.5">
-          <MemoryRecallPill toolCalls={message.toolCalls} onToast={pluginCtx?.onToast} />
-          {message.toolCalls.map((tc) => (
-            <ToolCallRow key={tc.id} tool={tc} pluginCtx={pluginCtx} />
-          ))}
-        </div>
+        <ToolExecutionGroup toolCalls={message.toolCalls} pluginCtx={pluginCtx} />
       )}
 
       <div className="prose-chat text-[14.5px] text-zinc-800 dark:text-zinc-100 [&_:not(pre)>code]:bg-zinc-100 dark:[&_:not(pre)>code]:bg-zinc-800">
@@ -655,7 +751,11 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   const rawCode = String(props?.children ?? '').replace(/\n$/, '');
                   return <CodeFenceBlock language={match?.[1] ?? ''} code={rawCode} />;
                 }
-                return <pre className="p-3 rounded-xl bg-zinc-900 text-zinc-100 overflow-x-auto">{children}</pre>;
+                return (
+                  <pre className="p-3 rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/90 text-zinc-800 dark:text-zinc-100 overflow-x-auto">
+                    {children}
+                  </pre>
+                );
               },
             }}
           >

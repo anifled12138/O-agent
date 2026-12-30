@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, Archive, Bell, Clock, Cpu, KeyRound, Server } from 'lucide-react';
+import { Activity, Archive, Bell, Clock, Cpu, KeyRound, Palette, Server } from 'lucide-react';
 import type { MountedUiPanelView } from '@harness/api-contracts';
 import {
   buildOrderedEnabledModels,
@@ -7,6 +7,11 @@ import {
   type ProviderItem,
   type RuntimeNodeInfo,
 } from '../api';
+import type {
+  AppearanceLibraryItem,
+  AppearanceSettings,
+  AppearanceStateResponse,
+} from '../state/useAppearance';
 import { ProviderSidebar, type ProviderSidebarMode } from '../components/settings/ProviderSidebar';
 import { ProviderDetailPane } from '../components/settings/ProviderDetailPane';
 import { GlobalModelsOverview } from '../components/settings/GlobalModelsOverview';
@@ -16,11 +21,13 @@ import { EvalHealthPane } from '../components/settings/EvalHealthPane';
 import { TriggersNotificationsPane } from '../components/settings/TriggersNotificationsPane';
 import { RuntimeOpsPane } from '../components/settings/RuntimeOpsPane';
 import { BackupMigrationPane } from '../components/settings/BackupMigrationPane';
+import { AppearancePane } from '../components/settings/AppearancePane';
 import { PluginSlotHost } from '../components/plugins/PluginSlotHost';
 import { resolvePluginIcon } from '../components/plugins/pluginIconMap';
 
 type BuiltinSettingsSection =
   | 'models'
+  | 'appearance'
   | 'devices'
   | 'automations'
   | 'notifications'
@@ -36,6 +43,13 @@ export function SettingsPage({
   runtimeKind,
   cloudLink,
   dark = false,
+  onToggleDark,
+  appearance,
+  appearanceSaving = false,
+  onUpdateAppearance,
+  onRefreshAppearance,
+  onUploadWallpaper,
+  onLoadWallpaperLibrary,
   settingsPanels = [],
   onOrderChanged,
   onPulledSession,
@@ -50,6 +64,13 @@ export function SettingsPage({
   runtimeKind: 'cloud' | 'local';
   cloudLink: CloudLinkStatus | null;
   dark?: boolean;
+  onToggleDark?: () => void;
+  appearance?: AppearanceStateResponse;
+  appearanceSaving?: boolean;
+  onUpdateAppearance?: (patch: Partial<AppearanceSettings>) => Promise<AppearanceStateResponse>;
+  onRefreshAppearance?: () => Promise<void>;
+  onUploadWallpaper?: (file: File) => Promise<{ path: string; name: string }>;
+  onLoadWallpaperLibrary?: () => Promise<{ items: AppearanceLibraryItem[]; libraryDir: string; uploadedDir: string }>;
   settingsPanels?: MountedUiPanelView[];
   onOrderChanged: (nextOrder: string[]) => void;
   onPulledSession: (sessionId: string) => void;
@@ -91,6 +112,7 @@ export function SettingsPage({
 
   const navItems: Array<{ id: BuiltinSettingsSection; label: string; icon: typeof KeyRound }> = [
     { id: 'models', label: '模型', icon: KeyRound },
+    { id: 'appearance', label: '外观', icon: Palette },
     { id: 'devices', label: '设备', icon: Server },
     { id: 'automations', label: '定时', icon: Clock },
     { id: 'notifications', label: '通知', icon: Bell },
@@ -191,6 +213,26 @@ export function SettingsPage({
           )}
         </div>
       )}
+
+      {/* Native Upgrade-Proof Appearance & Wallpaper Panel */}
+      {section === 'appearance' &&
+        appearance &&
+        onUpdateAppearance &&
+        onRefreshAppearance &&
+        onUploadWallpaper &&
+        onLoadWallpaperLibrary && (
+          <AppearancePane
+            dark={dark}
+            onToggleDark={onToggleDark ?? (() => {})}
+            appearance={appearance}
+            saving={appearanceSaving}
+            onUpdateAppearance={onUpdateAppearance}
+            onRefreshAppearance={onRefreshAppearance}
+            onUploadWallpaper={onUploadWallpaper}
+            onLoadLibrary={onLoadWallpaperLibrary}
+            onToast={onToast}
+          />
+        )}
 
       {/* Connected Devices & Cloud Tunnel Panel */}
       {section === 'devices' && (

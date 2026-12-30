@@ -7,6 +7,10 @@ export interface DesktopBridge {
   isDesktop: boolean;
   platform: string;
   pickDirectory: () => Promise<string | null>;
+  pickFile?: (options?: {
+    title?: string;
+    filters?: Array<{ name: string; extensions: string[] }>;
+  }) => Promise<string | null>;
   openPath: (targetPath: string) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
   getInfo: () => Promise<{ isDesktop: boolean; platform: string; dataDir: string; port: number }>;
@@ -33,12 +37,32 @@ export interface RuntimeNodeInfo {
   lastHeartbeatAt: string;
 }
 
-export const effortNames: Record<string,string> = {
-  auto:'自动', none:'关闭', off:'关闭', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'极高', max:'最大',
+export const effortNames: Record<string, string> = {
+  none: '关闭',
+  off: '关闭',
+  minimal: '最低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最大',
 };
 
-export function effortChoices(levels?: string[]) {
-  return levels?.some(e => e !== 'none' && e !== 'off') ? ['auto', ...levels] : levels;
+export function effortChoices(levels?: string[]): string[] | undefined {
+  if (!levels?.length) return undefined;
+  const concrete = levels.filter((e) => e && e !== 'auto');
+  return concrete.length > 0 ? concrete : undefined;
+}
+
+export function recommendedEffortForModel(model?: ModelOption): string {
+  if (!model?.supportsReasoning) return '';
+  const choices = effortChoices(model.limits?.efforts);
+  if (!choices?.length) return '';
+  if (model.effort && model.effort !== 'auto' && choices.includes(model.effort)) return model.effort;
+  if (choices.includes('medium')) return 'medium';
+  if (choices.includes('high')) return 'high';
+  const nonOff = choices.filter((e) => e !== 'none' && e !== 'off');
+  return nonOff[Math.floor(nonOff.length / 2)] ?? choices[0];
 }
 
 export interface ModelOption {

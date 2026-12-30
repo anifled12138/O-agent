@@ -12,7 +12,9 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
   } = params;
   const {
     activeSessionId, setActiveSessionId, setMessages, setContextStats, compacting, setCompacting,
-    setSelectedProviderId, setSelectedModel, setDefaultPermission, streaming, setLastCompactSavings,
+    selectedProviderId, selectedModel, setSelectedProviderId, setSelectedModel, setTurnEffort,
+    composerDefaultsRef, persistComposerDefaults, resolveEffortForModel,
+    setDefaultPermission, streaming, setLastCompactSavings,
     activeSessionIdRef, activeSession,
   } = state;
 
@@ -241,6 +243,17 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
     (provId: string, modelId: string) => {
       setSelectedProviderId(provId);
       setSelectedModel(modelId);
+      const nextEffort = resolveEffortForModel(provId, modelId);
+      setTurnEffort(nextEffort);
+      const key = `${provId}::${modelId}`;
+      const nextByModel = { ...composerDefaultsRef.current.effortByModel };
+      if (nextEffort) nextByModel[key] = nextEffort;
+      persistComposerDefaults({
+        providerId: provId,
+        model: modelId,
+        effort: nextEffort,
+        effortByModel: nextByModel,
+      });
       if (activeSession) {
         const targetId = activeSession.id;
         void apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${targetId}`, {
@@ -257,7 +270,39 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
           });
       }
     },
-    [activeSession, setSessions, loadSessionDetail, showToast],
+    [
+      activeSession,
+      setSessions,
+      loadSessionDetail,
+      showToast,
+      resolveEffortForModel,
+      persistComposerDefaults,
+      composerDefaultsRef,
+      setSelectedProviderId,
+      setSelectedModel,
+      setTurnEffort,
+      activeSessionIdRef,
+    ],
+  );
+
+  const handleSelectEffort = useCallback(
+    (effortVal: string) => {
+      const clean = effortVal === 'auto' ? '' : effortVal;
+      setTurnEffort(clean);
+      if (selectedProviderId && selectedModel) {
+        const key = `${selectedProviderId}::${selectedModel}`;
+        const nextByModel = { ...composerDefaultsRef.current.effortByModel };
+        if (clean) nextByModel[key] = clean;
+        else delete nextByModel[key];
+        persistComposerDefaults({
+          providerId: selectedProviderId,
+          model: selectedModel,
+          effort: clean,
+          effortByModel: nextByModel,
+        });
+      }
+    },
+    [selectedProviderId, selectedModel, setTurnEffort, persistComposerDefaults, composerDefaultsRef],
   );
 
   const handleDeleteSession = useCallback(
@@ -287,6 +332,6 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
   return {
     handleFork, handleRewind, handleCompressAt, handleCompact, handleChangePermission,
     handleSummarizeNote, handleSwitchNode, handleHandoff, handleSaveWorkspace, handleSelectModel,
-    handleDeleteSession, handleOpenBranchDrawer, savingCompressAt,
+    handleSelectEffort, handleDeleteSession, handleOpenBranchDrawer, savingCompressAt,
   };
 }

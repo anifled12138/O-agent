@@ -6,6 +6,7 @@ import { WorkbenchShell } from './layouts/WorkbenchShell';
 import { LeftSidebar } from './components/workbench/LeftSidebar';
 import { TopBar } from './components/workbench/TopBar';
 import { ChatStage } from './components/workbench/ChatStage';
+import { WallpaperLayer } from './components/workbench/WallpaperLayer';
 import { CommandPalette } from './components/workbench/CommandPalette';
 import { OnboardingModal } from './components/workbench/OnboardingModal';
 import { PluginSlotHost } from './components/plugins/PluginSlotHost';
@@ -13,6 +14,7 @@ import { useWorkbenchUI } from './state/useWorkbenchUI';
 import { useGlobalData } from './state/useGlobalData';
 import { useActiveSession } from './state/useActiveSession';
 import { useMountedUiPanels } from './state/useMountedUiPanels';
+import { useAppearance } from './state/useAppearance';
 import { loadNotificationSettings } from './utils/notifications';
 import type { MountedUiPanelView } from '@harness/api-contracts';
 
@@ -41,6 +43,7 @@ export default function App() {
   const ui = useWorkbenchUI();
   const data = useGlobalData(ui.maybePromptOnboarding);
   const uiPanels = useMountedUiPanels(data.initialLoaded && !data.authLocked);
+  const appear = useAppearance(data.initialLoaded && !data.authLocked);
   const sess = useActiveSession({
     health: data.health,
     nodes: data.nodes,
@@ -120,6 +123,7 @@ export default function App() {
       <WorkbenchShell
         sidebarOpen={ui.sidebarOpen}
         onCloseSidebar={() => ui.setSidebarOpen(false)}
+        backgroundLayer={<WallpaperLayer appearance={appear.appearance} dark={ui.dark} />}
         draggingOver={draggingOver && ui.page === 'chat'}
         onDragOver={handleDragOver}
         onDragLeave={(e) => {
@@ -251,6 +255,13 @@ export default function App() {
                 runtimeKind={runtimeKind}
                 cloudLink={data.cloudLink}
                 dark={ui.dark}
+                onToggleDark={() => ui.setDark((d) => !d)}
+                appearance={appear.appearance}
+                appearanceSaving={appear.saving}
+                onUpdateAppearance={appear.updateAppearance}
+                onRefreshAppearance={appear.refreshAppearance}
+                onUploadWallpaper={appear.uploadWallpaperFile}
+                onLoadWallpaperLibrary={appear.loadLibrary}
                 settingsPanels={settingsPanels}
                 onOrderChanged={data.setModelOrder}
                 onPulledSession={(sid) => {
@@ -287,6 +298,7 @@ export default function App() {
                 selectedProviderId={sess.selectedProviderId}
                 selectedModel={sess.selectedModel}
                 turnEffort={sess.turnEffort}
+                effortByModel={sess.effortByModel}
                 onTurnEffort={sess.setTurnEffort}
                 onSelectModel={sess.handleSelectModel}
                 permissionProfile={currentPermission}

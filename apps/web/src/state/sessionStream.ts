@@ -17,7 +17,8 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
   const {
     activeSessionId, setMessages, setContextStats,
     setPendingApprovals, setPendingQuestions, setEffects, setAttachments,
-    setSelectedProviderId, setSelectedModel, streaming, setStreaming, setStreamingMsg,
+    setSelectedProviderId, setSelectedModel, setTurnEffort, resolveEffortForModel,
+    streaming, setStreaming, setStreamingMsg,
     setPendingSteerCount, setLastRecoveryReport, setLastCompactSavings, setSessionFailure,
     setWorkspaceFiles, setWorkspaceContext, abortRef, reconnectAbortRef, activeSessionIdRef,
     skipResetForSessionRef, loadSeqRef, activeSession,
@@ -281,6 +282,9 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
         );
         if (res.session.providerId) setSelectedProviderId(res.session.providerId);
         if (res.session.model) setSelectedModel(res.session.model);
+        if (res.session.providerId && res.session.model) {
+          setTurnEffort(resolveEffortForModel(res.session.providerId, res.session.model));
+        }
 
         if (res.isRunning && !abortRef.current && !reconnectAbortRef.current) {
           const ctrl = new AbortController();
@@ -305,7 +309,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
         if (seq === loadSeqRef.current && activeSessionIdRef.current === id) setSessionFailure(domainFailure(err));
       }
     },
-    [createStreamDispatcher, setSessions],
+    [createStreamDispatcher, setSessions, resolveEffortForModel, setSelectedProviderId, setSelectedModel, setTurnEffort],
   );
   loadSessionDetailRef.current = loadSessionDetail;
 

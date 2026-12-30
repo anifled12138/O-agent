@@ -7,6 +7,7 @@ import {
   importDeclarativeProfile,
   type DeclarativeOAgentProfile,
 } from '../profile.js';
+import { registerAppearanceRoutes } from '../appearance.js';
 import type { ServerRouteContext } from './context.js';
 
 export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
@@ -94,6 +95,90 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
     return c.json(saved);
   });
 
+  // Composer default model & concrete reasoning effort preferences (persisted across new sessions & restarts)
+  const composerDefaultsKey = 'composer_defaults';
+  interface ComposerDefaultsSetting {
+    providerId: string;
+    model: string;
+    effort: string;
+    effortByModel: Record<string, string>;
+  }
+  const normalizeEffortValue = (val: unknown): string => {
+    if (typeof val !== 'string') return '';
+    const clean = val.trim();
+    return clean === 'auto' ? '' : clean;
+  };
+  const readComposerDefaults = (): ComposerDefaultsSetting => {
+    const raw = ctx.store.getSetting<Partial<ComposerDefaultsSetting> | null>(composerDefaultsKey, null);
+    const effortByModel: Record<string, string> = {};
+    if (raw?.effortByModel && typeof raw.effortByModel === 'object' && !Array.isArray(raw.effortByModel)) {
+      for (const [k, v] of Object.entries(raw.effortByModel)) {
+        const clean = normalizeEffortValue(v);
+        if (k.trim() && clean) effortByModel[k] = clean;
+      }
+    }
+    return {
+      providerId: typeof raw?.providerId === 'string' ? raw.providerId.trim() : '',
+      model: typeof raw?.model === 'string' ? raw.model.trim() : '',
+      effort: normalizeEffortValue(raw?.effort),
+      effortByModel,
+    };
+  };
+
+  app.get('/api/v2/settings/composer-defaults', (c) => c.json(readComposerDefaults()));
+
+  app.put('/api/v2/settings/composer-defaults', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: '无效的默认模型偏好参数' }, 400);
+    }
+    const input = body as Record<string, unknown>;
+    const current = readComposerDefaults();
+    const next: ComposerDefaultsSetting = {
+      providerId: current.providerId,
+      model: current.model,
+      effort: current.effort,
+      effortByModel: { ...current.effortByModel },
+    };
+    if (input.providerId !== undefined) {
+      if (typeof input.providerId !== 'string') return c.json({ error: 'providerId 必须是字符串' }, 400);
+      next.providerId = input.providerId.trim();
+    }
+    if (input.model !== undefined) {
+      if (typeof input.model !== 'string') return c.json({ error: 'model 必须是字符串' }, 400);
+      next.model = input.model.trim();
+    }
+    if (input.effort !== undefined) {
+      if (typeof input.effort !== 'string') return c.json({ error: 'effort 必须是字符串' }, 400);
+      next.effort = normalizeEffortValue(input.effort);
+    }
+    if (input.effortByModel !== undefined) {
+      if (!input.effortByModel || typeof input.effortByModel !== 'object' || Array.isArray(input.effortByModel)) {
+        return c.json({ error: 'effortByModel 必须是对象' }, 400);
+      }
+      const nextMap: Record<string, string> = {};
+      for (const [k, v] of Object.entries(input.effortByModel as Record<string, unknown>)) {
+        if (typeof v !== 'string') return c.json({ error: 'effortByModel 的值必须是字符串' }, 400);
+        const clean = normalizeEffortValue(v);
+        if (k.trim() && clean) nextMap[k] = clean;
+      }
+      next.effortByModel = nextMap;
+    }
+
+    const saved = ctx.store.withSessionWrite(() => {
+      ctx.store.setSetting(composerDefaultsKey, next);
+      const verified = readComposerDefaults();
+      if (JSON.stringify(verified) !== JSON.stringify(next)) {
+        throw new Error('默认模型偏好回读不一致');
+      }
+      return verified;
+    });
+    return c.json(saved);
+  });
+
+  // Native upgrade-proof appearance, wallpaper streaming & user themes/*.css routes
+  registerAppearanceRoutes(app, ctx);
+
   // Declarative Profile Export / Import (zero secrets)
   app.get('/api/v2/profile/export', (c) => {
     const profile = exportDeclarativeProfile({
@@ -128,6 +213,7 @@ export function registerStaticWebRoutes(app: Hono, ctx: ServerRouteContext): voi
   if (ctx.config.webDistDir) {
     const index = serveStatic({ path: path.join(ctx.config.webDistDir, 'index.html') });
     app.get('/plugin-ui/*', c => c.text('Not found', 404));
+    app.get('/appearance-media/*', c => c.text('Not found', 404));
     app.use('/*', serveStatic({ root: ctx.config.webDistDir }));
     app.get('*', async (c, next) => {
       const pathname = c.req.path;

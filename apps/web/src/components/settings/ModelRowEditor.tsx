@@ -335,12 +335,11 @@ export function ModelRowEditor({
               <label>单次输出上限<input className={field} type="number" min={1} value={output ?? ''} placeholder="模型原生上限" onChange={e => setPolicy({...policy, maxTokens: e.target.value ? Number(e.target.value) : undefined})}/></label>
               <label>压缩阈值 (%)<input className={field} type="number" min={10} max={99} value={ratio ?? ''} placeholder="系统默认 (85%)" onChange={e => setPolicy({...policy, compressAt: e.target.value ? Number(e.target.value) : undefined})}/></label>
               <label>任务 Token 预算<input className={field} type="number" min={1} value={policy.taskTokens ?? ''} placeholder="不限" onChange={e => setPolicy({...policy,taskTokens:e.target.value ? Number(e.target.value) : undefined})}/></label>
-              <label>思考强度<select className={field} disabled={!draftReasoning || !limits?.efforts?.length} value={draftReasoning ? policy.effort ?? '' : ''} onChange={e => setPolicy({...policy, effort:e.target.value})}>
-                <option value="">厂商默认</option>
+              <label>思考强度<select className={field} disabled={!draftReasoning || !limits?.efforts?.length} value={draftReasoning && policy.effort !== 'auto' ? policy.effort ?? '' : ''} onChange={e => setPolicy({...policy, effort:e.target.value})}>
+                <option value="">推荐档位</option>
                 {effortChoices(limits?.efforts)?.map(e => <option key={e} value={e}>{effortNames[e] ?? e}</option>)}
               </select></label>
             </div>
-            {draftReasoning && policy.effort === 'auto' && <p>自动模式按任务复杂度与重试情况动态选择思考强度。</p>}
             {!invalid && <p>留空单次输出上限时将由模型按自身原生能力输出，不会人为截断。</p>}
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="rounded-md border border-zinc-200 dark:border-zinc-700 px-2.5 py-1 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"

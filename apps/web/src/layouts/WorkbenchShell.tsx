@@ -4,6 +4,7 @@ import { Upload } from 'lucide-react';
 export function WorkbenchShell({
   sidebarOpen,
   onCloseSidebar,
+  backgroundLayer,
   sidebar,
   header,
   main,
@@ -15,6 +16,7 @@ export function WorkbenchShell({
 }: {
   sidebarOpen: boolean;
   onCloseSidebar: () => void;
+  backgroundLayer?: ReactNode;
   sidebar: ReactNode;
   header: ReactNode;
   main: ReactNode;
@@ -25,7 +27,9 @@ export function WorkbenchShell({
   onDrop?: (e: DragEvent<HTMLDivElement>) => void;
 }) {
   return (
-    <div className="h-screen w-screen overflow-hidden flex bg-white dark:bg-[#111114] text-zinc-900 dark:text-zinc-100 antialiased selection:bg-zinc-900/15 dark:selection:bg-zinc-100/20">
+    <div className="oa-shell-root relative h-screen w-screen overflow-hidden flex bg-white dark:bg-[#111114] text-zinc-900 dark:text-zinc-100 antialiased selection:bg-zinc-900/15 dark:selection:bg-zinc-100/20">
+      {backgroundLayer}
+
       {sidebarOpen && (
         <>
           <div
@@ -36,7 +40,7 @@ export function WorkbenchShell({
         </>
       )}
 
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="oa-stage-surface relative z-10 flex-1 flex flex-col min-w-0">
         {header}
         <div className="flex-1 flex min-h-0 overflow-hidden">
           <main

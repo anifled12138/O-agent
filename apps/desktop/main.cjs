@@ -330,8 +330,28 @@ function registerIpcHandlers() {
   ipcMain.handle('desktop:pick-directory', async (event) => {
     if (!isTrustedIpcSender(event) || !mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
-      title: '选择 O-Agent 工作区文件夹',
+      title: '选择文件夹',
       properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
+  });
+
+  ipcMain.handle('desktop:pick-file', async (event, options) => {
+    if (!isTrustedIpcSender(event) || !mainWindow) return null;
+    const title = typeof options?.title === 'string' && options.title.trim() ? options.title.trim() : '选择文件';
+    const rawFilters = Array.isArray(options?.filters) ? options.filters : [];
+    const filters = rawFilters
+      .filter((f) => f && typeof f.name === 'string' && Array.isArray(f.extensions))
+      .map((f) => ({
+        name: f.name,
+        extensions: f.extensions.filter((e) => typeof e === 'string' && /^[a-z0-9]+$/i.test(e)),
+      }))
+      .filter((f) => f.extensions.length > 0);
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title,
+      properties: ['openFile'],
+      filters: filters.length > 0 ? filters : undefined,
     });
     if (res.canceled || res.filePaths.length === 0) return null;
     return res.filePaths[0];

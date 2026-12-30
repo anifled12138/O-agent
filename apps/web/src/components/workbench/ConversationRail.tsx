@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { ChatMessageItem } from '../../api';
 
 export interface RailUserQuery {
@@ -88,7 +88,6 @@ export function buildConversationRailSegments(messages: ChatMessageItem[]): Rail
   const older = userQueries.slice(0, splitAt);
   const recent = userQueries.slice(splitAt);
 
-  // Group older messages by >30min natural time gaps, then split overly long groups evenly
   const rawGroups: RailUserQuery[][] = [];
   let current: RailUserQuery[] = [];
   for (const item of older) {
@@ -151,6 +150,10 @@ export const ConversationRail = memo(function ConversationRail({
   const segments = useMemo(() => buildConversationRailSegments(messages), [messages]);
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [hoverAnchorY, setHoverAnchorY] = useState<number>(0);
+  const [popoverTop, setPopoverTop] = useState<number>(0);
+  const navRef = useRef<HTMLElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const lastUserId = useMemo(() => {
@@ -160,7 +163,6 @@ export const ConversationRail = memo(function ConversationRail({
     return null;
   }, [messages]);
 
-  // Track which user query is currently closest to the upper viewport edge
   useEffect(() => {
     const container = scrollRef.current;
     if (!container || segments.length === 0) return;
@@ -208,17 +210,43 @@ export const ConversationRail = memo(function ConversationRail({
     };
   }, []);
 
+  const hoveredSegment = segments.find((seg) => seg.id === hoveredId) ?? null;
+
+  // Align the floating popover vertically with the hovered dot while clamping inside the stage viewport
+  useLayoutEffect(() => {
+    if (!hoveredSegment || !navRef.current || !popoverRef.current) return;
+    const navRect = navRef.current.getBoundingClientRect();
+    const popHeight = popoverRef.current.offsetHeight;
+    const hostRect =
+      scrollRef.current?.getBoundingClientRect() ??
+      ({ top: 12, bottom: window.innerHeight - 12 } as DOMRect);
+    const margin = 12;
+    let desiredTop = hoverAnchorY - popHeight / 2;
+    const minTop = hostRect.top + margin - navRect.top;
+    const maxTop = hostRect.bottom - margin - popHeight - navRect.top;
+    if (maxTop >= minTop) {
+      desiredTop = Math.max(minTop, Math.min(maxTop, desiredTop));
+    } else {
+      desiredTop = minTop;
+    }
+    setPopoverTop(desiredTop);
+  }, [hoveredSegment, hoverAnchorY, scrollRef]);
+
   if (segments.length === 0) return null;
 
   const activeSegmentId =
     segments.find((seg) => seg.items.some((it) => it.id === (activeMessageId ?? lastUserId)))?.id ??
     segments[segments.length - 1]?.id;
-  const hoveredSegment = segments.find((seg) => seg.id === hoveredId) ?? null;
 
-  function openHover(id: string) {
+  function openHover(id: string, targetEl?: HTMLElement | null) {
     if (closeTimerRef.current) {
       clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
+    }
+    if (targetEl && navRef.current) {
+      const navRect = navRef.current.getBoundingClientRect();
+      const btnRect = targetEl.getBoundingClientRect();
+      setHoverAnchorY(btnRect.top + btnRect.height / 2 - navRect.top);
     }
     setHoveredId(id);
   }
@@ -233,12 +261,13 @@ export const ConversationRail = memo(function ConversationRail({
 
   return (
     <nav
+      ref={navRef}
       aria-label="对话消息时间轴导航"
       className="hidden md:flex items-center absolute left-2.5 top-1/2 -translate-y-1/2 z-20 select-none"
       onMouseLeave={scheduleClose}
     >
       {/* Vertical dots & pill capsules */}
-      <div className="flex flex-col items-center gap-1.5 py-2 px-1.5 rounded-full bg-white/70 dark:bg-zinc-900/70 backdrop-blur-xs">
+      <div className="flex flex-col items-center gap-1.5 py-2 px-1.5 rounded-full bg-white/75 dark:bg-zinc-900/75 backdrop-blur-xs">
         {segments.map((seg) => {
           const isActive = seg.id === activeSegmentId;
           const isHovered = seg.id === hoveredId;
@@ -248,8 +277,8 @@ export const ConversationRail = memo(function ConversationRail({
               key={seg.id}
               type="button"
               aria-label={isCluster ? `${seg.title} (${seg.items.length} 条消息)` : seg.title}
-              onMouseEnter={() => openHover(seg.id)}
-              onFocus={() => openHover(seg.id)}
+              onMouseEnter={(e) => openHover(seg.id, e.currentTarget)}
+              onFocus={(e) => openHover(seg.id, e.currentTarget)}
               onClick={() => {
                 onJumpToMessage(seg.items[0].id);
                 setHoveredId(null);
@@ -274,64 +303,68 @@ export const ConversationRail = memo(function ConversationRail({
         })}
       </div>
 
-      {/* Floating Preview Card */}
+      {/* Floating Preview Card aligned to hovered dot Y with hover bridge */}
       {hoveredSegment && (
         <div
+          ref={popoverRef}
+          style={{ top: `${popoverTop}px` }}
           onMouseEnter={() => openHover(hoveredSegment.id)}
           onMouseLeave={scheduleClose}
-          className="ml-2.5 w-80 max-w-[min(22rem,calc(100vw-4rem))] rounded-2xl border border-zinc-200/90 dark:border-zinc-700/80 bg-white/95 dark:bg-[#18181d]/95 backdrop-blur-md shadow-xl p-3.5 text-left"
+          className="absolute left-full pl-2.5 z-30 transition-[top] duration-100 ease-out"
         >
-          {hoveredSegment.kind === 'cluster' ? (
-            <div className="space-y-2.5">
-              <div className="space-y-0.5">
-                <div className="text-[13px] font-semibold leading-snug text-zinc-900 dark:text-zinc-100 line-clamp-2">
-                  {hoveredSegment.title}
+          <div className="w-80 max-w-[min(22rem,calc(100vw-4rem))] rounded-2xl border border-zinc-200/90 dark:border-zinc-700/80 bg-white/95 dark:bg-[#18181d]/95 backdrop-blur-md shadow-xl p-3.5 text-left">
+            {hoveredSegment.kind === 'cluster' ? (
+              <div className="space-y-2.5">
+                <div className="space-y-0.5">
+                  <div className="text-[13px] font-semibold leading-snug text-zinc-900 dark:text-zinc-100 line-clamp-2">
+                    {hoveredSegment.title}
+                  </div>
+                  <div className="text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+                    {hoveredSegment.subtitle}
+                  </div>
                 </div>
-                <div className="text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+                <div className="max-h-64 overflow-y-auto space-y-0.5 pr-0.5">
+                  {hoveredSegment.items.map((item) => {
+                    const active = item.id === activeMessageId;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          onJumpToMessage(item.id);
+                          setHoveredId(null);
+                        }}
+                        className={`w-full flex items-baseline gap-2.5 px-2 py-1.5 rounded-lg text-left text-xs transition ${
+                          active
+                            ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-950 dark:text-zinc-50 font-medium'
+                            : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70'
+                        }`}
+                      >
+                        <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+                          {formatHHMM(item.createdAt)}
+                        </span>
+                        <span className="truncate">{item.text}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  onJumpToMessage(hoveredSegment.items[0].id);
+                  setHoveredId(null);
+                }}
+                className="w-full flex items-baseline gap-2.5 text-left text-xs text-zinc-800 dark:text-zinc-200 hover:text-zinc-950 dark:hover:text-white transition"
+              >
+                <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
                   {hoveredSegment.subtitle}
-                </div>
-              </div>
-              <div className="max-h-64 overflow-y-auto space-y-0.5 pr-0.5">
-                {hoveredSegment.items.map((item) => {
-                  const active = item.id === activeMessageId;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        onJumpToMessage(item.id);
-                        setHoveredId(null);
-                      }}
-                      className={`w-full flex items-baseline gap-2.5 px-2 py-1.5 rounded-lg text-left text-xs transition ${
-                        active
-                          ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-950 dark:text-zinc-50 font-medium'
-                          : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70'
-                      }`}
-                    >
-                      <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
-                        {formatHHMM(item.createdAt)}
-                      </span>
-                      <span className="truncate">{item.text}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                onJumpToMessage(hoveredSegment.items[0].id);
-                setHoveredId(null);
-              }}
-              className="w-full flex items-baseline gap-2.5 text-left text-xs text-zinc-800 dark:text-zinc-200 hover:text-zinc-950 dark:hover:text-white transition"
-            >
-              <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
-                {hoveredSegment.subtitle}
-              </span>
-              <span className="line-clamp-2 leading-relaxed">{hoveredSegment.title}</span>
-            </button>
-          )}
+                </span>
+                <span className="line-clamp-2 leading-relaxed">{hoveredSegment.title}</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
     </nav>
