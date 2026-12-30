@@ -15,8 +15,9 @@ export class TokenCalibration {
   overflow(units: number, window: number, detail: string, reservedOutput?: number) {
     // A rejected request is a lower bound, not a billable measurement.
     const actual = /(?:requested|prompt is too long:|input token count[^\d]*)\s*([\d,]+)/i.exec(detail);
-    // With a requested output reservation, the rejection only proves input + output > window.
-    const tokens = Number(actual?.[1].replaceAll(',', '')) || window - (reservedOutput ?? 0) + 1;
+    // With an explicit or provider-implicit output reservation, the rejection only proves input + output > window.
+    const reserve = reservedOutput ?? Math.min(Math.floor(window * 0.1), 8192);
+    const tokens = Number(actual?.[1].replaceAll(',', '')) || Math.max(1, window - reserve + 1);
     this.measured = { units, tokens: Math.max(tokens, this.estimate(units)) };
   }
 

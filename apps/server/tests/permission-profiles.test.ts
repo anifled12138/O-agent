@@ -63,11 +63,16 @@ it('rejects removed and malformed modes atomically, normalizes legacy SQLite row
   expect(app.store.listSessions().find(s => s.id === legacy.id)?.permissionProfile).toBe('ask_every_time');
 });
 
-function turn(session: ChatSession, calls: [string, Record<string, unknown>][], emit: (ev: StreamEvent) => void) {
+function turn(
+  session: ChatSession,
+  calls: [string, Record<string, unknown>][],
+  emit: (ev: StreamEvent) => void,
+  budget?: { maxNoProgressSteps?: number },
+) {
   return runRealAgentTurn({
     session, userContent: 'test permissions', store: app.store, kernel: app.kernel, bootstrap: app.bootstrap,
     approvalBroker: app.approvalBroker, interactionBroker: app.interactionBroker, hooks: app.runtimeHooks,
-    signal: AbortSignal.timeout(15000), emit,
+    signal: AbortSignal.timeout(15000), emit, budget,
     modelClient: new MockModelClient((_, i) => ({
       content: calls[i] ? '' : 'done', model: 'mock', latencyMs: 1, finishReason: calls[i] ? 'tool_calls' : 'stop',
       toolCalls: calls[i] ? [{id: 'call' + i, name: calls[i][0], arguments: calls[i][1]}] : [],
@@ -142,12 +147,17 @@ it('returns only the latest run stop reason across restart and clears it after s
   const session = await create();
   const detail = async () => (await app.app.request('/api/v2/sessions/' + session.id)).json();
   expect(await detail()).not.toHaveProperty('lastPauseReason');
-  const msg = await turn(session, Array.from({length: 3}, () => ['read_file', {path: 'missing.txt'}]), () => {});
+  const msg = await turn(
+    session,
+    Array.from({length: 3}, () => ['read_file', {path: 'missing.txt'}]),
+    () => {},
+    { maxNoProgressSteps: 2 },
+  );
   expect(msg.run).toMatchObject({status: 'budget_exhausted', budgetExhaustionReason: 'max_no_progress'});
   await app.shutdown();
   await start();
   const latest = app.store.runtime.getLatestRun(session.id)!;
-  expect(latest.stopReason).toContain('失败');
+  expect(latest.stopReason).toMatch(/失败|无进展|重复/);
   expect(await detail()).toMatchObject({lastPauseReason: latest.stopReason});
   app.store.runtime.saveRun({...latest, stopReason: undefined});
   expect(await detail()).toMatchObject({lastPauseReason: 'max_no_progress'});

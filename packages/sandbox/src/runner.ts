@@ -47,7 +47,7 @@ export function validateJsonSchema(
 // exceptions, RPC replies and final results cross as primitive JSON strings.
 const INSTALL = String.raw`
 "use strict";
-(send, inputJson, pure) => {
+(send, secretGetSync, inputJson, pure) => {
   const { parse, stringify } = JSON;
   const freeze = Object.freeze;
   const record = fields => freeze(Object.assign(Object.create(null), fields));
@@ -73,7 +73,13 @@ const INSTALL = String.raw`
       write: freeze((p, c) => callBroker('fs.write', [String(p), String(c)])),
     }),
     http: record({ fetch: freeze((url, init) => callBroker('http.fetch', [String(url), init])) }),
-    secret: record({ get: freeze(name => callBroker('secret.get', [String(name)])) }),
+    secret: record({
+      get: freeze(name => {
+        const res = parse(secretGetSync(String(name)));
+        if (!res.ok) throw new Error(res.error || 'Secret denied');
+        return res.value;
+      }),
+    }),
   });
   if (pure) {
     delete Math.random;
@@ -126,8 +132,21 @@ const send = Object.freeze(Object.setPrototypeOf(raw => {
     return false;
   }
 }, null));
+const secretGetSync = Object.freeze(Object.setPrototypeOf(name => {
+  if (!workerData.secretSyncBuf) return JSON.stringify({ ok: false, error: 'Secret broker unavailable' });
+  const ctrl = new Int32Array(workerData.secretSyncBuf, 0, 2);
+  const bytes = new Uint8Array(workerData.secretSyncBuf, 8);
+  Atomics.store(ctrl, 0, 0);
+  parentPort.postMessage({ type: 'secret_sync', name: String(name) });
+  const waitRes = Atomics.wait(ctrl, 0, 0, 5000);
+  if (waitRes === 'timed-out') return JSON.stringify({ ok: false, error: 'Secret broker timeout' });
+  const status = Atomics.load(ctrl, 0);
+  const len = Atomics.load(ctrl, 1);
+  const payload = Buffer.from(bytes.subarray(0, len)).toString('utf8');
+  return JSON.stringify(status === 1 ? { ok: true, value: payload } : { ok: false, error: payload });
+}, null));
 const install = vm.runInContext(${JSON.stringify(INSTALL)}, ctx);
-const bridge = install(send, workerData.inputJson, workerData.pure);
+const bridge = install(send, secretGetSync, workerData.inputJson, workerData.pure);
 parentPort.on('message', msg => bridge.receive(JSON.stringify(msg)));
 try {
   bridge.run(vm.runInContext('"use strict";\\n(' + workerData.sourceCode + '\\n)', ctx));
@@ -243,6 +262,9 @@ export async function runBrokeredCapability(params: {
   const { timeoutMs, maxMemoryMb } = params.broker.executionLimits(params);
 
   checkLimits(timeoutMs, maxMemoryMb);
+  const secretSyncBuf = new SharedArrayBuffer(64 * 1024);
+  const secretCtrl = new Int32Array(secretSyncBuf, 0, 2);
+  const secretBytes = new Uint8Array(secretSyncBuf, 8);
   const rawOutput = await new Promise<unknown>((resolve, reject) => {
     const worker = new Worker(WORKER_BOOTSTRAP, {
       eval: true,
@@ -251,6 +273,7 @@ export async function runBrokeredCapability(params: {
         sourceCode: params.sourceCode,
         inputJson: JSON.stringify(params.input),
         pure: false,
+        secretSyncBuf,
       },
       resourceLimits: {
         maxOldGenerationSizeMb: maxMemoryMb,
@@ -260,8 +283,9 @@ export async function runBrokeredCapability(params: {
     const { finish, settled } = workerDeadline(worker, 'L3 capability', timeoutMs, reject);
 
     worker.on('message', async (msg: {
-      type: 'rpc' | 'done';
+      type: 'rpc' | 'done' | 'secret_sync';
       id?: number;
+      name?: string;
       method?: string;
       args?: unknown[];
       ok?: boolean;
@@ -269,6 +293,29 @@ export async function runBrokeredCapability(params: {
       error?: string;
     }) => {
       if (settled()) return;
+      if (msg.type === 'secret_sync') {
+        let ok = false;
+        let payload = '';
+        try {
+          payload = params.broker.getSecret(String(msg.name ?? ''));
+          ok = true;
+        } catch (err) {
+          payload = err instanceof Error ? err.message : String(err);
+        }
+        const encoded = Buffer.from(payload, 'utf8');
+        if (encoded.length > secretBytes.length) {
+          const errBuf = Buffer.from('Secret exceeds sync buffer', 'utf8');
+          secretBytes.set(errBuf.subarray(0, secretBytes.length), 0);
+          Atomics.store(secretCtrl, 1, Math.min(errBuf.length, secretBytes.length));
+          Atomics.store(secretCtrl, 0, 2);
+        } else {
+          secretBytes.set(encoded, 0);
+          Atomics.store(secretCtrl, 1, encoded.length);
+          Atomics.store(secretCtrl, 0, ok ? 1 : 2);
+        }
+        Atomics.notify(secretCtrl, 0, 1);
+        return;
+      }
       if (msg.type === 'rpc' && typeof msg.id === 'number') {
         try {
           let value: unknown;

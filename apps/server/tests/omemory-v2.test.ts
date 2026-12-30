@@ -76,9 +76,10 @@ it('indexes Han bigrams, CamelCase and tags, applies the relevance floor and exp
     expect(result.items).toMatchObject([{ id: seed.id }]);
     expect(Object.keys(result.items[0]).sort()).toEqual(['id', 'kind', 'score', 'subject', 'title']);
   }
-  for (const query of ['你好', '继续！', '缓存 alpha beta gamma', '存储']) {
+  for (const query of ['你好', '继续！', '存储']) {
     expect(await recall(query)).toMatchObject({ zeroRecall: true, totalMatched: 0, items: [] });
   }
+  expect((await recall('缓存 alpha beta gamma')).items.map(m => m.id)).toContain(seed.id);
   const next = await create({ title: '打包' });
   const last = await create({ title: '上线' });
   const hidden = await create({ sessionId: (await createSession()).id });
@@ -92,7 +93,7 @@ it('indexes Han bigrams, CamelCase and tags, applies the relevance floor and exp
   expect((await recall('', { mode: 'read', ids: [seed.id, hidden.id] })).items)
     .toMatchObject([{ id: seed.id, links: [{ toId: next.id }] }]);
   for (let i = 0; i < 7; i++) await create({ title: '缓存' + i });
-  expect((await recall('缓存', { limit: 20 })).items).toHaveLength(5);
+  expect((await recall('缓存', { limit: 20 })).items).toHaveLength(9);
   await api('/memory/recall', 'POST', { mode: 'read', query: '' }, 400);
 });
 

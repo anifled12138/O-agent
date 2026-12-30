@@ -13,7 +13,7 @@ export async function requestTurn(
   const { contextWindow } = params.modelClient.config;
   let prompt = await assemblePrompt(step, conversation, selection.exposedTools, retry);
   const refresh = () => measurePrompt(step, conversation, retry);
-  const overflow = !!prompt.allowance.reason;
+  const overflow = prompt.inputEstimate >= contextWindow;
   const automatic = await compact(overflow ? {} : undefined, overflow);
   if (automatic.compacted || automatic.method) prompt = refresh();
   let failures = 0;
@@ -27,12 +27,7 @@ export async function requestTurn(
       return;
     }
     const { allowance } = prompt;
-    if (allowance.reason === 'context_limit') {
-      // A physically indivisible prompt (system, tools and the active group) cannot be retried forever.
-      transitionTo('interrupted', allowance.message);
-      return;
-    }
-    if (allowance.reason) {
+    if ('reason' in allowance && allowance.reason) {
       runRecord.budgetExhaustionReason = allowance.reason;
       transitionTo('budget_exhausted', allowance.message);
       return;

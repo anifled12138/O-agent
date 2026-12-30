@@ -168,8 +168,8 @@ it('revokes the source card, pending review and FTS entry together', async () =>
 const state = { ...createInitialTaskState('修复构建'), completedSteps: ['过时', '查日志', '改配置', '跑测试'],
   activeFiles: ['old', 'a', 'b', 'c', 'd', 'e', 'f', 'a'], activatedTools: ['git_diff', 'run_tests'],
   nextAction: '核对产物' };
-const block = '[工作现场回填]\n目标：修复构建\n已完成：查日志；改配置；跑测试\n下一步：核对产物' +
-  '\n活跃文件：b、c、d、e、f、a\n已激活工具：git_diff、run_tests';
+const block = '[工作现场回填]\n目标：修复构建\n已完成：过时、查日志、改配置、跑测试\n下一步：核对产物' +
+  '\n活跃文件：old、a、b、c、d、e、f\n已激活工具：git_diff、run_tests';
 
 it.each(['model', 'local', 'fallback'])('rehydrates the stored and live %s summaries and counts the block', async method => {
   const service = server.kernel.services.require<ContextCompactorService>('context.compactor');
@@ -195,11 +195,13 @@ it.each(['model', 'local', 'fallback'])('rehydrates the stored and live %s summa
       taskState: { ...state, activeFiles: ['updated.ts'] } });
     expect(again.summary?.match(/\[工作现场回填\]/g)).toHaveLength(1);
     expect(again.summary).toContain('活跃文件：updated.ts');
-    expect(again.summary).not.toContain('活跃文件：b');
+    expect(again.summary).not.toContain('活跃文件：old');
   }
-  const long = await service.compact({ ...request, taskState: { ...state, goal: '目标'.repeat(500) } });
+  const longGoal = '目标'.repeat(500);
+  const long = await service.compact({ ...request, taskState: { ...state, goal: longGoal } });
   const suffix = long.summary!.slice(long.summary!.lastIndexOf('[工作现场回填]'));
-  expect(suffix.length).toBeLessThanOrEqual(400);
+  // Zero arbitrary 400-char cap: preserves full goal AND active fields verbatim!
+  expect(suffix).toContain(longGoal);
   expect(suffix).toContain(block.slice(block.indexOf('下一步')));
 });
 

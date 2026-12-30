@@ -37,7 +37,7 @@ interface LiveTaskHandle {
 }
 
 // In-memory preview follows runtime policy. Full output always goes to logRelPath.
-const MAX_TAIL_CHARS = toolInlineChars();
+const MAX_TAIL_CHARS = toolInlineChars(8192);
 const COALESCE_MS = 250;
 
 function appendTail(current: string, chunk: string): string {

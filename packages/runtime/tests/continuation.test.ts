@@ -74,7 +74,7 @@ it('masks old observations in one batch, preserves reasoning, then restores the 
   const history = [user('original'), ...group('old', output), ...group('protected', 'recent')];
   const requests: CompletionRequest[] = [];
   params.modelClient = new MockModelClient(req => { requests.push(req); return reply('done'); });
-  params.modelClient.config.contextWindow = 2600;
+  params.modelClient.config.contextWindow = 2300;
   const first = await runAgentRuntime({ ...params, priorMessages: history });
   expect(requests).toHaveLength(1);
   expect(requests[0].messages[2]).toEqual(history[1]);
@@ -101,7 +101,7 @@ it('keeps the exact warm prefix when masking is insufficient, strips analysis an
   });
   const state = createInitialTaskState('goal'.repeat(500));
   state.constraints.push('must\npreserve', 'must\npreserve');
-  const result = await compactInTurnMessages({ messages, modelClient, contextWindow: 9000, tools: [tool],
+  const result = await compactInTurnMessages({ messages, modelClient, contextWindow: 8500, tools: [tool],
     taskState: state, workspaceDir: params.workspaceDir, keepRecentCount: 1, promptCacheKey: 'key' });
   expect(result.method).toBe('model');
   expect(messages).toEqual(original);
@@ -176,7 +176,7 @@ it('exposes a fork error, archives every byte and refuses to publish a checkpoin
   expect(result).toMatchObject({ method: 'fallback', error: 'summary offline' });
   const path = result.summary!.match(/\.o-artifacts\/\S+\.json/)![0];
   expect(JSON.parse(await readFile(join(params.workspaceDir, path), 'utf8'))).toEqual([old]);
-  params.modelClient.config.contextWindow = 2400;
+  params.modelClient.config.contextWindow = 2100;
   params.persistence.appendTurn = t => { if (!t.id.startsWith(checkpointPrefix)) turns.push(t); };
   await expect(runAgentRuntime({ ...params, priorMessages: [old] })).rejects.toThrow('checkpoint readback');
   const events = params.kernel.events.getTaskEvents('s');

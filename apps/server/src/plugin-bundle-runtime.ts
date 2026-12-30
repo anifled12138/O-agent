@@ -151,8 +151,8 @@ export class BundleRuntime {
     // snapshot inside the worker. Only the broker receives the scoped secret map.
     const sourceCode = schema.length ? `(input, broker) => {
       const settings = Object.freeze(input.settings);
-      Object.defineProperty(input, 'settings', { value: settings, writable: false, configurable: false });
-      return (\n${item.sourceCode}\n)(input, Object.freeze({ ...broker, settings }), settings);
+      const nextInput = Object.freeze({ ...input, settings });
+      return (\n${item.sourceCode}\n)(nextInput, Object.freeze({ ...broker, settings }), settings);
     }` : item.sourceCode;
     try {
       const result = await runBrokeredCapability({ sourceCode, broker,

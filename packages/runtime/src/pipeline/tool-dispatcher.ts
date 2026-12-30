@@ -83,7 +83,8 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
   const { lease, selection, knowledge, response, turnId, completedTools } = batch;
   const { deferred, exposedTools, activate } = selection;
   const remaining = params.modelClient.config.contextWindow - response.usage.promptTokens - response.usage.completionTokens;
-  const maxInlineChars = toolInlineChars(remaining, 3.8 / (batch.tokenRatio ?? 1), response.toolCalls.length);
+  // Physical tokenizer bound: BPE cannot pack arbitrarily many chars per token if a mock/proxy reports tiny promptTokens.
+  const maxInlineChars = toolInlineChars(remaining, 3.8 / Math.max(0.75, batch.tokenRatio ?? 1), response.toolCalls.length);
   let stepSuccessCount = 0;
   let stepFailureCount = 0;
   const recordToolEvent = (inv: ToolInvocationRecord) => {
@@ -174,7 +175,7 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
         artifactOutput: execRes.artifactOutput,
         // Actual text density matters for CJK and mixed-language output.
         maxInlineChars: rawForModel ? toolInlineChars(remaining,
-          rawForModel.length / estimateTextTokens(rawForModel) / (batch.tokenRatio ?? 1), response.toolCalls.length)
+          rawForModel.length / estimateTextTokens(rawForModel) / Math.max(0.75, batch.tokenRatio ?? 1), response.toolCalls.length)
           : maxInlineChars,
         runId,
         sessionId: params.sessionId,

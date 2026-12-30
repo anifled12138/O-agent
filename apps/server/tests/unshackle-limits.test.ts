@@ -72,6 +72,7 @@ it('delivers both ends of failed run_command streams to the model and saves the 
     preview ||= req.messages.find(m => m.role === 'tool')?.content ?? '';
     return reply();
   });
+  modelClient.config.contextWindow = 4096;
   const result = await runAgentRuntime({
     kernel, modelClient, workspaceDir, sessionId: 's', systemPrompt: 'test', userPrompt: 'check logs',
   });
@@ -81,10 +82,13 @@ it('delivers both ends of failed run_command streams to the model and saves the 
   expect(preview).not.toContain('MIDDLE');
   const artifact = result.artifacts[0];
   expect(preview).toContain(artifact.relPath);
-  const full = JSON.parse(await readFile(join(workspaceDir, artifact.relPath), 'utf8'));
-  expect(full.stdout).toContain('MIDDLE');
-  expect(full.stderr).toContain('MIDDLE');
-  expect(full.totalBytes).toBe(Buffer.byteLength(full.stdout) + Buffer.byteLength(full.stderr));
+  const fullText = await readFile(join(workspaceDir, artifact.relPath), 'utf8');
+  expect(fullText).toContain('# STDOUT\n');
+  expect(fullText).toContain('# STDERR\n');
+  const stdoutPart = fullText.split('# STDOUT\n')[1].split('\n# STDERR\n')[0];
+  const stderrPart = fullText.split('\n# STDERR\n')[1];
+  expect(stdoutPart).toContain('MIDDLE');
+  expect(stderrPart).toContain('MIDDLE');
 });
 
 it('reports a failed artifact write without advertising a saved file', async () => {

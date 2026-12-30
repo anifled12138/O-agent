@@ -113,8 +113,10 @@ it('shortens only failed tool messages and retains the complete evidence',async(
     }),
     toolExecutor:async()=>{throw Error('failure '+ 'x'.repeat(3000));},
   });
-  expect(next).toContain('已省略失败日志中段');
-  expect(server.store.runtime.listTurnsByRun(result.run.id).find(t=>t.role==='tool')?.content.length).toBeGreaterThan(3000);
+  expect(next).toContain('[完整输出 .o-artifacts/');
+  const stored = server.store.runtime.listTurnsByRun(result.run.id).find(t=>t.role==='tool')?.content ?? '';
+  expect(stored).toBe(next);
+  expect(result.artifacts[0]?.bytes).toBeGreaterThan(3000);
   expect(server.store.getSetting('recovery:last:'+session.id,null)).toMatchObject({action:'trim'});
 });
 

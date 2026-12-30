@@ -82,6 +82,9 @@ const externalTools = new Set([
   'web_fetch', 'web_search', 'browser_control', 'create_ui_plugin_bundle', 'update_ui_plugin_ui',
 ]);
 
+// High-risk destructive shell patterns still require explicit confirmation even in full_auto.
+const highRiskCommand = /\b(git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f[a-z]*d|git\s+push\s+[^|;&]*--force(?:-with-lease)?|rm\s+-[a-z]*r[a-z]*f\s+\/(?:\s|$)|drop\s+(?:table|database|schema)\b|truncate\s+table\b|mkfs(?:\.[a-z0-9]+)?\b|shutdown\b|reboot\b|format\s+[a-z]:)/i;
+
 // Only structured file arguments have workspace semantics.
 function workspacePath(value: string, root?: string): string | undefined {
   if (/(^|[\\/])\.\.([\\/]|$)|\0/.test(value)) return undefined;
@@ -232,6 +235,10 @@ export function policyAuthorizer(params: ApprovalPolicyOptions & {
   ask?: (tool: CapabilityContract, input: Record<string, unknown>) => Promise<boolean>;
 }) {
   return async (tool: CapabilityContract, input: Record<string, unknown>) => {
+    // Isolated worktrees may read outside if profile permits, but must never mutate outside workspaceDir.
+    if (tool.effectClass !== 'read_only' && toolPaths(tool.name, input).some(file => workspacePath(file, params.workspaceDir) === undefined)) {
+      return false;
+    }
     const args = { ...input };
     if (typeof args.path === 'string' && !args.path.includes('\0')) {
       try {
@@ -243,11 +250,13 @@ export function policyAuthorizer(params: ApprovalPolicyOptions & {
         return false;
       }
     }
+    const cmdText = String(args.command ?? '');
+    const delegatedHighRisk = Boolean(params.ask && cmdText && highRiskCommand.test(cmdText));
     const result = evaluateToolApproval(params.profile, tool.name, args, tool.tier, {
       source: params.source,
       workspaceDir: params.workspaceDir,
       effect: tool.effectClass,
-      rules: params.rules,
+      rules: delegatedHighRisk ? [...params.rules, { tool: tool.name, decision: 'ask' }] : params.rules,
       vaultDir: params.vaultDir,
       protectVaultFiles: params.protectVaultFiles,
       external: tool.tags.includes('mcp') || tool.tier === 'L3_RELEASE',

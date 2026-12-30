@@ -57,7 +57,12 @@ it('stops a batch on an unknown irreversible effect, persists the hold and preve
     expect((await post(endpoint, review)).status).toBe(409);
     expect(srv.store.getSession('s')?.status).toBe('interrupted');
     expect((await post('steps/a/rewrite', { restoreCheckpoint: false })).status).toBe(409);
-    await expect(run()).rejects.toThrow('禁止重复执行');
+    const blocked = await run();
+    expect(blocked.invocations[0]).toMatchObject({
+      status: 'denied',
+      failureClass: 'permission_denied',
+      error: expect.stringContaining('禁止重复执行'),
+    });
     expect(executions).toBe(1);
     await srv.shutdown();
     srv = await open();
@@ -79,16 +84,19 @@ it('stops a batch on an unknown irreversible effect, persists the hold and preve
     expect((await post('effects/second/resolve', { outcome: 'confirmed_failure', note: 'no record' })).status).toBe(200);
     expect(runtime.confirmedEffect('s', other.toolName, inv.argsDigest)).toBe(false);
     const source = path.join(dir, 'large.txt');
-    await fs.writeFile(source, 'a'.repeat(15000));
-    const read = async (file: string, stepId: string) => runAgentRuntime({
-      kernel: srv.kernel, persistence: srv.store.runtime, sessionId: 's', workspaceDir: dir,
-      systemPrompt: 'test', userPrompt: 'read', resolveStepId: () => stepId,
-      modelClient: new MockModelClient((_req, index) => ({
+    await fs.writeFile(source, 'a'.repeat(40000));
+    const read = async (file: string, stepId: string) => {
+      const modelClient = new MockModelClient((_req, index) => ({
         content: index ? 'done' : '', model: 'test', latencyMs: 1, finishReason: index ? 'stop' : 'tool_calls',
         usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2, cachedPromptTokens: 0 },
         toolCalls: index ? [] : [{ id: 'read', name: 'read_file', arguments: { path: file } }],
-      })),
-    });
+      }));
+      modelClient.config.contextWindow = 8192;
+      return runAgentRuntime({
+        kernel: srv.kernel, persistence: srv.store.runtime, sessionId: 's', workspaceDir: dir,
+        systemPrompt: 'test', userPrompt: 'read', resolveStepId: () => stepId, modelClient,
+      });
+    };
     const producer = await read('large.txt', 'a');
     const artifact = producer.artifacts[0];
     expect(artifact?.id).toBeTruthy();

@@ -54,7 +54,7 @@ it('validates chat effort, sends it upstream and restores the saved model defaul
   const spy = vi.spyOn(globalThis,'fetch').mockImplementation(async (_url,init)=>{
     const body = JSON.parse(String(init?.body));
     if (body.tools?.[0]?.function?.name === 'probe_echo') {
-      expect(body.max_completion_tokens).toBe(256);
+      expect(body.max_completion_tokens).toBeUndefined();
       return Response.json({model:'gpt-5.2',choices:[{finish_reason:'tool_calls',message:{
         content:null,reasoning_content:'private test value',
         tool_calls:[{id:'probe',function:{name:'probe_echo',arguments:'{"code":"OK42"}'}}],
@@ -67,7 +67,7 @@ it('validates chat effort, sends it upstream and restores the saved model defaul
   try {
     const local = await post('providers',{id:'local',kind:'openai-compatible',name:'Local',baseUrl:'http://127.0.0.1:8000/v1',model:'q'});
     expect(local.status).toBe(200);
-    expect(app.resolveModelClientForCli('local').config.contextWindow).toBe(8192);
+    expect(app.resolveModelClientForCli('local').config.contextWindow).toBe(128000);
     const saved = await post('providers',{id:'cloud',kind:'openai',name:'OpenAI',apiKey:'fake',model:'gpt-5.2',baseUrl:'https://example.org/v1',
       models:[{id:'gpt-5.2',enabled:true,contextWindow:1000000,supportsVision:true,supportsReasoning:true,effort:'auto'}]});
     expect(saved.status).toBe(200);

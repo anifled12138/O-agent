@@ -19,8 +19,8 @@ it('chooses effort per request, prioritizing remaining context and task tokens o
   expect(requestBudget(config, usage, 1200, 10000, task)).toMatchObject({maxTokens:1300,decision:{effort:'low'}});
   expect(requestBudget(config, usage, 2499, 10000, task).maxTokens).toBe(1);
   expect(requestBudget(config, usage, 2500, 10000, task).reason).toBe('max_total_tokens');
-  expect(requestBudget(config, usage, 9999, undefined, task).maxTokens).toBe(1);
-  expect(requestBudget(config, usage, 10000, undefined, task).reason).toBe('context_limit');
+  expect(requestBudget(config, usage, 9999, undefined, task)).toMatchObject({ maxTokens: 4096, needsCompaction: true });
+  expect(requestBudget(config, usage, 10000, undefined, task)).toMatchObject({ maxTokens: 4096, needsCompaction: true });
   expect(requestBudget({...config,effort:'high'}, usage, 8500, 100000, task).decision).toBeUndefined();
 });
 

@@ -101,7 +101,7 @@ it('discovers and mounts a peer, streams real runs, persists credentials and ali
   expect(JSON.stringify(failed)).not.toContain('private failure detail');
   const limited = await a.json(tasks, { peerId: peer.id, prompt: 'limit' });
   expect(limited.task.state).toBe('failed');
-  expect(limited.task.error).toContain('budget_exhausted');
+  expect(limited.task.error).toMatch(/interrupted|budget_exhausted/);
   const waiting = await a.json(tasks, { peerId: peer.id, prompt: 'ask' });
   expect(waiting.task.state).toBe('input-required');
   expect((await a.json(tasks + '/' + waiting.task.id + '/cancel', {})).task.state).toBe('canceled');

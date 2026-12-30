@@ -81,18 +81,22 @@ export class ProvidersStore {
       const allIds = Array.from(
         new Set([...(cfg.availableModels ?? []), ...enabledSet].map((s) => s.trim()).filter(Boolean)),
       );
-      normalizedModels = allIds.map((id) => ({
-        id,
-        enabled: enabledSet.has(id),
-        ...inferModelDefaults(id),
-      }));
+      normalizedModels = allIds.map((id) => {
+        const defaults = inferModelDefaults(id);
+        return {
+          id,
+          enabled: enabledSet.has(id),
+          ...defaults,
+          contextWindow: cfg.contextWindow || defaults.contextWindow,
+        };
+      });
     }
 
     const previous = this.getProvider(cfg.id);
     const trusted = previous?.kind === cfg.kind && previous.baseUrl === cfg.baseUrl
       ? new Map(previous.models.map(m => [m.id, m.limits])) : undefined;
     normalizedModels = normalizedModels.map(m => this.modelPolicy(cfg.kind, cfg.baseUrl,
-      cfg.models?.length ? m : { ...m, contextWindow: defaultWindow(cfg.kind, cfg.baseUrl) },
+      cfg.models?.length ? m : { ...m, contextWindow: cfg.contextWindow || defaultWindow(cfg.kind, cfg.baseUrl) },
       undefined, trusted?.get(m.id)));
     const enabledIds = normalizedModels.filter((m) => m.enabled).map((m) => m.id);
     if (enabledIds.length === 0 && normalizedModels.length > 0) {

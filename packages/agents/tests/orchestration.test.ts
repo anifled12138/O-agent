@@ -460,6 +460,7 @@ it('keeps the entire spilled tool result at the path reported to the subagent', 
     expect(observation.role).toBe('tool');
     return reply(observation.content.split('\n').at(-1)!);
   });
+  client.config.contextWindow = 32_000;
   const task = (await launch({ task: 'read', role: 'researcher' }, client)).output as AgentTask;
   expect(task.status).toBe('completed');
   expect(dirname(task.summary!)).toBe(join(ws, '.o-artifacts'));
