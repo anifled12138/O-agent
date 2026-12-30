@@ -88,3 +88,5 @@ See `docs/V4_1_AUDIT_AND_PLAN.md` for line-verified issues and acceptance criter
 - Tests for mutations must assert the downstream effect, not just the response.
 - Add a restart/persistence test for durable settings/runs and a failure/rollback test for multi-step state changes.
 - Tool and API descriptions are contracts. Update them in the same change as behavior, especially around lossiness, permissions, limits, and completion.
+- Whenever modifying `apps/web/**` UI copy, buttons, or navigation, ALSO run the browser UI E2E test locally (`HARNESS_BROWSER_UI=1 npx vitest run apps/server/tests/browser-ui.test.ts --no-file-parallelism`) because default `npm test` skips `HARNESS_BROWSER_UI=1` while Ubuntu CI enforces it.
+- On Windows (`windows-latest` CI), `os.tmpdir()` may return an 8.3 short path (`RUNNER~1`) that differs from `fs.realpath()` (`runneradmin`). Always canonicalize both root and target paths symmetrically before containment or `path.relative` comparisons.

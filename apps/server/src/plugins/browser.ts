@@ -637,7 +637,8 @@ export class BrowserSessions {
     }
     if (action === 'inspect') return {...info,controls:await inspectControls(v,p)};
     if (action === 'status') return info;
-    const image = await p.screenshot({ type:'jpeg', quality:65, timeout:5000, signal });
+    // Allow enough headroom for Chromium font/compositor init under parallel CI load; caller signal still cancels immediately.
+    const image = await p.screenshot({ type:'jpeg', quality:65, timeout:15000, signal });
     signal.throwIfAborted();
     if (p !== v.page || !v.origins.has(target(p.url()).origin)) throw new Error('页面已离开授权站点');
     return { ...info, image: image.toString('base64') };

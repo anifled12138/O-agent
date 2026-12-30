@@ -166,19 +166,12 @@ export function safeResolve(workspaceDir: string, relativePath: string): string 
   return resolvedTarget;
 }
 
-/**
- * Symlink-safe workspace path resolver:
- * Verifies both lexical containment and `fs.realpath` containment (walking up to the deepest
- * existing ancestor for files not yet created), preventing symlink traversal escapes.
- */
-export async function safeResolveReal(workspaceDir: string, relativePath: string): Promise<string> {
-  const lexicalTarget = safeResolve(workspaceDir, relativePath);
-  const resolvedRoot = path.resolve(workspaceDir);
-  const realRoot = await fs.realpath(resolvedRoot).catch(() => resolvedRoot);
-
-  // Walk up from lexicalTarget until an existing path is found, then re-append the non-existent tail
+async function resolveRealWithMissingTail(targetPath: string): Promise<string> {
+  // Walk up from targetPath until an existing path is found, then re-append the non-existent tail.
+  // Using this for both workspace root and target ensures Windows 8.3 short-path aliases
+  // (e.g. RUNNER~1 vs runneradmin) canonicalize identically even when workspaceDir does not exist yet.
   const missingTail: string[] = [];
-  let cursor = lexicalTarget;
+  let cursor = targetPath;
   let realAnchor: string | null = null;
   while (true) {
     try {
@@ -196,7 +189,19 @@ export async function safeResolveReal(workspaceDir: string, relativePath: string
       cursor = parent;
     }
   }
-  const realTarget = realAnchor ? path.join(realAnchor, ...missingTail) : lexicalTarget;
+  return realAnchor ? path.join(realAnchor, ...missingTail) : targetPath;
+}
+
+/**
+ * Symlink-safe workspace path resolver:
+ * Verifies both lexical containment and `fs.realpath` containment (walking up to the deepest
+ * existing ancestor for files not yet created), preventing symlink traversal escapes.
+ */
+export async function safeResolveReal(workspaceDir: string, relativePath: string): Promise<string> {
+  const lexicalTarget = safeResolve(workspaceDir, relativePath);
+  const resolvedRoot = path.resolve(workspaceDir);
+  const realRoot = await resolveRealWithMissingTail(resolvedRoot);
+  const realTarget = await resolveRealWithMissingTail(lexicalTarget);
   if (!isContainedPath(realRoot, realTarget)) {
     throw new Error(`符号链接越界被拒绝: "${relativePath}" 指向当前工作区之外`);
   }

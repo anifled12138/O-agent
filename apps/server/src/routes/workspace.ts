@@ -54,7 +54,8 @@ export function registerWorkspaceRoutes(app: Hono, ctx: ServerRouteContext): voi
 
     try {
       await fs.mkdir(root, { recursive: true });
-      const start = await safeResolveReal(root, dir);
+      const realRoot = await fs.realpath(root).catch(() => root);
+      const start = await safeResolveReal(realRoot, dir);
       const directories = [start];
       while (directories.length) {
         c.req.raw.signal.throwIfAborted();
@@ -65,7 +66,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: ServerRouteContext): voi
           if (entry.isDirectory()) directories.push(full);
           else if (entry.isFile()) {
             const st = await fs.stat(full);
-            files.push({ path: path.relative(root, full).split(path.sep).join('/'),
+            files.push({ path: path.relative(realRoot, full).split(path.sep).join('/'),
               size: st.size, modifiedAt: st.mtime.toISOString() });
           }
         }
