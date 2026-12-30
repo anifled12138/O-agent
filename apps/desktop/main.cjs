@@ -242,16 +242,49 @@ async function createWindow(port) {
 
   const localOrigin = `http://127.0.0.1:${port}`;
   let rendererCrashTimestamps = [];
+  let bootPhase = 'loading';
+  let lastActivatingPlugin = null;
+
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    console.error('[O-Agent Desktop] Renderer gone:', details);
+    console.error('[O-Agent Desktop] Renderer gone:', details, 'bootPhase=', bootPhase);
     if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
     const now = Date.now();
     rendererCrashTimestamps = rendererCrashTimestamps.filter((ts) => now - ts < 60_000);
     rendererCrashTimestamps.push(now);
+    const crashedDuringExtensions = bootPhase === 'activating' || bootPhase === 'shellReady';
+    if (crashedDuringExtensions) {
+      bootPhase = 'safe-mode';
+      const safeUrl = `${localOrigin}/?safe-mode=1`;
+      console.warn('[O-Agent Desktop] Reloading in Safe Mode after crash during extension boot:', lastActivatingPlugin);
+      void mainWindow.loadURL(safeUrl).catch((err) => diagnose(err));
+      return;
+    }
     if (rendererCrashTimestamps.length <= 3) {
       void mainWindow.loadURL(localOrigin).catch((err) => diagnose(err));
     } else {
-      diagnose(Error('界面渲染进程连续崩溃 (' + (details?.reason || 'unknown') + ')，请重启应用。'));
+      void mainWindow.loadURL(`${localOrigin}/?safe-mode=1`).catch((err) => diagnose(err));
+    }
+  });
+
+  mainWindow.on('unresponsive', () => {
+    console.warn('[O-Agent Desktop] Window unresponsive during phase:', bootPhase, lastActivatingPlugin);
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
+    if (bootPhase === 'activating') {
+      bootPhase = 'safe-mode';
+      void mainWindow.loadURL(`${localOrigin}/?safe-mode=1`).catch((err) => diagnose(err));
+    }
+  });
+
+  ipcMain.removeHandler('desktop:report-boot-phase');
+  ipcMain.handle('desktop:report-boot-phase', (event, payload) => {
+    if (!isTrustedIpcSender(event)) return;
+    if (payload && typeof payload.phase === 'string') {
+      bootPhase = payload.phase;
+      if (payload.phase === 'activating' && payload.meta && typeof payload.meta.pluginId === 'string') {
+        lastActivatingPlugin = payload.meta.pluginId;
+      } else if (payload.phase === 'extensionsReady') {
+        lastActivatingPlugin = null;
+      }
     }
   });
 

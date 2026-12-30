@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../api';
+import { extensionRuntime } from '../extensions/runtime';
 
 export interface AppearanceSettings {
   wallpaperEnabled: boolean;
@@ -71,6 +72,10 @@ export function useAppearance(enabled: boolean) {
   const [saving, setSaving] = useState(false);
 
   const refreshAppearance = useCallback(async () => {
+    if (extensionRuntime.isSafeMode) {
+      applyCustomCss('');
+      return;
+    }
     try {
       const [appearRes, cssRes] = await Promise.all([
         apiFetch<AppearanceStateResponse>('/api/v2/settings/appearance'),
@@ -89,7 +94,10 @@ export function useAppearance(enabled: boolean) {
   }, [enabled, refreshAppearance]);
 
   const wallpaperActive = Boolean(
-    state.settings.wallpaperEnabled && state.mediaUrl && state.mediaKind !== 'none',
+    !extensionRuntime.isSafeMode &&
+      state.settings.wallpaperEnabled &&
+      state.mediaUrl &&
+      state.mediaKind !== 'none',
   );
 
   // Sync root surface translucency tokens cleanly onto <html>

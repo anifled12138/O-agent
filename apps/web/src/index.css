@@ -2,6 +2,36 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Semantic O-Agent Workbench Design Tokens (--oa-*) for Open Client Extensions & Themes */
+:root {
+  --oa-bg-app: #ffffff;
+  --oa-bg-sidebar: #f7f7f8;
+  --oa-bg-header: rgba(255, 255, 255, 0.9);
+  --oa-bg-composer: #ffffff;
+  --oa-bg-surface: #fafafa;
+  --oa-bg-bubble-user: rgba(244, 244, 245, 0.95);
+  --oa-bg-code: #fafafa;
+  --oa-fg-primary: #18181b;
+  --oa-fg-muted: #71717a;
+  --oa-border: rgba(228, 228, 231, 0.9);
+  --oa-surface-alpha: 0.88;
+  --oa-sidebar-alpha: 0.92;
+  --oa-backdrop-blur: 12px;
+}
+
+html.dark {
+  --oa-bg-app: #111114;
+  --oa-bg-sidebar: #0b0b0e;
+  --oa-bg-header: rgba(17, 17, 20, 0.9);
+  --oa-bg-composer: #17171b;
+  --oa-bg-surface: #18181d;
+  --oa-bg-bubble-user: rgba(39, 39, 42, 0.85);
+  --oa-bg-code: rgba(24, 24, 27, 0.9);
+  --oa-fg-primary: #f4f4f5;
+  --oa-fg-muted: #a1a1aa;
+  --oa-border: rgba(39, 39, 42, 0.9);
+}
+
 @layer base {
   body {
     font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -41,7 +71,19 @@
 ::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.25); border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(128, 128, 128, 0.45); }
 
-/* Native upgrade-proof wallpaper frosted translucency */
+/* Token-backed surface mapping */
+.oa-shell-root {
+  background-color: var(--oa-bg-app);
+  color: var(--oa-fg-primary);
+}
+.oa-sidebar-surface {
+  background-color: var(--oa-bg-sidebar);
+}
+.oa-header-surface {
+  background-color: var(--oa-bg-header);
+}
+
+/* Native upgrade-proof wallpaper frosted translucency (driven by oa.wallpaper extension or host tokens) */
 html.oa-has-wallpaper .oa-shell-root {
   background-color: transparent !important;
 }
@@ -53,17 +95,17 @@ html.dark.oa-has-wallpaper .oa-stage-surface {
 }
 html.oa-has-wallpaper .oa-sidebar-surface {
   background-color: rgba(247, 247, 248, var(--oa-sidebar-alpha, 0.92)) !important;
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
 }
 html.dark.oa-has-wallpaper .oa-sidebar-surface {
   background-color: rgba(11, 11, 14, var(--oa-sidebar-alpha, 0.92)) !important;
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
 }
 html.oa-has-wallpaper .oa-header-surface {
   background-color: rgba(255, 255, 255, var(--oa-surface-alpha, 0.88)) !important;
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
 }
 html.dark.oa-has-wallpaper .oa-header-surface {
   background-color: rgba(17, 17, 20, var(--oa-surface-alpha, 0.88)) !important;
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
 }

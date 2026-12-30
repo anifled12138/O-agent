@@ -1,4 +1,4 @@
-import type { PermissionManifest, PluginSettingFieldSchema, PluginUiPanelSpec } from '@harness/protocol';
+import type { ClientExtensionManifestSpec, PermissionManifest, PluginSettingFieldSchema, PluginUiPanelSpec } from '@harness/protocol';
 import type { PluginLifecycleState } from '@harness/kernel';
 import type { StoredCustomTool } from './store.js';
 import type { WorkspacePresetScript } from './plugins/trace-crystallizer.js';
@@ -26,6 +26,7 @@ export interface PluginBundleManifest {
   tools?: PluginBundleToolSpec[];
   skills?: string[];
   presetsFile?: string;
+  client?: ClientExtensionManifestSpec;
   uiPanels?: PluginUiPanelSpec[];
   /** L3 receives frozen input.settings / broker.settings. Secrets require a secretNames grant. */
   settingsSchema?: PluginSettingFieldSchema[];
@@ -54,6 +55,7 @@ export interface LoadedPluginBundleView {
   tools: string[];
   skills: Array<{ name: string; content: string; relPath: string }>;
   presets: WorkspacePresetScript[];
+  client?: ClientExtensionManifestSpec;
   uiPanels: PluginUiPanelSpec[];
   settingsSchema: PluginSettingFieldSchema[];
   error?: string;

@@ -9,7 +9,7 @@ import { effectivePermissions, validateManifest } from './plugins/extensions/tra
 
 export type Files = Record<string, string | Buffer>;
 
-function relativeFile(raw: string) {
+export function relativeFile(raw: string) {
   const rel = raw.replaceAll('\\', '/');
   if (rel.split('/').some(segment => !segment || /[ .]$|[<>:"|?*\x00-\x1f]/.test(segment) ||
       /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(segment))) throw new Error('非法插件路径');
@@ -64,13 +64,36 @@ export function portableFiles(files: Files): Record<string, string> {
 // A replay-verified L2 capsule retains its tier, but its execution permissions
 // and static audit must be as strict as those of the L1 pure worker.
 function validateBundleManifest(manifest: PluginBundleManifest) {
+  if (manifest?.id?.toLowerCase() === '.dev') throw new Error('Reserved plugin directory');
+  if (manifest?.client !== undefined) {
+    const c = manifest.client;
+    const valid = (p: string) => typeof p === 'string' && relativeFile(p) === p && p !== 'plugin.json';
+    if (c?.execution !== 'trusted-main' || !valid(c.entry) ||
+        (c.style !== undefined && !valid(c.style)) ||
+        (c.hostApi !== undefined && typeof c.hostApi !== 'string'))
+      throw new Error('Invalid client extension manifest');
+  }
   if (!Array.isArray(manifest?.tools) || !manifest.tools.some(t => t?.tier === 'L2_CAPSULE'))
     return validateManifest(manifest);
   validateManifest({ ...manifest, tools: manifest.tools.map(t =>
     t.tier === 'L2_CAPSULE' ? { ...t, tier: 'L1_FRAGMENT' } : t) });
 }
 
-export function packageFiles(pkg: PortablePluginBundlePackage): Files {
+// Binary assets are local-only. A JSON import cannot opt into this path.
+const binaries = Symbol('local client assets');
+type LocalPackage = PortablePluginBundlePackage & { [binaries]?: Files };
+export function localPackage(manifest: PluginBundleManifest, raw: Files): LocalPackage {
+  const files: Record<string, string> = Object.create(null);
+  const assets: Files = Object.create(null);
+  for (const [name, data] of Object.entries(raw)) {
+    if (name === 'plugin.json') continue;
+    if (typeof data === 'string') files[name] = data;
+    else assets[name] = data;
+  }
+  return { format: 'o-agent-plugin-bundle/v2', exportedAt: new Date().toISOString(), manifest, files, [binaries]: assets };
+}
+
+export function packageFiles(pkg: LocalPackage): Files {
   if (!pkg || !['o-agent-plugin-bundle/v1', 'o-agent-plugin-bundle/v2'].includes(pkg.format))
     throw new Error('无效的插件包格式');
   validateBundleManifest(pkg.manifest);
@@ -82,6 +105,12 @@ export function packageFiles(pkg: PortablePluginBundlePackage): Files {
     if (typeof value !== 'string' || names.has(rel.toLowerCase())) throw new Error('重复路径或文件格式无效');
     names.add(rel.toLowerCase());
     files[rel] = value;
+  }
+  for (const [name, data] of Object.entries(pkg[binaries] ?? {})) {
+    const rel = relativeFile(name);
+    if (names.has(rel.toLowerCase())) throw Error('Duplicate asset');
+    names.add(rel.toLowerCase());
+    files[rel] = data;
   }
   return files;
 }
@@ -97,6 +126,10 @@ export function prepare(files: Files, sourceDir: string): InternalBundleRecord {
     if (typeof text !== 'string') throw new Error('缺少 UTF-8 插件文件：' + name);
     return text;
   };
+  if (manifest.client) {
+    file(manifest.client.entry);
+    if (manifest.client.style) file(manifest.client.style);
+  }
   const toolSources = (manifest.tools ?? []).map(spec => {
     const sourceCode = file(spec.entry);
     const audit = auditCapabilitySource(sourceCode, spec.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT');
@@ -121,6 +154,7 @@ export class BundleArchive {
 
   root(id: string) {
     const dir = sanitizeDirName(id);
+    if (dir.toLowerCase() === '.dev') throw new Error('Reserved plugin directory');
     if (this.dao.pluginIds().some(other => other !== id && sanitizeDirName(other).toLowerCase() === dir.toLowerCase()))
       throw new Error('插件目录名称冲突');
     return path.join(this.pluginsRootDir, dir);

@@ -17,6 +17,7 @@ import type { MountedUiPanelView } from '@harness/api-contracts';
 import type { ChatSession, CloudLinkStatus, HealthInfo, RuntimeNodeInfo } from '../../api';
 import type { PageKey, RightDrawerTab } from '../../state/useWorkbenchUI';
 import { TopbarPluginWidgets } from '../plugins/PluginSlotHost';
+import { ExtensionOutlet } from '../../extensions/ExtensionOutlet';
 
 const SESSION_STATUS_BADGE: Partial<Record<ChatSession['status'], { label: string; className: string }>> = {
   running: { label: '运行中', className: 'bg-zinc-900/8 text-zinc-700 dark:bg-zinc-100/12 dark:text-zinc-200' },
@@ -97,9 +98,13 @@ export function TopBar({
   }
 
   return (
-    <header className="oa-header-surface min-h-12 py-1 flex-wrap px-3.5 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-white/90 dark:bg-[#111114]/90 backdrop-blur-xs">
+    <header
+      data-oa-region="topbar"
+      className="oa-header-surface min-h-12 py-1 flex-wrap px-3.5 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-white/90 dark:bg-[#111114]/90 backdrop-blur-xs"
+    >
       {/* Left: Sidebar toggle + Session context */}
-      <div className="flex items-center gap-2 min-w-0">
+      <div data-oa-region="topbar-left" className="flex items-center gap-2 min-w-0">
+        <ExtensionOutlet region="topbar-left" position="before" />
         <button
           type="button"
           onClick={onToggleSidebar}
@@ -306,6 +311,7 @@ export function TopBar({
             </span>
           </div>
         )}
+        <ExtensionOutlet region="topbar-actions" position="after" className="inline-flex items-center gap-1.5" />
       </div>
     </header>
   );

@@ -16,6 +16,9 @@ import { useActiveSession } from './state/useActiveSession';
 import { useMountedUiPanels } from './state/useMountedUiPanels';
 import { useAppearance } from './state/useAppearance';
 import { loadNotificationSettings } from './utils/notifications';
+import { extensionRuntime } from './extensions/runtime';
+import { useExtensionRegistry } from './extensions/useExtensionRegistry';
+import { ImperativeExtensionView } from './extensions/ExtensionOutlet';
 import type { MountedUiPanelView } from '@harness/api-contracts';
 
 const ToolsPage = lazy(() => import('./views/ToolsPage').then((m) => ({ default: m.ToolsPage })));
@@ -44,6 +47,7 @@ export default function App() {
   const data = useGlobalData(ui.maybePromptOnboarding);
   const uiPanels = useMountedUiPanels(data.initialLoaded && !data.authLocked);
   const appear = useAppearance(data.initialLoaded && !data.authLocked);
+  const extSnapshot = useExtensionRegistry();
   const sess = useActiveSession({
     health: data.health,
     nodes: data.nodes,
@@ -66,8 +70,48 @@ export default function App() {
   useEffect(() => {
     if (data.initialLoaded && !data.authLocked) {
       void loadNotificationSettings();
+      extensionRuntime.start();
     }
   }, [data.initialLoaded, data.authLocked]);
+
+  useEffect(() => {
+    extensionRuntime.setHostAdapters({
+      getDark: () => ui.dark,
+      toggleDark: () => ui.setDark((d) => !d),
+      getActiveSession: () => sess.activeSession,
+      getRuntimeKind: () => data.health?.runtime.kind ?? 'local',
+      toast: ui.showToast,
+      openWorkspaceFile: ui.openWorkspaceFile,
+      requestChatPrompt: handlePluginRequestChatPrompt,
+    });
+  }, [
+    ui.dark,
+    ui.setDark,
+    sess.activeSession,
+    data.health?.runtime.kind,
+    ui.showToast,
+    ui.openWorkspaceFile,
+    handlePluginRequestChatPrompt,
+  ]);
+
+  useEffect(() => {
+    extensionRuntime.emitWorkbenchEvent('theme:change', { dark: ui.dark });
+  }, [ui.dark]);
+
+  useEffect(() => {
+    extensionRuntime.emitWorkbenchEvent('session:change', { session: sess.activeSession });
+  }, [sess.activeSession]);
+
+  useEffect(() => {
+    extensionRuntime.emitWorkbenchEvent('page:change', { page: ui.page });
+  }, [ui.page]);
+
+  useEffect(() => {
+    if (!sess.activeSession?.id) return;
+    extensionRuntime.emitWorkbenchEvent(sess.streaming ? 'stream:start' : 'stream:end', {
+      sessionId: sess.activeSession.id,
+    });
+  }, [sess.streaming, sess.activeSession?.id]);
 
   useEffect(() => {
     const onFocusSession = (event: Event) => {
@@ -113,6 +157,19 @@ export default function App() {
         ) ?? null
       : null;
 
+  const activeClientExtSidebarPage =
+    ui.page === 'plugin' && ui.activePluginPage?.pluginId.startsWith('ext:')
+      ? extSnapshot.sidebarPages.find(
+          (ep) =>
+            `ext:${ep.extensionId}` === ui.activePluginPage!.pluginId &&
+            ep.id === ui.activePluginPage!.panelId,
+        ) ?? null
+      : null;
+
+  const hasWallpaperExtensionMount = extSnapshot.mounts.some(
+    (m) => m.region === 'background' && m.extensionId === 'oa.wallpaper',
+  );
+
   function handleClickTopbarWidget(widget: MountedUiPanelView) {
     const key = `${widget.pluginId}:${widget.panelId}`;
     setOpenTopbarWidgetKey((prev) => (prev === key ? null : key));
@@ -123,7 +180,42 @@ export default function App() {
       <WorkbenchShell
         sidebarOpen={ui.sidebarOpen}
         onCloseSidebar={() => ui.setSidebarOpen(false)}
-        backgroundLayer={<WallpaperLayer appearance={appear.appearance} dark={ui.dark} />}
+        dark={ui.dark}
+        backgroundLayer={
+          !hasWallpaperExtensionMount && !extSnapshot.safeMode ? (
+            <WallpaperLayer appearance={appear.appearance} dark={ui.dark} />
+          ) : undefined
+        }
+        banner={
+          extSnapshot.safeMode ? (
+            <div className="px-4 py-2 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200 shrink-0">
+              <span>
+                安全模式已启用：{extSnapshot.safeModeReason || '用户前端扩展与自定义样式已暂停'}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => ui.setPage('settings')}
+                  className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition"
+                >
+                  管理扩展
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url = new URL(window.location.href);
+                    url.searchParams.delete('safe-mode');
+                    url.searchParams.delete('safeMode');
+                    window.location.href = url.toString();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium hover:opacity-90 transition"
+                >
+                  退出安全模式
+                </button>
+              </div>
+            </div>
+          ) : undefined
+        }
         draggingOver={draggingOver && ui.page === 'chat'}
         onDragOver={handleDragOver}
         onDragLeave={(e) => {
@@ -174,7 +266,7 @@ export default function App() {
             timelineOpen={ui.timelineOpen}
             topbarWidgets={topbarWidgets}
             activeTopbarWidgetKey={activeTopbarWidget ? openTopbarWidgetKey : null}
-            activePluginTitle={activeSidebarPlugin?.title ?? null}
+            activePluginTitle={activeSidebarPlugin?.title ?? activeClientExtSidebarPage?.title ?? null}
             onToggleSidebar={() => ui.setSidebarOpen((v) => !v)}
             onOpenDrawerTab={ui.openDrawerTab}
             onManageBranch={() => {
@@ -211,7 +303,14 @@ export default function App() {
               />
             )}
             {ui.page === 'plugin' && (
-              activeSidebarPlugin ? (
+              activeClientExtSidebarPage ? (
+                <div className="flex-1 flex flex-col min-h-0 p-4 overflow-y-auto">
+                  <ImperativeExtensionView
+                    renderKey={activeClientExtSidebarPage.key}
+                    render={activeClientExtSidebarPage.render}
+                  />
+                </div>
+              ) : activeSidebarPlugin ? (
                 <div className="flex-1 flex flex-col min-h-0">
                   <PluginSlotHost
                     panel={activeSidebarPlugin}

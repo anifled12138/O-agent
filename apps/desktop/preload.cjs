@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('oDesktop', {
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', url),
   getInfo: () => ipcRenderer.invoke('desktop:info'),
   notify: (payload) => ipcRenderer.invoke('desktop:notify', payload),
+  reportBootPhase: (phase, meta) => ipcRenderer.invoke('desktop:report-boot-phase', { phase, meta }),
 });
 
 // Forward only the command. The existing trusted picker supplies the path.

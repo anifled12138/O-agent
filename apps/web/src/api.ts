@@ -6,6 +6,8 @@ export { DEFAULT_PERMISSION_PROFILE, PERMISSION_PROFILES, type PermissionProfile
 export interface DesktopBridge {
   isDesktop: boolean;
   platform: string;
+  safeMode?: boolean;
+  safeModeReason?: string;
   pickDirectory: () => Promise<string | null>;
   pickFile?: (options?: {
     title?: string;
@@ -15,6 +17,7 @@ export interface DesktopBridge {
   openExternal: (url: string) => Promise<boolean>;
   getInfo: () => Promise<{ isDesktop: boolean; platform: string; dataDir: string; port: number }>;
   notify?: (payload: { title: string; body: string; sessionId?: string; silent?: boolean }) => Promise<boolean>;
+  reportBootPhase?: (phase: string, meta?: Record<string, unknown>) => Promise<void>;
 }
 
 declare global {

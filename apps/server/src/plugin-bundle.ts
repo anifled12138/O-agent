@@ -274,6 +274,11 @@ export class PluginBundleManager {
     });
   }
 
+  async checkedBundle(id: string) {
+    const rec = this.versions.runtime.requireBundle(id);
+    return this.versions.archive.checked(this.dao.version(id, rec.manifest.version));
+  }
+
   async importBundle(pkg: PortablePluginBundlePackage): Promise<LoadedPluginBundleView> {
     const result = await this.installVersion(pkg);
     if (result.status === 'active') return result.bundle;

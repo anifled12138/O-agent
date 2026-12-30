@@ -6,5 +6,6 @@ export * from './memory.js';
 export * from './a2a.js';
 export * from './eval.js';
 export * from './ui-plugins.js';
+export * from './client-extensions.js';
 export * from './plugin-lifecycle.js';
 export * from './ops.js';

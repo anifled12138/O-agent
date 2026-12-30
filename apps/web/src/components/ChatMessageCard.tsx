@@ -26,6 +26,7 @@ import { copyTextToClipboard } from '../utils/clipboard';
 import { DiffViewer } from './DiffViewer';
 import { UiArtifactCard } from './UiArtifactCard';
 import { PluginSlotHost } from './plugins/PluginSlotHost';
+import { MessageDecorators } from '../extensions/MessageDecorators';
 
 function formatDurationCompact(ms?: number): string {
   if (ms === undefined || ms < 0) return '';
@@ -581,7 +582,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   if (message.role === 'user') {
     const attachments = message.attachments ?? [];
     return (
-      <div className="group flex flex-col items-end gap-1.5">
+      <div data-oa-region="chat-message" data-role="user" className="group flex flex-col items-end gap-1.5">
+        <MessageDecorators message={message} position="before-content" dark={Boolean(pluginCtx?.dark)} />
         {editing ? (
           <div className="w-full max-w-[85%] rounded-2xl border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-900 p-3 space-y-2 shadow-sm">
             <textarea
@@ -649,6 +651,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-100/95 dark:bg-zinc-800/85 border border-zinc-200/80 dark:border-zinc-700/70 text-zinc-900 dark:text-zinc-100 px-4 py-2.5 text-[14px] leading-relaxed shadow-2xs whitespace-pre-wrap">
               {message.content}
             </div>
+            <MessageDecorators message={message} position="after-content" dark={Boolean(pluginCtx?.dark)} />
             <div className="flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
               <ActionIconButton
                 label={copied ? '已复制' : '复制'}
@@ -681,7 +684,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   }
 
   return (
-    <div className="group flex flex-col gap-2.5">
+    <div data-oa-region="chat-message" data-role="assistant" className="group flex flex-col gap-2.5">
+      <MessageDecorators message={message} position="before-content" dark={Boolean(pluginCtx?.dark)} />
       {message.reasoning && (
         <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/75 dark:bg-zinc-900/50 text-xs">
           <button
@@ -768,6 +772,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           </span>
         ) : null}
       </div>
+
+      <MessageDecorators message={message} position="after-content" dark={Boolean(pluginCtx?.dark)} />
 
       {!isStreaming && (
         <div className="flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs text-zinc-400">

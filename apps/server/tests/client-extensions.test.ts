@@ -1,0 +1,258 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { mkdtemp, readFile, rm, writeFile, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { existsSync } from 'node:fs';
+import { chromium } from 'playwright-core';
+import { tmpdir } from 'node:os';
+import { HarnessServerApp } from '../src/app.js';
+import { clientManifest } from '../src/plugins/builtin-wallpaper-extension.js';
+import { digest, snapshot } from '../src/plugin-bundle-archive.js';
+import type { ClientExtensionListResponse, ClientExtensionTicketResponse, ClientExtensionView } from '@harness/protocol';
+
+let server: HarnessServerApp;
+let dir: string;
+const token = 'test-private-client-extensions';
+const root = '/api/v2/client-extensions';
+const id = 'oa.wallpaper';
+const wp = '/' + id;
+async function start(runtimeKind: 'local' | 'cloud' = 'local') {
+  server = new HarnessServerApp({ dataDir: dir, runtimeKind, runtimeId: 'extensions-test', runtimeName: 'Test',
+    authToken: token, masterSecret: 'test-master-secret-long-enough-0000' });
+  await server.init();
+}
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'client-runtime-'));
+  await start();
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await server.shutdown();
+  await rm(dir, { recursive: true, force: true });
+});
+const api = (route: string, method = 'GET', data?: unknown) => server.app.request(root + route, {
+  method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+  body: data === undefined ? undefined : JSON.stringify(data),
+});
+async function json<T = unknown>(route: string, method = 'GET', data?: unknown) {
+  const response = await api(route, method, data);
+  const body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(200);
+  return body as T;
+}
+const ticket = (route = wp): Promise<ClientExtensionTicketResponse> => json(route + '/ticket', 'POST');
+const list = (): Promise<ClientExtensionListResponse> => json('');
+const current = async () => (await list()).extensions.find(v => v.id === id)!;
+const dev = () => json<{ devDir: string; extension: ClientExtensionView }>(wp + '/fork-dev', 'POST');
+
+it('serves a private, revision-bound builtin module without API credentials and revokes grants', async () => {
+  expect(await current()).toMatchObject({ activeSource: 'builtin', enabled: true, trusted: true, hasBuiltin: true });
+  const t = await ticket();
+  expect(t.entryUrl).toBe('/ext-client/' + t.ticket + '/' + t.moduleRevision + '/client/entry.mjs');
+  const mod = await server.app.request(t.entryUrl);
+  expect(mod.status).toBe(200);
+  expect(mod.headers.get('content-type')).toBe('text/javascript; charset=utf-8');
+  expect(mod.headers.get('cache-control')).toBe('private, max-age=3600');
+  expect(mod.headers.get('x-content-type-options')).toBe('nosniff');
+  const code = await mod.text();
+  expect(code).toContain('export async function activate(ctx)');
+  expect(code).not.toContain(token);
+  expect((await server.app.request(t.styleUrl!)).headers.get('content-type')).toContain('text/css');
+  for (const url of [t.entryUrl.replace(t.ticket, 'unknown'), t.entryUrl.replace(t.moduleRevision, t.styleRevision),
+    t.entryUrl.replace('entry.mjs', '..%2Fplugin.json'), t.entryUrl.replace('client/entry.mjs', 'plugin.json')])
+    expect((await server.app.request(url)).status).toBe(404);
+  for (const key of ['enabled', 'trusted']) {
+    const old = await ticket();
+    await json(wp + '/dev', 'PUT', { [key]: false });
+    expect((await api(wp + '/ticket', 'POST')).status).toBe(403);
+    await json(wp + '/dev', 'PUT', { [key]: true });
+    expect((await server.app.request(old.entryUrl)).status).toBe(404);
+  }
+});
+
+it('watches helper edits and CSS independently, retaining immutable ticket bytes', async () => {
+  const { devDir, extension } = await dev();
+  expect(devDir).toBe(path.join(dir, 'plugins', '.dev', id));
+  expect(extension.activeSource).toBe('dev');
+  const helper = path.join(devDir, 'client/helper.mjs');
+  await writeFile(helper, 'export default 1');
+  await vi.waitFor(async () => expect((await current()).moduleRevision).not.toBe(extension.moduleRevision));
+  const first = await ticket();
+  const css = path.join(devDir, 'client/style.css');
+  const original = await readFile(css, 'utf8');
+  await writeFile(css, '.new{}');
+  await vi.waitFor(async () => expect((await current()).styleRevision).not.toBe(first.styleRevision));
+  const second = await ticket();
+  expect(second.revision).not.toBe(first.revision);
+  expect(second.moduleRevision).toBe(first.moduleRevision);
+  expect(await (await server.app.request(first.styleUrl!)).text()).toBe(original);
+  await writeFile(helper, 'export default 2');
+  await vi.waitFor(async () => expect((await current()).moduleRevision).not.toBe(second.moduleRevision));
+  const read = async (t: ClientExtensionTicketResponse) =>
+    (await server.app.request(t.entryUrl.replace('entry.mjs', 'helper.mjs'))).text();
+  expect(await read(first)).toBe('export default 1');
+  expect(await read(await ticket())).toBe('export default 2');
+});
+
+it('publishes verified archives, preserves dev bytes and restores explicit installed trust after restart', async () => {
+  const { devDir } = await dev();
+  await writeFile(path.join(devDir, 'client/test.png'), Buffer.from([255, 0, 128]));
+  const publish = () => json<{ version: string }>(wp + '/publish-dev', 'POST');
+  expect((await publish()).version).toBe('1.0.0');
+  expect((await publish()).version).toBe('1.0.1');
+  expect(await current()).toMatchObject({ activeSource: 'installed', devEnabled: false, trusted: false, hasDev: true });
+  expect((await api(wp + '/ticket', 'POST')).status).toBe(403);
+  await json(wp + '/dev', 'PUT', { trusted: true });
+  await server.shutdown();
+  await writeFile(path.join(devDir, 'client/entry.mjs'), 'different');
+  await start();
+  expect(await current()).toMatchObject({ activeSource: 'installed', devEnabled: false, trusted: true, hasDev: true });
+  const selected = server.pluginBundleManager.getBundle(id)!;
+  expect(selected.version).toBe('1.0.1');
+  expect(digest(await snapshot(selected.sourceDir))).toBe(server.store.plugins.version(id, selected.version).digestSha256);
+  const t = await ticket();
+  expect(await (await server.app.request(t.entryUrl)).text()).toContain('activate(ctx)');
+  expect(Buffer.from(await (await server.app.request(t.entryUrl.replace('entry.mjs', 'test.png'))).arrayBuffer()))
+    .toEqual(Buffer.from([255, 0, 128]));
+  await json(wp + '/dev', 'DELETE');
+  expect((await current()).hasDev).toBe(false);
+  await expect(stat(devDir)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('rejects stale generations independently for each boot and retains failure details', async () => {
+  const report = { clientId: 'browser', bootId: 'boot', generation: 2, source: 'builtin', phase: 'degraded',
+    attemptedRevision: 'new', appliedRevision: 'previous', lastError: { message: 'activation failed' } };
+  const send = (patch = {}) => api(wp + '/report', 'POST', { ...report, ...patch });
+  expect((await send()).status).toBe(200);
+  expect((await send({ generation: 1 })).status).toBe(409);
+  expect((await send({ phase: 'made-up' })).status).toBe(400);
+  expect((await send({ generation: 1, bootId: 'new' })).status).toBe(200);
+  expect((await current()).reports[0]).toMatchObject({ ...report, online: true, reportedAt: expect.any(String) });
+});
+
+it('streams an immediate snapshot, changes, disabling and removal', async () => {
+  const reader = (await api('/events')).body!.getReader();
+  const event = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).replace(/^data: /, ''));
+  const initial = await event();
+  expect(initial.type).toBe('snapshot');
+  expect(initial.extensions[0].id).toBe(id);
+  await json('/scaffold', 'POST', { id: 'test.dev', name: 'Dev' });
+  expect(await event()).toMatchObject({ type: 'changed', seq: initial.seq + 1, extension: { trusted: true } });
+  await json('/test.dev/dev', 'PUT', { enabled: false });
+  expect((await event()).type).toBe('disabled');
+  await json('/test.dev/dev', 'DELETE');
+  expect((await event()).type).toBe('removed');
+  await reader.cancel();
+});
+
+it('requires explicit cloud dev trust and restores builtin on deletion', async () => {
+  await server.shutdown();
+  await start('cloud');
+  expect((await dev()).extension.trusted).toBe(false);
+  expect((await api(wp + '/ticket', 'POST')).status).toBe(403);
+  await json(wp + '/dev', 'PUT', { trusted: true });
+  const granted = await ticket();
+  await json(wp + '/dev', 'DELETE');
+  expect((await server.app.request(granted.entryUrl)).status).toBe(404);
+  expect((await current()).activeSource).toBe('builtin');
+});
+
+it('rolls back fork and publish on a failed settings read-back', async () => {
+  const fail = () => vi.spyOn(server.store, 'setSetting').mockImplementationOnce(() => undefined);
+  fail();
+  expect((await api(wp + '/fork-dev', 'POST')).status).toBe(400);
+  await expect(stat(path.join(dir, 'plugins/.dev', id))).rejects.toMatchObject({ code: 'ENOENT' });
+  await dev();
+  vi.restoreAllMocks();
+  const set = server.store.setSetting.bind(server.store);
+  vi.spyOn(server.store, 'setSetting').mockImplementation((k, value) => {
+    if (k !== 'client_extensions_state') set(k, value);
+  });
+  expect((await api(wp + '/publish-dev', 'POST')).status).toBe(400);
+  expect(server.pluginBundleManager.getBundle(id)).toBeUndefined();
+  expect((await current()).activeSource).toBe('dev');
+});
+
+it('validates client paths before archiving and reserves .dev', async () => {
+  for (const entry of ['../bad.mjs', '/absolute', 'client\\bad.mjs', 'client/../bad.mjs']) {
+    const manifest = clientManifest('invalid.path', 'Invalid', '');
+    manifest.client!.entry = entry;
+    await expect(server.pluginBundleManager.importBundle({ manifest, format: 'o-agent-plugin-bundle/v2',
+      files: {}, exportedAt: new Date().toISOString() })).rejects.toThrow();
+  }
+  expect((await api('/scaffold', 'POST', { id: '../escape', name: 'test' })).status).toBe(400);
+});
+
+it('does not transfer an installed grant to an upgrade or a local dev grant to cloud', async () => {
+  const manager = server.pluginBundleManager;
+  const install = (version: string) => manager.importBundle({
+    format: 'o-agent-plugin-bundle/v2', exportedAt: new Date().toISOString(),
+    manifest: { ...clientManifest(id, 'Installed', ''), version },
+    files: { 'client/entry.mjs': 'export const version = ' + JSON.stringify(version), 'client/style.css': '' },
+  });
+  await install('2.0.0');
+  expect(await current()).toMatchObject({ activeSource: 'installed', trusted: false });
+  await json(wp + '/dev', 'PUT', { trusted: true });
+  const before = await ticket();
+  await install('2.0.1');
+  expect((await current()).trusted).toBe(false);
+  expect((await server.app.request(before.entryUrl)).status).toBe(404);
+  await dev();
+  expect((await current()).trusted).toBe(true);
+  await server.shutdown();
+  await start('cloud');
+  expect(await current()).toMatchObject({ trusted: false, activeSource: 'dev' });
+});
+
+const browserPath = [process.env.HARNESS_BROWSER_PATH, 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', '/usr/bin/google-chrome', '/usr/bin/chromium']
+  .find(p => p && existsSync(p));
+
+it.runIf(browserPath)('activates the ticketed wallpaper in Chromium and persists slash-command changes', async () => {
+  const t = await ticket();
+  const file = path.join(dir, 'wallpaper.png');
+  await writeFile(file, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+  const browser = await chromium.launch({ executablePath: browserPath, headless: true, chromiumSandbox: true });
+  try {
+    const page = await browser.newPage();
+    await page.route('http://workbench.test/**', async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<main></main>' });
+      const res = await server.app.request(url.pathname + url.search, { method: req.method(),
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: req.postData() ?? undefined });
+      await route.fulfill({ status: res.status, headers: Object.fromEntries(res.headers),
+        body: Buffer.from(await res.arrayBuffer()) });
+    });
+    await page.goto('http://workbench.test/');
+    await page.evaluate(`(async () => {
+      const { activate } = await import(${JSON.stringify(t.entryUrl)});
+      const signal = new AbortController().signal;
+      const apiFetch = async (url, init) => (await fetch(url, init)).json();
+      await apiFetch('/api/v2/settings/appearance', { method: 'PUT',
+        body: JSON.stringify({ wallpaperEnabled: true, wallpaperPath: ${JSON.stringify(file)} }) });
+      await activate({ signal, source: 'builtin', host: { apiFetch, toast: console.log, capabilities: {} },
+        mount: (_, el) => { document.body.append(el); return () => el.remove(); },
+        onDispose() {}, addStyle() {}, setTokens: t => { window.tokens = t; return () => {}; },
+        addRootClass: cls => { document.documentElement.classList.add(cls); return () => document.documentElement.classList.remove(cls); },
+        registerSettingsTab: tab => tab.render(document.querySelector('main'), signal),
+        registerSlashCommand: cmd => { window.slash = cmd; }
+      });
+    })()`);
+    await page.evaluate("document.querySelector('.oa-wp-layer img').decode()");
+    expect(await page.locator('html.oa-has-wallpaper').count()).toBe(1);
+    expect(await page.getByText('自定义此扩展').count()).toBe(1);
+    await page.evaluate('window.slash.run()');
+    expect(await page.locator('.oa-wp-layer img').count()).toBe(0);
+    expect(server.store.getSetting('workbench_appearance', {})).toMatchObject({ wallpaperEnabled: false });
+  } finally { await browser.close(); }
+});
+
+it('keeps a standalone project discoverable but inactive after exiting dev mode', async () => {
+  await json('/scaffold', 'POST', { id: 'demo.local', name: 'Standalone' });
+  const off = await json<{ extension: ClientExtensionView }>('/demo.local/dev', 'PUT', { devEnabled: false });
+  expect(off.extension).toMatchObject({ hasDev: true, enabled: false, devEnabled: false });
+  expect((await api('/demo.local/ticket', 'POST')).status).toBe(403);
+  await json('/demo.local/dev', 'PUT', { devEnabled: true });
+  expect((await ticket('/demo.local')).source).toBe('dev');
+});

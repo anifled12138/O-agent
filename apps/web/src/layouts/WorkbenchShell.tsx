@@ -1,10 +1,13 @@
 import type { DragEvent, ReactNode } from 'react';
 import { Upload } from 'lucide-react';
+import { ExtensionOutlet } from '../extensions/ExtensionOutlet';
 
 export function WorkbenchShell({
   sidebarOpen,
   onCloseSidebar,
+  dark = false,
   backgroundLayer,
+  banner,
   sidebar,
   header,
   main,
@@ -16,7 +19,9 @@ export function WorkbenchShell({
 }: {
   sidebarOpen: boolean;
   onCloseSidebar: () => void;
+  dark?: boolean;
   backgroundLayer?: ReactNode;
+  banner?: ReactNode;
   sidebar: ReactNode;
   header: ReactNode;
   main: ReactNode;
@@ -27,8 +32,19 @@ export function WorkbenchShell({
   onDrop?: (e: DragEvent<HTMLDivElement>) => void;
 }) {
   return (
-    <div className="oa-shell-root relative h-screen w-screen overflow-hidden flex bg-white dark:bg-[#111114] text-zinc-900 dark:text-zinc-100 antialiased selection:bg-zinc-900/15 dark:selection:bg-zinc-100/20">
-      {backgroundLayer}
+    <div
+      data-oa-region="root"
+      className="oa-shell-root relative h-screen w-screen overflow-hidden flex bg-white dark:bg-[#111114] text-zinc-900 dark:text-zinc-100 antialiased selection:bg-zinc-900/15 dark:selection:bg-zinc-100/20"
+    >
+      {/* Semantic Background Region (host underlay + Open Client Extensions) */}
+      <div
+        data-oa-region="background"
+        className="fixed inset-0 z-0 pointer-events-none overflow-hidden"
+      >
+        {backgroundLayer}
+        <ExtensionOutlet region="background" position="before" dark={dark} />
+        <ExtensionOutlet region="background" position="after" dark={dark} />
+      </div>
 
       {sidebarOpen && (
         <>
@@ -41,9 +57,11 @@ export function WorkbenchShell({
       )}
 
       <div className="oa-stage-surface relative z-10 flex-1 flex flex-col min-w-0">
+        {banner}
         {header}
         <div className="flex-1 flex min-h-0 overflow-hidden">
           <main
+            data-oa-region="chat-stage"
             className="relative flex-1 flex flex-col min-w-0 overflow-y-auto"
             onDragOver={onDragOver}
             onDragLeave={onDragLeave}
@@ -61,6 +79,12 @@ export function WorkbenchShell({
           </main>
           {rightDrawer}
         </div>
+      </div>
+
+      {/* Semantic Overlay Region for floating widgets / clocks / notifications */}
+      <div data-oa-region="overlay" className="fixed inset-0 z-30 pointer-events-none">
+        <ExtensionOutlet region="overlay" position="before" dark={dark} />
+        <ExtensionOutlet region="overlay" position="after" dark={dark} />
       </div>
     </div>
   );

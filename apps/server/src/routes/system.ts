@@ -213,6 +213,7 @@ export function registerStaticWebRoutes(app: Hono, ctx: ServerRouteContext): voi
   if (ctx.config.webDistDir) {
     const index = serveStatic({ path: path.join(ctx.config.webDistDir, 'index.html') });
     app.get('/plugin-ui/*', c => c.text('Not found', 404));
+    app.get('/ext-client/*', c => c.text('Not found', 404));
     app.get('/appearance-media/*', c => c.text('Not found', 404));
     app.use('/*', serveStatic({ root: ctx.config.webDistDir }));
     app.get('*', async (c, next) => {

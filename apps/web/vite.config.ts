@@ -30,6 +30,8 @@ export default defineConfig({
       '/.well-known/agent-card.json': backend,
       '/plugin-ui/': backend,
       '/plugin-ui-sdk/': backend,
+      '/ext-client/': backend,
+      '/appearance-media/': backend,
       '/ws': {
         target: 'ws://127.0.0.1:8787',
         ws: true,

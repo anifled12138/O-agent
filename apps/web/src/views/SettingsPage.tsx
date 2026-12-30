@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, Archive, Bell, Clock, Cpu, KeyRound, Palette, Server } from 'lucide-react';
+import { Activity, Archive, Bell, Blocks, Clock, Cpu, KeyRound, Palette, Server } from 'lucide-react';
 import type { MountedUiPanelView } from '@harness/api-contracts';
 import {
   buildOrderedEnabledModels,
@@ -22,19 +22,26 @@ import { TriggersNotificationsPane } from '../components/settings/TriggersNotifi
 import { RuntimeOpsPane } from '../components/settings/RuntimeOpsPane';
 import { BackupMigrationPane } from '../components/settings/BackupMigrationPane';
 import { AppearancePane } from '../components/settings/AppearancePane';
+import { ClientExtensionsPane } from '../components/settings/ClientExtensionsPane';
 import { PluginSlotHost } from '../components/plugins/PluginSlotHost';
 import { resolvePluginIcon } from '../components/plugins/pluginIconMap';
+import { ImperativeExtensionView } from '../extensions/ExtensionOutlet';
+import { useExtensionRegistry } from '../extensions/useExtensionRegistry';
 
 type BuiltinSettingsSection =
   | 'models'
   | 'appearance'
+  | 'extensions'
   | 'devices'
   | 'automations'
   | 'notifications'
   | 'ops'
   | 'backup'
   | 'eval';
-type SettingsSection = BuiltinSettingsSection | `plugin:${string}:${string}`;
+type SettingsSection =
+  | BuiltinSettingsSection
+  | `plugin:${string}:${string}`
+  | `ext:${string}`;
 
 export function SettingsPage({
   providers,
@@ -82,6 +89,7 @@ export function SettingsPage({
   const [section, setSection] = useState<SettingsSection>('models');
   const [mode, setMode] = useState<ProviderSidebarMode>(providers.length > 0 ? 'overview' : 'create');
   const [selectedId, setSelectedId] = useState<string | null>(providers[0]?.id ?? null);
+  const extSnapshot = useExtensionRegistry();
 
   const totalEnabledModels = useMemo(
     () => buildOrderedEnabledModels(providers, modelOrder).length,
@@ -103,16 +111,22 @@ export function SettingsPage({
   const activePluginSettingsPanel = section.startsWith('plugin:')
     ? settingsPanels.find((p) => `plugin:${p.pluginId}:${p.panelId}` === section) ?? null
     : null;
+  const activeClientExtTab = section.startsWith('ext:')
+    ? extSnapshot.settingsTabs.find((t) => `ext:${t.key}` === section) ?? null
+    : null;
 
   useEffect(() => {
     if (section.startsWith('plugin:') && !activePluginSettingsPanel) {
       setSection('models');
+    } else if (section.startsWith('ext:') && !activeClientExtTab) {
+      setSection('models');
     }
-  }, [section, activePluginSettingsPanel]);
+  }, [section, activePluginSettingsPanel, activeClientExtTab]);
 
   const navItems: Array<{ id: BuiltinSettingsSection; label: string; icon: typeof KeyRound }> = [
     { id: 'models', label: '模型', icon: KeyRound },
     { id: 'appearance', label: '外观', icon: Palette },
+    { id: 'extensions', label: '扩展', icon: Blocks },
     { id: 'devices', label: '设备', icon: Server },
     { id: 'automations', label: '定时', icon: Clock },
     { id: 'notifications', label: '通知', icon: Bell },
@@ -122,7 +136,7 @@ export function SettingsPage({
   ];
 
   return (
-    <div className="max-w-5xl w-full mx-auto px-6 py-7 space-y-6">
+    <div data-oa-region="settings" className="max-w-5xl w-full mx-auto px-6 py-7 space-y-6">
       {/* Header + Clean Section Switcher */}
       <div className="space-y-3">
         <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">设置</h1>
@@ -143,6 +157,26 @@ export function SettingsPage({
               {label}
             </button>
           ))}
+
+          {extSnapshot.settingsTabs.map((tab) => {
+            const key: SettingsSection = `ext:${tab.key}`;
+            const Icon = resolvePluginIcon(tab.icon);
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setSection(key)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
+                  section === key
+                    ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                    : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {tab.title}
+              </button>
+            );
+          })}
 
           {settingsPanels.map((panel) => {
             const key: SettingsSection = `plugin:${panel.pluginId}:${panel.panelId}`;
@@ -233,6 +267,19 @@ export function SettingsPage({
             onToast={onToast}
           />
         )}
+
+      {/* Open Client Extensions Runtime Manager */}
+      {section === 'extensions' && <ClientExtensionsPane onToast={onToast} />}
+
+      {/* Extension-Contributed Native Settings Tab */}
+      {activeClientExtTab && (
+        <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white/95 dark:bg-[#16161a]/95 p-5 min-h-[360px] flex flex-col">
+          <ImperativeExtensionView
+            renderKey={activeClientExtTab.key}
+            render={activeClientExtTab.render}
+          />
+        </div>
+      )}
 
       {/* Connected Devices & Cloud Tunnel Panel */}
       {section === 'devices' && (

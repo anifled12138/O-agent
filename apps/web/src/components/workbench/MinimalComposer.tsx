@@ -28,6 +28,8 @@ import {
 } from '../../api';
 import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
 import type { CompactSavingsView } from '../../state/useActiveSession';
+import { ExtensionOutlet } from '../../extensions/ExtensionOutlet';
+import { useExtensionRegistry } from '../../extensions/useExtensionRegistry';
 
 const BUDGET_PRESETS = [
   { id: 'economy', label: '经济', ratio: 65, title: '65% 时自动压缩，优先控制 Token 消耗' },
@@ -142,6 +144,7 @@ export function MinimalComposer({
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [compactFocus, setCompactFocus] = useState('');
   const [compactOpen, setCompactOpen] = useState(false);
+  const extSnapshot = useExtensionRegistry();
 
   const orderedModels = useMemo(
     () => buildOrderedEnabledModels(providers, modelOrder),
@@ -187,16 +190,27 @@ export function MinimalComposer({
   }, [input]);
 
   // Detect "/" slash command mode when input starts with "/" and has no whitespace
+  const allSlashCommands = useMemo<Array<SlashCommandItem & { extRun?: () => void | Promise<void> }>>(() => {
+    const extItems = extSnapshot.slashCommands.map((c) => ({
+      id: `ext:${c.key}`,
+      command: c.command.startsWith('/') ? c.command : `/${c.command}`,
+      label: c.label,
+      description: c.description,
+      extRun: () => c.run(),
+    }));
+    return [...SLASH_COMMANDS, ...extItems];
+  }, [extSnapshot.slashCommands]);
+
   const slashMatches = useMemo(() => {
     if (!input.startsWith('/') || /\s/.test(input)) return [];
     const q = input.slice(1).toLowerCase();
-    return SLASH_COMMANDS.filter(
+    return allSlashCommands.filter(
       (c) =>
         c.id.includes(q) ||
         c.command.toLowerCase().includes(q) ||
         c.label.toLowerCase().includes(q),
     );
-  }, [input]);
+  }, [input, allSlashCommands]);
 
   // Detect "@" mention token at the end of input
   const mentionQuery = useMemo(() => {
@@ -262,9 +276,13 @@ export function MinimalComposer({
     textareaRef.current?.focus();
   }
 
-  function applySlash(cmd: SlashCommandItem) {
+  function applySlash(cmd: SlashCommandItem & { extRun?: () => void | Promise<void> }) {
     onInputChange('');
-    onRunSlashCommand(cmd.id);
+    if (cmd.extRun) {
+      void cmd.extRun();
+    } else {
+      onRunSlashCommand(cmd.id);
+    }
     textareaRef.current?.focus();
   }
 
@@ -401,7 +419,10 @@ export function MinimalComposer({
         )}
 
         {/* Composer Card */}
-        <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#17171b] shadow-sm focus-within:border-zinc-400 dark:focus-within:border-zinc-600 transition p-3">
+        <div
+          data-oa-region="composer"
+          className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#17171b] shadow-sm focus-within:border-zinc-400 dark:focus-within:border-zinc-600 transition p-3"
+        >
           {(attachments.length > 0 || uploading) && (
             <div className="flex flex-wrap items-center gap-2 pb-2.5 mb-2 border-b border-zinc-100 dark:border-zinc-800/80">
               {attachments.map((att) => (
@@ -456,7 +477,8 @@ export function MinimalComposer({
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-1 border-t border-zinc-100 dark:border-zinc-800/80">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div data-oa-region="composer-toolbar" className="flex flex-wrap items-center gap-1.5">
+              <ExtensionOutlet region="composer-toolbar" position="before" />
               <input
                 ref={fileInputRef}
                 type="file"
@@ -489,6 +511,7 @@ export function MinimalComposer({
               />
 
               <PermissionSelector value={permissionProfile} onChange={onChangePermission} />
+              <ExtensionOutlet region="composer-toolbar" position="after" />
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -564,8 +587,9 @@ export function MinimalComposer({
         </div>
 
         {/* Clean Micro Telemetry Strip (zero middle dots) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 pt-1.5 text-[11px] text-zinc-400">
+        <div data-oa-region="composer-telemetry" className="flex flex-wrap items-center justify-between gap-2 px-1.5 pt-1.5 text-[11px] text-zinc-400">
           <div className="flex items-center gap-3 tabular-nums">
+            <ExtensionOutlet region="composer-telemetry" position="before" />
             <span>{runtimeKind === 'cloud' ? '云端' : '本机'}</span>
             {workspaceContext.rulesFile && (
               <span

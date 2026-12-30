@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { ChatSession } from '../../api';
 import type { PageKey, RightDrawerTab } from '../../state/useWorkbenchUI';
+import { useExtensionRegistry } from '../../extensions/useExtensionRegistry';
 
 interface PaletteAction {
   id: string;
@@ -51,6 +52,7 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState('');
   const [idx, setIdx] = useState(0);
+  const extSnapshot = useExtensionRegistry();
 
   useEffect(() => {
     if (open) {
@@ -71,6 +73,16 @@ export function CommandPalette({
       { id: 'nav-settings', group: '页面', label: '设置', icon: Settings, run: () => onSelectPage('settings') },
       { id: 'toggle-theme', group: '外观', label: dark ? '浅色主题' : '深色主题', icon: dark ? Sun : Moon, run: onToggleDark },
       { id: 'onboarding', group: '外观', label: '快速引导', icon: Compass, run: onOpenOnboarding },
+      ...extSnapshot.paletteCommands.map((cmd) => ({
+        id: `ext-${cmd.key}`,
+        group: '扩展命令',
+        label: cmd.title,
+        hint: cmd.subtitle,
+        icon: Terminal,
+        run: () => {
+          void cmd.run();
+        },
+      })),
     ];
 
     const q = query.trim().toLowerCase();
@@ -112,6 +124,7 @@ export function CommandPalette({
     onOpenDrawerTab,
     onToggleDark,
     onOpenOnboarding,
+    extSnapshot.paletteCommands,
   ]);
 
   useEffect(() => {

@@ -1,3 +1,4 @@
+import { registerClientExtensions } from '../plugins/client-extension-service.js';
 import { redact } from '../store-ops.js';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -61,6 +62,7 @@ function view(bundle: LoadedPluginBundleView): MountedUiPanelView[] {
 }
 
 export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
+  registerClientExtensions(app, ctx);
   const { kernel, pluginBundleManager: manager, store } = ctx;
   const tickets = new Map<string, Ticket>();
   const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();

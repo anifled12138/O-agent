@@ -60,7 +60,7 @@ export class BundleLifecycle {
   async restore() {
     await directory(this.pluginsRootDir, true);
     for (const item of await fs.readdir(this.pluginsRootDir, { withFileTypes: true })) {
-      if (!item.isDirectory()) continue;
+      if (!item.isDirectory() || item.name.toLowerCase() === '.dev') continue;
       const dir = path.join(this.pluginsRootDir, item.name);
       try {
         if ((await fs.readdir(dir)).includes('plugin.json')) await this.migrateDirectory(dir);
@@ -347,6 +347,7 @@ export class BundleLifecycle {
       tools: rec.toolSources.map((t) => t.spec.name),
       skills: rec.skills,
       presets: rec.presets,
+      client: rec.manifest.client,
       uiPanels: Array.isArray(rec.manifest.uiPanels) ? rec.manifest.uiPanels : [],
       settingsSchema: Array.isArray(rec.manifest.settingsSchema) ? rec.manifest.settingsSchema : [],
       error: rec.error,
