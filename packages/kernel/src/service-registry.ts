@@ -16,6 +16,8 @@ type ServiceListener = (event: ServiceChangeEvent) => void;
  */
 export class ServiceRegistry {
   private readonly services = new Map<string, { instance: unknown; scope: Scope }>();
+  private failures = 0;
+  get observerFailures() { return this.failures; }
   private readonly listeners = new Set<ServiceListener>();
 
   provide<T>(scope: Scope, name: string, instance: T): void {
@@ -75,9 +77,9 @@ export class ServiceRegistry {
   private notify(event: ServiceChangeEvent): void {
     for (const listener of [...this.listeners]) {
       try {
-        listener(event);
+        void Promise.resolve(listener(event)).catch(() => { this.failures++; });
       } catch {
-        // Isolate observer errors from service lifecycle
+        this.failures++;
       }
     }
   }

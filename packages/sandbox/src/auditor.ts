@@ -21,7 +21,15 @@ type Rule = keyof typeof messages;
 const globals = new Set(['globalThis', 'global', 'self', 'window']);
 const networkModules = new Set(['net', 'dgram', 'http', 'https', 'http2', 'tls']);
 const randomMethods = new Set(['randomUUID', 'getRandomValues', 'randomBytes']);
-const maxPolicyPrefix = 128;
+const restricted = new Set([...globals, 'this', 'Object', 'Reflect', 'Function', 'Array', 'Error',
+  'Promise', 'String', 'Number', 'Boolean', 'RegExp', 'Map', 'Set', 'Math', 'Date', 'Atomics',
+  'performance', 'crypto', 'module', 'broker', 'broker.http', 'JSON', 'Proxy']);
+const reflection = new Set(['getOwnPropertyDescriptors', 'getPrototypeOf', 'setPrototypeOf',
+  'construct', 'apply', 'defineProperty', 'defineProperties']);
+// Bound symbolic folding against exponential concatenation. Keep one extra
+// character to distinguish exact matches from prefixes of longer identifiers.
+const maxPolicyPrefix = Math.max(...[...restricted, ...reflection, ...randomMethods,
+  'getOwnPropertyDescriptor', 'node:child_process/', 'XMLHttpRequest'].map(key => key.length)) + 1;
 
 // A single in-memory JS file gives us public syntax diagnostics and lexical bindings.
 // Never resolve imports, load ambient declarations or read files on behalf of a candidate.
@@ -43,11 +51,27 @@ function parse(source: string) {
   return { file, program, diagnostic: program.getSyntacticDiagnostics(file)[0] };
 }
 
-function staticValues(checker: ts.TypeChecker) {
-  function initializer(node: ts.Identifier) {
-    const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
-    if (decl && ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent)
-      && (decl.parent.flags & ts.NodeFlags.Const)) return decl.initializer;
+function staticValues(checker: ts.TypeChecker, file: ts.SourceFile) {
+  const assignments = new Map<ts.Symbol, ts.Expression[]>();
+  function collect(node: ts.Node) {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        && ts.isIdentifier(node.left)) {
+      const symbol = checker.getSymbolAtLocation(node.left);
+      if (symbol) {
+        const values = assignments.get(symbol) ?? [];
+        values.push(node.right);
+        assignments.set(symbol, values);
+      }
+    }
+    ts.forEachChild(node, collect);
+  }
+  collect(file);
+  function initializers(node: ts.Identifier) {
+    const symbol = checker.getSymbolAtLocation(node);
+    if (!symbol) return [];
+    const decl = symbol.valueDeclaration;
+    const writes = assignments.get(symbol) ?? [];
+    return decl && ts.isVariableDeclaration(decl) && decl.initializer ? [decl.initializer, ...writes] : writes;
   }
 
   // Cache unknowns as well as values, including cycles. Only a short prefix can
@@ -65,8 +89,9 @@ function staticValues(checker: ts.TypeChecker) {
     if (ts.isStringLiteralLike(node)) return node.text;
     if (ts.isParenthesizedExpression(node)) return evalStaticString(node.expression);
     if (ts.isIdentifier(node)) {
-      const init = initializer(node);
-      return init && evalStaticString(init);
+      const values = initializers(node).map(evalStaticString);
+      return values.find(value => ['constructor', 'prototype', '__proto__'].includes(value ?? ''))
+        ?? (values.every(value => value === values[0]) ? values[0] : undefined);
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       const left = evalStaticString(node.left);
@@ -96,8 +121,9 @@ function staticValues(checker: ts.TypeChecker) {
     if (node.kind === ts.SyntaxKind.ThisKeyword) name = 'this';
     else if (ts.isParenthesizedExpression(node)) name = rootName(node.expression);
     else if (ts.isIdentifier(node)) {
-      const init = initializer(node);
-      name = init ? rootName(init) : node.text;
+      const roots = initializers(node).map(rootName);
+      name = roots.find(root => restricted.has(root ?? '')) ?? roots[0];
+      if (!checker.getSymbolAtLocation(node)?.declarations?.length || node.text === 'broker') name = node.text;
     } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       const owner = rootName(node.expression);
       if (globals.has(owner ?? '')) name = memberName(node);
@@ -112,7 +138,7 @@ function staticValues(checker: ts.TypeChecker) {
 }
 
 function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset: number) {
-  const { evalStaticString, memberName, rootName } = staticValues(checker);
+  const { evalStaticString, memberName, rootName } = staticValues(checker, file);
   const issues: StaticAuditIssue[] = [];
   const seen = new Set<string>();
 
@@ -151,17 +177,22 @@ function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset:
   }
 
   function checkMember(node: ts.Node, owner: string | undefined, name: string | undefined) {
-    if (name === undefined) return;
+    if (name === undefined) {
+      if (restricted.has(owner ?? '')) report(node, 'no-proto-pollution');
+      return;
+    }
+    if ((owner === 'Object' || owner === 'Reflect') && reflection.has(name)) report(node, 'no-proto-pollution');
+    if (name === 'prototype') report(node, 'no-proto-pollution');
     if (globals.has(owner ?? '') || (l1 && owner === 'this')) checkGlobal(node, name);
     if (l1 && owner === 'Reflect' && name === 'get') report(node, 'l1-no-reflection');
-    if (l1 && owner === 'Atomics' && name === 'wait') report(node, 'l1-no-wait');
+    if (l1 && owner === 'Atomics' && (name === 'wait' || name === 'waitAsync')) report(node, 'l1-no-wait');
     if (owner === 'module' && name === 'require') report(node, 'no-require');
     if (l1 && owner === 'broker.http' && name === 'fetch') report(node, 'l1-no-fetch');
     if (name === 'constructor' || name === '__proto__'
       || (name === 'setPrototypeOf' && (owner === 'Object' || owner === 'Reflect'))) {
       report(node, 'no-proto-pollution');
     }
-    if (l1 && ((owner === 'Math' && name === 'random')
+    if (l1 && ((owner === 'Math' && name === 'random') || (owner === 'performance' && name === 'timeOrigin')
       || ((owner === 'Date' || owner === 'performance') && name === 'now')
       || (owner === 'crypto' && randomMethods.has(name)))) {
       report(node, 'l1-no-nondeterminism');
@@ -222,7 +253,9 @@ function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset:
       const parent = node.parent;
       if (('name' in parent && parent.name === node && !ts.isShorthandPropertyAssignment(parent))
         || (ts.isBindingElement(parent) && parent.propertyName === node)) return;
-      checkGlobal(node, node.text);
+      const symbol = ts.isShorthandPropertyAssignment(parent)
+        ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
+      if (!symbol?.declarations?.length) checkGlobal(node, node.text);
     }
     ts.forEachChild(node, visit);
   }
@@ -240,6 +273,7 @@ export function auditCapabilitySource(
   function failure(rule: string, message: string, line?: number): StaticAuditReport {
     return { passed: false, scannedAt, issues: [{ severity: 'error', rule, message, line }] };
   }
+  // Pre-parse security policy for untrusted source on the host TypeScript parser.
   if (Buffer.byteLength(sourceCode, 'utf8') > 256 * 1024) {
     return failure('max-source-size', 'Capability source exceeds 256 KiB limit.');
   }

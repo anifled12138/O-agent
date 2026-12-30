@@ -53,6 +53,7 @@ it('rejects mixed DNS answers and undeclared secrets', async () => {
   );
   await expect(broker.httpsFetch('https://example.org')).rejects.toThrow(/non-public/);
   expect(request).not.toHaveBeenCalled();
+  expect(broker.getViolations()).toMatchObject([{resource:'http.fetch',reason:expect.stringContaining('non-public')}]);
   expect(broker.getDeclaredSecretsSnapshot()).toEqual({ one: 'test' });
   expect(() => broker.getSecret('two')).toThrow();
 });

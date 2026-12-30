@@ -36,6 +36,7 @@ describe('capability source audit', () => {
     'const k = "constructor"; { const k = "safe"; obj[k] }',
     'const k = "constructor"; function read(k) { return obj[k] }',
     'const key = "env"; obj[key];',
+    'function local(process, require, Object) { return process.env + require("fs") + Object.getPrototypeOf() }',
   ])('allows broker or ordinary data usage: %s', source => {
     expect(auditCapabilitySource(source, 'L3_RELEASE')).toMatchObject({ passed: true, issues: [] });
   });
@@ -64,6 +65,11 @@ describe('capability source audit', () => {
     ['const k = "safe"; { const k = "__proto__"; obj[k] }', 'no-proto-pollution'],
     ['const { constructor: ctor } = obj', 'no-proto-pollution'],
     ['({ __proto__: null })', 'no-proto-pollution'],
+    ['let obj; obj = Object; obj[input.key]', 'no-proto-pollution'],
+    ['var ref = Reflect; ref.apply(fn, {}, [])', 'no-proto-pollution'],
+    ['Object.getOwnPropertyDescriptors(input)', 'no-proto-pollution'],
+    ['Object.defineProperty(input, "x", {})', 'no-proto-pollution'],
+    ['Reflect.getPrototypeOf(input)', 'no-proto-pollution'],
     ['Object.setPrototypeOf(obj, null)', 'no-proto-pollution'],
     ['Reflect["setPrototypeOf"](obj, null)', 'no-proto-pollution'],
     ['Reflect.get(obj, "constructor")', 'no-proto-pollution'],
@@ -105,6 +111,8 @@ describe('capability source audit', () => {
     ['Math.random()', 'l1-no-nondeterminism'],
     ['Date.now()', 'l1-no-nondeterminism'],
     ['new Date()', 'l1-no-nondeterminism'],
+    ['performance.timeOrigin', 'l1-no-nondeterminism'],
+    ['Atomics.waitAsync(x, 0, 0)', 'l1-no-wait'],
     ['performance.now()', 'l1-no-nondeterminism'],
     ['crypto.randomUUID()', 'l1-no-nondeterminism'],
     ['crypto.getRandomValues(buf)', 'l1-no-nondeterminism'],

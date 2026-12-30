@@ -1,6 +1,5 @@
-import { promises as fs } from 'node:fs';
 import { posix as path } from 'node:path';
-import { filePath, readText } from './paths.js';
+import { readText } from './paths.js';
 import { family, language, sourceFiles } from './sources.js';
 import { scriptOutline, type Outline } from './outline.js';
 import { goOutline, pythonOutline, rustOutline } from './structured.js';
@@ -14,10 +13,10 @@ function outline(rel:string, text:string) {
   }
 }
 
-const scriptExts = ['.ts','.tsx','.mts','.js','.jsx','.mjs'];
+const scriptExts = ['.ts','.tsx','.mts','.js','.jsx','.mjs','.cjs','.cts'];
 function scriptTarget(files:Map<string,Outline>, base:string) {
-  const stem = base.replace(/\.(?:js|jsx|mjs)$/,'');
-  const extensions = base.endsWith('.mjs') ? ['.mts','.mjs'] : scriptExts;
+  const stem = base.replace(/\.(?:js|jsx|mjs|cjs)$/,'');
+  const extensions = base.endsWith('.mjs') ? ['.mts','.mjs'] : base.endsWith('.cjs') ? ['.cts','.cjs'] : scriptExts;
   return [base,...extensions.map(ext=>stem+ext),...scriptExts.map(ext=>base+'/index'+ext)]
     .find(file=>files.has(file));
 }
@@ -96,17 +95,26 @@ function targets(files:Map<string,Outline>, packages:ReturnType<typeof goPackage
   return result;
 }
 
-export async function repoMap(root:string, read?:(rel:string)=>void) {
-  const scan = await sourceFiles(root,200);
+export interface RepoMapOptions {
+  path?: string;
+  maxFiles?: number;
+  maxSymbolsPerFile?: number;
+  signal?: AbortSignal;
+}
+
+export async function repoMap(root:string, readOrOptions?:((rel:string)=>void) | RepoMapOptions, options:RepoMapOptions = {}) {
+  const read = typeof readOrOptions === 'function' ? readOrOptions : undefined;
+  if (typeof readOrOptions === 'object') options = readOrOptions;
+  const { path: start, maxFiles, maxSymbolsPerFile, signal } = options;
+  for (const limit of [maxFiles, maxSymbolsPerFile]) {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw Error('Expected a positive limit');
+  }
+  const scan = await sourceFiles(root, start, signal);
   const outlines = new Map<string,Outline>();
-  let truncated = scan.truncated;
   for (const rel of scan.files) {
-    const full = await filePath(root,rel);
-    if ((await fs.stat(full)).size > 512_000) { truncated = true; continue; }
+    signal?.throwIfAborted();
     read?.(rel);
-    const extracted = outline(rel,await readText(root,rel));
-    outlines.set(rel,extracted);
-    truncated ||= extracted.truncated;
+    outlines.set(rel, outline(rel, await readText(root,rel)));
   }
 
   const incoming = new Map<string,string[]>();
@@ -126,5 +134,11 @@ export async function repoMap(root:string, read?:(rel:string)=>void) {
     return {relPath,symbols,referencedByCount:sources.length,rank};
   });
   files.sort((a,b)=>b.rank-a.rank || a.relPath.localeCompare(b.relPath));
-  return {files,truncated};
+  const preview = files.slice(0, maxFiles).map(file => ({
+    ...file, symbols: file.symbols.slice(0, maxSymbolsPerFile),
+  }));
+  const truncated = preview.length < files.length || preview.some((f,i) => f.symbols.length < files[i].symbols.length);
+  return { files: preview, truncated, totalFiles: files.length,
+    artifactOutput: truncated ? JSON.stringify(files, null, 2) : undefined };
+
 }

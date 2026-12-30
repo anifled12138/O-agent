@@ -1,8 +1,9 @@
+import { Microkernel } from '@harness/kernel';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { LanguageService, repoMap } from '../src/index.js';
+import { LanguageService, repoMap, createLspPlugin } from '../src/index.js';
 import { detect } from '../src/rpc.js';
 
 let root:string;
@@ -101,11 +102,17 @@ pub async fn load() {}`,
 it('reports truncation and still resolves imports after the symbol limit',async()=>{
   await fixture({'many.ts':Array.from({length:41},(_,i)=>'export const x'+i+' = 0;').join('\n')+"\nimport './dir';",
     'dir/index.ts':'export type T = string;','large.js':' '.repeat(512001),'target/build.rs':'fn ignored() {}'});
-  const result = await repoMap(root);
+  const full = await repoMap(root);
+  expect(full.files).toHaveLength(3);
+  expect(full.files.find(f => f.relPath === 'many.ts')?.symbols).toHaveLength(41);
+  expect(full.truncated).toBe(false);
+  const result = await repoMap(root, { maxFiles: 2, maxSymbolsPerFile: 40 });
+  expect(JSON.parse(result.artifactOutput!)).toEqual(full.files);
   expect(result.truncated).toBe(true);
   expect(result.files).toHaveLength(2);
   expect(result.files[0]).toMatchObject({relPath:'dir/index.ts',referencedByCount:1});
-  expect(result.files[1].symbols).toHaveLength(40);
+  const limited = await repoMap(root, { path: 'many.ts', maxSymbolsPerFile: 40 });
+  expect(limited.files[0].symbols).toHaveLength(40);
 });
 
 it('discovers native commands and prefers Pyright across PATH before falling back to pylsp',async()=>{
@@ -202,7 +209,12 @@ process.stdin.on('data',chunk=>{
 
 it('queries a live framed stdio language server and reports partial workspace coverage',async()=>{
   await fixture({'示例.rs':'// 示例\nfn demo() {}','missing.py':'pass'});
-  const lsp = new LanguageService(async lang=>lang==='rust' ? {command:process.execPath,args:['-e',server]} : undefined);
+  let discoveries = 0;
+  const lsp = new LanguageService(async lang=>{
+    if (lang !== 'rust') return;
+    discoveries++;
+    return {command:process.execPath,args:['-e',server]};
+  });
   const rel = '示例.rs';
   const point = {relPath:rel,line:2,column:4};
   try {
@@ -217,5 +229,30 @@ it('queries a live framed stdio language server and reports partial workspace co
       expect(result).toMatchObject({available:true,locations:[{...point,endLine:2,endColumn:8}]});
     }
     expect(await lsp.diagnostics(root,[rel])).toMatchObject([{...point,message:'示例 warning',severity:'warning',code:'10'}]);
-  } finally { lsp.dispose(); }
+    expect(discoveries).toBe(1);
+  } finally { await lsp.dispose(); }
+});
+
+it('spills a complete scoped CommonJS map with long signatures and explicit preview limits', async () => {
+  await fixture({
+    'lib/source.cts':'export function first(param: "' + 'x'.repeat(250) + '") {}\nexport const second = 2;',
+    'lib/main.cjs':'const source = require("./source.cjs");',
+    'outside.ts':'export const other = 1;',
+  });
+  const kernel = new Microkernel('map');
+  await kernel.mountPlugin(createLspPlugin());
+  const lease = kernel.acquireLease();
+  try {
+    const result = await lease.invoke('repo_map',{path:'lib',maxFiles:1,maxSymbolsPerFile:1},{
+      workspaceDir:root,taskId:'t',toolCallId:'c',runtimeId:'map',nodeId:'n',
+    });
+    expect(result.output).toMatchObject({truncated:true,totalFiles:2,files:[{relPath:'lib/source.cts'}]});
+    const full = JSON.parse(result.artifactOutput!);
+    expect(full.map((row:{relPath:string})=>row.relPath)).toEqual(['lib/source.cts','lib/main.cjs']);
+    expect(full[0].symbols[0].signature).toContain('x'.repeat(250));
+    expect(full[0].symbols[1].name).toBe('second');
+  } finally {
+    await lease.release();
+    await kernel.shutdown();
+  }
 });

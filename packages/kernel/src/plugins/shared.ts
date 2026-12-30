@@ -1,48 +1,140 @@
-import { randomUUID } from 'node:crypto';
-import { sha256Hex } from '@harness/protocol';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, promises as fs } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+import path from 'node:path';
+import { computeDigest, sha256Hex, type CapabilityContract } from '@harness/protocol';
+import type { CapabilityExecutionContext } from '../microkernel.js';
 
-/** Stage new bytes first. Use exclusive links so a concurrent creator always wins. */
-export async function replaceWorkspaceFile(
-  file: string,
-  data: Buffer | undefined,
-  expected?: string,
-  mtimeMs?: number,
-) {
-  const suffix = '.' + randomUUID();
-  const backup = file + suffix + '.bak';
-  const stage = file + suffix + '.tmp';
+// Mirrors the runtime's toolInlineChars() fallback when invoked without model metadata.
+// Only previews use this threshold. Full results remain available via artifactOutput.
+export function inlineBudget(ctx: Pick<CapabilityExecutionContext, 'maxInlineChars'>) {
+  return ctx.maxInlineChars ?? 12_000;
+}
+
+export function previewRows<T>(rows: T[], budget: number, requested = Infinity) {
+  const items: T[] = [];
+  for (const row of rows) {
+    budget -= JSON.stringify(row).length + 1;
+    if (items.length >= requested || (items.length && budget < 0)) break;
+    items.push(row);
+  }
+  const truncated = items.length < rows.length || budget < 0;
+  return { items, truncated, artifactOutput: truncated ? JSON.stringify(rows, null, 2) : undefined };
+}
+
+// Keep the built-in contract and Windows transient sharing-violation retry deadline in sync.
+export const coreTimeoutMs = 30_000;
+export const coreMemoryMb = 256; // Existing built-in manifest heap policy.
+
+export async function replaceWorkspaceFile(file: string, data: Buffer | undefined, expected?: string, mtimeMs?: number) {
+  const stage = file + '.' + randomUUID() + '.tmp';
   const stat = expected ? await fs.stat(file) : undefined;
   if (mtimeMs !== undefined && stat?.mtimeMs !== mtimeMs) throw new Error('File conflict: ' + file);
-  if (data) await fs.writeFile(stage, data, { flag: 'wx', flush: true, mode: stat?.mode ?? 0o600 });
+  let staged = false;
+  let failure: unknown;
   try {
-    if (expected) await fs.rename(file, backup);
-    try {
-      if (
-        expected &&
-        (sha256Hex(await fs.readFile(backup)) !== expected ||
-          (await fs.stat(backup)).mtimeMs !== stat?.mtimeMs)
-      )
-        throw new Error('File conflict: ' + file);
-      if (data) await fs.link(stage, file);
-    } catch (err) {
-      if (expected) {
-        try {
-          await fs.link(backup, file);
-        } catch (conflict) {
-          throw new AggregateError([err, conflict], 'Concurrent write, original retained at ' + backup);
-        }
-        await fs.unlink(backup);
+    if (data) {
+      const handle = await fs.open(stage, 'wx', stat?.mode ?? 0o600);
+      staged = true;
+      try {
+        await handle.writeFile(data);
+        await handle.sync();
+      } finally {
+        await handle.close();
       }
-      throw err;
     }
-    if (expected) await fs.unlink(backup);
+    if (!expected) {
+      // rename overwrites a concurrent creator. Preserve exclusive creation.
+      if (!data) throw new Error('Deletion requires an expected digest');
+      await fs.copyFile(stage, file, fs.constants.COPYFILE_EXCL);
+      return;
+    }
+    const deadline = performance.now() + coreTimeoutMs;
+    let backoff = 1;
+    for (;;) {
+      if (sha256Hex(await fs.readFile(file)) !== expected || (await fs.stat(file)).mtimeMs !== stat?.mtimeMs)
+        throw new Error('File conflict: ' + file);
+      try {
+        if (data) await fs.rename(stage, file);
+        else await fs.unlink(file);
+        staged = false;
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform !== 'win32' || (code !== 'EBUSY' && code !== 'EPERM')
+          || performance.now() + backoff > deadline) throw error;
+        await delay(backoff);
+        backoff *= 2;
+      }
+    }
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    if (data) await fs.unlink(stage);
+    if (staged) await fs.rm(stage, { force: true }).catch(error => {
+      if (!failure) throw error;
+      throw new AggregateError([failure, error], String(failure) + '; cleanup failed for ' + stage);
+    });
   }
 }
-import { promises as fs } from 'node:fs';
-import path from 'node:path';
-import { computeDigest, type CapabilityContract } from '@harness/protocol';
+
+export class BinaryFileError extends Error {}
+
+export function checkText(data: Buffer | string) {
+  if (data.includes('\0')) throw new BinaryFileError('Binary file contains NUL');
+  if (typeof data !== 'string') new TextDecoder('utf8', { fatal: true }).decode(data);
+}
+
+// Decode each byte exactly once and preserve the final empty line after LF.
+// A callback keeps the scan synchronous per line even on very large logs.
+export async function scanText(file: string, line: (value: string, number: number) => void, signal?: AbortSignal) {
+  const hash = createHash('sha256');
+  const decoder = new TextDecoder('utf8', { fatal: true, ignoreBOM: true });
+  let rest = '', bytes = 0, totalLines = 0;
+  for await (const chunk of createReadStream(file, { signal })) {
+    hash.update(chunk);
+    bytes += chunk.length;
+    if (chunk.includes(0)) throw new BinaryFileError('Binary file contains NUL');
+    const part = decoder.decode(chunk, { stream: true });
+    let start = 0;
+    for (let end = part.indexOf('\n'); end >= 0; end = part.indexOf('\n', start)) {
+      const value = rest + part.slice(start, end);
+      line(value.endsWith('\r') ? value.slice(0, -1) : value, ++totalLines);
+      rest = '';
+      start = end + 1;
+    }
+    rest += part.slice(start);
+  }
+  line(rest + decoder.decode(), ++totalLines);
+  return { bytes, totalLines, digest: 'sha256:' + hash.digest('hex') };
+}
+
+export async function* walkWorkspace(start: string, signal?: AbortSignal,
+  onError?: (file: string, error: unknown) => void) {
+  const queue = [{ dir: start, depth: 1 }];
+  const seen = new Set<string>();
+  for (const { dir, depth } of queue) {
+    signal?.throwIfAborted();
+    let entries;
+    try {
+      const real = await fs.realpath(dir);
+      const key = process.platform === 'win32' ? real.toLowerCase() : real;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      if (!onError) throw error;
+      onError(dir, error);
+      continue;
+    }
+    for (const entry of entries) {
+      if (IGNORED_DIRS.has(entry.name) || (!entry.isDirectory() && !entry.isFile())) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) queue.push({ dir: full, depth: depth + 1 });
+      yield { full, depth, entry };
+    }
+  }
+}
 
 export const IGNORED_DIRS = new Set([
   '.git',
@@ -141,8 +233,8 @@ export function makeCoreContract(params: {
       netHttpsHosts: [],
       secretNames: [],
       trustedCommands: [],
-      maxMemoryMb: 256,
-      timeoutMs: params.timeoutMs ?? 30000,
+      maxMemoryMb: coreMemoryMb,
+      timeoutMs: params.timeoutMs ?? coreTimeoutMs,
     },
     status: 'active' as const,
     evidenceCount: 0,

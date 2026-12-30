@@ -2,11 +2,13 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '@harness/protocol';
 import type { KernelPlugin, CapabilityExecutionContext } from '../microkernel.js';
-import { replaceWorkspaceFile } from './shared.js';
-import { computeStructuredDiff, IGNORED_DIRS, makeCoreContract, safeResolveReal } from './shared.js';
+import { checkText, inlineBudget, previewRows, replaceWorkspaceFile, scanText, walkWorkspace } from './shared.js';
+import { computeStructuredDiff, makeCoreContract, safeResolveReal } from './shared.js';
 
-const MAX_READ_CHARS = 64_000;
-const MAX_READ_BYTES = 10 * 1024 * 1024;
+// Preserve the documented standalone pagination defaults. Explicit line ranges
+// bypass the page line count, and column cursors resume long lines losslessly.
+const DEFAULT_PAGE_CHARS = 64_000;
+const DEFAULT_PAGE_LINES = 800;
 
 function editHint(text: string, target: string): string {
   const lines = text.split(/\r?\n/);
@@ -108,6 +110,18 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
       const versions = new Map<string, { digest: string; mtimeMs: number }>();
       const versionKey = (ctx: CapabilityExecutionContext, file: string) =>
         JSON.stringify([ctx.sessionId ?? ctx.taskId, file]);
+      // Session-scoped keys, global LRU. Charge actual key and digest characters
+      // against one tool context so inactive sessions cannot accumulate forever.
+      let cost = 0;
+      function remember(key: string, version: { digest: string; mtimeMs: number }, ctx: CapabilityExecutionContext) {
+        if (!versions.delete(key)) cost += key.length + version.digest.length;
+        versions.set(key, version);
+        for (const [old, item] of versions) {
+          if (cost <= inlineBudget(ctx) || old === key) break;
+          versions.delete(old);
+          cost -= old.length + item.digest.length;
+        }
+      }
       scope.effect('forget-versions', () => versions.clear());
       // 1. list_files
       kernel.registerScopedCapability(
@@ -118,50 +132,41 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           exposure: 'deferred',
           pluginId,
           effectClass: 'read_only',
-          description: '列出文件和子目录，因限制遗漏时 truncated=true。',
+          description: '列目录。truncated 时完整列表另存。',
           inputSchema: {
             type: 'object',
             properties: {
               path: { type: 'string', description: '目录，默认 .' },
-              depth: { type: 'integer', description: '默认 3，最大 8' },
-              maxItems: { type: 'integer', description: '默认 300，最多 1000' },
+              depth: { type: 'integer', description: '预览深度，默认 3' },
+              maxItems: { type: 'integer', description: '预览项数' },
             },
           },
         }),
         async (args, ctx) => {
           const rel = String(args.path ?? '.');
-          const maxDepth = Math.min(Math.max(Number(args.depth ?? 3), 1), 8);
-          const maxItems = Math.min(Math.max(Number(args.maxItems ?? 300), 1), 1000);
-          let truncated = false;
+          const maxDepth = Number(args.depth ?? 3);
+          const maxItems = Number(args.maxItems ?? Infinity);
+          if (maxDepth < 1 || maxItems < 1) throw new Error('Invalid listing range');
           const root = await resolveFsPath(ctx.workspaceDir, '.', ctx.allowOutsideWorkspace);
           const startDir = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
           const relBase = ctx.allowOutsideWorkspace && path.isAbsolute(rel) ? startDir : root;
           const items: Array<{ path: string; type: 'file' | 'dir'; size?: number }> = [];
 
-          async function walk(dir: string, d: number) {
-            const entries = await fs.readdir(dir, { withFileTypes: true });
-            for (const entry of entries) {
-              if (IGNORED_DIRS.has(entry.name) || !(entry.isDirectory() || entry.isFile())) continue;
-              if (d > maxDepth || items.length >= maxItems) {
-                truncated = true;
-                break;
-              }
-              const full = path.join(dir, entry.name);
-              const relPath = path.relative(relBase, full).split(path.sep).join('/');
-              if (entry.isDirectory()) {
-                items.push({ path: relPath, type: 'dir' });
-                await walk(full, d + 1);
-                if (truncated && items.length >= maxItems) break;
-              } else if (entry.isFile()) {
-                const st = await fs.stat(full).catch(() => null);
-                ctx.onAccess?.('read', relPath);
-                items.push({ path: relPath, type: 'file', size: st?.size });
-              }
+          let visible = 0;
+          for await (const { full, depth, entry } of walkWorkspace(startDir, ctx.signal)) {
+            const name = path.relative(relBase, full).split(path.sep).join('/');
+            if (entry.isDirectory()) items.push({ path: name, type: 'dir' });
+            else {
+              ctx.onAccess?.('read', name);
+              items.push({ path: name, type: 'file', size: (await fs.stat(full)).size });
             }
+            if (depth <= maxDepth) visible++;
           }
-          await walk(startDir, 1);
+          const page = previewRows(items, inlineBudget(ctx), Math.min(visible, maxItems));
           return {
-            output: { root: rel, count: items.length, items, truncated },
+            output: { root: rel, count: page.items.length, totalCount: items.length,
+              items: page.items, truncated: page.truncated },
+            artifactOutput: page.artifactOutput,
             summary: `列出了 ${rel} 下 ${items.length} 个项目`,
           };
         },
@@ -176,7 +181,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           exposure: 'core',
           pluginId,
           effectClass: 'read_only',
-          description: '读文本（≤10 MiB），行列从 1 起，含结束行。默认 800 行，最多 64000 字符，按 nextStartLine/nextStartColumn 续读。',
+          description: '分页读 UTF-8，行列从 1 起，含末行。默认 800 行，用 nextStartLine/nextStartColumn 续读。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -193,51 +198,42 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           const target = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
           const st = await fs.stat(target);
           if (!st.isFile()) throw new Error(`"${rel}" 不是常规文件`);
-          if (st.size > MAX_READ_BYTES) {
-            throw new Error(`文件 "${rel}" 体积超过 10 MiB 读取上限 (${st.size} bytes)`);
-          }
-          const content = await fs.readFile(target, 'utf8');
-          const digest = 'sha256:' + sha256Hex(content);
-          ctx.onAccess?.('read', rel);
-          const lines = content.split(/\r?\n/);
-          const start = Math.max(1, Number(args.startLine ?? 1));
-          const column = Math.max(1, Number(args.startColumn ?? 1));
-          const requestedEnd = Math.min(lines.length, Number(args.endLine ?? start + 799));
-          if (Number(args.endLine ?? start) < start || column > (lines[start - 1]?.length ?? 0) + 1)
-            throw new Error('Invalid read range');
+          const start = Number(args.startLine ?? 1);
+          const column = Number(args.startColumn ?? 1);
+          const requestedEnd = Number(args.endLine ?? start + DEFAULT_PAGE_LINES - 1);
+          if (start < 1 || column < 1 || requestedEnd < start) throw new Error('Invalid read range');
+          const budget = Math.max(2, ctx.maxInlineChars ?? DEFAULT_PAGE_CHARS); // one UTF-16 surrogate pair
           let end = start - 1;
           let page = '';
           let nextStartColumn: number | undefined;
-          while (end < requestedEnd) {
-            const line = end === start - 1 ? lines[end].slice(column - 1) : lines[end];
-            if (end >= start && page.length + 1 + line.length > MAX_READ_CHARS) break;
-            end++;
-            if (line.length > MAX_READ_CHARS) {
-              // Never split a surrogate pair or skip the rest of a single long line.
-              const cut = /[\uD800-\uDBFF]/.test(line[MAX_READ_CHARS - 1]) ? MAX_READ_CHARS - 1 : MAX_READ_CHARS;
+          let full = false;
+          ctx.onAccess?.('read', rel);
+          const scan = await scanText(target, (value, n) => {
+            if (full || n < start || n > requestedEnd) return;
+            if (n === start && column > value.length + 1) throw new Error('Invalid read range');
+            const line = n === start ? value.slice(column - 1) : value;
+            if (n > start && page.length + 1 + line.length > budget) {
+              full = true;
+              return;
+            }
+            end = n;
+            if (line.length > budget) {
+              const cut = /[\uD800-\uDBFF]/.test(line[budget - 1]) ? budget - 1 : budget;
               page = line.slice(0, cut);
               nextStartColumn = column + cut;
-              break;
-            }
-            page += (end === start ? '' : '\n') + line;
-          }
-          const truncated = nextStartColumn !== undefined || end < lines.length;
-          versions.set(versionKey(ctx, target), { digest, mtimeMs: st.mtimeMs });
+              full = true;
+            } else page += (n === start ? '' : '\n') + line;
+          }, ctx.signal);
+          if (start > scan.totalLines) throw new Error('Invalid read range: startLine past EOF');
+          const truncated = nextStartColumn !== undefined || end < scan.totalLines;
+          remember(versionKey(ctx, target), { digest: scan.digest, mtimeMs: st.mtimeMs }, ctx);
           return {
             output: {
-              path: rel,
-              digest,
-              mtimeMs: st.mtimeMs,
-              totalLines: lines.length,
-              startLine: start,
-              endLine: end,
-              truncated,
+              path: rel, ...scan, mtimeMs: st.mtimeMs, startLine: start, endLine: end, truncated,
               nextStartLine: truncated ? (nextStartColumn ? end : end + 1) : undefined,
-              nextStartColumn,
-              content: page,
-              bytes: Buffer.byteLength(content),
+              nextStartColumn, content: page,
             },
-            summary: `读取 ${rel}（第 ${start}-${end} 行，共 ${lines.length} 行）`,
+            summary: `读取 ${rel}（第 ${start}-${end} 行，共 ${scan.totalLines} 行）`,
           };
         },
       );
@@ -251,25 +247,26 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         let prevDigest: string | null = null;
         let prevStr = '';
         try {
-          const st = await fs.stat(target);
-          if (st.size <= MAX_READ_BYTES) {
-            const existing = await fs.readFile(target);
-            prevBase64 = existing.toString('base64');
-            prevDigest = `sha256:${sha256Hex(existing)}`;
-            prevStr = existing.toString('utf8');
-          } else throw new Error('File exceeds safe write size');
+          if (!(await fs.stat(target)).isFile()) throw new Error('Expected regular file');
+          const existing = await fs.readFile(target);
+          checkText(existing);
+          prevBase64 = existing.toString('base64');
+          prevDigest = `sha256:${sha256Hex(existing)}`;
+          prevStr = existing.toString('utf8');
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
         }
+        checkText(content);
         await fs.mkdir(path.dirname(target), { recursive: true });
         const key = versionKey(ctx, target);
         const observed = versions.get(key);
         if (observed && observed.digest !== prevDigest) throw new Error('File conflict: re-read ' + rel);
         await replaceWorkspaceFile(target, Buffer.from(content), prevDigest?.slice(7), observed?.mtimeMs);
-        versions.set(key, {
+        if (!(await fs.readFile(target)).equals(Buffer.from(content))) throw new Error('Write verification failed');
+        remember(key, {
           digest: 'sha256:' + sha256Hex(content),
           mtimeMs: (await fs.stat(target)).mtimeMs,
-        });
+        }, ctx);
         ctx.onAccess?.('write', rel);
         const diff = computeStructuredDiff(rel, prevStr, content);
         return {
@@ -339,7 +336,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           exposure: 'core',
           pluginId,
           effectClass: 'compensatable',
-          description: '替换唯一匹配的 UTF-8 片段（文件 ≤10 MiB）。兼容 LF/CRLF，保留文件换行风格。可指定版本，冲突时按提示行号重读。',
+          description: '替换唯一匹配的 UTF-8 片段。兼容 LF/CRLF，保留文件换行风格。可指定版本，冲突时按提示行号重读。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -361,10 +358,9 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           }
           const fullPath = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
           const st = await fs.stat(fullPath);
-          if (st.size > MAX_READ_BYTES) {
-            throw new Error(`文件 "${rel}" 体积超过 10 MiB 编辑上限`);
-          }
           const existingBuf = await fs.readFile(fullPath);
+          checkText(existingBuf);
+          checkText(replacement);
           const digest = 'sha256:' + sha256Hex(existingBuf);
           const key = versionKey(ctx, fullPath);
           // A timestamp-only change is harmless unless the caller requested an mtime check.
@@ -380,10 +376,10 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           const bytes = Buffer.from(updated);
           await replaceWorkspaceFile(fullPath, bytes, digest.slice(7), args.expectedMtimeMs);
           if (!(await fs.readFile(fullPath)).equals(bytes)) throw new Error('File conflict: re-read ' + rel);
-          versions.set(key, {
+          remember(key, {
             digest: 'sha256:' + sha256Hex(updated),
             mtimeMs: (await fs.stat(fullPath)).mtimeMs,
-          });
+          }, ctx);
           ctx.onAccess?.('write', rel);
           const diff = computeStructuredDiff(rel, existingStr, updated);
           return {

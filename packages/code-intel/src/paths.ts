@@ -2,6 +2,22 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { safeResolveReal } from '@harness/kernel';
 
+// Git quotes non-ASCII bytes as octal UTF-8, not Unicode code points.
+export function gitPath(raw: string) {
+  if (!raw.startsWith('"')) return raw;
+  if (!raw.endsWith('"')) throw Error('Invalid quoted path');
+  const escapes: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r',
+    '\\': '\\', '"': '"' };
+  const bytes: Buffer[] = [];
+  for (const [token] of raw.slice(1, -1).matchAll(/\\[0-3][0-7]{2}|\\.|[^\\"]+|./gu)) {
+    if (!token.startsWith('\\') && token !== '"') bytes.push(Buffer.from(token));
+    else if (token.length === 4) bytes.push(Buffer.from([parseInt(token.slice(1), 8)]));
+    else if (escapes[token[1]]) bytes.push(Buffer.from(escapes[token[1]]));
+    else throw Error('Invalid Git path escape');
+  }
+  return new TextDecoder('utf8', { fatal: true }).decode(Buffer.concat(bytes));
+}
+
 export function relativeFile(value: unknown): string {
   if (typeof value !== 'string' || !value || /[:\0\r\n]/.test(value)) throw Error('需要工作区相对路径');
   const rel = value.replaceAll('\\', '/');
@@ -23,7 +39,6 @@ export async function filePath(root: string, rel: string) {
 
 export async function readText(root: string, rel: string) {
   const file = await filePath(root, rel);
-  if ((await fs.stat(file)).size > 4 * 1024 * 1024) throw Error('文件超过 4 MiB ' + rel);
   const bytes = await fs.readFile(file);
   if (bytes.includes(0)) throw Error('不支持二进制文件 ' + rel);
   return new TextDecoder('utf-8', {fatal:true, ignoreBOM:true}).decode(bytes);

@@ -1,7 +1,7 @@
 import net from 'node:net';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { pinnedFetch, isPrivateIp, safeResolveReal } from '@harness/kernel';
+import { scheduleDeadline, pinnedFetch, isPrivateIp, safeResolveReal } from '@harness/kernel';
 import type { PermissionManifest } from '@harness/protocol';
 
 export interface BrokerViolationEvent {
@@ -30,6 +30,18 @@ export class HostResourceBroker {
     private readonly secrets: ReadonlyMap<string, string> = new Map(),
     private readonly onViolation?: (event: BrokerViolationEvent) => void,
   ) {}
+
+  private readonly secretReads: string[] = [];
+
+  getSecretReads() { return [...this.secretReads]; }
+
+  executionLimits(request: { timeoutMs?: number; maxMemoryMb?: number }) {
+    const { timeoutMs, maxMemoryMb } = this.manifest;
+    return {
+      timeoutMs: Math.min(request.timeoutMs ?? timeoutMs, timeoutMs),
+      maxMemoryMb: Math.min(request.maxMemoryMb ?? maxMemoryMb, maxMemoryMb),
+    };
+  }
 
   getViolations(): BrokerViolationEvent[] {
     return [...this.violations];
@@ -69,7 +81,8 @@ export class HostResourceBroker {
 
     const permitted = allowedRoots.some((allowed) => {
       const allowedAbs = path.resolve(workspaceAbs, allowed);
-      return realCandidate === allowedAbs || realCandidate.startsWith(allowedAbs + path.sep);
+      const relative = path.relative(allowedAbs, realCandidate);
+      return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
     });
     if (!permitted) {
       this.deny(resource, relPath, `Path "${relPath}" is outside granted manifest prefixes`);
@@ -79,27 +92,21 @@ export class HostResourceBroker {
 
   async readFile(relPath: string): Promise<string> {
     const abs = await this.resolveContainedPath(relPath, this.manifest.fsReadPaths, 'fs.read');
-    const stat = await fs.stat(abs);
-    if (stat.size > 4 * 1024 * 1024) {
-      this.deny('fs.read', relPath, 'File exceeds 4 MiB broker read cap');
-    }
     return fs.readFile(abs, 'utf8');
   }
 
   async writeFile(relPath: string, content: string): Promise<{ bytes: number }> {
     const abs = await this.resolveContainedPath(relPath, this.manifest.fsWritePaths, 'fs.write');
     const bytes = Buffer.byteLength(content, 'utf8');
-    if (bytes > 4 * 1024 * 1024) {
-      this.deny('fs.write', relPath, 'Write payload exceeds 4 MiB broker cap');
-    }
     await fs.writeFile(abs, content, 'utf8');
+    if (!(await fs.readFile(abs)).equals(Buffer.from(content))) throw new Error('Broker write verification failed');
     return { bytes };
   }
 
   async httpsFetch(
     rawUrl: string,
     init?: { method?: string; headers?: Record<string, string>; body?: string },
-  ): Promise<{ status: number; body: string }> {
+  ): Promise<{ status: number; body: string; totalBytes: number; truncated: boolean }> {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
@@ -116,42 +123,39 @@ export class HostResourceBroker {
     if (net.isIP(host) && isPrivateIp(host)) {
       this.deny('http.fetch', rawUrl, `Direct private/loopback IP "${host}" blocked`);
     }
-    const res = await pinnedFetch(parsed, {
-      method: init?.method ?? 'GET',
-      headers: init?.headers,
-      body: init?.body,
-      redirect: 'error',
-      signal: AbortSignal.timeout(Math.min(this.manifest.timeoutMs || 10000, 30000)),
-    });
-    const maxBytes = 512 * 1024;
-    let text = '';
-    if (res.body) {
-      const reader = res.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
+    const controller = new AbortController();
+    const cancel = scheduleDeadline(this.manifest.timeoutMs, () => controller.abort());
+    try {
+      const res = await pinnedFetch(parsed, {
+        method: init?.method ?? 'GET', headers: init?.headers, body: init?.body,
+        redirect: 'error', signal: controller.signal,
+      }).catch(err => {
+        if (controller.signal.aborted) throw err;
+        return this.deny('http.fetch', rawUrl, String(err));
+      });
+      const decoder = new TextDecoder();
+      let body = '';
+      let totalBytes = 0;
+      const reader = res.body?.getReader();
       try {
-        while (true) {
+        while (reader) {
           const { value, done } = await reader.read();
           if (done) break;
-          if (!value) continue;
-          const remain = maxBytes - total;
-          if (remain <= 0) {
-            await reader.cancel().catch(() => {});
-            break;
+          totalBytes += value.byteLength;
+          // The manifest heap quota also protects the host from oversized RPCs.
+          if (totalBytes > this.manifest.maxMemoryMb * 1024 ** 2) {
+            await reader.cancel();
+            this.deny('http.fetch', rawUrl, 'Response exceeds manifest memory quota');
           }
-          chunks.push(value.byteLength > remain ? value.subarray(0, remain) : value);
-          total += Math.min(value.byteLength, remain);
-          if (total >= maxBytes) {
-            await reader.cancel().catch(() => {});
-            break;
-          }
+          body += decoder.decode(value, { stream: true });
         }
       } finally {
-        reader.releaseLock();
+        reader?.releaseLock();
       }
-      text = Buffer.concat(chunks).toString('utf8');
+      return { status: res.status, body: body + decoder.decode(), totalBytes, truncated: false };
+    } finally {
+      cancel();
     }
-    return { status: res.status, body: text };
   }
 
   getDeclaredSecretsSnapshot(): Record<string, string> {
@@ -166,6 +170,7 @@ export class HostResourceBroker {
   }
 
   getSecret(name: string): string {
+    this.secretReads.push(name);
     if (!this.manifest.secretNames.includes(name)) {
       this.deny('secret.get', name, `Secret "${name}" is not declared in manifest secretNames`);
     }

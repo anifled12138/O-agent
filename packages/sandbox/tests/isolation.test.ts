@@ -75,6 +75,14 @@ describe.each(['L1', 'L3'])('B: %s worker lifecycle', tier => {
     return runBrokeredCapability({ ...params, broker: new HostResourceBroker('test', '.', grants) });
   }
 
+  it('blocks mutable constructor access during audit and runtime string generation through data keys', async () => {
+    await expect(run("() => { let c='con'+'structor'; return Object[c]('return process')() }"))
+      .rejects.toThrow(/no-proto-pollution/);
+    // Dynamic data access passes audit. The guest Function must still reject compilation.
+    await expect(run("x => { const k=['con','structor'].join(''); return x[k][k]('return process')() }"))
+      .rejects.toThrow(/code generation/i);
+  });
+
   async function verifyRecovery() {
     expect((await run('x => ({ answer: x.n + 1 })')).output).toEqual({ answer: 42 });
   }
@@ -164,6 +172,16 @@ describe('C: broker grants', () => {
     expect(() => broker.getSecret('other')).toThrow('[BrokerDenied:secret.get]');
     expect(broker.getViolations()).toEqual([expect.objectContaining({ resource: 'secret.get', target: 'other' })]);
     expect(JSON.stringify(broker.getViolations())).not.toContain('private');
+  });
+
+  it('reads only requested names via the async broker', async () => {
+    const snapshot = vi.spyOn(broker, 'getDeclaredSecretsSnapshot');
+    const result = await runBrokeredCapability({
+      broker, input: {}, sourceCode: 'async (_, broker) => ({ key: await broker.secret.get("declared") })',
+    });
+    expect(result.output).toEqual({ key: 'allowed' });
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(broker.getSecretReads()).toEqual(['declared']);
   });
 
   it('persists allowed writes and keeps read-only data readable', async () => {

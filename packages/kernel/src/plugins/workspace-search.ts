@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { KernelPlugin } from '../microkernel.js';
-import { IGNORED_DIRS, makeCoreContract, safeResolveReal } from './shared.js';
+import { BinaryFileError, inlineBudget, previewRows, scanText, walkWorkspace, makeCoreContract, safeResolveReal } from './shared.js';
 
 async function resolveSearchPath(workspaceDir: string, targetPath: string, allowOutside?: boolean): Promise<string> {
   if (allowOutside) {
@@ -41,12 +41,11 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(re, 'i');
 }
 
-function isLikelyBinary(buf: Buffer): boolean {
-  const len = Math.min(buf.length, 4096);
-  for (let i = 0; i < len; i++) {
-    if (buf[i] === 0) return true;
-  }
-  return false;
+function diagnostics(root: string) {
+  const readErrors: Array<{path: string; error: string}> = [];
+  const display = (file: string) => path.relative(root, file).split(path.sep).join('/');
+  const record = (file: string, error: unknown) => readErrors.push({ path: display(file), error: String(error) });
+  return { readErrors, display, record };
 }
 
 /**
@@ -68,13 +67,13 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           exposure: 'core',
           pluginId,
           effectClass: 'read_only',
-          description: '按通配符找文件，最多 12 层，跳过 node_modules/.git/dist 等。',
+          description: '通配查找，跳过依赖和构建目录。可指定 .o-artifacts。超长结果另存。',
           inputSchema: {
             type: 'object',
             properties: {
               pattern: { type: 'string', description: '如 **/*.ts' },
               path: { type: 'string', description: '子目录，默认 .' },
-              maxResults: { type: 'integer', description: '默认 80，最多 200' },
+              maxResults: { type: 'integer', description: '预览条数' },
             },
             required: ['pattern'],
           },
@@ -83,7 +82,8 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           const pattern = String(args.pattern ?? '').trim();
           if (!pattern) throw new Error('pattern 不能为空');
           const relRoot = String(args.path ?? '.');
-          const maxResults = Math.min(Math.max(Number(args.maxResults ?? 80), 1), 200);
+          const maxResults = Number(args.maxResults ?? Infinity);
+          if (maxResults < 1) throw new Error('Invalid maxResults');
           const wsRoot = await resolveSearchPath(ctx.workspaceDir, '.', ctx.allowOutsideWorkspace);
           const startDir = await resolveSearchPath(ctx.workspaceDir, relRoot, ctx.allowOutsideWorkspace);
           const displayRoot = ctx.allowOutsideWorkspace && path.isAbsolute(relRoot) ? startDir : wsRoot;
@@ -91,29 +91,20 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           const baseRegex = globToRegExp(pattern);
           const matches: Array<{ path: string; size: number }> = [];
 
-          async function walk(dir: string, depth: number) {
-            if (depth > 12 || matches.length >= maxResults) return;
-            const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
-            for (const entry of entries) {
-              if (matches.length >= maxResults) break;
-              if (IGNORED_DIRS.has(entry.name)) continue;
-              const full = path.join(dir, entry.name);
-              if (entry.isDirectory()) {
-                await walk(full, depth + 1);
-              } else if (entry.isFile()) {
-                const relPath = path.relative(displayRoot, full).split(path.sep).join('/');
-                if (regex.test(relPath) || baseRegex.test(entry.name)) {
-                  const st = await fs.stat(full).catch(() => null);
-                  ctx.onAccess?.('read', relPath);
-                  matches.push({ path: relPath, size: st?.size ?? 0 });
-                }
-              }
-            }
+          const { readErrors, display, record } = diagnostics(displayRoot);
+          for await (const { full, entry } of walkWorkspace(startDir, ctx.signal, record)) {
+            if (!entry.isFile()) continue;
+            const name = display(full);
+            if (!regex.test(name) && !baseRegex.test(entry.name)) continue;
+            ctx.onAccess?.('read', name);
+            const st = await fs.stat(full).catch(error => { record(full, error); });
+            if (st) matches.push({ path: name, size: st.size });
           }
-
-          await walk(startDir, 1);
+          const page = previewRows(matches, inlineBudget(ctx), maxResults);
           return {
-            output: { pattern, count: matches.length, matches },
+            output: { pattern, count: page.items.length, totalCount: matches.length, matches: page.items,
+              truncated: page.truncated, skippedFiles: readErrors.length, readErrors },
+            artifactOutput: page.artifactOutput,
             summary: `按 "${pattern}" 找到 ${matches.length} 个文件`,
           };
         },
@@ -128,7 +119,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           exposure: 'core',
           pluginId,
           effectClass: 'read_only',
-          description: '默认忽略大小写搜字面量，返回行号和 260 字符预览。最多 800 个 ≤1 MiB 文本文件。',
+          description: '逐行搜 UTF-8，默认字面量忽略大小写。可指定 .o-artifacts。返回命中片段和读取错误，超长另存完整行。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -137,7 +128,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
               filePattern: { type: 'string', description: '如 *.ts' },
               isRegex: { type: 'boolean' },
               caseSensitive: { type: 'boolean' },
-              maxMatches: { type: 'integer', description: '默认 60，最多 150 行' },
+              maxMatches: { type: 'integer', description: '预览行数' },
             },
             required: ['query'],
           },
@@ -148,7 +139,8 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           const relStart = String(args.path ?? '.');
           const isRegex = Boolean(args.isRegex);
           const caseSensitive = Boolean(args.caseSensitive);
-          const maxMatches = Math.min(Math.max(Number(args.maxMatches ?? 60), 1), 150);
+          const maxMatches = Number(args.maxMatches ?? Infinity);
+          if (maxMatches < 1) throw new Error('Invalid maxMatches');
           const fileFilter = args.filePattern ? globToRegExp(String(args.filePattern)) : null;
 
           let matcher: RegExp;
@@ -161,55 +153,53 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
 
           const wsRoot = await resolveSearchPath(ctx.workspaceDir, '.', ctx.allowOutsideWorkspace);
           const target = await resolveSearchPath(ctx.workspaceDir, relStart, ctx.allowOutsideWorkspace);
-          const displayRoot = ctx.allowOutsideWorkspace && path.isAbsolute(relStart) ? path.dirname(target) : wsRoot;
-          const matches: Array<{ path: string; line: number; text: string }> = [];
-          let scannedFiles = 0;
-
-          async function scanFile(fullPath: string) {
-            if (matches.length >= maxMatches || scannedFiles >= 800) return;
-            const relPath = path.relative(displayRoot, fullPath).split(path.sep).join('/');
-            if (fileFilter && !fileFilter.test(path.basename(fullPath)) && !fileFilter.test(relPath)) {
-              return;
-            }
-            const st = await fs.stat(fullPath).catch(() => null);
-            if (!st || !st.isFile() || st.size > 1024 * 1024) return;
-            ctx.onAccess?.('read', relPath);
-            const buf = await fs.readFile(fullPath).catch(() => null);
-            if (!buf || isLikelyBinary(buf)) return;
-            scannedFiles++;
-            const lines = buf.toString('utf8').split(/\r?\n/);
-            for (let i = 0; i < lines.length; i++) {
-              if (matches.length >= maxMatches) break;
-              if (matcher.test(lines[i])) {
-                matches.push({
-                  path: relPath,
-                  line: i + 1,
-                  text: lines[i].trim().slice(0, 260),
-                });
-              }
+          const st = await fs.stat(target);
+          const displayRoot = ctx.allowOutsideWorkspace && path.isAbsolute(relStart)
+            ? (st.isDirectory() ? target : path.dirname(target)) : wsRoot;
+          const { readErrors, display, record } = diagnostics(displayRoot);
+          const matches: Array<{ path: string; line: number; column: number; text: string }> = [];
+          let scannedFiles = 0, binaryFiles = 0;
+          async function scanFile(file: string) {
+            const name = display(file);
+            if (fileFilter && !fileFilter.test(path.basename(file)) && !fileFilter.test(name)) return;
+            ctx.onAccess?.('read', name);
+            const checkpoint = matches.length;
+            try {
+              await scanText(file, (text, line) => {
+                const hit = matcher.exec(text);
+                if (hit) matches.push({ path: name, line, column: hit.index + 1, text });
+              }, ctx.signal);
+              scannedFiles++;
+            } catch (error) {
+              ctx.signal?.throwIfAborted();
+              matches.length = checkpoint;
+              if (error instanceof BinaryFileError) binaryFiles++;
+              else record(file, error);
             }
           }
-
-          async function walk(dir: string, depth: number) {
-            if (depth > 12 || matches.length >= maxMatches || scannedFiles >= 800) return;
-            const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
-            for (const entry of entries) {
-              if (matches.length >= maxMatches || scannedFiles >= 800) break;
-              if (IGNORED_DIRS.has(entry.name)) continue;
-              const full = path.join(dir, entry.name);
-              if (entry.isDirectory()) await walk(full, depth + 1);
-              else if (entry.isFile()) await scanFile(full);
-            }
-          }
-
-          const st = await fs.stat(target).catch(() => null);
-          if (!st) throw new Error(`路径不存在: ${relStart}`);
           if (st.isFile()) await scanFile(target);
-          else await walk(target, 1);
-
+          else for await (const { full, entry } of walkWorkspace(target, ctx.signal, record)) {
+            if (entry.isFile()) await scanFile(full);
+          }
+          // Preserve the tool's published snippet width, extending it for long hits.
+          // The artifact always contains the complete original matching lines.
+          let shortened = false;
+          const snippets = matches.map(row => {
+            const hit = matcher.exec(row.text)!;
+            const width = Math.max(260, hit[0].length);
+            if (row.text.length <= width) return row;
+            shortened = true;
+            const offset = Math.max(0, Math.min(row.text.length - width,
+              hit.index - Math.floor((width - hit[0].length) / 2)));
+            return { ...row, text: row.text.slice(offset, offset + width), startColumn: offset + 1 };
+          });
+          const page = previewRows(snippets, inlineBudget(ctx), maxMatches);
+          const truncated = shortened || page.truncated;
           return {
-            output: { query, scannedFiles, count: matches.length, matches },
-            summary: `在 ${scannedFiles} 个文件中找到 ${matches.length} 处 "${query.slice(0, 30)}"`,
+            output: { query, scannedFiles, count: page.items.length, totalCount: matches.length, matches: page.items,
+              truncated, skippedFiles: binaryFiles + readErrors.length, readErrors },
+            artifactOutput: truncated ? matches.map(m => m.path + ':' + m.line + ':' + m.text).join('\n') : undefined,
+            summary: `在 ${scannedFiles} 个文件中找到 ${matches.length} 处 "${query}"`,
           };
         },
       );
