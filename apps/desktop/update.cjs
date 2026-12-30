@@ -162,9 +162,9 @@ async function clearOrRollbackRuntimePointer(userDataDir) {
     }
     await fs.rm(pointerPath, { force: true });
     return null;
-  } catch {
-    await fs.rm(pointerPath, { force: true }).catch(() => {});
-    return null;
+  } catch (err) {
+    console.error('[O-Agent] 热更新回滚失败', err);
+    throw err;
   }
 }
 
@@ -176,7 +176,7 @@ async function extractArchive(archivePath, targetDir) {
   const serverEntry = path.join(targetDir, 'apps', 'server', 'dist', 'index.js');
   const webIndex = path.join(targetDir, 'apps', 'web', 'dist', 'index.html');
   if (!fsSync.existsSync(serverEntry) || !fsSync.existsSync(webIndex)) {
-    await fs.rm(targetDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(targetDir, { recursive: true, force: true }).catch(err => console.warn('[O-Agent] 更新清理失败', err));
     throw Error('热更新包缺少必需的服务端或前端产物');
   }
 }
@@ -188,12 +188,12 @@ async function pruneOldRuntimeBundles(userDataDir, keepDirs) {
   const root = getRuntimeBundlesRoot(userDataDir);
   if (!fsSync.existsSync(root)) return;
   const keepSet = new Set(keepDirs.filter(Boolean).map((d) => path.resolve(d).toLowerCase()));
-  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+  const entries = await fs.readdir(root, { withFileTypes: true });
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const full = path.resolve(path.join(root, entry.name));
     if (!keepSet.has(full.toLowerCase())) {
-      await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+      await fs.rm(full, { recursive: true, force: true }).catch(err => console.warn('[O-Agent] 更新清理失败', err));
     }
   }
 }
@@ -214,7 +214,7 @@ async function stageHotRuntimeUpdate({ userDataDir, tempDir, releaseBaseUrl, pla
       commit: plan.commit || '',
     };
   } finally {
-    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(tmp, { recursive: true, force: true }).catch(err => console.warn('[O-Agent] 更新清理失败', err));
   }
 }
 
@@ -268,6 +268,103 @@ async function checkOfflineUpdate(app, dialog) {
   });
 }
 
+async function writeUpdateJson(file, value) {
+  const tmp = file + '.' + require('node:crypto').randomUUID() + '.tmp';
+  const body = JSON.stringify(value);
+  try {
+    await fs.writeFile(tmp, body, { mode: 0o600, flag: 'wx', flush: true });
+    await fs.rename(tmp, file);
+    if (await fs.readFile(file, 'utf8') !== body) throw Error('更新文件回读失败 ' + file);
+  } finally {
+    await fs.rm(tmp, { force: true });
+  }
+}
+
+async function fetchManifestWithCache({ userDataDir, releaseBaseUrl = getReleasesBaseUrl(), force = false, fetchImpl = fetch }) {
+  const url = releaseBaseUrl + 'windows-update.json';
+  const file = path.join(userDataDir, 'update-manifest-cache.json');
+  let cached;
+  if (!force) {
+    try {
+      const entry = JSON.parse(await fs.readFile(file, 'utf8'));
+      if (entry?.url === url && entry.etag && isValidSemver(entry.manifest?.version)) cached = entry;
+    } catch (err) {
+      if (err.code !== 'ENOENT') console.warn('[O-Agent] 无法读取更新缓存', err);
+    }
+  }
+  const res = await fetchImpl(url, {
+    headers: cached ? { 'If-None-Match': cached.etag } : {},
+    cache: force ? 'no-store' : 'no-cache',
+    // Preserve the existing Desktop manifest network deadline.
+    signal: AbortSignal.timeout(12_000),
+  });
+  // Reclassify on 304: a previous check-only or failed download did not activate this release.
+  if (res.status === 304 && cached) return { manifest: cached.manifest, notModified: true };
+  if (!res.ok) throw Error('版本清单不可用 HTTP ' + res.status);
+  const manifest = await res.json();
+  if (!isValidSemver(manifest?.version)) throw Error('版本清单无效');
+  await fs.mkdir(userDataDir, { recursive: true });
+  await writeUpdateJson(file, { url, etag: res.headers.get('etag'), manifest });
+  return { manifest, notModified: false };
+}
+
+function createUpdateScheduler({ check, hasDeferred = () => false, random = Math.random }) {
+  // CDN polling policy: spread hourly checks and offline retries by +/-10% to avoid a thundering herd.
+  const baseIntervalMs = 60 * 60_000;
+  const jitter = ms => Math.round(ms * (1 + (random() * 2 - 1) * 0.1));
+  // Offline policy doubles from five minutes to a four-hour nominal ceiling before jitter.
+  const retryStart = 5 * 60_000;
+  const retryCap = 4 * 60 * 60_000;
+  let retryMs = 0;
+  let lastCheckedAt = null;
+  let timer;
+  let inFlight = false;
+  let running = false;
+
+  function schedule(delay) {
+    clearTimeout(timer);
+    timer = setTimeout(() => run().catch(err => console.warn('[O-Agent AutoUpdate]', err)), delay);
+    timer.unref?.();
+  }
+
+  async function run(options) {
+    if (inFlight) throw Error('正在检查更新，请稍后重试');
+    inFlight = true;
+    clearTimeout(timer);
+    try {
+      const result = await check(options);
+      retryMs = 0;
+      return result;
+    } catch (err) {
+      retryMs = retryMs ? Math.min(retryCap, retryMs * 2) : retryStart;
+      throw err;
+    } finally {
+      lastCheckedAt = Date.now();
+      inFlight = false;
+      if (running) schedule(jitter(retryMs || baseIntervalMs));
+    }
+  }
+
+  return {
+    run,
+    start() {
+      if (running) return;
+      running = true;
+      if (!inFlight) schedule(20_000); // Leave cold startup undisturbed for 20 seconds.
+    },
+    notifyResume() {
+      if (!running || inFlight) return;
+      if (lastCheckedAt === null || Date.now() - lastCheckedAt >= baseIntervalMs || hasDeferred()) {
+        schedule(10_000); // Allow ten seconds for network reconnection after wake.
+      }
+    },
+    stop() {
+      running = false;
+      clearTimeout(timer);
+    },
+  };
+}
+
 /**
  * Unified two-tier updater:
  * - Minor/patch updates (`hot-runtime`): downloads ~2-4MB runtime bundle, verifies SHA-256,
@@ -284,28 +381,37 @@ async function checkForUpdate({
   applyHotRuntime,
   notify,
   silent = false,
+  force = false,
+  checkOnly = false,
+  deferredHotStaged,
+  onBeforeMajorQuit,
+  launchInstaller = launchSilentMajorInstaller,
   fetchImpl = fetch,
 }) {
   const releaseBase = getReleasesBaseUrl();
-  const res = await fetchImpl(releaseBase + 'windows-update.json', { signal: AbortSignal.timeout(12000) });
-  if (!res.ok) throw Error('版本清单不可用 HTTP ' + res.status);
-  const manifest = await res.json();
-
+  const userDataDir = app.getPath('userData');
   const shellVersion = app.getVersion();
-  const runtimeVersion = typeof getActiveRuntimeVersion === 'function' ? getActiveRuntimeVersion() : shellVersion;
-  const plan = classifyUpdate(manifest, runtimeVersion, shellVersion);
-
+  const currentVersion = getActiveRuntimeVersion?.() || shellVersion;
+  const pending = !checkOnly && deferredHotStaged && newer(deferredHotStaged.version, currentVersion)
+    && await idle() ? deferredHotStaged : null;
+  const { manifest, notModified } = pending
+    ? { manifest: pending, notModified: false }
+    : await fetchManifestWithCache({ userDataDir, releaseBaseUrl: releaseBase, force, fetchImpl });
+  const plan = pending ? { ...pending, kind: 'hot-runtime' } : classifyUpdate(manifest, currentVersion, shellVersion);
+  const result = { currentVersion, latestVersion: manifest.version, notModified, kind: plan.kind,
+    version: plan.version || currentVersion, updated: false, deferred: false };
+  if (checkOnly) return result;
   if (plan.kind === 'none') {
     if (!silent && dialog) {
-      await dialog.showMessageBox({ message: '当前已是最新版本 ' + runtimeVersion });
+      await dialog.showMessageBox({ message: '当前已是最新版本 ' + currentVersion });
     }
-    return { updated: false, kind: 'none', version: runtimeVersion };
+    return result;
   }
 
   // Tier 1: Minor/Patch zero-click hot runtime update
   if (plan.kind === 'hot-runtime') {
-    const userDataDir = app.getPath('userData');
-    const staged = await stageHotRuntimeUpdate({
+    const reusable = deferredHotStaged?.version === plan.version && deferredHotStaged.sha256 === plan.sha256;
+    const staged = reusable ? deferredHotStaged : await stageHotRuntimeUpdate({
       userDataDir,
       tempDir: app.getPath('temp'),
       releaseBaseUrl: releaseBase,
@@ -318,8 +424,9 @@ async function checkForUpdate({
           message: `已后台下载热更新 v${plan.version}，当前有任务正在运行，将在空闲后自动切换。`,
         });
       }
-      return { updated: false, deferred: true, kind: 'hot-runtime', staged };
+      return { ...result, deferred: true, staged };
     }
+    if (!applyHotRuntime || !getActiveRuntimeVersion) throw Error('当前环境不支持热更新');
     const prev = readActiveRuntimePointer(userDataDir);
     await writeActiveRuntimePointer(userDataDir, {
       version: staged.version,
@@ -330,12 +437,20 @@ async function checkForUpdate({
       previousRuntimeDir: prev?.runtimeDir || null,
       updatedAt: new Date().toISOString(),
     });
-    if (typeof applyHotRuntime === 'function') {
-      await applyHotRuntime(staged);
+    try {
+      if (await applyHotRuntime(staged) === false || getActiveRuntimeVersion() !== staged.version ||
+          readActiveRuntimePointer(userDataDir)?.runtimeDir !== staged.runtimeDir) {
+        throw Error('热更新未生效');
+      }
+    } catch (err) {
+      if (readActiveRuntimePointer(userDataDir)?.runtimeDir === staged.runtimeDir) {
+        await clearOrRollbackRuntimePointer(userDataDir);
+      }
+      throw err;
     }
     await pruneOldRuntimeBundles(userDataDir, [staged.runtimeDir, prev?.runtimeDir]);
     notify?.('O-Agent 已完成热更新', `已无感切换至 v${staged.version}，无需重新安装`);
-    return { updated: true, kind: 'hot-runtime', version: staged.version };
+    return { ...result, updated: true };
   }
 
   // Tier 2: Major Shell unattended silent reinstall
@@ -348,26 +463,33 @@ async function checkForUpdate({
       plan.sha256,
     );
     if (!(await idle())) {
-      await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+      await fs.rm(tmp, { recursive: true, force: true }).catch(err => console.warn('[O-Agent] 更新清理失败', err));
       if (!silent) throw Error('仍有运行中的任务，请在完成后重试。');
-      return { updated: false, deferred: true, kind: 'major-installer', version: plan.version };
+      return { ...result, deferred: true };
     }
     notify?.('O-Agent 正在静默升级大版本', `即将自动安装 v${plan.version} 并重新启动`);
-    if (typeof prepareQuit === 'function') await prepareQuit();
-    launchSilentMajorInstaller({
+    const child = launchInstaller({
       setupExePath: file,
       currentPid: process.pid,
       relaunchExePath: process.execPath,
     });
+    await require('node:events').once(child, 'spawn');
+    // The installer cannot finish until this process exits. Report only the verified handoff.
+    const handoff = { ...result, deferred: true, installerStarted: true };
+    await onBeforeMajorQuit?.(handoff);
+    await prepareQuit?.();
     app.quit();
-    return { updated: true, kind: 'major-installer', version: plan.version };
+    return handoff;
   } catch (err) {
-    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(tmp, { recursive: true, force: true }).catch(err => console.warn('[O-Agent] 更新清理失败', err));
     throw err;
   }
 }
 
 module.exports = {
+  createUpdateScheduler,
+  fetchManifestWithCache,
+  writeUpdateJson,
   checkForUpdate,
   checkOfflineUpdate,
   verifyUpdateBundle,

@@ -6,7 +6,7 @@
 :root {
   --oa-bg-app: #ffffff;
   --oa-bg-sidebar: #f7f7f8;
-  --oa-bg-header: rgba(255, 255, 255, 0.9);
+  --oa-bg-header: #f7f7f8;
   --oa-bg-composer: #ffffff;
   --oa-bg-surface: #fafafa;
   --oa-bg-bubble-user: rgba(244, 244, 245, 0.95);
@@ -22,7 +22,7 @@
 html.dark {
   --oa-bg-app: #111114;
   --oa-bg-sidebar: #0b0b0e;
-  --oa-bg-header: rgba(17, 17, 20, 0.9);
+  --oa-bg-header: #0b0b0e;
   --oa-bg-composer: #17171b;
   --oa-bg-surface: #18181d;
   --oa-bg-bubble-user: rgba(39, 39, 42, 0.85);
@@ -83,6 +83,21 @@ html.dark {
   background-color: var(--oa-bg-header);
 }
 
+/* Custom frameless desktop titlebar drag regions */
+.oa-titlebar-drag {
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+.oa-titlebar-no-drag,
+.oa-titlebar-drag button,
+.oa-titlebar-drag input,
+.oa-titlebar-drag select,
+.oa-titlebar-drag a,
+.oa-titlebar-drag [role="button"] {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 /* Native upgrade-proof wallpaper frosted translucency (driven by oa.wallpaper extension or host tokens) */
 html.oa-has-wallpaper .oa-shell-root {
   background-color: transparent !important;
@@ -102,10 +117,10 @@ html.dark.oa-has-wallpaper .oa-sidebar-surface {
   backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
 }
 html.oa-has-wallpaper .oa-header-surface {
-  background-color: rgba(255, 255, 255, var(--oa-surface-alpha, 0.88)) !important;
+  background-color: rgba(247, 247, 248, var(--oa-sidebar-alpha, 0.92)) !important;
   backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
 }
 html.dark.oa-has-wallpaper .oa-header-surface {
-  background-color: rgba(17, 17, 20, var(--oa-surface-alpha, 0.88)) !important;
+  background-color: rgba(11, 11, 14, var(--oa-sidebar-alpha, 0.92)) !important;
   backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
 }

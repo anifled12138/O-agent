@@ -10,6 +10,7 @@ function createTray({
   dataDir,
   read,
   getActiveRuntimeVersion,
+  runUpdate = checkForUpdate,
   applyHotRuntime,
   prepareQuit,
   notify,
@@ -28,7 +29,8 @@ function createTray({
     try {
       if (offline) await checkOfflineUpdate(app, dialog);
       else {
-        await checkForUpdate({
+        await runUpdate({
+          force: true,
           app,
           dialog,
           idle: async () => runtimeStatus(await read()) === 'Online',

@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('oDesktop', {
   getInfo: () => ipcRenderer.invoke('desktop:info'),
   notify: (payload) => ipcRenderer.invoke('desktop:notify', payload),
   reportBootPhase: (phase, meta) => ipcRenderer.invoke('desktop:report-boot-phase', { phase, meta }),
+  setTitleBarTheme: (payload) => ipcRenderer.invoke('desktop:set-titlebar-theme', payload),
 });
 
 // Forward only the command. The existing trusted picker supplies the path.

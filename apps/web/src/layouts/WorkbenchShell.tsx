@@ -56,10 +56,10 @@ export function WorkbenchShell({
         </>
       )}
 
-      <div className="oa-stage-surface relative z-10 flex-1 flex flex-col min-w-0">
+      <div className="relative z-10 flex-1 flex flex-col min-w-0">
         {banner}
         {header}
-        <div className="flex-1 flex min-h-0 overflow-hidden">
+        <div className="oa-stage-surface flex-1 flex min-h-0 overflow-hidden">
           <main
             data-oa-region="chat-stage"
             className="relative flex-1 flex flex-col min-w-0 overflow-y-auto"

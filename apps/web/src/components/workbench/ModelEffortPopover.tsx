@@ -120,106 +120,114 @@ export function ModelEffortPopover({
           aria-label="模型与思考强度设置"
           className="absolute bottom-full left-0 mb-2 z-40 w-[300px] max-w-[calc(100vw-2rem)] rounded-2xl border border-zinc-200/90 dark:border-zinc-700/80 bg-white dark:bg-[#18181d] shadow-2xl overflow-hidden"
         >
-          {panelView === 'effort' && hasReasoning ? (
+          {panelView === 'effort' ? (
             <div className="p-4 space-y-3.5">
               {/* Centered Effort Level + Model Switcher */}
               <div className="text-center min-w-0">
-                <div className="inline-flex items-center gap-1.5 justify-center">
-                  <span className="text-base font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
-                    {activeLabel}
-                  </span>
-                  {effectiveEffort === recommended && (
-                    <span className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
-                      推荐
+                {hasReasoning ? (
+                  <div className="inline-flex items-center gap-1.5 justify-center">
+                    <span className="text-base font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
+                      {activeLabel}
                     </span>
-                  )}
-                </div>
+                    {effectiveEffort === recommended && (
+                      <span className="px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
+                        推荐
+                      </span>
+                    )}
+                  </div>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => setPanelView('models')}
-                  className="mt-0.5 mx-auto flex items-center justify-center gap-0.5 text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition max-w-full"
+                  className={`${hasReasoning ? 'mt-0.5 text-xs text-zinc-500 dark:text-zinc-400' : 'text-sm font-semibold text-zinc-900 dark:text-zinc-100'} mx-auto flex items-center justify-center gap-0.5 hover:text-zinc-900 dark:hover:text-zinc-100 transition max-w-full`}
                 >
                   <span className="truncate">
-                    {currentModel?.displayName || currentModel?.id}
+                    {currentModel?.displayName || currentModel?.id || '未配置模型'}
                   </span>
                   <ChevronRight className="w-3.5 h-3.5 shrink-0" />
                 </button>
               </div>
 
-              {/* Tactile Pill Track Slider */}
-              <div className="space-y-2">
-                <div className="relative h-8 rounded-full bg-zinc-100 dark:bg-zinc-800 p-1 flex items-center select-none">
-                  <div
-                    aria-hidden="true"
-                    className="absolute left-1 top-1 bottom-1 rounded-full bg-zinc-900 dark:bg-zinc-100 transition-all duration-150"
-                    style={{
-                      width:
-                        efforts.length <= 1
-                          ? 'calc(100% - 8px)'
-                          : `calc(24px + (100% - 32px) * ${sliderFrac})`,
-                    }}
-                  />
-                  <div className="relative z-10 w-full flex items-center justify-between px-2.5 pointer-events-none">
-                    {efforts.map((lv, idx) => (
-                      <span
-                        key={lv}
-                        className={`w-1.5 h-1.5 rounded-full transition ${
-                          idx === activeIdx
-                            ? 'opacity-0'
-                            : idx < activeIdx
-                              ? 'bg-white/60 dark:bg-zinc-900/50'
-                              : 'bg-zinc-400/70 dark:bg-zinc-500'
-                        }`}
-                      />
-                    ))}
+              {hasReasoning ? (
+                /* Tactile Pill Track Slider */
+                <div className="space-y-2">
+                  <div className="relative h-8 rounded-full bg-zinc-100 dark:bg-zinc-800 p-1 flex items-center select-none">
+                    <div
+                      aria-hidden="true"
+                      className="absolute left-1 top-1 bottom-1 rounded-full bg-zinc-900 dark:bg-zinc-100 transition-all duration-150"
+                      style={{
+                        width:
+                          efforts.length <= 1
+                            ? 'calc(100% - 8px)'
+                            : `calc(24px + (100% - 32px) * ${sliderFrac})`,
+                      }}
+                    />
+                    <div className="relative z-10 w-full flex items-center justify-between px-2.5 pointer-events-none">
+                      {efforts.map((lv, idx) => (
+                        <span
+                          key={lv}
+                          className={`w-1.5 h-1.5 rounded-full transition ${
+                            idx === activeIdx
+                              ? 'opacity-0'
+                              : idx < activeIdx
+                                ? 'bg-white/60 dark:bg-zinc-900/50'
+                                : 'bg-zinc-400/70 dark:bg-zinc-500'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1 z-20 w-6 h-6 rounded-full bg-white dark:bg-zinc-900 shadow-md ring-1 ring-black/10 dark:ring-white/15 transition-all duration-150"
+                      style={{
+                        left:
+                          efforts.length <= 1
+                            ? 'calc(100% - 28px)'
+                            : `calc(4px + (100% - 32px) * ${sliderFrac})`,
+                      }}
+                    />
+                    <input
+                      type="range"
+                      aria-label="思考强度"
+                      min={0}
+                      max={Math.max(0, efforts.length - 1)}
+                      step={1}
+                      disabled={disabled}
+                      value={activeIdx}
+                      onChange={(e) => {
+                        const next = efforts[Number(e.target.value)];
+                        if (next) onEffort(next);
+                      }}
+                      className="absolute inset-0 z-30 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
+                    />
                   </div>
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute top-1 z-20 w-6 h-6 rounded-full bg-white dark:bg-zinc-900 shadow-md ring-1 ring-black/10 dark:ring-white/15 transition-all duration-150"
-                    style={{
-                      left:
-                        efforts.length <= 1
-                          ? 'calc(100% - 28px)'
-                          : `calc(4px + (100% - 32px) * ${sliderFrac})`,
-                    }}
-                  />
-                  <input
-                    type="range"
-                    aria-label="思考强度"
-                    min={0}
-                    max={Math.max(0, efforts.length - 1)}
-                    step={1}
-                    disabled={disabled}
-                    value={activeIdx}
-                    onChange={(e) => {
-                      const next = efforts[Number(e.target.value)];
-                      if (next) onEffort(next);
-                    }}
-                    className="absolute inset-0 z-30 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
-                  />
-                </div>
 
-                <div className="flex items-center justify-between gap-1 px-0.5">
-                  {efforts.map((lv, idx) => {
-                    const isSelected = idx === activeIdx;
-                    return (
-                      <button
-                        key={lv}
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => onEffort(lv)}
-                        className={`text-[11px] px-1 py-0.5 rounded transition ${
-                          isSelected
-                            ? 'text-zinc-900 dark:text-zinc-100 font-semibold'
-                            : 'text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'
-                        }`}
-                      >
-                        {effortNames[lv] ?? lv}
-                      </button>
-                    );
-                  })}
+                  <div className="flex items-center justify-between gap-1 px-0.5">
+                    {efforts.map((lv, idx) => {
+                      const isSelected = idx === activeIdx;
+                      return (
+                        <button
+                          key={lv}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => onEffort(lv)}
+                          className={`text-[11px] px-1 py-0.5 rounded transition ${
+                            isSelected
+                              ? 'text-zinc-900 dark:text-zinc-100 font-semibold'
+                              : 'text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'
+                          }`}
+                        >
+                          {effortNames[lv] ?? lv}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="text-center text-[11px] text-zinc-400 dark:text-zinc-500">
+                  当前模型不支持调节思考强度
+                </div>
+              )}
             </div>
           ) : (
             <div className="p-1.5">
@@ -248,11 +256,7 @@ export function ModelEffortPopover({
                         type="button"
                         onClick={() => {
                           onSelectModel(entry.providerId, entry.model.id);
-                          if (modelEfforts.length > 0) {
-                            setPanelView('effort');
-                          } else {
-                            setOpen(false);
-                          }
+                          setPanelView('effort');
                         }}
                         className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition ${
                           isSelected

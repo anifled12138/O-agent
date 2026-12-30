@@ -40,6 +40,7 @@ const DRAWER_BUTTONS: Array<{ id: RightDrawerTab; label: string; icon: typeof Gl
 
 export function TopBar({
   page,
+  sidebarOpen = true,
   activeSession,
   nodes,
   health,
@@ -51,6 +52,7 @@ export function TopBar({
   activeTopbarWidgetKey = null,
   activePluginTitle = null,
   onToggleSidebar,
+  onSelectPage,
   onOpenDrawerTab,
   onManageBranch,
   onOpenTimeline,
@@ -60,6 +62,7 @@ export function TopBar({
   onClickTopbarWidget,
 }: {
   page: PageKey;
+  sidebarOpen?: boolean;
   activeSession: ChatSession | null;
   nodes: RuntimeNodeInfo[];
   health: HealthInfo | null;
@@ -71,6 +74,7 @@ export function TopBar({
   activeTopbarWidgetKey?: string | null;
   activePluginTitle?: string | null;
   onToggleSidebar: () => void;
+  onSelectPage?: (page: PageKey) => void;
   onOpenDrawerTab: (tab: RightDrawerTab) => void;
   onManageBranch: () => void;
   onOpenTimeline: () => void;
@@ -81,6 +85,12 @@ export function TopBar({
 }) {
   const [editingWs, setEditingWs] = useState(false);
   const [wsInput, setWsInput] = useState('');
+  const isWinDesktop = Boolean(
+    typeof window !== 'undefined' && window.oDesktop?.isDesktop && window.oDesktop.platform === 'win32',
+  );
+  const isMacDesktop = Boolean(
+    typeof window !== 'undefined' && window.oDesktop?.isDesktop && window.oDesktop.platform === 'darwin',
+  );
 
   const activeNode = nodes.find((n) => n.nodeId === (activeSession?.executionNodeId ?? health?.runtime.nodeId));
   const doneSteps = activeSession?.planSteps.filter((s) => s.status === 'done').length ?? 0;
@@ -100,16 +110,31 @@ export function TopBar({
   return (
     <header
       data-oa-region="topbar"
-      className="oa-header-surface min-h-12 py-1 flex-wrap px-3.5 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-white/90 dark:bg-[#111114]/90 backdrop-blur-xs"
+      className={`oa-header-surface oa-titlebar-drag select-none h-12 px-3.5 ${
+        isWinDesktop ? 'pr-[140px]' : ''
+      } ${!sidebarOpen && isMacDesktop ? 'pl-[76px]' : ''} border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-[#f7f7f8] dark:bg-[#0b0b0e]`}
     >
       {/* Left: Sidebar toggle + Session context */}
       <div data-oa-region="topbar-left" className="flex items-center gap-2 min-w-0">
         <ExtensionOutlet region="topbar-left" position="before" />
+        {!sidebarOpen && (
+          <button
+            type="button"
+            aria-label="返回对话"
+            title="O-Agent"
+            onClick={() => onSelectPage?.('chat')}
+            className="inline-flex items-center justify-center p-1 rounded-lg hover:bg-zinc-200/50 dark:hover:bg-zinc-800/50 transition shrink-0"
+          >
+            <span className="w-6 h-6 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 flex items-center justify-center text-xs font-bold shadow-2xs">
+              O
+            </span>
+          </button>
+        )}
         <button
           type="button"
           onClick={onToggleSidebar}
           aria-label="切换侧边栏"
-          className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+          className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition"
         >
           <PanelLeft className="w-4 h-4" />
         </button>

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -220,10 +222,106 @@ export const LIVE_ONLY_COMMANDS = new Set([
   'api',
 ]);
 
+export async function checkReleaseManifest(args: Args): Promise<number> {
+  const base = process.env.O_AGENT_UPDATE_URL?.trim() || 'https://github.com/anifled12138/O-agent/releases/latest/download/';
+  const response = await fetch(base.replace(/\/?$/, '/') + 'windows-update.json', {
+    signal: AbortSignal.timeout(60_000), // Match the CLI read-only check deadline.
+  });
+  if (!response.ok) throw Error('版本清单不可用 HTTP ' + response.status);
+  const manifest = await response.json() as { version?: string; commit?: string; runtimeBundle?: { file?: string } };
+  const latestVersion = manifest?.version;
+  if (typeof latestVersion !== 'string' || !/^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(latestVersion)) {
+    throw Error('版本清单无效');
+  }
+  const ok = Boolean(args.flags['check-only']);
+  const commit = manifest.commit || null;
+  const runtimeBundle = Boolean(manifest.runtimeBundle?.file);
+  const error = ok ? null : '未连接到运行中的 O-Agent Desktop，未应用更新';
+  display(args, { ok, updated: false, latestVersion, commit, runtimeBundle, error }, [
+    [`最新版本 ${latestVersion}`, `commit ${commit || '未知'}`, `runtimeBundle ${runtimeBundle ? '可用' : '无'}`, error]
+      .filter(Boolean).join(' / '),
+  ]);
+  return ok ? 0 : 1;
+}
+
+interface UpdateResult {
+  requestId: string;
+  ok: boolean;
+  updated: boolean;
+  deferred: boolean;
+  kind: string;
+  currentVersion: string;
+  latestVersion: string;
+  error?: string;
+}
+
+function readUpdateFile<T>(file: string): T | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
+async function requestDesktopUpdate(dataDir: string, args: Args): Promise<number> {
+  const requestId = randomUUID();
+  const checkOnly = Boolean(args.flags['check-only']);
+  const request = path.join(dataDir, 'update-request.json');
+  const result = path.join(dataDir, 'update-result.json');
+  const lock = request + '.lock';
+  const tmp = request + '.' + requestId + '.tmp';
+  const payload = JSON.stringify({ requestId, checkOnly, force: true, requestedAt: new Date().toISOString() });
+  // Desktop IPC contract: poll every 200 ms for up to 60 s (check) or 180 s (apply).
+  const deadline = Date.now() + (checkOnly ? 60_000 : 180_000);
+  // A single result slot must stay reserved until the requesting CLI has read its reply.
+  let reserved = false;
+  try {
+    const prior = readUpdateFile<{ requestedAt: string; checkOnly: boolean }>(lock);
+    if (prior) {
+      const expires = Date.parse(prior.requestedAt) + (prior.checkOnly ? 60_000 : 180_000);
+      if (Date.now() <= expires) throw Error('已有 CLI 正在等待更新结果');
+      fs.rmSync(lock, { force: true });
+    }
+    fs.writeFileSync(tmp, payload, { mode: 0o600, flag: 'wx', flush: true });
+    if (fs.readFileSync(tmp, 'utf8') !== payload) throw Error('更新请求回读失败');
+    fs.linkSync(tmp, lock);
+    reserved = true;
+    fs.renameSync(tmp, request);
+    for (;;) {
+      const reply = readUpdateFile<UpdateResult>(result);
+      if (reply?.requestId === requestId) {
+        const summary = reply.error || (reply.updated ? '已更新' : reply.kind === 'none' ? '已是最新版本' : '可更新');
+        display(args, reply, [
+          [summary, reply.currentVersion, reply.latestVersion, reply.kind].filter(Boolean).join(' / '),
+        ]);
+        return reply.ok === true ? 0 : 1;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw Error('等待 Desktop 更新结果超时，更新状态未知');
+      await delay(Math.min(remaining, 200));
+    }
+  } finally {
+    fs.rmSync(tmp, { force: true });
+    if (reserved) {
+      for (const file of [request, lock]) {
+        if (readUpdateFile<{ requestId: string }>(file)?.requestId === requestId) fs.rmSync(file, { force: true });
+      }
+    }
+  }
+}
+
 export async function dispatchLiveCommand(client: LiveDesktopClient, args: Args): Promise<number | null> {
   const { command, positionals, flags } = args;
 
   switch (command) {
+    case 'update': {
+      const { source, dataDir } = client.endpoint;
+      if (source === 'desktop-live' && dataDir) return requestDesktopUpdate(dataDir, args);
+      if (flags['check-only']) return checkReleaseManifest(args);
+      const error = 'o-agent update 仅支持本地 O-Agent Desktop 热更新，请移除 --url 或使用 --check-only';
+      display(args, { ok: false, updated: false, error }, [error]);
+      return 1;
+    }
     case 'status': {
       const [health, sessionsRes, extRes] = await Promise.all([
         client.request<Record<string, unknown>>('GET', '/api/v2/health'),

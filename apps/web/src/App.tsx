@@ -96,6 +96,7 @@ export default function App() {
 
   useEffect(() => {
     extensionRuntime.emitWorkbenchEvent('theme:change', { dark: ui.dark });
+    void window.oDesktop?.setTitleBarTheme?.({ dark: ui.dark });
   }, [ui.dark]);
 
   useEffect(() => {
@@ -241,6 +242,7 @@ export default function App() {
               ui.setPage('chat');
             }}
             onNewChat={sess.handleNewChat}
+            onRenameSession={sess.handleRenameSession}
             onDeleteSession={(sid) => void sess.handleDeleteSession(sid)}
             onOpenCommandPalette={() => ui.setCommandPaletteOpen(true)}
             onOpenOnboarding={() => ui.setOnboardingOpen(true)}
@@ -257,6 +259,7 @@ export default function App() {
         header={
           <TopBar
             page={ui.page}
+            sidebarOpen={ui.sidebarOpen}
             activeSession={sess.activeSession}
             nodes={data.nodes}
             health={data.health}
@@ -268,6 +271,7 @@ export default function App() {
             activeTopbarWidgetKey={activeTopbarWidget ? openTopbarWidgetKey : null}
             activePluginTitle={activeSidebarPlugin?.title ?? activeClientExtSidebarPage?.title ?? null}
             onToggleSidebar={() => ui.setSidebarOpen((v) => !v)}
+            onSelectPage={ui.setPage}
             onOpenDrawerTab={ui.openDrawerTab}
             onManageBranch={() => {
               setBranchFocus(sess.activeSession?.activeBranchId ?? null);

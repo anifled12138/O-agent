@@ -1,11 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Shield, ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
-  PERMISSION_PROFILES,
   permissionDescriptions,
   permissionLabels,
   type PermissionProfile,
 } from '../api';
+
+// Display strictest confirmation first and full autonomy last.
+const ORDERED_PERMISSION_PROFILES: readonly PermissionProfile[] = [
+  'ask_every_time',
+  'workspace_auto',
+  'full_auto',
+];
 
 function profileIcon(profile: PermissionProfile) {
   if (profile === 'full_auto') return ShieldAlert;
@@ -79,7 +85,7 @@ export function PermissionSelector({
           aria-label="选择权限策略"
           className="absolute bottom-full left-0 mb-2 z-40 w-[290px] max-w-[calc(100vw-2rem)] rounded-2xl border border-zinc-200/90 dark:border-zinc-700/80 bg-white dark:bg-[#18181d] shadow-2xl p-1.5 space-y-1"
         >
-          {PERMISSION_PROFILES.map((profile) => {
+          {ORDERED_PERMISSION_PROFILES.map((profile) => {
             const active = profile === value;
             const ItemIcon = profileIcon(profile);
             const isFull = profile === 'full_auto';

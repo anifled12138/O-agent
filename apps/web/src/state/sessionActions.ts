@@ -305,6 +305,24 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
     [selectedProviderId, selectedModel, setTurnEffort, persistComposerDefaults, composerDefaultsRef],
   );
 
+  const handleRenameSession = useCallback(
+    async (id: string, title: string) => {
+      const clean = title.trim();
+      if (!clean) return;
+      try {
+        const res = await apiFetch<{ session: ChatSession }>(`/api/v2/sessions/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ title: clean }),
+        });
+        if (res.session.title !== clean) throw new Error('会话标题未生效');
+        setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [setSessions, showToast],
+  );
+
   const handleDeleteSession = useCallback(
     async (id: string) => {
       try {
@@ -332,6 +350,6 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
   return {
     handleFork, handleRewind, handleCompressAt, handleCompact, handleChangePermission,
     handleSummarizeNote, handleSwitchNode, handleHandoff, handleSaveWorkspace, handleSelectModel,
-    handleSelectEffort, handleDeleteSession, handleOpenBranchDrawer, savingCompressAt,
+    handleSelectEffort, handleRenameSession, handleDeleteSession, handleOpenBranchDrawer, savingCompressAt,
   };
 }

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Notification, dialog, ipcMain, shell, session } = require('electron');
+const { app, BrowserWindow, Notification, dialog, ipcMain, powerMonitor, shell, session } = require('electron');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -7,9 +7,11 @@ const os = require('node:os');
 const { spawn, execFile } = require('node:child_process');
 
 const { createTray } = require('./tray.cjs');
-const { createSupervisor, createQuitGuard, readRuntime } = require('./supervisor.cjs');
+const { createSupervisor, createQuitGuard, readRuntime, runtimeStatus } = require('./supervisor.cjs');
 const {
   checkForUpdate,
+  createUpdateScheduler,
+  writeUpdateJson,
   readActiveRuntimePointer,
   clearOrRollbackRuntimePointer,
   pruneOldRuntimeBundles,
@@ -29,7 +31,11 @@ let showOnReady = !silent;
 let activeRuntimeVersion = app.getVersion();
 let hotReloadInFlight = false;
 let deferredHotStaged = null;
-let autoUpdateTimer = null;
+let updateRequestWatcher;
+const updateScheduler = createUpdateScheduler({
+  check: runDesktopUpdate,
+  hasDeferred: () => Boolean(deferredHotStaged),
+});
 let hotTriggerWatcher = null;
 
 // Enforce single desktop instance — exit immediately if another instance holds the lock
@@ -168,6 +174,7 @@ async function hotReloadRuntime(stagedMeta) {
       backendChild = startManagedBackend(backendPort);
       const recovered = await waitForHealth(backendPort, 15000);
       if (!recovered) throw Error('热更新回滚后服务仍未就绪');
+      writeDesktopEndpoint(backendPort);
       showDesktopNotice(
         'O-Agent 热更新已自动回滚',
         `新版本启动异常，已自动恢复至 ${rolled?.version || app.getVersion()}`,
@@ -189,10 +196,86 @@ async function hotReloadRuntime(stagedMeta) {
 async function isRuntimeIdle() {
   try {
     const info = await read();
-    return Array.isArray(info?.activeTaskIds) ? info.activeTaskIds.length === 0 : true;
+    return runtimeStatus(info) === 'Online';
   } catch {
     return false;
   }
+}
+
+async function runDesktopUpdate({ force = false, checkOnly = false, silent = true, onBeforeMajorQuit } = {}) {
+  if (isQuitting || hotReloadInFlight) throw Error('桌面端正在退出或切换运行时');
+  if (!app.isPackaged && !checkOnly) throw Error('开发环境仅支持 --check-only');
+  const result = await checkForUpdate({
+    app, dialog, force, checkOnly, silent, onBeforeMajorQuit,
+    idle: isRuntimeIdle,
+    getActiveRuntimeVersion: () => activeRuntimeVersion,
+    applyHotRuntime: hotReloadRuntime,
+    notify: showDesktopNotice,
+    // A manual tray check always refreshes the remote manifest.
+    deferredHotStaged: silent ? deferredHotStaged : null,
+    prepareQuit: async () => {
+      isQuitting = true;
+      supervisor.stop();
+      await stopManagedBackend();
+    },
+  });
+  if (!checkOnly) deferredHotStaged = result.staged || null;
+  return result;
+}
+
+function watchUpdateRequests() {
+  const dir = getDataDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const requestPath = path.join(dir, 'update-request.json');
+  const resultPath = path.join(dir, 'update-result.json');
+  const report = err => console.error('[O-Agent Update IPC]', err);
+
+  async function consume() {
+    // Claim synchronously before yielding so duplicate filesystem events cannot replay a request.
+    let raw;
+    try {
+      raw = fs.readFileSync(requestPath, 'utf8');
+      fs.unlinkSync(requestPath);
+    } catch (err) {
+      if (err.code === 'ENOENT') return;
+      throw err;
+    }
+    const req = JSON.parse(raw);
+    if (!req?.requestId) throw Error('更新请求缺少 requestId');
+    const checkOnly = Boolean(req.checkOnly);
+    const currentVersion = activeRuntimeVersion;
+    async function publish(result, error = null) {
+      const deferred = Boolean(result.deferred);
+      await writeUpdateJson(resultPath, {
+        requestId: req.requestId,
+        ok: !error && !deferred,
+        updated: Boolean(result.updated), deferred, kind: result.kind || 'none',
+        currentVersion, latestVersion: result.latestVersion || null,
+        notModified: Boolean(result.notModified),
+        error: error || (result.installerStarted ? '安装程序已启动，退出后安装，尚未验证新版本' :
+          deferred ? '运行时忙，更新已推迟' : null),
+        completedAt: new Date().toISOString(),
+      });
+    }
+    let result;
+    try {
+      // Reject stale requests left by a terminated CLI after its IPC wait window.
+      const expiry = (typeof req.requestedAt === 'number' ? req.requestedAt : Date.parse(req.requestedAt)) + (checkOnly ? 60_000 : 180_000);
+      if (!Number.isFinite(expiry) || Date.now() > expiry) throw Error('更新请求已过期');
+      result = await updateScheduler.run({ force: req.force !== false, checkOnly, silent: true, onBeforeMajorQuit: publish });
+    } catch (err) {
+      await publish({}, String(err));
+      return;
+    }
+    if (!result.installerStarted) await publish(result);
+  }
+
+  const watcher = fs.watch(dir, (_event, name) => {
+    if (!name || name === 'update-request.json') void consume().catch(report);
+  });
+  watcher.on('error', report);
+  void consume().catch(report);
+  return watcher;
 }
 
 function startBackgroundUpdater() {
@@ -227,56 +310,11 @@ function startBackgroundUpdater() {
     console.warn('[O-Agent Desktop] Could not watch userData for hot-reload trigger:', err);
   }
 
-  // Automatic silent GitHub Releases update polling (packaged builds only)
-  if (!app.isPackaged) return;
-  const runSilentCheck = async () => {
-    if (isQuitting || hotReloadInFlight) return;
-    try {
-      if (deferredHotStaged && (await isRuntimeIdle())) {
-        const staged = deferredHotStaged;
-        deferredHotStaged = null;
-        const prev = readActiveRuntimePointer(userDataDir);
-        const { writeActiveRuntimePointer } = require('./update.cjs');
-        await writeActiveRuntimePointer(userDataDir, {
-          version: staged.version,
-          runtimeDir: staged.runtimeDir,
-          sha256: staged.sha256,
-          commit: staged.commit,
-          previousVersion: prev?.version || app.getVersion(),
-          previousRuntimeDir: prev?.runtimeDir || null,
-          updatedAt: new Date().toISOString(),
-        });
-        await hotReloadRuntime(staged);
-        await pruneOldRuntimeBundles(userDataDir, [staged.runtimeDir, prev?.runtimeDir]);
-        showDesktopNotice('O-Agent 已完成热更新', `已无感切换至 v${staged.version}`);
-        return;
-      }
-      const res = await checkForUpdate({
-        app,
-        dialog,
-        idle: isRuntimeIdle,
-        prepareQuit: async () => {
-          isQuitting = true;
-          supervisor.stop();
-          await stopManagedBackend();
-        },
-        getActiveRuntimeVersion: () => activeRuntimeVersion,
-        applyHotRuntime: hotReloadRuntime,
-        notify: showDesktopNotice,
-        silent: true,
-      });
-      if (res?.deferred && res.staged) {
-        deferredHotStaged = res.staged;
-      }
-    } catch (err) {
-      // Quietly log offline/network errors during background poll
-      console.warn('[O-Agent AutoUpdate]', err?.message || err);
-    }
-  };
-
-  setTimeout(() => { void runSilentCheck(); }, 20_000).unref?.();
-  autoUpdateTimer = setInterval(() => { void runSilentCheck(); }, 30 * 60_000);
-  autoUpdateTimer.unref?.();
+  updateRequestWatcher = watchUpdateRequests();
+  if (app.isPackaged) {
+    powerMonitor.on('resume', updateScheduler.notifyResume);
+    updateScheduler.start();
+  }
 }
 
 function checkPortFree(port) {
@@ -446,7 +484,17 @@ async function createWindow(port) {
     minHeight: 620,
     title: 'O-Agent',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
-    backgroundColor: '#ffffff',
+    backgroundColor: '#f7f7f8',
+    titleBarStyle: 'hidden',
+    ...(process.platform === 'win32'
+      ? {
+          titleBarOverlay: {
+            color: '#00000000',
+            symbolColor: '#27272a',
+            height: 48,
+          },
+        }
+      : {}),
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -642,6 +690,28 @@ function registerIpcHandlers() {
     };
   });
 
+  ipcMain.handle('desktop:set-titlebar-theme', (event, payload) => {
+    if (!isTrustedIpcSender(event) || !mainWindow || mainWindow.isDestroyed()) return false;
+    if (typeof mainWindow.setTitleBarOverlay !== 'function') return false;
+    const dark = Boolean(payload?.dark);
+    const symbolColor =
+      typeof payload?.symbolColor === 'string' && /^#[0-9a-f]{6}$/i.test(payload.symbolColor)
+        ? payload.symbolColor
+        : dark
+          ? '#e4e4e7'
+          : '#27272a';
+    try {
+      mainWindow.setTitleBarOverlay({
+        color: '#00000000',
+        symbolColor,
+        height: 48,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
   ipcMain.handle('desktop:notify', (event, payload) => {
     if (!isTrustedIpcSender(event)) return false;
     if (!payload || typeof payload !== 'object') return false;
@@ -773,13 +843,7 @@ if (gotLock) {
         dataDir: getDataDir(),
         read,
         getActiveRuntimeVersion: () => activeRuntimeVersion,
-        applyHotRuntime: hotReloadRuntime,
-        prepareQuit: async () => {
-          isQuitting = true;
-          supervisor.stop();
-          await stopManagedBackend();
-        },
-        notify: showDesktopNotice,
+        runUpdate: updateScheduler.run,
         chooseWorkspace() {
           openWorkbench();
           if (supervisor.phase === 'online' && mainWindow && !mainWindow.isDestroyed()) {
@@ -806,7 +870,9 @@ app.on('before-quit', createQuitGuard({
   },
   async shutdown() {
     isQuitting = true;
-    clearInterval(autoUpdateTimer);
+    updateScheduler.stop();
+    if (app.isReady()) powerMonitor.removeListener('resume', updateScheduler.notifyResume);
+    updateRequestWatcher?.close();
     hotTriggerWatcher?.close();
     supervisor.stop();
     await stopManagedBackend();

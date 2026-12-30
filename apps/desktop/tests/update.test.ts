@@ -1,12 +1,17 @@
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 
 const {
+  checkForUpdate,
+  writeUpdateJson,
+  createUpdateScheduler,
   newer,
   download,
   verifyUpdateBundle,
@@ -139,14 +144,26 @@ it('stages, verifies, activates, and rolls back a hot runtime bundle cleanly', a
     expect(staged.version).toBe('2.0.2');
     expect(await readFile(path.join(staged.runtimeDir, 'apps', 'web', 'dist', 'index.html'), 'utf8')).toBe('<h1>v2</h1>');
 
-    // Flip pointer to v2 with v1 as rollback target, then test rollback
-    await writeActiveRuntimePointer(userDataDir, {
-      version: '2.0.2',
-      runtimeDir: staged.runtimeDir,
-      previousVersion: '2.0.1',
-      previousRuntimeDir: srcV1,
-    });
-    expect(readActiveRuntimePointer(userDataDir)?.version).toBe('2.0.2');
+    await expect(checkForUpdate({
+      app: { getVersion: () => '2.0.1', getPath: () => userDataDir },
+      getActiveRuntimeVersion: () => '2.0.1',
+      deferredHotStaged: staged, idle: async () => true, applyHotRuntime: async () => false,
+      fetchImpl: async () => { throw Error('unexpected download'); },
+    })).rejects.toThrow(/未生效/);
+    expect(readActiveRuntimePointer(userDataDir)?.runtimeDir).toBe(srcV1);
+
+    let activeVersion = '2.0.1';
+    await expect(checkForUpdate({
+      app: { getVersion: () => '2.0.1', getPath: () => userDataDir },
+      deferredHotStaged: staged, idle: async () => true,
+      getActiveRuntimeVersion: () => activeVersion,
+      applyHotRuntime: async () => {
+        activeVersion = readActiveRuntimePointer(userDataDir).version;
+        return true;
+      },
+      fetchImpl: async () => { throw Error('unexpected download'); },
+    })).resolves.toMatchObject({ updated: true, kind: 'hot-runtime' });
+    expect(activeVersion).toBe('2.0.2');
 
     const rolled = await clearOrRollbackRuntimePointer(userDataDir);
     expect(rolled?.version).toBe('2.0.1');
@@ -164,5 +181,128 @@ it('stages, verifies, activates, and rolls back a hot runtime bundle cleanly', a
     expect(script).toContain('O-Agent.exe');
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('persists the validator and manifest across checks, classifies 304 and bypasses it on force', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'oagent-cache-'));
+  try {
+    const manifest = { version: '2.1.0', runtimeBundle: { file: 'runtime.zip', sha256: 'a'.repeat(64) } };
+    const app = { getVersion: () => '2.0.0', getPath: () => dir };
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(Response.json(manifest, { headers: { ETag: '"v1"' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 304 }))
+      .mockResolvedValueOnce(Response.json({ version: '3.0.0' }));
+    const opts = { app, fetchImpl, checkOnly: true };
+    expect(await checkForUpdate(opts)).toMatchObject({ kind: 'hot-runtime', updated: false, notModified: false });
+    expect(JSON.parse(await readFile(path.join(dir, 'update-manifest-cache.json'), 'utf8')))
+      .toMatchObject({ etag: '"v1"', manifest });
+    expect(await checkForUpdate(opts)).toMatchObject({ notModified: true, latestVersion: '2.1.0', kind: 'hot-runtime' });
+    expect(fetchImpl.mock.calls[1][1].headers['If-None-Match']).toBe('"v1"');
+    expect(await checkForUpdate({ ...opts, force: true })).toMatchObject({ kind: 'major-installer', updated: false });
+    expect(fetchImpl.mock.calls[2][1].headers['If-None-Match']).toBeUndefined();
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual(Array(3).fill(expect.stringMatching(/windows-update\.json$/)));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('backs off to four hours and returns to jittered hourly checks on 304', async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const check = vi.fn().mockRejectedValue(Error('offline'));
+  const random = vi.fn().mockReturnValue(0.5);
+  const scheduler = createUpdateScheduler({ check, random });
+  try {
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(check).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    for (const minutes of [5, 10, 20, 40, 80, 160, 240, 240]) {
+      const count = check.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(minutes * 60_000 - 1);
+      expect(check).toHaveBeenCalledTimes(count);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(check).toHaveBeenCalledTimes(count + 1);
+    }
+    check.mockResolvedValue({ notModified: true });
+    random.mockReturnValueOnce(0).mockReturnValueOnce(1);
+    await vi.advanceTimersToNextTimerAsync();
+    for (const minutes of [54, 66]) {
+      const before = Date.now();
+      await vi.advanceTimersToNextTimerAsync();
+      expect(Date.now() - before).toBe(minutes * 60_000);
+    }
+    check.mockRejectedValueOnce(Error('offline'));
+    await vi.advanceTimersToNextTimerAsync();
+    const before = Date.now();
+    await vi.advanceTimersToNextTimerAsync();
+    expect(Date.now() - before).toBe(5 * 60_000);
+  } finally {
+    scheduler.stop();
+    warn.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('skips recent wakes, schedules overdue and deferred wakes, prevents overlap and stops during a check', async () => {
+  vi.useFakeTimers();
+  let deferred = false;
+  const check = vi.fn().mockResolvedValue({});
+  const scheduler = createUpdateScheduler({ check, random: () => 1, hasDeferred: () => deferred });
+  try {
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    scheduler.notifyResume();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(check).toHaveBeenCalledTimes(1);
+    scheduler.notifyResume();
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(check).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(check).toHaveBeenCalledTimes(2);
+    deferred = true;
+    let finish!: () => void;
+    check.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    scheduler.notifyResume();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(check).toHaveBeenCalledTimes(3);
+    scheduler.notifyResume();
+    await expect(scheduler.run()).rejects.toThrow(/正在检查/);
+    scheduler.stop();
+    finish();
+    await vi.runAllTimersAsync();
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    scheduler.stop();
+    vi.useRealTimers();
+  }
+});
+
+it('publishes a verified installer handoff before quitting without claiming installation', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'oagent-major-'));
+  try {
+    const file = path.join(dir, 'update-result.json');
+    const sha256 = createHash('sha256').update('setup').digest('hex');
+    const quit = vi.fn(() => JSON.parse(readFileSync(file, 'utf8')));
+    const app = { getVersion: () => '2.0.0', getPath: () => dir, quit };
+    await checkForUpdate({
+      app, idle: async () => true,
+      fetchImpl: vi.fn().mockResolvedValueOnce(Response.json({ version: '3.0.0', sha256 }))
+        .mockResolvedValueOnce(new Response('setup')),
+      launchInstaller: ({ setupExePath }: { setupExePath: string }) => {
+        expect(readFileSync(setupExePath, 'utf8')).toBe('setup');
+        const child = new EventEmitter();
+        setImmediate(() => child.emit('spawn'));
+        return child;
+      },
+      onBeforeMajorQuit: (result: unknown) => writeUpdateJson(file, result),
+    });
+    expect(quit).toHaveReturnedWith(expect.objectContaining({
+      kind: 'major-installer', installerStarted: true, updated: false, deferred: true,
+    }));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

@@ -12,6 +12,7 @@ import { ecosystem } from './cli/ecosystem.js';
 import {
   discoverLiveEndpoint,
   dispatchLiveCommand,
+  checkReleaseManifest,
   LIVE_ONLY_COMMANDS,
   LiveDesktopClient,
 } from './cli/attach.js';
@@ -23,6 +24,7 @@ const help = [
   '  Auto-attaches to running O-Agent Desktop (via desktop-endpoint.json) or --url <url> [--token <tok>];',
   '  pass --standalone to force isolated local headless mode.',
   '',
+  '  o-agent update [--check-only] [--json]',
   '  o-agent status [--json]',
   '  o-agent sessions [list|show <id>|new|delete <id>] [--json]',
   '  o-agent run [--prompt "<task>"] [--session <id>|--resume <id>] [--json|--jsonl] [--allow-all]',
@@ -117,6 +119,8 @@ async function main() {
     const client = new LiveDesktopClient(liveEndpoint);
     const liveExit = await dispatchLiveCommand(client, args);
     if (liveExit !== null) return liveExit;
+  } else if (command === 'update') {
+    return checkReleaseManifest(args);
   } else if (LIVE_ONLY_COMMANDS.has(command)) {
     throw Error(
       `Command "${command}" requires a running O-Agent Desktop or --url <http://host:port> endpoint (no active desktop-endpoint.json found).`,

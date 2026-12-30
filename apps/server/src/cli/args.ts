@@ -4,7 +4,7 @@ const toggle = { type: 'boolean' } as const;
 const value = { type: 'string' } as const;
 const options = {
   json: toggle, jsonl: toggle, 'allow-all': toggle, verify: toggle, approve: toggle, help: toggle,
-  standalone: toggle, enable: toggle, disable: toggle, 'dev-on': toggle, 'dev-off': toggle,
+  'check-only': toggle, standalone: toggle, enable: toggle, disable: toggle, 'dev-on': toggle, 'dev-off': toggle,
   trust: toggle, untrust: toggle,
   'data-dir': value, url: value, token: value, session: value, resume: value, prompt: value, workspace: value,
   provider: value, model: value, effort: value, limit: value, scope: value, suite: value, in: value, out: value,

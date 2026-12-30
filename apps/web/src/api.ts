@@ -18,6 +18,7 @@ export interface DesktopBridge {
   getInfo: () => Promise<{ isDesktop: boolean; platform: string; dataDir: string; port: number }>;
   notify?: (payload: { title: string; body: string; sessionId?: string; silent?: boolean }) => Promise<boolean>;
   reportBootPhase?: (phase: string, meta?: Record<string, unknown>) => Promise<void>;
+  setTitleBarTheme?: (payload: { dark: boolean; symbolColor?: string }) => Promise<boolean>;
 }
 
 declare global {
