@@ -86,6 +86,10 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
           if (ev.status === 'budget_exhausted' || ev.status === 'interrupted') {
             showToast(ev.reason || '任务已按预算或中断边界暂停，可随时一键恢复');
           }
+        } else if (ev.type === 'run_guidance') {
+          if (ev.message?.trim()) {
+            showToast(ev.message.trim());
+          }
         } else if (ev.type === 'steering_injected') {
           setPendingSteerCount((c) => Math.max(0, c - ev.messages.length));
           showToast(`已实时注入 ${ev.messages.length} 条插话引导约束`);

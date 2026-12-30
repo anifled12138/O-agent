@@ -36,19 +36,21 @@ export class ProviderHttpError extends Error {
   readonly code?: string | number;
   readonly isContextOverflow: boolean;
   readonly isRateLimit: boolean;
+  readonly retryExhausted: boolean;
 
-  constructor(readonly status: number, readonly body: string, readonly retryAfterMs?: number, attempts = 1) {
+  constructor(readonly status: number, readonly body: string, readonly retryAfterMs?: number, attempts = 1, retryExhausted = false) {
     const tries = attempts > 1 ? ` after ${attempts} attempts` : '';
     super(`Provider HTTP ${status}${tries}: ${body}`);
     this.name = 'ProviderHttpError';
     this.code = errorCode(body);
     this.isRateLimit = status === 429 || /rate[_ -]?limit(?:ed|[_ -](?:error|exceeded|reached))|RESOURCE_EXHAUSTED/i.test(body);
     this.isContextOverflow = status === 413 || (!this.isRateLimit && contextOverflow(body));
+    this.retryExhausted = retryExhausted;
   }
 
-  static async fromResponse(response: Response, attempts = 1) {
+  static async fromResponse(response: Response, attempts = 1, retryExhausted = false) {
     const delay = retryAfterMs(response.headers.get('retry-after'));
-    return new ProviderHttpError(response.status, await response.text(), delay, attempts);
+    return new ProviderHttpError(response.status, await response.text(), delay, attempts, retryExhausted);
   }
 }
 
@@ -69,8 +71,11 @@ export function transient(error: unknown) {
   return false;
 }
 
+// Default transport retry ceiling: 5 total attempts (1 initial + 4 retries) with exponential backoff (~2s, 4s, 8s, 16s).
+export const DEFAULT_MAX_RETRY_ATTEMPTS = 5;
+
 function backoff(attempt: number) {
-  return 800 * 2 ** attempt + Math.floor(Math.random() * 300);
+  return 2_000 * 2 ** attempt + Math.floor(Math.random() * 500);
 }
 
 export function retryDelayMs(attempt: number, header: string | null, now = Date.now()) {
@@ -100,7 +105,7 @@ export async function fetchWithRetry(
   url: string,
   init: RequestInit,
   outerSignal?: AbortSignal,
-  maxAttempts = Infinity,
+  maxAttempts = DEFAULT_MAX_RETRY_ATTEMPTS,
   timeoutMs?: number,
 ): Promise<Response> {
   const signal = AbortSignal.any([...(init.signal ? [init.signal] : []), ...(outerSignal ? [outerSignal] : [])]);
@@ -117,15 +122,18 @@ export async function fetchWithRetry(
       if (!timeout?.signal.aborted && !transient(error)) throw error;
       if (attempt === maxAttempts) {
         const detail = error instanceof Error ? error.message : String(error);
-        throw new Error(`Provider request failed after ${attempt} attempts: ${detail}`, { cause: error });
+        const exhausted = new Error(`Provider request failed after ${attempt} attempts: ${detail}`, { cause: error });
+        if (maxAttempts > 1) Object.assign(exhausted, { retryExhausted: true });
+        throw exhausted;
       }
     } finally {
       clearTimeout(timer);
     }
 
     if (response?.ok) return response;
-    const failure = response && await ProviderHttpError.fromResponse(response, attempt);
-    if (failure && (failure.isContextOverflow || !retryable.has(failure.status) || attempt === maxAttempts)) {
+    const isFinalAttempt = attempt === maxAttempts;
+    const failure = response && await ProviderHttpError.fromResponse(response, attempt, isFinalAttempt && maxAttempts > 1);
+    if (failure && (failure.isContextOverflow || !retryable.has(failure.status) || isFinalAttempt)) {
       throw failure;
     }
     await waitForRetry(failure?.retryAfterMs ?? backoff(attempt - 1), signal);

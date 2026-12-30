@@ -208,9 +208,9 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
       let acceptedInBackground = false;
       if (COMMAND_TOOLS.has(tc.name)) {
         const result = execRes.output as { exitCode?: number; backgrounded?: boolean; status?: string; timedOut?: boolean;
-          taskId?: string; stderr?: string; stdout?: string; output?: string; captureError?: string } | null;
-        acceptedInBackground = tc.name !== 'run_command' && result?.backgrounded === true &&
-          !!result.taskId && result.status !== 'failed';
+          taskId?: string; processId?: string; stderr?: string; stdout?: string; output?: string; captureError?: string } | null;
+        acceptedInBackground = result?.backgrounded === true &&
+          Boolean(result.taskId || result.processId) && result.status !== 'failed';
         if (!acceptedInBackground && (result?.timedOut || result?.exitCode !== 0 || result?.status === 'failed')) {
           if (typeof result?.exitCode === 'number') invocation.evidence!.outcome = 'confirmed_failure';
           failedCommandOutput = spilled.inlineContent;

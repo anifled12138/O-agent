@@ -737,6 +737,7 @@ export type ChatStreamEvent =
   | { type: 'user_message'; message: ChatMessageItem }
   | { type: 'checkpoint'; checkpointId: string }
   | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
+  | { type: 'run_guidance'; runId: string; stepIndex: number; reason: string; message: string }
   | { type: 'steering_injected'; runId: string; messages: SteeringMessageView[] }
   | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { type: 'context_usage'; promptTokens: number; contextWindow: number }

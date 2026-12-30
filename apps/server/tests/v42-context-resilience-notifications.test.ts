@@ -367,4 +367,97 @@ describe('V4.2 context bloat, local resilience & notification settings', () => {
     expect(reply.content).toContain('autonomously finished');
     expect(await fs.readFile(path.join(ws, 'hello.txt'), 'utf8')).toBe('formatted\n');
   });
+
+  it('promotes a long-running foreground run_command into a live manage_process background task without killing it', async () => {
+    const { app, dataDir } = await boot();
+    const ws = path.join(dataDir, 'ws-bg');
+    await fs.mkdir(ws, { recursive: true });
+    const lease = app.kernel.acquireLease();
+    const ctx = {
+      taskId: 'sess_bg_handoff',
+      sessionId: 'sess_bg_handoff',
+      runId: 'run_bg_handoff',
+      nodeId: 'v42-test',
+      runtimeId: 'v42-test',
+      workspaceDir: ws,
+      toolCallId: 'tc_bg_1',
+    };
+    let promotedId = '';
+    try {
+      const cmd = `node -e "console.log('BOOT_READY'); setTimeout(() => { console.log('LATE_DONE'); }, 900);"`;
+      const res = await lease.invoke('run_command', { command: cmd, waitMs: 250 }, ctx);
+      const out = res.output as {
+        backgrounded?: boolean;
+        processId?: string;
+        status?: string;
+        logPath?: string;
+        stdout?: string;
+      };
+      expect(out.backgrounded).toBe(true);
+      expect(out.processId).toMatch(/^proc_/);
+      expect(out.status).toBe('running');
+      expect(out.logPath).toMatch(/^\.o-artifacts\/proc_/);
+      promotedId = out.processId!;
+
+      // Wait for the promoted background process to finish naturally and verify both early and late output were preserved!
+      await new Promise((r) => setTimeout(r, 1100));
+      const polled = await lease.invoke('manage_process', { action: 'output', processId: promotedId }, ctx);
+      const polledOut = polled.output as { status?: string; exitCode?: number | null; output?: string };
+      expect(polledOut.status).toBe('exited');
+      expect(polledOut.exitCode).toBe(0);
+      expect(polledOut.output).toContain('BOOT_READY');
+      expect(polledOut.output).toContain('LATE_DONE');
+    } finally {
+      if (promotedId) {
+        await lease.invoke('manage_process', { action: 'stop', processId: promotedId }, ctx).catch(() => {});
+      }
+      await lease.release();
+    }
+  });
+
+  it('bounds transient mid-stream retries to 5 attempts with exponential backoff and stops cleanly on exhausted transport', async () => {
+    const { app, dataDir } = await boot();
+    const ws = path.join(dataDir, 'ws-retry');
+    await fs.mkdir(ws, { recursive: true });
+    const now = new Date().toISOString();
+    const session: ChatSession = {
+      id: 'sess_v42_retry',
+      title: 'retry',
+      workspaceDir: ws,
+      providerId: null,
+      model: null,
+      executionNodeId: 'v42-test',
+      permissionProfile: 'full_auto',
+      status: 'idle',
+      planSteps: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    app.store.saveSession(session);
+
+    // Exhausted transport error (e.g. fetchWithRetry already tried 5 times) must NOT multiply retries.
+    let attempts = 0;
+    const exhaustedModel = new MockModelClient(() => {
+      attempts++;
+      const err = new Error('Provider HTTP 503 after 5 attempts: upstream down');
+      Object.assign(err, { status: 503, retryExhausted: true });
+      throw err;
+    });
+
+    const reply = await runRealAgentTurn({
+      session,
+      userContent: 'test exhausted retry',
+      modelClient: exhaustedModel,
+      kernel: app.kernel,
+      bootstrap: app.bootstrap,
+      approvalBroker: app.approvalBroker,
+      interactive: true,
+      store: app.store,
+      signal: new AbortController().signal,
+      emit: () => {},
+    });
+    expect(attempts).toBe(1);
+    expect(reply.run?.status).toBe('interrupted');
+    expect(reply.content).toContain('连续重试失败');
+  });
 });

@@ -43,7 +43,13 @@ export async function consumeStream(
 }
 
 export class RetryableRequest extends Error {
-  constructor(readonly overflow: boolean, message: string, cause: unknown, readonly usage?: ModelUsage) {
+  constructor(
+    readonly overflow: boolean,
+    message: string,
+    cause: unknown,
+    readonly usage?: ModelUsage,
+    readonly retryExhausted = false,
+  ) {
     super(message, { cause });
   }
 }
@@ -70,7 +76,7 @@ export async function consumeModelTurn(
     const kind = classifyToolFailure(detail);
     const overflow = kind === 'context_overflow' || error?.isContextOverflow === true;
     if (!overflow && kind !== 'transient_network' && kind !== 'timeout') throw error;
-    throw new RetryableRequest(overflow, detail, error);
+    throw new RetryableRequest(overflow, detail, error, undefined, error?.retryExhausted === true);
   });
   if (!received) {
     if (text || reasoning) params.persistence?.appendTurn({

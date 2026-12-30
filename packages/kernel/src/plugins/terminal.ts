@@ -3,7 +3,6 @@ import { once } from 'node:events';
 import { existsSync, promises as fs, createWriteStream } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { pipeline } from 'node:stream/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { constants } from 'node:buffer';
 import { scheduleDeadline } from '../deadline.js';
@@ -47,6 +46,10 @@ const waitMsSchema = {
   type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, default: DEFAULT_WAIT_MS,
   description: 'start 最多等待的毫秒数，进程关闭时提前返回',
 } as const;
+// Foreground run_command handoff windows when no explicit timeoutMs is set:
+// instead of killing a still-running build or dev server, promote it to manage_process.
+const FOREGROUND_IDLE_HANDOFF_MS = 30_000;
+const FOREGROUND_MAX_WAIT_MS = 60_000;
 
 async function processStats(entry: ManagedBgProcess, tail?: number) {
   const file = await fs.open(await safeResolveReal(entry.cwd, entry.logPath), 'r');
@@ -270,7 +273,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           pluginId,
           effectClass: 'irreversible',
           description:
-            '在工作区执行命令。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。默认不强行限时（跟随用户停止或策略上限），显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
+            '在工作区执行命令。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。未传 timeoutMs 时不会强杀长耗时或常驻进程：超过前台等待窗口（默认 60s 或连续 30s 无输出，可用 waitMs 调整）时自动转入后台 manage_process 并返回 processId 与当前输出；显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -278,8 +281,12 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               timeoutMs: {
                 type: 'integer',
                 description:
-                  '可选正整数毫秒；省略时不设默认超时（跟随用户停止）' +
+                  '可选硬超时正整数毫秒（超时终止进程）；省略时不强杀，超时后自动转为后台进程' +
                   (readCfg().maxTimeoutMs ? '，策略上限 ' + readCfg().maxTimeoutMs : ''),
+              },
+              waitMs: {
+                type: 'integer',
+                description: '可选前台等待毫秒数（>=100，默认 60000，无输出静默 30000）；未传 timeoutMs 且超时仍在运行时自动转后台',
               },
             },
             required: ['command'],
@@ -295,6 +302,9 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           const timeout = rawTimeout === undefined ? undefined : Number(rawTimeout);
           if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > maximum))
             throw new Error('Timeout outside configured bounds');
+          const rawWait = args.waitMs === undefined ? undefined : Number(args.waitMs);
+          if (rawWait !== undefined && (!Number.isSafeInteger(rawWait) || rawWait < 100))
+            throw new Error('waitMs must be an integer >= 100');
           const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, cfg);
           const result = (exitCode: number | null, stdout: string, stderr: string, captureError?: string, timedOut = false) => {
             const stdoutBytes = Buffer.byteLength(stdout);
@@ -322,6 +332,8 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           ctx.signal?.throwIfAborted();
           const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'o-command-'));
           let retain = false;
+          const startedAtMs = Date.now();
+          const startedAtIso = new Date(startedAtMs).toISOString();
           try {
             ctx.signal?.throwIfAborted();
             const child = spawn(execSpec.file, execSpec.args, {
@@ -331,39 +343,170 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             let timedOut = false;
             let failure: Error | undefined;
             let killing: Promise<void> | undefined;
+            let exited = false;
+            let promoted = false;
+            let handoffReason: 'idle_no_output' | 'long_running' | undefined;
             const stop = () => {
               killing ??= killProcessTree(child).catch(err => { failure = err; });
             };
-            const cancel = timeout === undefined ? () => {} : scheduleDeadline(timeout, () => { timedOut = true; stop(); });
+            const cancelDeadline = timeout === undefined ? () => {} : scheduleDeadline(timeout, () => { timedOut = true; stop(); });
             ctx.signal?.addEventListener('abort', stop, { once: true });
-            const closed = new Promise<number | null>(resolve => {
-              child.once('error', err => { failure = err; });
-              child.once('close', code => {
-                cancel();
-                ctx.signal?.removeEventListener('abort', stop);
-                resolve(code);
-              });
+
+            const owner = ctx.sessionId ?? ctx.taskId;
+            const canAutoBackground = timeout === undefined && Boolean(owner);
+            const totalWaitMs = rawWait ?? FOREGROUND_MAX_WAIT_MS;
+            const idleWaitMs = Math.min(FOREGROUND_IDLE_HANDOFF_MS, totalWaitMs);
+            let totalTimer: NodeJS.Timeout | undefined;
+            let idleTimer: NodeJS.Timeout | undefined;
+            let triggerHandoff!: (reason: 'idle_no_output' | 'long_running') => void;
+            const handoffSignal = new Promise<'idle_no_output' | 'long_running'>(resolve => {
+              triggerHandoff = resolve;
             });
+            const clearHandoffTimers = () => {
+              if (totalTimer) { clearTimeout(totalTimer); totalTimer = undefined; }
+              if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+            };
+            const armIdle = () => {
+              if (!canAutoBackground || exited || promoted) return;
+              if (idleTimer) clearTimeout(idleTimer);
+              idleTimer = setTimeout(() => {
+                if (!exited && !promoted) triggerHandoff('idle_no_output');
+              }, idleWaitMs);
+              idleTimer.unref();
+            };
+            if (canAutoBackground) {
+              totalTimer = setTimeout(() => {
+                if (!exited && !promoted) triggerHandoff('long_running');
+              }, totalWaitMs);
+              totalTimer.unref();
+              armIdle();
+            }
+
+            let resolveClose!: (code: number | null) => void;
+            const closed = new Promise<number | null>(resolve => { resolveClose = resolve; });
+            child.once('error', err => { failure = err; });
+            child.once('close', code => {
+              exited = true;
+              cancelDeadline();
+              clearHandoffTimers();
+              ctx.signal?.removeEventListener('abort', stop);
+              resolveClose(code);
+            });
+
             const streams = ['stdout', 'stderr'] as const;
             const logs = streams.map(stream => path.join(dir, stream + '.txt'));
-            const copies = streams.map(async (stream, i) => {
-              const decoder = new StringDecoder('utf8');
-              try {
-                await pipeline(child[stream], async function* (chunks) {
-                  for await (const chunk of chunks) {
-                    ctx.onOutput?.(stream, decoder.write(chunk));
-                    yield chunk;
-                  }
-                  const end = decoder.end();
-                  if (end) ctx.onOutput?.(stream, end);
-                }, createWriteStream(logs[i], { mode: 0o600, flags: 'wx' }));
-              } catch (err) {
-                failure = err as Error;
-                stop();
-              }
-            });
-            const exitCode = await closed;
-            await Promise.all([...copies, killing]);
+            const writers = logs.map(file => createWriteStream(file, { mode: 0o600, flags: 'wx' }));
+            const decoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
+            let bgWriter: ReturnType<typeof createWriteStream> | undefined;
+            const streamEnded = streams.map((stream, i) => new Promise<void>(resolve => {
+              const readable = child[stream];
+              const onData = (chunk: Buffer) => {
+                if (!promoted) {
+                  armIdle();
+                  ctx.onOutput?.(stream, decoders[i].write(chunk));
+                  writers[i].write(chunk);
+                } else if (bgWriter && !bgWriter.destroyed && !bgWriter.writableEnded) {
+                  bgWriter.write(chunk);
+                }
+              };
+              const onEnd = () => {
+                if (!promoted) {
+                  const tail = decoders[i].end();
+                  if (tail) ctx.onOutput?.(stream, tail);
+                  writers[i].end(() => resolve());
+                } else {
+                  resolve();
+                }
+              };
+              readable.on('data', onData);
+              readable.once('end', onEnd);
+              readable.once('error', err => {
+                if (!promoted) { failure = err; stop(); }
+                resolve();
+              });
+            }));
+
+            const race = canAutoBackground
+              ? await Promise.race([
+                  closed.then(code => ({ kind: 'closed' as const, code })),
+                  handoffSignal.then(reason => ({ kind: 'handoff' as const, reason })),
+                ])
+              : { kind: 'closed' as const, code: await closed };
+
+            if (race.kind === 'handoff' && !exited && owner) {
+              promoted = true;
+              handoffReason = race.reason;
+              clearHandoffTimers();
+              ctx.signal?.removeEventListener('abort', stop);
+
+              // Pause live pipes briefly while flushing foreground buffers into the durable background log
+              // so zero bytes are lost or reordered across the handoff boundary.
+              child.stdout.pause();
+              child.stderr.pause();
+              await Promise.all(writers.map(w => new Promise<void>(resolve => w.end(() => resolve()))));
+
+              const procId = newId('proc');
+              const logPath = '.o-artifacts/' + procId + '.txt';
+              const absLog = await safeResolveReal(ctx.workspaceDir, logPath);
+              await fs.mkdir(path.dirname(absLog), { recursive: true });
+              const [prevOut, prevErr] = await Promise.all(logs.map(file => fs.readFile(file, 'utf8').catch(() => '')));
+              const initialCombined = [prevOut, prevErr].filter(Boolean).join(prevOut && prevErr && !prevOut.endsWith('\n') ? '\n' : '');
+              await fs.writeFile(absLog, initialCombined, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+              bgWriter = createWriteStream(absLog, { flags: 'a', mode: 0o600 });
+
+              const entry: ManagedBgProcess = {
+                owner,
+                id: procId,
+                command,
+                cwd: ctx.workspaceDir,
+                sandboxBackend: execSpec.backend,
+                child,
+                logPath,
+                closed: false,
+                status: 'running',
+                exitCode: null,
+                startedAt: startedAtIso,
+                completion: closed.then(async code => {
+                  await Promise.all(streamEnded);
+                  await new Promise<void>(resolve => bgWriter!.end(() => resolve()));
+                  entry.closed = true;
+                  entry.status = 'exited';
+                  entry.exitCode = code;
+                  entry.endedAt = Date.now();
+                }),
+              };
+              child.on('error', err => { entry.error = err; });
+              processes.set(procId, entry);
+              child.stdout.resume();
+              child.stderr.resume();
+
+              const limit = Math.floor(inlineBudget(ctx) * 0.85);
+              const half = Math.floor(limit / 2);
+              const outPreview = preview(prevOut, limit - Math.min(prevErr.length, half));
+              const errPreview = preview(prevErr, limit - Math.min(prevOut.length, half));
+              return {
+                output: {
+                  backgrounded: true,
+                  processId: procId,
+                  pid: child.pid ?? null,
+                  command,
+                  sandboxBackend: execSpec.backend,
+                  platform: process.platform,
+                  status: 'running',
+                  exitCode: null,
+                  logPath,
+                  elapsedMs: Date.now() - startedAtMs,
+                  handoffReason,
+                  stdout: outPreview,
+                  stderr: errPreview,
+                  hint: `命令仍在运行，已自动转入后台进程 ${procId}（未终止）。请用 manage_process({ action: 'output', processId: '${procId}' }) 查看进展，或用 manage_process({ action: 'stop', processId: '${procId}' }) 停止。`,
+                },
+                summary: `命令仍在运行，已自动转入后台进程 ${procId} [${execSpec.backend}]：${command}`,
+              };
+            }
+
+            const exitCode = race.kind === 'closed' ? race.code : await closed;
+            await Promise.all([...streamEnded, killing]);
             ctx.signal?.throwIfAborted();
             if (failure) throw failure;
             const [out, err] = await Promise.all(logs.map(file => fs.stat(file)));

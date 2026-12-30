@@ -4,6 +4,11 @@ import { assemblePrompt, measurePrompt, type ToolSelection } from './prompt-asse
 import { consumeModelTurn, RetryableRequest } from './stream-consumer.js';
 import type { Conversation, StepContext } from './types.js';
 
+// Bound transient mid-stream retries to 5 attempts with exponential backoff (2s, 4s, 8s, 16s, 32s)
+// so transient network drops self-heal while permanent outages surface clearly instead of hanging forever.
+const MAX_TRANSIENT_RETRIES = 5;
+const TRANSIENT_BASE_BACKOFF_MS = 2_000;
+
 /** Retries stay under the same step lease. Hooks, steering and observations run once. */
 export async function requestTurn(
   step: StepContext, conversation: Conversation, selection: ToolSelection, retry: boolean,
@@ -69,9 +74,27 @@ export async function requestTurn(
           ? refresh() : { ...prompt, omitOutputLimit: true };
         continue;
       }
-      // Linear backoff in seconds, bounded only by Node's signed timer range and the caller's deadline.
+      // If the transport layer already exhausted its retry budget, or mid-stream drops hit the 5-retry cap,
+      // stop cleanly instead of spinning forever on an unreachable upstream.
+      if (error.retryExhausted || failures >= MAX_TRANSIENT_RETRIES) {
+        transitionTo(
+          'interrupted',
+          `模型请求连续重试失败（最多 ${MAX_TRANSIENT_RETRIES} 次）：${error.message}`,
+        );
+        return;
+      }
+      const attempt = ++failures;
+      const delayMs = TRANSIENT_BASE_BACKOFF_MS * 2 ** (attempt - 1);
       const remaining = (budgetTracker.budget.maxWallClockMs ?? Infinity) - budgetTracker.usage.elapsedMs;
-      await sleep(Math.min(++failures * 1000, remaining, 0x7fffffff), undefined, { signal: params.signal });
+      const waitMs = Math.min(delayMs, remaining, 0x7fffffff);
+      params.emit?.({
+        type: 'run_guidance',
+        runId: runRecord.id,
+        stepIndex: step.stepIndex,
+        reason: 'plugin',
+        message: `模型连接波动，${Math.max(1, Math.round(waitMs / 1000))} 秒后进行第 ${attempt}/${MAX_TRANSIENT_RETRIES} 次重试...`,
+      });
+      await sleep(waitMs, undefined, { signal: params.signal });
       prompt = refresh();
     }
   }
