@@ -72,7 +72,9 @@ it('applies only supported effort parameters and clamps per-request output', () 
   const d = {};
   applyGeneration(d,{...ds,kind:'deepseek',name:'test',baseUrl:'',model:ds.id},500);
   expect(d).toEqual({thinking:{type:'disabled'},max_tokens:500});
-  expect(constrain({...m,id:'unknown'},'openai-compatible','').effort).toBeUndefined();
+  expect(constrain({...m,id:'unknown',supportsReasoning:false},'openai-compatible','').effort).toBeUndefined();
+  expect(constrain({...m,id:'unknown',supportsReasoning:true,effort:'xhigh'},'openai-compatible','').effort).toBeUndefined();
+  expect(constrain({...m,id:'unknown',supportsReasoning:true,effort:'high'},'openai-compatible','').effort).toBe('high');
 });
 
 it('enforces task tokens before and after requests and counts cache hits within the input', async () => {

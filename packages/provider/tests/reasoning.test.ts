@@ -1,5 +1,5 @@
 import { afterEach, it, expect, vi } from 'vitest';
-import { HttpModelClient, applyGeneration, catalog, fetchProviderModels, requestBudget,
+import { HttpModelClient, applyGeneration, catalog, constrain, fetchProviderModels, requestBudget,
   type ModelLimits, type ProviderConfig } from '../src/index.js';
 import { BudgetTracker } from '@harness/runtime';
 
@@ -25,6 +25,22 @@ it('maps advertised levels for OpenAI, DeepSeek, adaptive and budget-based Claud
   expect(body(old,1024)).toEqual({ max_tokens:1024 });
   expect(body({ ...old, effort:'off' })).toMatchObject({ thinking: { type: 'disabled' } });
   expect(body(cfg('openai','proxy-gpt-5'))).toEqual({ max_tokens:2048 });
+
+  // OpenAI-compatible reasoning models enabled by the user get standard effort tiers.
+  const compat = constrain(
+    { id: 'glm-5.2', enabled: true, contextWindow: 786432, supportsVision: true, supportsReasoning: true },
+    'openai-compatible',
+    'https://proxy.example/v1',
+    { deployed: 786432, output: 786432 },
+  );
+  expect(compat.limits?.efforts).toEqual(['off', 'low', 'medium', 'high']);
+  expect(body({ ...cfg('openai-compatible', 'glm-5.2', 'medium'), limits: compat.limits })).toEqual({
+    max_tokens: 2048,
+    reasoning_effort: 'medium',
+  });
+  expect(body({ ...cfg('openai-compatible', 'glm-5.2', 'off'), limits: compat.limits })).toEqual({
+    max_tokens: 2048,
+  });
 });
 
 it('maps Gemini budgets, levels and compatibility endpoints separately', () => {

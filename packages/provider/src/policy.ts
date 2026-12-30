@@ -124,6 +124,11 @@ export function constrain(m: ModelOption, kind: ProviderKind, base: string, remo
   // An explicit ceiling must fit the deployment and leave room for the input.
   const maxTokens = requested && Math.min(requested, limits.output ?? Infinity, Math.max(1, contextWindow - 1));
   const supportsReasoning = limits.reasoning !== false && Boolean(m.supportsReasoning);
+  // Expose standard effort tiers when the user explicitly enables reasoning on a model
+  // whose provider/catalog did not advertise a fixed effort list (e.g. openai-compatible proxies).
+  if (supportsReasoning && !limits.efforts?.length && kind !== 'ollama') {
+    limits.efforts = ['off', 'low', 'medium', 'high'];
+  }
   // Only forward supported fields from submitted or previously stored model options.
   return {
     id: m.id, displayName: m.displayName, enabled: m.enabled, origin: m.origin, missingUpstream: m.missingUpstream,
@@ -195,6 +200,7 @@ export function applyGeneration(body: Record<string, unknown>, config: ProviderC
     body.thinking = { type: effort === 'off' ? 'disabled' : 'enabled' };
     if (effort !== 'off') body.reasoning_effort = effort;
   } else if (config.kind === 'openai' || config.kind === 'openai-compatible') {
+    if (effort === 'off') return;
     body.reasoning_effort = effort;
     delete body.temperature;
   }

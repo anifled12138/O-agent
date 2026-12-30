@@ -37,5 +37,7 @@ it('only uses advertised levels and never sends the policy name upstream', () =>
   applyGeneration(auxiliary,ds,128);
   expect(auxiliary).toMatchObject({reasoning_effort:'low'});
   expect(constrain({id:'unknown',enabled:true,contextWindow:4096,supportsVision:false,
-    supportsReasoning:true,effort:'auto'},'openai-compatible','').effort).toBeUndefined();
+    supportsReasoning:false,effort:'auto'},'openai-compatible','').effort).toBeUndefined();
+  expect(constrain({id:'unknown',enabled:true,contextWindow:4096,supportsVision:false,
+    supportsReasoning:true,effort:'xhigh'},'openai-compatible','').effort).toBeUndefined();
 });
