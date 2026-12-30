@@ -5,6 +5,12 @@ import type { ChatSession } from '../store.js';
 import type { SessionTransferBundle } from '../app.js';
 import type { ConnectedLocalNode, ServerRouteContext, StoredCloudLinkSetting } from './context.js';
 
+// Match the existing app-local-nodes dispatch deadline unless the operator specifies one.
+function cloudSignal(signal: AbortSignal) {
+  const timeout = Number(process.env.HARNESS_CLOUD_TIMEOUT_MS ?? 30_000);
+  return AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
+}
+
 // Keep cleanup obligations tied to the connection that owns the ephemeral
 // desktop views. A replacement socket cannot inherit or control those views.
 const cleanupOnDelete = new WeakMap<ConnectedLocalNode, Set<string>>();
@@ -148,7 +154,7 @@ export function registerNodeRoutes(app: Hono, ctx: ServerRouteContext): void {
     try {
       const headers: Record<string, string> = {};
       if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
-      const res = await fetch(`${cfg.cloudUrl}/api/v2/sessions`, { headers });
+      const res = await fetch(`${cfg.cloudUrl}/api/v2/sessions`, { headers, signal: cloudSignal(c.req.raw.signal) });
       const data = (await res.json().catch(() => ({}))) as { sessions?: ChatSession[]; error?: string };
       if (!res.ok) return c.json({ error: data.error ?? `云端请求失败 (${res.status})` }, 400);
       return c.json({ sessions: data.sessions ?? [] });
@@ -167,7 +173,7 @@ export function registerNodeRoutes(app: Hono, ctx: ServerRouteContext): void {
       if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
       const res = await fetch(
         `${cfg.cloudUrl}/api/v2/sessions/${encodeURIComponent(remoteSessionId)}/export-bundle`,
-        { headers },
+        { headers, signal: cloudSignal(c.req.raw.signal) },
       );
       const data = (await res.json().catch(() => ({}))) as {
         bundle?: SessionTransferBundle;
@@ -236,7 +242,7 @@ export function registerNodeRoutes(app: Hono, ctx: ServerRouteContext): void {
 
         const res = await fetch(`${targetCloudUrl}/api/v2/handoff/import`, {
           method: 'POST',
-          headers,
+          headers, signal: cloudSignal(c.req.raw.signal),
           body: JSON.stringify({ bundle }),
         });
         const data = (await res.json().catch(() => ({}))) as {

@@ -5,7 +5,6 @@ import { captureWorkspaceSnapshot } from '@harness/dag';
 import type { ModelClient } from '@harness/provider';
 import type { RunAgentParams } from '@harness/runtime';
 import type { runRealAgentTurn, StreamEvent } from '../agent-runner.js';
-import { evaluateToolApproval } from '../approval.js';
 import { BOOTSTRAP_META_TOOL_NAMES, buildBootstrapMetaContracts, executeBootstrapMetaTool } from '../bootstrap-tools.js';
 import { BUNDLE_MANAGER_SERVICE, type BundleDraft, type PluginBundleManager } from '../plugin-bundle.js';
 import type { ChatSession, PlanStep, StoredCheckpoint, StoredMessage } from '../store.js';
@@ -40,6 +39,11 @@ export class RunExecutionContextRegistry {
     });
     this.runs.set(runId, run);
     return () => { detach?.(); this.runs.delete(runId); };
+  }
+
+  find(runId: string, sessionId: string) {
+    const run = this.runs.get(runId);
+    return run?.session.id === sessionId ? run : undefined;
   }
 
   require(ctx: CapabilityExecutionContext): RunExecutionContext {
@@ -100,160 +104,19 @@ export const PARALLEL_SAFE_TOOLS = new Set([
   'web_fetch',
 ]);
 
-function capSubagentOutput(raw: string, maxChars = 8_000): string {
-  if (raw.length <= maxChars) return raw;
-  return `${raw.slice(0, maxChars)}\n...[子代理工具输出已截断，原长 ${raw.length} 字符]`;
+// Compatibility entry point used by the bootstrap background executor.
+export async function runIsolatedSubagentTurn(params: Omit<Parameters<CustomSubagentDispatcher>[0], 'args'> & {
+  role: string; task: string; priorHistory?: ChatMessage[];
+}) {
+  const dispatch = params.kernel.services.require<CustomSubagentDispatcher>('agents.runner');
+  const result = await dispatch({ ...params, args: { role: params.role, task: params.task } });
+  const task = result.output as import('@harness/agents').AgentTask;
+  if (task.status !== 'completed') throw new Error(task.error ?? task.status);
+  return { summary: result.summary, toolCalls: task.toolCalls, history: [
+    ...params.priorHistory ?? [], { role: 'user' as const, content: params.task },
+    { role: 'assistant' as const, content: result.summary },
+  ] };
 }
-
-export async function runIsolatedSubagentTurn(params: {
-  role: string;
-  task: string;
-  session: ChatSession;
-  modelClient: ModelClient;
-  kernel: Microkernel;
-  priorHistory?: ChatMessage[];
-  remoteToolExecutor?: (
-    toolName: string,
-    args: Record<string, unknown>,
-  ) => Promise<{ output: unknown; summary?: string }>;
-  signal: AbortSignal;
-}): Promise<{
-  role: string;
-  summary: string;
-  steps: number;
-  toolCalls: number;
-  usage: ModelUsage;
-  history: ChatMessage[];
-}> {
-  const subMessages: ChatMessage[] =
-    params.priorHistory && params.priorHistory.length > 0
-      ? [...params.priorHistory, { role: 'user', content: params.task }]
-      : [
-          {
-            role: 'system',
-            content: `你是主助手派生的只读调研子代理（角色：${params.role}）。当前工作区：${params.session.workspaceDir}。
-请只用只读工具高效调查事实，最后返回一份简洁、精准、带文件路径与行号依据的结构化摘要给主助手。`,
-          },
-          { role: 'user', content: params.task },
-        ];
-
-  const subUsage: ModelUsage = {
-    promptTokens: 0,
-    completionTokens: 0,
-    cachedPromptTokens: 0,
-    totalTokens: 0,
-  };
-  let toolCallsCount = 0;
-  let steps = 0;
-  let finalReply = '';
-
-  const subCtrl = new AbortController();
-  const subTimer = setTimeout(() => subCtrl.abort(new Error('子代理调研超时 (90s)')), 90_000);
-  const onParentAbort = () => subCtrl.abort(params.signal.reason);
-  params.signal.addEventListener('abort', onParentAbort, { once: true });
-
-  const allowedSubTools =
-    params.session.permissionProfile !== 'ask_every_time'
-      ? PARALLEL_SAFE_TOOLS
-      : WORKSPACE_READ_ONLY_TOOLS;
-
-  try {
-    for (let s = 0; s < 8; s++) {
-      if (subCtrl.signal.aborted) throw new Error('子代理已中止或超时');
-      steps++;
-      const lease = params.kernel.acquireLease();
-      try {
-        const readOnlyContracts = lease
-          .listContracts()
-          .filter((c) => allowedSubTools.has(c.name) && c.effectClass === 'read_only' && c.tier === 'BUILTIN');
-        const res = await params.modelClient.complete({
-          messages: subMessages,
-          tools: readOnlyContracts,
-          signal: subCtrl.signal,
-        });
-        subUsage.promptTokens += res.usage.promptTokens;
-        subUsage.completionTokens += res.usage.completionTokens;
-        subUsage.cachedPromptTokens += res.usage.cachedPromptTokens;
-        subUsage.totalTokens += res.usage.totalTokens;
-
-        if (res.content) finalReply = res.content;
-        if (res.finishReason === 'length' && res.toolCalls.length === 0) {
-          finalReply = `${finalReply}\n\n[子代理输出因长度上限被截断]`.trim();
-          break;
-        }
-        if (res.toolCalls.length === 0) break;
-
-        subMessages.push({
-          role: 'assistant',
-          content: res.content,
-          reasoning: res.reasoning,
-          toolCalls: res.toolCalls,
-        });
-        const results = await Promise.all(
-          res.toolCalls.map(async (tc) => {
-            toolCallsCount++;
-            try {
-              const cap = readOnlyContracts.find((c) => c.name === tc.name);
-              if (
-                !cap ||
-                evaluateToolApproval(params.session.permissionProfile, tc.name, tc.arguments, cap.tier, {
-                  source: 'subagent',
-                  effect: cap.effectClass,
-                }).decision !== 'allow'
-              ) {
-                throw new Error('子代理权限不足');
-              }
-              const out = params.remoteToolExecutor
-                ? await params.remoteToolExecutor(tc.name, tc.arguments)
-                : await lease.invoke(tc.name, tc.arguments, {
-                    taskId: `${params.session.id}:sub`,
-                    sessionId: params.session.id,
-                    source: 'subagent',
-                    nodeId: params.session.executionNodeId,
-                    toolCallId: tc.id,
-                    workspaceDir: params.session.workspaceDir,
-                    runtimeId: params.kernel.runtimeId,
-                    signal: subCtrl.signal,
-                  });
-              return {
-                tc,
-                content: capSubagentOutput(JSON.stringify(out.output), 8000),
-              };
-            } catch (err) {
-              return {
-                tc,
-                content: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
-              };
-            }
-          }),
-        );
-        for (const r of results) {
-          subMessages.push({
-            role: 'tool',
-            toolCallId: r.tc.id,
-            toolName: r.tc.name,
-            content: r.content,
-          });
-        }
-      } finally {
-        await lease.release();
-      }
-    }
-  } finally {
-    clearTimeout(subTimer);
-    params.signal.removeEventListener('abort', onParentAbort);
-  }
-
-  return {
-    role: params.role,
-    summary: finalReply.trim() || '子代理已完成调研。',
-    steps,
-    toolCalls: toolCallsCount,
-    usage: subUsage,
-    history: subMessages,
-  };
-}
-
 export type CustomSubagentDispatcher = (ctx: {
   emit?: (event: StreamEvent) => void;
   session: ChatSession;
@@ -274,27 +137,23 @@ export type CustomSubagentDispatcher = (ctx: {
 }>;
 
 function buildSpawnSubagentContract(): CapabilityContract {
+  const fields: Record<string, import('@harness/protocol').JsonSchema> = {
+    role: { type: 'string', description: '角色 ID，默认 researcher' },
+    task: { type: 'string', description: '任务及验收要求' },
+    mode: { type: 'string', enum: ['read_only', 'writable_worktree'] },
+    maxSteps: { type: 'integer' }, maxTokens: { type: 'integer' }, timeoutMs: { type: 'integer' },
+  };
   return makeCoreContract({
     pluginId: 'core:subagents',
     id: 'core.spawn_subagent',
     name: 'spawn_subagent',
     effectClass: 'read_only',
-    description:
-      '派生一个拥有独立上下文窗口的轻量只读子代理（可执行 list_files/read_file/grep_search/glob_files/web_search/web_fetch）去深入调研大代码库或资料，并仅返回精炼结论，避免污染主对话上下文。',
+    description: '提供 task 或 tasks 执行子任务，按角色和会话权限使用工具。可写角色从 HEAD 派生独立工作树，不自动合并。异步结果由收件箱通知。',
     tags: ['core', 'runtime', 'subagent'],
-    inputSchema: {
-      type: 'object',
-      properties: {
-        role: { type: 'string', description: '子代理角色简称，如 "代码库调研员"' },
-        task: { type: 'string', description: '交给子代理的具体调研目标与期望返回内容' },
-        async: {
-          type: 'boolean',
-          description: '设为 true 时在后台并行运行子代理并立即返回 taskId，完成后自动唤醒主 Agent（适合并行调研）',
-        },
-      },
-      // Track 3 also accepts a batch via tasks. Its dispatcher validates each job.
-    },
-    timeoutMs: 90000,
+    inputSchema: { type: 'object', properties: {
+      ...fields, async: { type: 'boolean' },
+      tasks: { type: 'array', items: { type: 'object', properties: fields, required: ['task'] } },
+    } },
   });
 }
 
@@ -316,7 +175,6 @@ function buildMessageSubagentContract(): CapabilityContract {
       },
       required: ['taskId', 'message'],
     },
-    timeoutMs: 90000,
   });
 }
 
@@ -393,7 +251,7 @@ function buildAskUserContract(): CapabilityContract {
         options: {
           type: 'array',
           items: { type: 'string' },
-          description: '可选，最多 6 个候选选项。省略时由用户自由输入',
+          description: '可选，候选选项。省略时由用户自由输入',
         },
         allowCustom: { type: 'boolean', description: '是否允许用户输入自定义回答，默认 true' },
       },
@@ -509,74 +367,26 @@ const renderUi: RunHandler = async (_run, args) => {
 const spawnSubagent: RunHandler = async (run, args) => {
   const { session, kernel, modelClient, remoteToolExecutor, signal, subagentExtraUsage } = run;
   const effectiveBranchId = run.branchId ?? session.activeBranchId ?? undefined;
-  const asyncCoordinator = kernel.getService<AsyncTaskCoordinator>('async.coordinator') ?? run.asyncCoordinator;
-  const customRunner = kernel.getService<CustomSubagentDispatcher>('agents.runner');
-  if (customRunner) {
-    const customRes = await customRunner({
-      emit: run.emit,
-      session,
-      args,
-      branchId: effectiveBranchId,
-      modelClient,
-      kernel,
-      remoteToolExecutor,
-      signal,
-    });
-    if (customRes.usage) {
-      subagentExtraUsage.promptTokens += customRes.usage.promptTokens ?? 0;
-      subagentExtraUsage.completionTokens += customRes.usage.completionTokens ?? 0;
-      subagentExtraUsage.cachedPromptTokens += customRes.usage.cachedPromptTokens ?? 0;
-      subagentExtraUsage.totalTokens += customRes.usage.totalTokens ?? 0;
-    }
-    return {
-      output: customRes.output as Record<string, unknown>,
-      summary: customRes.summary,
-    };
-  }
-  const role = String(args.role ?? '代码调研子代理').trim() || '调研子代理';
-  const task = String(args.task ?? '').trim();
-  if (!task) throw new Error('spawn_subagent 需要提供 task 参数');
-  if (Boolean(args.async) && asyncCoordinator) {
-    const launched = await asyncCoordinator.launchSubagent({
-      sessionId: session.id,
-      branchId: effectiveBranchId ?? null,
-      workspaceDir: session.workspaceDir,
-      role,
-      prompt: task,
-    });
-    return {
-      output: {
-        async: true,
-        taskId: launched.id,
-        role,
-        status: launched.status,
-        logRelPath: launched.logRelPath,
-        note: '子代理已在后台并行启动，完成后系统会自动将结论投递给你，无需轮询。',
-      },
-      summary: `已异步派发子代理「${role}」(${launched.id})`,
-    };
-  }
-  const subRes = await runIsolatedSubagentTurn({
-    role,
-    task,
+  const customRunner = kernel.services.require<CustomSubagentDispatcher>('agents.runner');
+  const customRes = await customRunner({
+    emit: run.emit,
     session,
+    args,
+    branchId: effectiveBranchId,
     modelClient,
     kernel,
     remoteToolExecutor,
     signal,
   });
-  subagentExtraUsage.promptTokens += subRes.usage.promptTokens;
-  subagentExtraUsage.completionTokens += subRes.usage.completionTokens;
-  subagentExtraUsage.cachedPromptTokens += subRes.usage.cachedPromptTokens;
-  subagentExtraUsage.totalTokens += subRes.usage.totalTokens;
+  if (customRes.usage) {
+    subagentExtraUsage.promptTokens += customRes.usage.promptTokens ?? 0;
+    subagentExtraUsage.completionTokens += customRes.usage.completionTokens ?? 0;
+    subagentExtraUsage.cachedPromptTokens += customRes.usage.cachedPromptTokens ?? 0;
+    subagentExtraUsage.totalTokens += customRes.usage.totalTokens ?? 0;
+  }
   return {
-    output: {
-      role: subRes.role,
-      summary: subRes.summary,
-      steps: subRes.steps,
-      toolCalls: subRes.toolCalls,
-    },
-    summary: `子代理「${role}」完成调研（${subRes.steps} 轮 / ${subRes.toolCalls} 次工具调用）`,
+    output: customRes.output as Record<string, unknown>,
+    summary: customRes.summary,
   };
 };
 
@@ -589,6 +399,8 @@ const messageSubagent: RunHandler = async (run, args) => {
   const message = String(args.message ?? '').trim();
   const role = String(args.role ?? '续跑子代理').trim() || '续跑子代理';
   if (!taskId || !message) throw new Error('message_subagent 需要提供 taskId 和 message');
+  const previous = run.store.async.getTask(taskId);
+  if (previous?.kind !== 'subagent' || previous.sessionId !== session.id) throw new Error('子任务不存在');
   const launched = await asyncCoordinator.launchSubagent({
     sessionId: session.id,
     branchId: effectiveBranchId ?? null,
@@ -612,7 +424,7 @@ const askUser: RunHandler = async ({ session, store, emit, signal, interactionBr
   if (!interactionBroker) throw new Error('当前运行不支持用户交互');
   const qText = String(args.question ?? '').trim() || '请确认你的偏好';
   const rawOpts = Array.isArray(args.options)
-    ? args.options.map((x) => String(x).trim()).filter(Boolean).slice(0, 6)
+    ? args.options.map((x) => String(x).trim()).filter(Boolean)
     : [];
   const { question, promise } = interactionBroker.ask(
     {
@@ -719,7 +531,7 @@ function managePluginContract() {
         sourceCode: { type: 'string', description: 'L1 纯函数 input => ({...}) 或 L3 async (input, broker) => ({...})' },
         tier: { type: 'string', enum: ['L1_FRAGMENT', 'L3_RELEASE'] },
         sampleInput: { type: 'object' },
-        permissions: { type: 'object', description: '最小权限，timeoutMs 500~30000，maxMemoryMb 32~256' },
+        permissions: { type: 'object', description: '最小权限，timeoutMs（毫秒）和 maxMemoryMb（MiB）须为正整数' },
         manifest: { type: 'object', description: '含 id、name、description 和 tools（name、description、entry、sampleInput 等）' },
         files: { type: 'object', description: '相对路径到 UTF-8 内容，单文件 ≤512 KiB，包 ≤2 MiB' },
         bundle: { type: 'object', description: '含 manifest 和 files 的便携插件包' },

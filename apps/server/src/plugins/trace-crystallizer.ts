@@ -48,7 +48,7 @@ export async function loadWorkspacePresets(workspaceDir: string): Promise<Worksp
     const abs = await safeResolveReal(workspaceDir, PRESETS_REL_PATH);
     const raw = await fs.readFile(abs, 'utf8');
     const parsed = JSON.parse(raw) as { presets?: WorkspacePresetScript[] };
-    if (!Array.isArray(parsed.presets)) return [];
+    if (!Array.isArray(parsed.presets)) throw new Error('Missing presets array');
     return parsed.presets.filter(
       (p) =>
         p &&
@@ -57,8 +57,9 @@ export async function loadWorkspacePresets(workspaceDir: string): Promise<Worksp
         typeof p.command === 'string' &&
         p.command.trim().length > 0,
     );
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new Error('无法读取 presets.json ' + String(error), { cause: error });
   }
 }
 
@@ -550,7 +551,7 @@ export function createTraceCrystallizerPlugin(manager: TraceCrystallizerManager)
             sessionId: ctx.sessionId ?? ctx.taskId,
             workspaceDir: ctx.workspaceDir,
             name: String(args.name ?? ''),
-            approved: { command: args.command, cwd: args.cwd },
+            approved: args.command === undefined && args.cwd === undefined ? undefined : { command: args.command, cwd: args.cwd },
             asyncOverride: args.async !== undefined ? Boolean(args.async) : undefined,
           });
           return {

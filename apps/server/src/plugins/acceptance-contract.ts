@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { toolPaths } from '../approval.js';
 import { promises as fs } from 'node:fs';
 import {
   computeDigest,
@@ -22,16 +24,16 @@ export function normalizeBrowserCheck(check: BrowserCheckProposal | null | undef
     if (check[key] !== undefined && typeof check[key] !== 'boolean') throw new Error(key+' 必须为布尔值');
   }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > 2048 ||
-      !Array.isArray(check.expected) || !check.expected.length || check.expected.length > 20 ||
+      !Array.isArray(check.expected) || !check.expected.length ||
       check.expected.some(t => typeof t !== 'string' || !t.trim() || t.length > 300))
-    throw new Error('请设置有效的 HTTP(S) 地址和 1–20 条页面文字，每条最多 300 字');
+    throw new Error('请设置有效的 HTTP(S) 地址和 至少一条页面文字，每条最多 300 字');
   return {
     url:url.href, expected:cleanStringList(check.expected), requireVisible:check.requireVisible ?? true,
     noConsoleErrors:check.noConsoleErrors, noFailedRequests:check.noFailedRequests,
   };
 }
 
-const MUTATING_FILE_TOOLS = new Set(['write_file', 'edit_file', 'fs_write']);
+const MUTATING_FILE_TOOLS = new Set(['write_file', 'edit_file', 'fs_write', 'apply_patch', 'git_revert_file']);
 
 function normalizeRel(p: string): string {
   const clean = p.replaceAll('\\', '/').replace(/^\.\/+/, '').replace(/\/+$/, '').trim();
@@ -45,14 +47,13 @@ function pathMatchesPrefix(targetPath: string, prefix: string): boolean {
   return t === p || t.startsWith(`${p}/`);
 }
 
-function cleanStringList(input: unknown, maxItems = 20): string[] {
+function cleanStringList(input: unknown): string[] {
   if (!Array.isArray(input)) return [];
   return Array.from(
     new Set(
       input
         .map((v) => String(v ?? '').trim())
-        .filter(Boolean)
-        .slice(0, maxItems),
+        .filter(Boolean),
     ),
   );
 }
@@ -102,7 +103,7 @@ export class AcceptanceContractManager {
     },
   ): AcceptanceContractRecord {
     const existing = this.store.evolution.getAcceptanceContract(sessionId);
-    const goal = (input.goal?.trim() || existing?.goal || '完成当前会话任务').slice(0, 600);
+    const goal = (input.goal?.trim() || existing?.goal || '完成当前会话任务');
     const record: AcceptanceContractRecord = {
       sessionId,
       goal,
@@ -112,7 +113,7 @@ export class AcceptanceContractManager {
       requiredFiles: input.requiredFiles !== undefined ? cleanStringList(input.requiredFiles) : (existing?.requiredFiles ?? []),
       verificationCommands:
         input.verificationCommands !== undefined
-          ? cleanStringList(input.verificationCommands, 6)
+          ? cleanStringList(input.verificationCommands)
           : (existing?.verificationCommands ?? []),
       browserCheck: input.browserCheck === undefined ? existing?.browserCheck : normalizeBrowserCheck(input.browserCheck,this.cloud),
       status: 'active',
@@ -176,7 +177,7 @@ function buildContractToolSchema(): CapabilityContract {
         noConsoleErrors:{type:'boolean',description:'要求页面无控制台错误或未捕获异常，默认不检查'},
         noFailedRequests:{type:'boolean',description:'要求页面无失败的 HTTP 或 WebSocket 请求，默认不检查'},
       },
-      description:'允许来源的完整网址及 1–20 条预期文字，默认只检查可见文字。仅可补充已有条件，不能授权访问。',
+      description:'允许来源的完整网址及 至少一条预期文字，默认只检查可见文字。仅可补充已有条件，不能授权访问。',
     },
     goal: { type: 'string', description: '明确的任务交付目标' },
     allowedPaths: { type: 'array', items: { type: 'string' }, description: '允许修改的目录或文件前缀（可选）' },
@@ -255,23 +256,26 @@ export function createAcceptanceContractPlugin(params: {
             if (!MUTATING_FILE_TOOLS.has(ctx.toolCall.name)) return { action: 'allow' };
             const contract = manager.getContract(ctx.sessionId);
             if (!contract) return { action: 'allow' };
-            const rawPath = String(ctx.toolCall.arguments.path ?? '').trim();
-            if (!rawPath) return { action: 'allow' };
+            if (!contract.allowedPaths.length && !contract.forbiddenPaths.length) return { action: 'allow' };
+            const targets = toolPaths(ctx.toolCall.name, ctx.toolCall.arguments);
+            if (!targets.length) return { action: 'deny', reason: '无法核实契约写入路径' };
+            for (const target of targets) {
+              const rawPath = path.relative(ctx.workspaceDir, path.resolve(ctx.workspaceDir, target));
+              const hitForbidden = contract.forbiddenPaths.find((fp) => pathMatchesPrefix(rawPath, fp));
+              if (hitForbidden) {
+                const reason = `违反任务验收契约：禁止修改路径 "${hitForbidden}"（尝试写入 ${rawPath}）`;
+                manager.markStatus(ctx.sessionId, 'violated', reason);
+                return { action: 'deny', reason };
+              }
 
-            const hitForbidden = contract.forbiddenPaths.find((fp) => pathMatchesPrefix(rawPath, fp));
-            if (hitForbidden) {
-              const reason = `违反任务验收契约：禁止修改路径 "${hitForbidden}"（尝试写入 ${rawPath}）`;
-              manager.markStatus(ctx.sessionId, 'violated', reason);
-              return { action: 'deny', reason };
-            }
-
-            if (
-              contract.allowedPaths.length > 0 &&
-              !contract.allowedPaths.some((ap) => pathMatchesPrefix(rawPath, ap))
-            ) {
-              const reason = `超出任务验收契约允许范围：仅允许修改 [${contract.allowedPaths.join(', ')}]（尝试写入 ${rawPath}）`;
-              manager.markStatus(ctx.sessionId, 'violated', reason);
-              return { action: 'deny', reason };
+              if (
+                contract.allowedPaths.length > 0 &&
+                !contract.allowedPaths.some((ap) => pathMatchesPrefix(rawPath, ap))
+              ) {
+                const reason = `超出任务验收契约允许范围：仅允许修改 [${contract.allowedPaths.join(', ')}]（尝试写入 ${rawPath}）`;
+                manager.markStatus(ctx.sessionId, 'violated', reason);
+                return { action: 'deny', reason };
+              }
             }
             return { action: 'allow' };
           },

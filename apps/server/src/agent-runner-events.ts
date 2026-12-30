@@ -144,7 +144,7 @@ export function projectRuntimeEvents({ session, store, emit, signal }: AgentTurn
     }
   }
 
-  function onError(err: unknown, runId: string, runtimeStrategyId: string, checkpointId?: string): never {
+  function onError(err: unknown, runId: string, runtimeStrategyId: string, checkpointId?: string): AgentTurnOutput {
     const errMsg = err instanceof Error ? err.message : String(err);
     session.status = signal.aborted ? 'idle' : 'error';
     session.updatedAt = new Date().toISOString();
@@ -163,6 +163,7 @@ export function projectRuntimeEvents({ session, store, emit, signal }: AgentTurn
       const cancelled = store.runtime.getRun(runId);
       const saved = saveAssistantMessage(store, partialMsg, cancelled?.status === 'cancelled' ? cancelled : undefined);
       emit({ type: 'done', message: saved, runStatus: 'cancelled', runId, runtimeStrategyId });
+      return { ...saved, run: cancelled, runtimeStrategyId };
     } else {
       emit({ type: 'error', error: errMsg });
     }

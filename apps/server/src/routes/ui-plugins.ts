@@ -1,3 +1,4 @@
+import { redact } from '../store-ops.js';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -235,8 +236,8 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
         signal: c.req.raw.signal,
       });
       return c.json({ ok: true, output: result.output, summary: result.summary ?? '' });
-    } catch {
-      return c.json({ error: 'Plugin invocation failed' }, 422);
+    } catch (error) {
+      return c.json({ error: 'Plugin invocation failed ' + redact(String(error)) }, 422);
     } finally {
       try {
         await lease.release();
@@ -261,8 +262,8 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
     if (!allowed(c, 'read_own_kv')) return c.json({ error: 'KV read denied' }, 403);
     try {
       return c.json({ item: kv.kvGet(c.req.param('pluginId')!, c.req.param('key')!) ?? null });
-    } catch {
-      return c.json({ error: 'KV read failed' }, 400);
+    } catch (error) {
+      return c.json({ error: 'KV read failed ' + redact(String(error)) }, 400);
     }
   });
   app.put(kvPath + '/:key', async (c) => {
@@ -274,7 +275,7 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
     } catch (error) {
       return /配额|上限/.test(String(error))
         ? c.json({ error: 'Plugin KV limit exceeded' }, 413)
-        : c.json({ error: 'KV write failed' }, 400);
+        : c.json({ error: 'KV write failed ' + redact(String(error)) }, 400);
     }
   });
   app.delete(kvPath + '/:key', (c) => {
@@ -285,8 +286,8 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
       const removed = kv.kvDelete(id, key);
       if (kv.kvGet(id, key)) return c.json({ error: 'KV deletion not verified' }, 500);
       return c.json({ ok: removed });
-    } catch {
-      return c.json({ error: 'KV deletion failed' }, 400);
+    } catch (error) {
+      return c.json({ error: 'KV deletion failed ' + redact(String(error)) }, 400);
     }
   });
 
@@ -345,7 +346,8 @@ export const registerUiPluginRoutes: RouteRegistrar = (app, ctx) => {
         );
       }
       return c.body(new Uint8Array(bytes), 200, headers);
-    } catch {
+    } catch (error) {
+      console.warn('Plugin asset unavailable', redact(String(error)));
       return c.text('Not found', 404);
     }
   });

@@ -1,3 +1,4 @@
+import { html } from 'hono/html';
 import { Hono, type Context } from 'hono';
 import type { ServerRouteContext } from './context.js';
 import { OpsError } from '../store-ops.js';
@@ -142,8 +143,10 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
       }
       if (!decision) throw new OpsError(400,'缺少审批决定');
     }
-    const tool = notifier().callback(token, decision, ctx.config.authToken);
-    if (!decision) return c.html(`<!doctype html><meta charset="utf-8"><title>O-Agent 审批</title>
+    // Notifier currently pre-escapes text. Normalize its entities once before Hono escapes the template.
+    const tool = notifier().callback(token, decision, ctx.config.authToken)
+      ?.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&amp;', '&');
+    if (!decision) return c.html(html`<!doctype html><meta charset="utf-8"><title>O-Agent 审批</title>
       <h1>确认本次工具调用</h1><p>${tool}</p><form method="post">
       <button name="decision" value="deny">拒绝</button> <button name="decision" value="allow">仅允许一次</button></form>`);
     return c.json({ ok: true, decision });
@@ -174,10 +177,17 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
       if (!Number.isFinite(date.getTime())) throw new OpsError(400, 'Invalid since timestamp');
       start = date.toISOString();
     }
-    const events = ops.auditEvents(kind, start, Number(limit));
+    const beforeId = c.req.query('beforeId');
+    // The store returns the newest matching rows in ascending journal order.
+    const rows = ops.auditEvents(kind, start, beforeId ? -1 : Number(limit) + 1);
+    const end = beforeId ? rows.findIndex(e => e.id === beforeId) : rows.length;
+    if (end < 0) throw new OpsError(400, 'Unknown audit cursor');
+    const events = rows.slice(Math.max(0, end - Number(limit)), end);
+    const nextBeforeId = end > events.length ? events[0]?.id : undefined;
+    if (nextBeforeId) c.header('X-Next-Before-Id', nextBeforeId);
     const chain = integrity === 'true' ? ctx.store.verifyEventChain() : undefined;
     const summary = chain && { valid: chain.valid, totalEvents: chain.totalEvents };
-    if (format === 'json') return c.json({ events, integrity: summary });
+    if (format === 'json') return c.json({ events, nextBeforeId, integrity: summary });
     if (summary) c.header('X-Audit-Chain-Valid', String(summary.valid));
     c.header('Content-Type', 'application/x-ndjson; charset=utf-8');
     return c.body(events.map(event => JSON.stringify(event) + '\n').join(''));

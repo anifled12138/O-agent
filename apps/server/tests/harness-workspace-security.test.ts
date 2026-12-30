@@ -1,3 +1,4 @@
+import { policyAuthorizer } from '../src/approval.js';
 import { vi } from 'vitest';
 import { it, expect, afterEach } from 'vitest';
 import { promises as fs } from 'node:fs';
@@ -313,6 +314,12 @@ it('H11/H12 rejects constant output, verifies multiple cases and preserves the w
     } finally {
       await lease.release();
     }
+    const capsule = store.getCustomTool(tool.id)!;
+    await mgr.updateTool(tool.id, { sourceCode: 'input=>({y:input.x+input.x})' });
+    const restored = await mgr.rollbackTool(tool.id, capsule.version);
+    expect(store.getSetting('verified:' + restored.digest, false)).toBe(true);
+    expect(mgr.listAllTools().find(t => t.id === tool.id)).toMatchObject({ trust: 'Verified' });
+    expect(kernel.listActiveCapabilities().find(t => t.id === tool.id)?.digest).toBe(restored.digest);
     const secret = await mgr.createTool({
       name: 'secret_probe',
       description: 'check credential',
@@ -336,4 +343,28 @@ it('H11/H12 rejects constant output, verifies multiple cases and preserves the w
     await kernel.shutdown();
     store.close();
   }
+});
+
+it('allows delegated public web reads and full_auto worktree verification while respecting explicit denial', async () => {
+  const workspaceDir = await tmp();
+  const ask = vi.fn(async () => false);
+  for (const name of ['web_search', 'web_fetch']) {
+    for (const profile of ['full_auto', 'workspace_auto'] as const) {
+      expect(evaluateToolApproval(profile, name, {}, 'BUILTIN', { source: 'subagent', effect: 'read_only' }).decision)
+        .toBe('allow');
+    }
+  }
+  const params = { profile: 'full_auto', workspaceDir, ask, source: 'agent', rules: [] } as const;
+  const command = { name: 'run_command', tags: [], tier: 'BUILTIN', effectClass: 'irreversible' } as unknown as import('@harness/protocol').CapabilityContract;
+  for (const input of ['vitest run', 'pytest', 'cargo test']) {
+    expect(await policyAuthorizer(params)(command, { command: input })).toBe(true);
+  }
+  expect(await policyAuthorizer({ ...params, rules: [{ decision: 'deny' }] })(command, { command: 'vitest' })).toBe(false);
+  expect(ask).not.toHaveBeenCalled();
+  const vaultDir = path.join(workspaceDir, 'private');
+  const check = (command: string) => evaluateToolApproval('full_auto', 'run_command', { command }, 'BUILTIN',
+    { workspaceDir, vaultDir }).decision;
+  expect(check('echo "report on harness.db"')).toBe('allow');
+  expect(check('type other/harness.db')).toBe('allow');
+  expect(check('type private/harness.db')).toBe('ask');
 });

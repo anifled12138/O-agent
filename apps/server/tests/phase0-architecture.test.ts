@@ -78,7 +78,7 @@ describe('Phase 0 decoupled architecture guardrails', () => {
     });
     await srv.init({ readOnly: true, resumeInbox: false });
 
-    const seenSystemPrompts: string[] = [];
+    const seenTurnPrompts: string[] = [];
     let customSubagentInvoked = false;
 
     const extScope = srv.kernel.rootScope.fork('test-phase0-ext');
@@ -106,7 +106,8 @@ describe('Phase 0 decoupled architecture guardrails', () => {
 
       const mockClient = new MockModelClient((req, idx) => {
         const sys = req.messages.find((m) => m.role === 'system')?.content ?? '';
-        seenSystemPrompts.push(sys);
+        expect(sys).not.toContain('扩展长期记忆');
+        seenTurnPrompts.push(req.messages.find(m => m.role === 'user')?.content ?? '');
         if (idx === 0) {
           return {
             content: '',
@@ -149,8 +150,8 @@ describe('Phase 0 decoupled architecture guardrails', () => {
         emit: () => {},
       });
 
-      expect(seenSystemPrompts[0]).toContain('## 扩展长期记忆');
-      expect(seenSystemPrompts[0]).toContain('偏好简洁 TypeScript');
+      expect(seenTurnPrompts[0]).toContain('## 扩展长期记忆');
+      expect(seenTurnPrompts[0]).toContain('偏好简洁 TypeScript');
       expect(customSubagentInvoked).toBe(true);
       expect(out.content).toBe('done');
     } finally {

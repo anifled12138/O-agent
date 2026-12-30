@@ -281,14 +281,13 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
 
     let modelClient;
     try {
-      modelClient = ctx.resolveModelClient(session.providerId);
+      modelClient = ctx.resolveModelClient(session.providerId, session.model);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
 
     const transcript = msgs
-      .slice(-16)
-      .map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${m.content.slice(0, 800)}`)
+      .map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${m.content}`)
       .join('\n\n');
 
     const completion = await modelClient.complete({

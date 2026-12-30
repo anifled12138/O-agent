@@ -4,7 +4,7 @@ import type { BootstrapEngine } from '@harness/bootstrap';
 import type { SecretVault } from '@harness/provider';
 import type { HarnessStore, StoredCustomTool } from './store.js';
 import {
-  bumpPatchVersion, DEFAULT_L3_PERMS, makeContract, normalizePermissions, prepareNewTool, versionSnapshot,
+  bumpPatchVersion, DEFAULT_L3_PERMS, makeContract, normalizePermissions as permissionDefaults, prepareNewTool as prepareDefaults, versionSnapshot,
   type NewToolInput, type WorkshopToolView, type ToolAssertion,
 } from './tool-manager-definitions.js';
 import { WorkshopRuntime } from './tool-manager-runtime.js';
@@ -14,6 +14,24 @@ export {
   type WorkshopToolView, type ToolAssertion,
 } from './tool-manager-definitions.js';
 export { legacyBundleKey, replaceLegacyTool, toolSecretKey } from './tool-manager-runtime.js';
+
+function normalizePermissions(tier: StoredCustomTool['tier'], raw?: Partial<PermissionManifest>) {
+  const permissions = permissionDefaults(tier, raw);
+  for (const key of ['timeoutMs', 'maxMemoryMb'] as const) {
+    const value = raw?.[key];
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || value <= 0) throw new Error(key + ' 必须为正整数');
+    permissions[key] = value;
+  }
+  return permissions;
+}
+
+function prepareNewTool(kernel: Microkernel, store: HarnessStore, params: NewToolInput) {
+  const tool = prepareDefaults(kernel, store, params);
+  const { tier, name, sourceCode, version } = tool;
+  const permissions = normalizePermissions(tier, params.permissions);
+  return { ...tool, permissions, digest: computeDigest({ tier, name, version, sourceCode, permissions }) };
+}
 
 export class ToolWorkshopManager {
   private readonly runtime: WorkshopRuntime;
@@ -111,8 +129,13 @@ export class ToolWorkshopManager {
     if (existing.tier === 'L2_CAPSULE' && nextSource !== existing.sourceCode) {
       const expected = new Map<string, { input: Record<string, unknown>; digest: string }>();
       for (const row of this.store.runtime.verifiedToolInputs(existing.digest)) {
-        if (!row.evidence?.outputDigest || row.argsJson.length >= 4000) continue;
-        const input = JSON.parse(row.argsJson);
+        if (!row.evidence?.outputDigest) continue;
+        let input;
+        try { input = JSON.parse(row.argsJson); }
+        catch (error) {
+          console.warn('Unreadable historical replay input', row.id, error);
+          continue;
+        }
         if (computeDigest(input) === row.argsDigest) expected.set(row.argsDigest, { input, digest: row.evidence.outputDigest });
       }
       const assertions = this.store.getSetting<ToolAssertion[]>('replay:' + existing.digest, []);
@@ -146,7 +169,7 @@ export class ToolWorkshopManager {
       sampleInput: nextSample,
       permissions: nextPerms,
       evidenceCount: existing.evidenceCount + 1,
-      versions: [prevSnapshot, ...existing.versions].slice(0, 20),
+      versions: [prevSnapshot, ...existing.versions],
       updatedAt: now,
     };
 
@@ -223,7 +246,7 @@ export class ToolWorkshopManager {
         params?.assertions ?? this.store.getSetting<ToolAssertion[]>('assertions:' + existing.digest, []);
       if (!Array.isArray(cases) || cases.some(c => !c || !c.input || typeof c.input !== 'object' ||
           !c.expected || typeof c.expected !== 'object')) throw new Error('每组用例都需要 input 和 expected 对象');
-      if (cases.length > 64 || new Set(cases.map((c) => computeDigest(c.input))).size < 2)
+      if (new Set(cases.map((c) => computeDigest(c.input))).size < 2)
         throw new Error('Promotion requires at least two distinct input/output assertions');
       for (const sample of cases) {
         for (let trial = 0; trial < 2; trial++) {
@@ -253,7 +276,7 @@ export class ToolWorkshopManager {
         tier: 'L2_CAPSULE',
         version: nextVersion,
         digest: nextDigest,
-        versions: [prevSnapshot, ...existing.versions].slice(0, 20),
+        versions: [prevSnapshot, ...existing.versions],
         updatedAt: now,
       };
       this.store.setSetting('verified:' + nextDigest, true);
@@ -288,7 +311,7 @@ export class ToolWorkshopManager {
       version: nextVersion,
       digest: nextDigest,
       permissions: nextPerms,
-      versions: [prevSnapshot, ...existing.versions].slice(0, 20),
+      versions: [prevSnapshot, ...existing.versions],
       updatedAt: now,
     };
     await this.runtime.persist(promoted, existing);
@@ -358,14 +381,28 @@ export class ToolWorkshopManager {
       sourceCode: target.sourceCode,
       permissions: target.permissions,
       sampleInput: target.sampleInput,
-      versions: [currentSnapshot, ...existing.versions].slice(0, 20),
+      versions: [currentSnapshot, ...existing.versions],
       updatedAt: now,
     };
 
     if (target.tier === 'L2_CAPSULE') {
-      this.store.setSetting('replay:' + rolled.digest, this.store.getSetting('replay:' + target.digest, []));
-    }
-    await this.runtime.persist(rolled, existing);
+      if (!this.store.getSetting('verified:' + target.digest, false)) throw new Error('目标历史版本缺少验证记录');
+      const key = 'verified:' + rolled.digest;
+      const replay = 'replay:' + rolled.digest;
+      const previous = this.store.getSetting(key, false);
+      const priorReplay = this.store.getSetting(replay, []);
+      try {
+        this.store.setSetting(replay, this.store.getSetting('replay:' + target.digest, []));
+        this.store.setSetting(key, true);
+        if (!this.store.getSetting(key, false)) throw new Error('回滚验证记录未保存');
+        await this.runtime.persist(rolled, existing);
+      } catch (error) {
+        this.store.setSetting(key, previous);
+        this.store.setSetting(replay, priorReplay);
+        throw error;
+      }
+    } else await this.runtime.persist(rolled, existing);
+    if (this.store.getCustomTool(id)?.digest !== rolled.digest) throw new Error('回滚后工具版本不一致');
     return rolled;
   }
 

@@ -1,5 +1,5 @@
 import { computeDigest, newId, type ChatMessage, type MessageAttachment, type ModelUsage,
-  type RunBudget } from '@harness/protocol';
+  type RunBudget, type ToolCallRequest, type TurnRecord } from '@harness/protocol';
 import type { Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
 import type { BootstrapEngine } from '@harness/bootstrap';
@@ -109,6 +109,12 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
     totalTokens: 0,
   };
   const run: RunExecutionContext = { ...params, priorMessages, excluded, subagentExtraUsage };
+  const degraded: string[] = [];
+  const reportDegraded = (stage: string, error: unknown) => {
+    const message = stage + ' ' + String(error);
+    degraded.push(message);
+    emit({ type: 'run_guidance', runId, stepIndex: 0, reason: 'workspace_degraded', message });
+  };
   let checkpointId: string | undefined;
   const unbind = runContexts(kernel).bind(runId, run);
   try {
@@ -141,10 +147,13 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
     // 2. Sync any legitimate between-turn user edits into WorkspaceStore & capture pre-turn checkpoint
     if (!remoteToolExecutor) {
       await syncExternalUserEditsBeforeTurn(store, session.id, session.workspaceDir).catch(error => {
-        console.warn('Unable to attribute external edits before turn', session.id, error);
+        reportDegraded('工作区同步失败', error);
       });
-      const snap = await captureWorkspaceSnapshot(session.workspaceDir);
-      if (snap.captureStatus === 'complete') {
+      const snap = await captureWorkspaceSnapshot(session.workspaceDir).catch(error => {
+        reportDegraded('工作区快照失败', error);
+      });
+      if (snap && snap.captureStatus !== 'complete') reportDegraded('工作区快照不完整', snap.captureStatus);
+      if (snap?.captureStatus === 'complete') {
         checkpointId = newId('ckpt');
         store.saveCheckpoint({
           id: checkpointId,
@@ -158,7 +167,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
     }
 
     const { latestRun, previousState, supportsVision, vision, hydratedCurrentUser, priorChatMessages,
-      contractMgr, notes, systemPrompt } = await prepareTurnPrompt(params, priorMessages, userMsg, excluded, effectiveBranchId);
+      contractMgr, notes, systemPrompt, userPrompt, knowledge } = await prepareTurnPrompt(params, priorMessages, userMsg, excluded, effectiveBranchId);
     const browser = () => kernel.getService<BrowserSessions>('browser.sessions');
     const additionalChecks = (): VerificationSpec[] => {
       const check = store.evolution.getAcceptanceContract(session.id)?.browserCheck;
@@ -187,6 +196,34 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
     if (registry && registry.get(runtimeStrategyId) !== strategy) {
       throw new Error(`Runtime strategy changed before dispatch: ${runtimeStrategyId}`);
     }
+    const evaluateSessionToolCall = (tc: ToolCallRequest) => {
+      const existingTargetTool =
+        (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
+          ? store.getCustomTool(String(tc.arguments.nameOrId))
+          : undefined;
+      const mountedCap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
+      return evaluateToolApproval(
+        session.permissionProfile,
+        tc.name,
+        tc.arguments,
+        existingTargetTool?.tier ?? (mountedCap?.tags.includes('bootstrap') ? undefined : mountedCap?.tier),
+        {
+          vaultDir: params.globalDataDir,
+          workspaceDir: remoteToolExecutor ? undefined : session.workspaceDir,
+          effect: mountedCap?.effectClass,
+          rules: mountedCap?.id === 'core.compact_context' && mountedCap.tier === 'BUILTIN'
+            ? [{ tool: 'compact_context', effect: 'read_only', decision: 'allow' }] : undefined,
+          external: Boolean(
+            mountedCap && (mountedCap.tags.includes('mcp') || mountedCap.tier === 'L3_RELEASE'),
+          ),
+        },
+      );
+    };
+    // Keep task goals free of injected context while replaying the exact committed input.
+    const persistence = Object.create(store.runtime) as HarnessStore['runtime'];
+    persistence.appendTurn = (turn: TurnRecord) => store.runtime.appendTurn(
+      turn.id === userMsg.id && turn.role === 'user' ? { ...turn, content: hydratedCurrentUser.content } : turn,
+    );
     const result = await strategy.run({
       runId,
       runtimeStrategyId,
@@ -197,23 +234,23 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       resolveStepId: () => resolveActivePlanStepId(session.planSteps, turnFallbackStepId),
       sessionId: session.id,
       workspaceDir: session.workspaceDir,
-      userPrompt: hydratedCurrentUser.content,
+      userPrompt,
       userMessage: hydratedCurrentUser,
       userMessageId: userMsg.id,
       inboxIds: params.inboxIds,
       persistInboxMessage: () => store.saveMessage(userMsg),
       onInboxAccepted: () => emit({ type: 'user_message', message: userMsg }),
       systemPrompt,
-      knowledge: notes.map(n => ({
-        kind: 'wiki', id: n.id, version: String(n.version ?? 1), digest: computeDigest([n.title, n.content]),
-      })),
+      knowledge: [...knowledge, ...notes.map(n => ({
+        kind: 'wiki' as const, id: n.id, version: String(n.version ?? 1), digest: computeDigest([n.title, n.content]),
+      }))],
       priorMessages: priorChatMessages,
       initialTaskState: previousState,
       modelClient,
       kernel,
       interactive: params.interactive,
       budget,
-      persistence: store.runtime,
+      persistence,
       steeringQueue,
       hooks,
       verifiers: effectiveVerifiers.length > 0 ? effectiveVerifiers : undefined,
@@ -228,37 +265,11 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       parallelReadOnlyTools: PARALLEL_SAFE_TOOLS,
       isWorkspaceLocal: !remoteToolExecutor,
       allowOutsideWorkspace: () => !remoteToolExecutor,
-      canRunToolWithoutApproval: (tc) => {
-        const cap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
-        return !evaluateToolApproval(session.permissionProfile, tc.name, tc.arguments, cap?.tier, {
-          workspaceDir: remoteToolExecutor ? undefined : session.workspaceDir,
-          effect: cap?.effectClass,
-          external: Boolean(cap && (cap.tags.includes('mcp') || cap.tier === 'L3_RELEASE')),
-        }).requiresApproval;
-      },
+      canRunToolWithoutApproval: tc => tc.name !== 'run_preset' && evaluateSessionToolCall(tc).decision === 'allow',
       approvalGate: async (tc) => {
-        const existingTargetTool =
-          (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
-            ? store.getCustomTool(String(tc.arguments.nameOrId))
-            : undefined;
-        const mountedCap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
         if (tc.name === 'run_preset' && (remoteToolExecutor || !await bindPresetForApproval(session.workspaceDir, tc.arguments)))
           return { allowed: false, reason: '无法核实预设命令' };
-        const check = evaluateToolApproval(
-          session.permissionProfile,
-          tc.name,
-          tc.arguments,
-          existingTargetTool?.tier ?? (mountedCap?.tags.includes('bootstrap') ? undefined : mountedCap?.tier),
-          {
-            workspaceDir: remoteToolExecutor ? undefined : session.workspaceDir,
-            effect: mountedCap?.effectClass,
-            rules: mountedCap?.id === 'core.compact_context' && mountedCap.tier === 'BUILTIN'
-              ? [{ tool: 'compact_context', effect: 'read_only', decision: 'allow' }] : undefined,
-            external: Boolean(
-              mountedCap && (mountedCap.tags.includes('mcp') || mountedCap.tier === 'L3_RELEASE'),
-            ),
-          },
-        );
+        const check = evaluateSessionToolCall(tc);
         if (check.decision === 'allow') {
           return { allowed: true };
         }
@@ -322,19 +333,20 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       run: result.run,
       verification: result.verification,
     };
-    saveAssistantMessage(store, assistantMsg, result.run);
 
     if (!remoteToolExecutor) {
       try {
         const postSnap = await captureWorkspaceSnapshot(session.workspaceDir);
         if (postSnap.captureStatus === 'complete') {
           session.lastWorkspaceManifest = postSnap.manifest;
-        }
+        } else reportDegraded('工作区结束快照不完整', postSnap.captureStatus);
       } catch (error) {
-        console.warn('Unable to capture workspace postimage', session.id, error);
+        reportDegraded('工作区结束快照失败', error);
       }
     }
 
+    if (degraded.length) assistantMsg.content += '\n\n工作区恢复能力降级\n' + degraded.join('\n');
+    saveAssistantMessage(store, assistantMsg, result.run);
     const mappedStatus = mapRunStatusToSessionStatus(result.run.status);
     session.status =
       mappedStatus === 'idle' && asyncCoordinator?.hasPendingFiniteTasks(session.id)

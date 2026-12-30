@@ -22,29 +22,6 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
     factory: () => ({
       id: 'core:subagent', name: '多角色子代理',
       setup(kernel, scope) {
-        // The frozen main runner supplies a legacy single-task schema. Augment only
-        // its per-request copy, without changing any shared kernel capability.
-        runtimeHooks?.register({
-          id: 'agents.spawn-schema',
-          beforeModelRequest({ tools }) {
-            const index = tools.findIndex(t => t.name === 'spawn_subagent');
-            if (index < 0) return;
-            const fields: Record<string, import('@harness/protocol').JsonSchema> = {
-              role: { type: 'string', description: '角色 ID，默认 researcher' },
-              task: { type: 'string', description: '任务及验收要求' },
-              mode: { type: 'string', enum: ['read_only', 'writable_worktree'] },
-              maxSteps: { type: 'integer' }, maxTokens: { type: 'integer' }, timeoutMs: { type: 'integer' },
-            };
-            tools[index] = {
-              ...tools[index],
-              description: '提供 task 或 1 至 8 项 tasks 并行执行。按角色使用已挂载工具，遵循会话权限。只读角色仅用只读工具，可写角色从 HEAD 派生独立工作树，不自动合并。预算只能下调。异步结果由收件箱通知。',
-              inputSchema: { type: 'object', properties: {
-                ...fields, async: { type: 'boolean' },
-                tasks: { type: 'array', items: { type: 'object', properties: { ...fields }, required: ['task'] } },
-              } },
-            };
-          },
-        }, scope);
         const stop = new AbortController();
         const pending = new Map<string, { role: Role; parent: Dispatch }>();
         const active = new Map<string, { task: AgentTask; controller: AbortController; asyncId?: string }>();
@@ -66,7 +43,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
             const external = tool.tags.includes('mcp') || tool.tier === 'L3_RELEASE';
             return policyAuthorizer({
               profile: latest.permissionProfile, source: mode === 'read_only' && !external ? 'subagent' : 'agent',
-              workspaceDir: dir, rules: [],
+              workspaceDir: dir, vaultDir: ctx.dataDir, rules: [],
               ask: async (_, args) => {
                 const { approval, promise } = host().approvalBroker.request({
                   sessionId: session.id, toolCallId: call.id, toolName: tool.name, args,
@@ -184,7 +161,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
             usage.totalTokens += t.usage.totalTokens;
           }
           return { output: args.tasks ? { tasks } : tasks[0], usage, effectClass,
-            summary: tasks.map(t => t.roleName + ' ' + (t.error ?? t.summary)).join('\n').slice(0, 2000) };
+            summary: tasks.map(t => t.roleName + ' ' + (t.error ?? t.summary)).join('\n') };
         };
         const service: SubagentOrchestratorService = {
           listRoles: () => store.agents.listRoles(),
@@ -221,7 +198,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
               modelClient: host().resolveModelClient(session.providerId, session.model),
               remoteToolExecutor: host().buildRemoteToolExecutor(session),
             };
-            if (!input.prompt.trim() || input.prompt.length > 32000) throw new Error('任务描述无效');
+            if (!input.prompt.trim()) throw new Error('任务描述无效');
             return (await run(parent, role, input.prompt, newId('sub'))).task;
           },
         };

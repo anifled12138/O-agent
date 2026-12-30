@@ -178,7 +178,7 @@ it('exports authenticated HAR and verified attachment bytes, then removes the do
       return res.end(bytes);
     }
     if (req.url?.startsWith('/data')) {
-      res.writeHead(201, {'content-type':'application/json; charset=utf-8'});
+      res.writeHead(201, {'content-type':'application/json; charset=utf-8', 'content-length': Buffer.byteLength('{"value":42}')});
       return res.end('{"value":42}');
     }
     res.setHeader('content-type','text/html');

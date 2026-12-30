@@ -108,7 +108,7 @@ it('reads the persisted vault policy at the chat approval gate after restart', a
   const chat = async (content: string) => {
     complete.mockResolvedValueOnce({
       content: '', model: 'demo', latencyMs: 1, finishReason: 'tool_calls',
-      toolCalls: [{id: content, name: 'write_file', arguments: {path: 'harness.db-shm', content}}],
+      toolCalls: [{id: content, name: 'write_file', arguments: {path: content === 'blocked' ? join(dir, '.master.key') : 'harness.db-shm', content}}],
       usage: {promptTokens: 20, cachedPromptTokens: 0, completionTokens: 3, totalTokens: 23},
     });
     const response = await app.app.request('/api/v2/sessions/' + session.id + '/chat', {

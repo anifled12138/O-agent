@@ -113,6 +113,6 @@ describe('Module 3: Long-Horizon Step DAG, Checkpoints & Surgical Rewrite', () =
     expect(after.planSteps.find((s) => s.id === 's3')?.status).toBe('invalidated');
 
     await fs.rm(session.workspaceDir, { recursive: true, force: true });
-    server.store.close();
+    await server.shutdown();
   });
 });

@@ -116,9 +116,11 @@ it('runs all five gates and reads back independent reports for all three suites 
 
 it('persists a failed browser launch without crediting the gate or dropping later checks', async () => {
   vi.stubEnv('HARNESS_BROWSER_PATH', join(dir, 'missing-chromium'));
-  const { ok, report } = await api(evalApi + 'run', { suiteId: 'v3-regression' });
+  const { ok, report }: { ok: boolean; report: EvalRunReport } = await api(evalApi + 'run', { suiteId: 'v3-regression' });
   expect(ok).toBe(false);
-  expect(report).toMatchObject({ passedCases: 4, totalCases: 5, passRate: 0.8 });
+  expect(report, JSON.stringify(report.cases.filter(c => !c.passed))).toMatchObject({
+    passedCases: 4, totalCases: 5, passRate: 0.8,
+  });
   expect(report.cases[1]).toMatchObject({ caseId: 'browser-e2e-gate', passed: false,
     failureReason: expect.stringContaining('HARNESS_BROWSER_PATH') });
   expect(await api(evalApi + 'runs/' + report.runId)).toEqual(report);

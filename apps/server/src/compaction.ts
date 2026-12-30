@@ -1,7 +1,7 @@
 import type { ChatMessage, TaskState } from '@harness/protocol';
 import type { ModelClient } from '@harness/provider';
 import {
-  defaultContextCompactor, needsLocalCompaction, resolveCompressAt,
+  defaultContextCompactor, findSafeCompactionSplitIndex, hydrateTurnsToMessages, needsLocalCompaction, resolveCompressAt,
   type CompactionOptions, type ContextCompactorService,
 } from '@harness/runtime';
 import type { ChatSession, HarnessStore, StoredMessage } from './store.js';
@@ -11,15 +11,45 @@ export { estimateTextTokens } from '@harness/runtime';
 export function parseCompactionOptions(input: unknown): CompactionOptions {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('请提供 JSON 对象');
   const { focus, keepRecentCount } = input as CompactionOptions;
-  if (focus !== undefined && (typeof focus !== 'string' || focus.length > 1000)) {
-    throw new Error('focus 须为不超过 1000 字符的文本');
+  if (focus !== undefined && (typeof focus !== 'string')) {
+    throw new Error('focus 须为文本');
   }
   if (keepRecentCount !== undefined && (!Number.isSafeInteger(keepRecentCount) || keepRecentCount < 0)) {
     throw new Error('keepRecentCount 须为非负整数');
   }
-  return { focus: focus?.trim() || undefined, keepRecentCount: keepRecentCount ?? 4 };
+  return { focus: focus?.trim() || undefined, keepRecentCount };
 }
 
+export type SessionPrefix = { text: string; pins?: string; knowledge: import('@harness/protocol').KnowledgeUse[] };
+
+export function systemPromptFor(session: ChatSession, store?: HarnessStore): SessionPrefix {
+  return store?.getSetting<SessionPrefix | null>('prompt-prefix:' + session.id, null) ?? {
+    text: '用工具核实工作区事实和执行结果。按需规划并跟踪进度。默认跟随用户的语言回复。',
+    knowledge: [],
+  };
+}
+
+// Resolve the first retained user turn by ID. SQL counts only visible rows so
+// the store hydrates the suffix without loading compacted tool results into memory.
+export function retainedTurns(store: HarnessStore, session: ChatSession, active: StoredMessage[]) {
+  const cursor = session.compactedUpToMessageId;
+  const runtime = store.runtime;
+  if (!cursor) return runtime.listTurnsBySession(session.id, -1); // SQLite LIMIT -1 means no limit.
+  if (!active.length) return [];
+  const db = store.getRawDb();
+  const first = db.prepare('SELECT rowid AS pos FROM turns WHERE session_id=? AND id=?')
+    .get(session.id, active[0].id);
+  const boundary = first?.pos ?? db.prepare(
+    'SELECT rowid+1 AS pos FROM turns WHERE session_id=? AND id=?',
+  ).get(session.id, cursor)?.pos;
+  if (boundary !== undefined) {
+    const count = db.prepare('SELECT COUNT(*) AS n FROM turns WHERE session_id=? AND rowid>=? AND superseded_by IS NULL')
+      .get(session.id, boundary);
+    return runtime.listTurnsBySession(session.id, Number(count!.n));
+  }
+  // Imported sessions may have messages without matching audit turns.
+  return runtime.listTurnsBySession(session.id, -1).filter(t => t.createdAt >= active[0].createdAt);
+}
 function project(messages: StoredMessage[]): ChatMessage[] {
   return messages.map(m => ({
     role: m.role,
@@ -33,13 +63,22 @@ export function estimateSessionContextTokens(
   session: ChatSession,
   messages: StoredMessage[],
   service: ContextCompactorService = defaultContextCompactor,
+  store?: HarnessStore,
 ) {
   const start = session.compactedUpToMessageId
     ? messages.findIndex(m => m.id === session.compactedUpToMessageId) + 1 : 0;
   const activeMessages = messages.slice(start);
-  const prompt = project(activeMessages);
-  if (session.compactedSummary) prompt.unshift({ role: 'system', content: session.compactedSummary });
-  return { estimatedTokens: 350 + service.estimate(prompt), activeMessages };
+  const turns = store ? retainedTurns(store, session, activeMessages) : [];
+  const prompt = turns.length ? hydrateTurnsToMessages(turns) : project(activeMessages);
+  if (turns.length) {
+    const ids = new Set(turns.map(t => t.id));
+    for (const m of activeMessages) {
+      if (m.role === 'user' && !ids.has(m.id)) prompt.push(...project([m]));
+    }
+  }
+  prompt.unshift({ role: 'system', content: systemPromptFor(session, store).text });
+  if (session.compactedSummary) prompt.push({ role: 'user', content: session.compactedSummary });
+  return { estimatedTokens: service.estimate(prompt), activeMessages, turns };
 }
 
 export async function compactSessionContext(params: CompactionOptions & {
@@ -56,16 +95,17 @@ export async function compactSessionContext(params: CompactionOptions & {
   const { session, store, service, modelClient, messages, incoming } = params;
   const config = modelClient.config;
   const contextWindow = config.contextWindow || 128_000;
-  const percent = resolveCompressAt(session.compressAt, config.compressAt);
+  const percent = session.compressAt ?? resolveCompressAt(null, config.compressAt);
   const { estimatedTokens: beforeTokens, activeMessages } = estimateSessionContextTokens(
-    session, incoming ? [...messages, incoming] : messages, service,
+    session, incoming ? [...messages, incoming] : messages, service, store,
   );
   const unchanged = { compacted: false as const, beforeTokens, afterTokens: beforeTokens };
-  if (incoming && !service.shouldCompact(beforeTokens, contextWindow, percent)) return unchanged;
+  if (incoming && beforeTokens < contextWindow * percent / 100) return unchanged;
   if (incoming) activeMessages.pop();
   // A short history can still contain very large messages. Keep a recent pair
   // where possible, without leaving an over-threshold prefix untouched.
-  const keep = params.keepRecentCount ?? Math.min(6, Math.max(0, activeMessages.length - 2));
+  const split = findSafeCompactionSplitIndex(project(activeMessages));
+  const keep = params.keepRecentCount ?? (split > 0 ? activeMessages.length - split : 0);
   const cutoff = activeMessages[activeMessages.length - keep - 1];
   if (!cutoff) return unchanged;
   const assertEligible = () => {
@@ -101,7 +141,7 @@ export async function compactSessionContext(params: CompactionOptions & {
   session.compactedUpToMessageId = saved.compactedUpToMessageId;
   session.updatedAt = saved.updatedAt;
   const { estimatedTokens: afterTokens } = estimateSessionContextTokens(
-    saved, incoming ? [...messages, incoming] : messages, service,
+    saved, incoming ? [...messages, incoming] : messages, service, store,
   );
   return { compacted: true as const, summary, compactedUpToMessageId: cutoff.id, beforeTokens, afterTokens, method: result.method };
 }

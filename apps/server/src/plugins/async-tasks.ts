@@ -8,7 +8,9 @@ import {
   type ChatMessage,
   type JsonSchema,
 } from '@harness/protocol';
-import { safeResolveReal, type KernelPlugin } from '@harness/kernel';
+import { buildSanitizedEnv, safeResolveReal, type KernelPlugin } from '@harness/kernel';
+import { finished } from 'node:stream/promises';
+import { toolInlineChars } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
 import type { ActiveRunManager } from '../run-manager.js';
 import type { AsyncTaskRecord, InboxEventKind } from '../store-async.js';
@@ -32,12 +34,11 @@ interface LiveTaskHandle {
   timerHandle?: ReturnType<typeof setTimeout>;
   watchdogHandle?: ReturnType<typeof setTimeout>;
   cancelOn?: string;
-  subagentHistory?: ChatMessage[];
 }
 
-const MAX_TAIL_CHARS = 12_000;
+// In-memory preview follows runtime policy. Full output always goes to logRelPath.
+const MAX_TAIL_CHARS = toolInlineChars();
 const COALESCE_MS = 250;
-const MAX_CONSECUTIVE_AUTO_WAKEUPS = 8;
 
 function appendTail(current: string, chunk: string): string {
   const next = current + chunk;
@@ -46,30 +47,19 @@ function appendTail(current: string, chunk: string): string {
 
 function killProcessTree(child: ChildProcess): void {
   const pid = child.pid;
-  if (!pid) {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // ignore
+  if (!pid) return;
+  try {
+    if (process.platform === 'win32') {
+      const result = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      if (result.error || result.status !== 0) throw result.error ?? new Error('taskkill exit ' + result.status);
+    } else {
+      // detached establishes a POSIX process group, including shell descendants.
+      process.kill(-pid, 'SIGKILL');
     }
-    return;
-  }
-  if (process.platform === 'win32') {
-    try {
-      spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
-    } catch {
-      try {
-        child.kill();
-      } catch {
-        // ignore
-      }
-    }
-  } else {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+    console.error('Task group termination failed', pid, error);
+    child.kill();
   }
 }
 
@@ -84,7 +74,6 @@ function killProcessTree(child: ChildProcess): void {
 export class AsyncTaskCoordinator {
   private readonly liveHandles = new Map<string, LiveTaskHandle>();
   private readonly coalesceTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly wakeupCounts = new Map<string, number>();
   private disposed = false;
   private wakeupDispatcher?: (sessionId: string, notificationPrompt: string, ids: string[]) => void | Promise<void>;
   private subagentExecutor?: SubagentExecutor;
@@ -108,10 +97,6 @@ export class AsyncTaskCoordinator {
     fn: (sessionId: string, event: { type: string; task: AsyncTaskRecord; message?: string }) => void,
   ): void {
     this.onTaskEvent = fn;
-  }
-
-  resetWakeupCounter(sessionId: string): void {
-    this.wakeupCounts.set(sessionId, 0);
   }
 
   cancelPendingWakeups(sessionId: string): void {
@@ -152,8 +137,8 @@ export class AsyncTaskCoordinator {
           const abs = await safeResolveReal(sess.workspaceDir, task.logRelPath);
           const raw = await fs.readFile(abs, 'utf8');
           return { task, outputTail: raw.slice(-tailChars) };
-        } catch {
-          // fall through
+        } catch (error) {
+          console.warn('Task log unavailable', taskId, error);
         }
       }
     }
@@ -317,13 +302,6 @@ export class AsyncTaskCoordinator {
 
     if (this.runManager.isRunning(sessionId)) return;
 
-    const used = this.wakeupCounts.get(sessionId) ?? 0;
-    if (used >= MAX_CONSECUTIVE_AUTO_WAKEUPS) {
-      this.syncSessionWaitingStatus(sessionId);
-      return;
-    }
-    this.wakeupCounts.set(sessionId, used + 1);
-
     const ids = pending.map((p) => p.id);
     const mergedPrompt = [
       `[系统异步唤醒通知：收到 ${pending.length} 条后台任务事件]`,
@@ -332,7 +310,8 @@ export class AsyncTaskCoordinator {
     ].join('\n');
 
     if (this.wakeupDispatcher) {
-      void Promise.resolve().then(() => this.wakeupDispatcher!(sessionId, mergedPrompt, ids)).catch(() => {
+      void Promise.resolve().then(() => this.wakeupDispatcher!(sessionId, mergedPrompt, ids)).catch((error) => {
+        console.error('Inbox wakeup failed', sessionId, error);
         this.syncSessionWaitingStatus(sessionId);
       });
     }
@@ -369,26 +348,33 @@ export class AsyncTaskCoordinator {
     const logRelPath = `.o-artifacts/task_${taskId}.log`;
     const logAbsPath = await safeResolveReal(params.workspaceDir, logRelPath);
     await fs.mkdir(path.dirname(logAbsPath), { recursive: true });
-    const logStream = createWriteStream(logAbsPath, { flags: 'a' });
+    const logStream = createWriteStream(logAbsPath, { flags: 'wx', mode: 0o600 });
+    let logError: Error | undefined;
+    const flushed = finished(logStream).catch(error => {
+      logError = error;
+      console.error('Command log failed', taskId, error);
+    });
 
     const isDaemon = Boolean(params.isDaemon);
     const waitMs = Math.min(15_000, Math.max(200, Number(params.waitMsBeforeAsync ?? (isDaemon ? 500 : 5000))));
-    const title = params.title?.trim() || params.command.trim().slice(0, 60);
+    const title = params.title?.trim() || params.command.trim();
     const now = new Date().toISOString();
 
     const child =
       process.platform === 'win32'
         ? spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', params.command], {
             cwd: resolvedCwd,
-            env: process.env,
+            env: buildSanitizedEnv(), windowsHide: true,
             stdio: ['pipe', 'pipe', 'pipe'],
           })
         : spawn('/bin/sh', ['-c', params.command], {
             cwd: resolvedCwd,
-            env: process.env,
+            env: buildSanitizedEnv(), detached: true,
             stdio: ['pipe', 'pipe', 'pipe'],
           });
 
+    let spawnError: Error | undefined;
+    child.on('error', error => { spawnError = error; });
     const record: AsyncTaskRecord = {
       id: taskId,
       sessionId: params.sessionId,
@@ -406,7 +392,14 @@ export class AsyncTaskCoordinator {
       createdAt: now,
       updatedAt: now,
     };
-    this.store.async.saveTask(record);
+    try {
+      this.store.async.saveTask(record);
+    } catch (error) {
+      killProcessTree(child);
+      logStream.end();
+      await flushed;
+      throw error;
+    }
 
     const handle: LiveTaskHandle = {
       record,
@@ -421,17 +414,12 @@ export class AsyncTaskCoordinator {
     let backgrounded = false;
     let settled = false;
 
-    const onChunk = (buf: Buffer) => {
-      const text = buf.toString('utf8');
+    const onChunk = (text: string) => {
       handle.tailBuffer = appendTail(handle.tailBuffer, text);
-      try {
-        logStream.write(text);
-      } catch {
-        // ignore stream write error after close
-      }
+      if (!logStream.destroyed && !logStream.writableEnded) logStream.write(text);
     };
-    child.stdout?.on('data', onChunk);
-    child.stderr?.on('data', onChunk);
+    child.stdout?.setEncoding('utf8').on('data', onChunk);
+    child.stderr?.setEncoding('utf8').on('data', onChunk);
 
     return new Promise((resolve) => {
       const finishSync = () => {
@@ -443,7 +431,7 @@ export class AsyncTaskCoordinator {
           backgrounded: false,
           isDaemon,
           exitCode: record.exitCode,
-          output: handle.tailBuffer.slice(-6000),
+          output: handle.tailBuffer,
           logRelPath,
         });
       };
@@ -461,7 +449,7 @@ export class AsyncTaskCoordinator {
               params.sessionId,
               taskId,
               'task_timeout_notice',
-              `后台命令「${title}」(${taskId}) 已运行超过 ${params.notificationTimeoutSec} 秒仍未退出。最新输出：\n${handle.tailBuffer.slice(-1200) || '(暂无新输出)'}\n日志路径：${logRelPath}`,
+              `后台命令「${title}」(${taskId}) 已运行超过 ${params.notificationTimeoutSec} 秒仍未退出。最新输出：\n${handle.tailBuffer || '(暂无新输出)'}\n日志路径：${logRelPath}`,
             );
           }, watchMs);
           handle.watchdogHandle.unref?.();
@@ -471,17 +459,21 @@ export class AsyncTaskCoordinator {
           status: 'running',
           backgrounded: true,
           isDaemon,
-          output: handle.tailBuffer.slice(-2000),
+          output: handle.tailBuffer,
           logRelPath,
         });
       }, waitMs);
       waitTimer.unref?.();
 
-      const finalize = (code: number | null, errObj?: Error) => {
+      let finalizing = false;
+      const finalize = async (code: number | null, errObj?: Error) => {
+        if (finalizing) return;
+        finalizing = true;
         clearTimeout(waitTimer);
         this.clearHandleTimers(handle);
         logStream.end();
-        this.liveHandles.delete(taskId);
+        await flushed;
+        errObj ??= logError;
         if (this.disposed || record.status === 'killed') {
           finishSync();
           return;
@@ -490,11 +482,12 @@ export class AsyncTaskCoordinator {
         const endIso = new Date().toISOString();
         record.exitCode = exitCode;
         record.status = exitCode === 0 && !errObj ? 'completed' : 'failed';
-        record.resultSummary = handle.tailBuffer.slice(-1200);
+        record.resultSummary = handle.tailBuffer;
         if (errObj) record.error = errObj.message;
         record.updatedAt = endIso;
         record.endedAt = endIso;
         this.store.async.saveTask(record);
+        this.liveHandles.delete(taskId);
         this.onTaskEvent?.(params.sessionId, { type: 'async_task_completed', task: record });
 
         if (!settled) {
@@ -504,7 +497,7 @@ export class AsyncTaskCoordinator {
 
         // Backgrounded task finished -> trigger reactive wakeup (skip clean exit for daemon unless crashed)
         if (backgrounded && (!isDaemon || record.status === 'failed')) {
-          const preview = handle.tailBuffer.slice(-1800) || '(无输出)';
+          const preview = handle.tailBuffer || '(无输出)';
           const msg =
             record.status === 'completed'
               ? `后台命令「${title}」(${taskId}) 已完成 (exitCode=0)。尾部输出：\n${preview}\n完整日志：${logRelPath}`
@@ -520,8 +513,15 @@ export class AsyncTaskCoordinator {
         }
       };
 
-      child.on('error', (err) => finalize(1, err));
-      child.on('close', (code, signal) => finalize(code, signal ? new Error('Command terminated: ' + signal) : undefined));
+      child.on('close', (code, signal) => {
+        void finalize(code, spawnError ?? (signal ? new Error('Command terminated: ' + signal) : undefined))
+          .catch(error => {
+            console.error('Task finalization failed', taskId, error);
+            this.liveHandles.delete(taskId);
+            record.status = 'failed';
+            finishSync();
+          });
+      });
     });
   }
 
@@ -540,12 +540,21 @@ export class AsyncTaskCoordinator {
     if (!this.subagentExecutor) {
       throw new Error('子代理执行器尚未挂载');
     }
-    const existingHandle = params.existingTaskId ? this.liveHandles.get(params.existingTaskId) : undefined;
-    const priorHistory = existingHandle?.subagentHistory ?? [];
     const taskId = params.existingTaskId ?? newId('sub');
     const logRelPath = `.o-artifacts/subagent_${taskId}.log`;
     const logAbsPath = await safeResolveReal(params.workspaceDir, logRelPath);
     await fs.mkdir(path.dirname(logAbsPath), { recursive: true });
+    // The workspace is mutable by tools. Only replay history committed by the server.
+    const historyKey = 'subagent-history:' + JSON.stringify([params.sessionId, taskId]);
+    let priorHistory: ChatMessage[] = [];
+    if (params.existingTaskId) {
+      if (this.liveHandles.has(taskId)) throw new Error('子任务仍在运行');
+      const previous = this.store.async.getTask(taskId);
+      if (previous) {
+        if (previous.sessionId !== params.sessionId || previous.kind !== 'subagent') throw new Error('子任务不匹配');
+        priorHistory = this.store.getSetting<ChatMessage[]>(historyKey, []);
+      }
+    }
 
     const now = new Date().toISOString();
     const record: AsyncTaskRecord = {
@@ -553,9 +562,9 @@ export class AsyncTaskCoordinator {
       sessionId: params.sessionId,
       branchId: params.branchId ?? null,
       kind: 'subagent',
-      title: `子代理 · ${params.role}`,
+      title: `子代理 / ${params.role}`,
       role: params.role,
-      prompt: params.prompt.slice(0, 400),
+      prompt: params.prompt,
       isDaemon: false,
       status: 'running',
       logRelPath,
@@ -572,7 +581,6 @@ export class AsyncTaskCoordinator {
       abortController,
       logAbsPath,
       tailBuffer: '',
-      subagentHistory: [...priorHistory],
     };
     this.liveHandles.set(taskId, handle);
     this.onTaskEvent?.(params.sessionId, { type: 'async_task_started', task: record });
@@ -588,24 +596,32 @@ export class AsyncTaskCoordinator {
       .then(async (res) => {
         if (this.disposed || record.status === 'killed') return;
         const endIso = new Date().toISOString();
-        handle.subagentHistory = res.history;
         handle.tailBuffer = res.reply.slice(-MAX_TAIL_CHARS);
-        await fs.writeFile(logAbsPath, `# ${record.title}\n\n${res.reply}\n`, 'utf8').catch(() => {});
+        await fs.writeFile(logAbsPath, `# ${record.title}\n\n${res.reply}\n`, 'utf8');
+        if (abortController.signal.aborted) return;
         record.status = 'completed';
-        record.resultSummary = res.reply.slice(0, 1800);
+        record.resultSummary = res.reply;
         record.updatedAt = endIso;
         record.endedAt = endIso;
-        this.store.async.saveTask(record);
+        this.store.withSessionWrite(() => {
+          this.store.setSetting(historyKey, res.history);
+          this.store.async.saveTask(record);
+          if (this.store.async.getTask(taskId)?.status !== 'completed' ||
+              JSON.stringify(this.store.getSetting(historyKey, null)) !== JSON.stringify(res.history))
+            throw new Error('Subagent result persistence failed');
+        });
+        this.liveHandles.delete(taskId);
         this.onTaskEvent?.(params.sessionId, { type: 'async_task_completed', task: record });
         this.deliverNotification(
           params.sessionId,
           taskId,
           'task_completed',
-          `异步子代理「${params.role}」(${taskId}, 工具调用 ${res.toolCalls} 次) 已返回结论：\n${res.reply.slice(0, 2200)}\n完整记录：${logRelPath}`,
+          `异步子代理「${params.role}」(${taskId}, 工具调用 ${res.toolCalls} 次) 已返回结论：\n${res.reply}\n完整记录：${logRelPath}`,
         );
       })
       .catch((err) => {
         if (this.disposed || record.status === 'killed') return;
+        if (this.liveHandles.get(taskId) !== handle) throw err;
         const endIso = new Date().toISOString();
         const errMsg = err instanceof Error ? err.message : String(err);
         record.status = 'failed';
@@ -613,6 +629,7 @@ export class AsyncTaskCoordinator {
         record.updatedAt = endIso;
         record.endedAt = endIso;
         this.store.async.saveTask(record);
+        this.liveHandles.delete(taskId);
         this.onTaskEvent?.(params.sessionId, { type: 'async_task_completed', task: record });
         this.deliverNotification(
           params.sessionId,
@@ -620,6 +637,9 @@ export class AsyncTaskCoordinator {
           'task_failed',
           `异步子代理「${params.role}」(${taskId}) 执行失败：${errMsg}`,
         );
+      }).catch(error => {
+        if (this.liveHandles.get(taskId) === handle) this.liveHandles.delete(taskId);
+        console.error('Subagent finalization failed', taskId, error);
       });
 
     return record;
@@ -645,7 +665,7 @@ export class AsyncTaskCoordinator {
       branchId: params.branchId ?? null,
       kind: 'timer',
       title: `定时唤醒 (${secs}s)`,
-      prompt: params.prompt.trim().slice(0, 400),
+      prompt: params.prompt.trim(),
       isDaemon: false,
       status: 'running',
       ownerRuntimeId: this.runtimeId,

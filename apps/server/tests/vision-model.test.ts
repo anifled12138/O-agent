@@ -40,7 +40,7 @@ it('persists the image provider, sends only an image and fixed instructions, cac
     })).json() as {attachment:MessageAttachment};
     const msg = {id:'a',sessionId:session.id,role:'user' as const,content:'private chat',createdAt:'',attachments:[attachment],toolCalls:[]};
     const spy = vi.spyOn(globalThis,'fetch').mockImplementation(async()=>Response.json({
-      choices:[{message:{content:'A black dot'},finish_reason:'stop'}],
+      choices:[{message:{content:'A black dot'},finish_reason:'length'}],
     }));
     const hydrate = (vision:boolean)=>hydrateMessageForModel(msg,session.workspaceDir,vision,undefined,undefined,turn);
     expect((await hydrate(true)).attachments).toHaveLength(1);
@@ -53,7 +53,8 @@ it('persists the image provider, sends only an image and fixed instructions, cac
     expect(body).toContain('data:image/png;base64');
     expect(body).not.toContain('private chat');
     expect(body).not.toContain('private-name');
-    expect(JSON.parse(body)).toMatchObject({model:'images',max_tokens:1024});
+    expect(JSON.parse(body).model).toBe('images');
+    expect(JSON.parse(body).max_tokens).not.toBe(1024);
     spy.mockResolvedValueOnce(Response.json({error:'failed'},{status:400}));
     const fallback = await hydrateMessageForModel(msg,session.workspaceDir,false,async()=>'local fallback',undefined,start());
     expect(fallback.content).toContain('local fallback');

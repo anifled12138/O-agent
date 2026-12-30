@@ -1,3 +1,4 @@
+import { runContexts } from './meta-tools.js';
 import { spawn, execFile } from 'node:child_process';
 import { constants, promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -14,7 +15,7 @@ const pluginId = 'core:worker-codex-cli';
 const name = 'Codex CLI 外部编码工作节点';
 const tool = 'delegate_codex_worker';
 const strategyId = 'external-codex-cli';
-const description = '从 HEAD 创建独立 Git 工作树，以 workspace-write 执行 Codex。共享已有 node_modules，默认保留工作树供审阅，不自动合并或推送。验收命令在工作树内以宿主权限执行。仅 CLI、报告、Git 复核和全部命令通过才成功，长输出及 Diff 会截断。';
+const description = '从 HEAD 创建独立 Git 工作树，以 workspace-write 执行 Codex。共享已有 node_modules，默认保留工作树供审阅，不自动合并或推送。验收命令在工作树内以宿主权限执行。仅 CLI、报告、Git 复核和全部命令通过才成功，上游 Diff 不完整时返回 diffTruncated。';
 const windows = process.platform === 'win32';
 const maxTimeout = 1_800_000;
 const efforts = ['low', 'medium', 'high', 'xhigh'];
@@ -127,7 +128,7 @@ function execute({ file, args }: Program, cwd: string, signal: AbortSignal, stdi
     };
     signal.addEventListener('abort', abort, { once: true });
     for (const stream of [child.stdout, child.stderr]) {
-      stream.setEncoding('utf8').on('data', chunk => { output = (output + chunk).slice(-6000); });
+      stream.setEncoding('utf8').on('data', chunk => { output += chunk; });
     }
     child.once('error', err => { error = err.message; });
     child.stdin.once('error', err => { error = err.message; });
@@ -145,10 +146,9 @@ async function readReport(file: string) {
   if (!stat.isFile() || stat.nlink !== 1) throw Error('Codex 报告文件无效');
   const handle = await fs.open(file, 'r');
   try {
-    const { buffer, bytesRead } = await handle.read(Buffer.alloc(32000));
-    const text = buffer.toString('utf8', 0, bytesRead).trim();
+    const text = (await handle.readFile('utf8')).trim();
     if (!text) throw Error('Codex 最终报告为空');
-    return text + (stat.size > bytesRead ? '\n…[已截断]' : '');
+    return text;
   } finally {
     await handle.close();
   }
@@ -158,19 +158,16 @@ function review(files: GitFileDiff[]) {
   let diff = '';
   let diffTruncated = false;
   for (const file of files) {
-    if (diff.length >= 64000) { diffTruncated = true; break; }
     diff += file.status + ' ' + file.relPath + (file.binary ? ' [binary]' : '') + '\n';
     for (const hunk of file.hunks) {
       diff += hunk.header + '\n';
       for (const line of hunk.lines) {
         diff += (line.kind === 'add' ? '+' : line.kind === 'delete' ? '-' : ' ') + line.content + '\n';
-        if (diff.length >= 64000) break;
       }
-      if (diff.length >= 64000) break;
     }
-    diffTruncated ||= !!file.truncated || diff.length >= 64000;
+    diffTruncated ||= !!file.truncated;
   }
-  return { changedFiles: files.map(f => f.relPath), diff: diff.slice(0, 64000), diffTruncated };
+  return { changedFiles: files.map(f => f.relPath), diff, diffTruncated };
 }
 
 async function delegate(host: TrackPluginExtensionContext, pool: WorktreePoolService,
@@ -199,12 +196,20 @@ async function delegate(host: TrackPluginExtensionContext, pool: WorktreePoolSer
     if (session) {
       for (const { command } of commands) {
         const policy = evaluateToolApproval(session.permissionProfile, 'run_command', { command }, 'BUILTIN',
-          { workspaceDir: ctx.workspaceDir, effect: 'irreversible', source: ctx.source });
+          { workspaceDir: ctx.workspaceDir, vaultDir: host.dataDir, effect: 'irreversible', source: ctx.source });
         if (policy.decision === 'deny') throw Error(policy.reason);
-        if (policy.decision === 'ask' && session.permissionProfile !== 'ask_every_time') {
-          const decision = await host.approvalBroker?.request({ sessionId: session.id, toolCallId: ctx.toolCallId,
-            toolName: 'run_command', args: { command }, reason: 'Codex 工作树宿主验收 ' + policy.reason }, signal).promise;
-          if (!decision || decision === 'deny') throw Error('宿主验收命令未获批准');
+        if (policy.decision === 'ask') {
+          if (!host.approvalBroker) throw Error('宿主验收需要审批服务');
+          const run = ctx.runId ? runContexts(host.kernel).find(ctx.runId, session.id) : undefined;
+          const { approval, promise } = host.approvalBroker.request({
+            sessionId: session.id, toolCallId: ctx.toolCallId, toolName: 'run_command',
+            args: { command }, reason: 'Codex 工作树宿主验收 ' + policy.reason,
+          }, signal);
+          run?.emit({ type: 'approval_required', approval });
+          const decision = await promise;
+          if (decision === 'allow_auto') session.permissionProfile = host.store.allowWorkspaceAuto(session.id);
+          run?.emit({ type: 'approval_resolved', approvalId: approval.id, decision, permissionProfile: session.permissionProfile });
+          if (decision === 'deny') throw Error('宿主验收命令未获批准');
         }
       }
     }
@@ -331,8 +336,8 @@ export function registerCodexWorkerPlugin(host: TrackPluginExtensionContext) {
           task: { type: 'string', description: '完整任务和验收标准，通过 UTF-8 stdin 传入' },
           model: { type: 'string', description: '默认 O_AGENT_CODEX_MODEL 或 gpt-6.3-astra' },
           effort: { type: 'string', enum: efforts, description: '推理强度，默认 high' },
-          verifyCommands: { type: 'array', items: { type: 'string' }, maxItems: 5,
-            description: '最多 5 条宿主验收命令，如 npm run typecheck。使用程序名，可用引号包裹参数，不支持 shell 语法。' },
+          verifyCommands: { type: 'array', items: { type: 'string' },
+            description: '宿主验收命令，如 npm run typecheck。使用程序名，可用引号包裹参数，不支持 shell 语法。' },
           timeoutMs: { type: 'integer', minimum: 1, maximum: maxTimeout, description: '总超时毫秒，默认 600000，最大 1800000' },
           keepWorktree: { type: 'boolean', description: '默认 true，false 将清理工作树并丢弃未提交更改' },
         } as const;

@@ -41,6 +41,26 @@ export async function syncExternalUserEditsBeforeTurn(
   return true;
 }
 
+const sessionLocks = new Map<string, Promise<void>>();
+
+export const withSessionLock = async <T>(sessionId: string, fn: () => Promise<T>): Promise<T> => {
+  const prev = sessionLocks.get(sessionId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const tail = prev.then(() => gate);
+  sessionLocks.set(sessionId, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (sessionLocks.get(sessionId) === tail) {
+      sessionLocks.delete(sessionId);
+    }
+  }
+};
 /**
  * Pluggable `core:workspace-attribution` Kernel + Runtime Hook Plugin.
  * Wraps local file & terminal tool calls via `aroundToolExecution` middleware so every
@@ -53,34 +73,10 @@ export function createWorkspaceAttributionPlugin(params: {
   runtimeId: string;
 }): KernelPlugin {
   const { store, hooks, runtimeId } = params;
-  const sessionLocks = new Map<string, Promise<void>>();
-
-  const withSessionLock = async <T>(sessionId: string, fn: () => Promise<T>): Promise<T> => {
-    const prev = sessionLocks.get(sessionId) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>((r) => {
-      release = r;
-    });
-    const tail = prev.then(() => gate);
-    sessionLocks.set(sessionId, tail);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (sessionLocks.get(sessionId) === tail) {
-        sessionLocks.delete(sessionId);
-      }
-    }
-  };
-
   return {
     id: 'core:workspace-attribution',
     name: '工作区真实读写归因与联合恢复',
     setup(_kernel, scope) {
-      scope.effect('clear-workspace-attribution-hook', () => {
-        sessionLocks.clear();
-      });
       hooks.register({
         id: 'plugin:workspace-attribution',
         priority: 30,
@@ -113,13 +109,22 @@ export function createWorkspaceAttributionPlugin(params: {
               const before = await store.workspace.cas.capture(ctx.workspaceDir);
               ctx.hookSignal?.throwIfAborted();
               store.workspace.begin(ctx.sessionId, invocation, stepId, before, ctx.workspaceDir);
+              let toolFailed = false;
               try {
                 return await next();
+              } catch (error) {
+                toolFailed = true;
+                throw error;
               } finally {
-                const after = await store.workspace.cas.capture(ctx.workspaceDir);
-                if (after.captureStatus !== 'complete') throw new Error('Incomplete command postimage');
-                const evidence = store.workspace.finish(ctx.sessionId, invocation, after, [], 'unknown');
-                ctx.recordChanges?.(evidence.effects);
+                try {
+                  const after = await store.workspace.cas.capture(ctx.workspaceDir);
+                  if (after.captureStatus !== 'complete') throw new Error('Incomplete command postimage');
+                  const evidence = store.workspace.finish(ctx.sessionId, invocation, after, [], 'unknown');
+                  ctx.recordChanges?.(evidence.effects);
+                } catch (error) {
+                  if (!toolFailed) throw error;
+                  console.error('Command postimage failed', invocation, error);
+                }
               }
             });
           }

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
-import { safeResolveReal } from '@harness/kernel';
+import { realpathSync } from 'node:fs';
 import {
   DEFAULT_PERMISSION_PROFILE, isPermissionProfile, newId,
   type ApprovalPolicyOptions, type CapabilityContract, type PermissionProfile,
@@ -56,7 +56,28 @@ const legacyEffects: Readonly<Record<string, CapabilityContract['effectClass']>>
 // Literal vault references are a confirmation hint. Shell isolation belongs to the OS sandbox.
 const vaultName = String.raw`(?:\.master\.key|harness\.db(?:-wal|-shm)?)`;
 const vaultPath = new RegExp(String.raw`(?:^|[\\/])${vaultName}$`, 'i');
-const vaultReference = new RegExp(String.raw`(?:^|[\\/\s"'<>:;|&=(),])${vaultName}(?=$|[\s"'<>:;|&(),])`, 'i');
+// Resolve the nearest existing ancestor for new files, including symlinked parents.
+function canonicalPath(file: string): string {
+  try { return realpathSync.native(file); }
+  catch (error) {
+    const parent = path.dirname(file);
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === file) throw error;
+    return path.join(canonicalPath(parent), path.basename(file));
+  }
+}
+
+function referencesProtectedFile(file: string, workspace?: string, vault?: string) {
+  if (!workspace || !vault || vault === ':memory:') return vaultPath.test(file);
+  try {
+    const target = canonicalPath(path.resolve(workspace, file));
+    return ['.master.key', 'harness.db', 'harness.db-wal', 'harness.db-shm'].some(name =>
+      path.relative(canonicalPath(path.resolve(vault, name)), target) === '');
+  } catch {
+    // Unresolvable paths cannot safely rule out a protected file.
+    return vaultPath.test(file);
+  }
+}
+
 const externalTools = new Set([
   'web_fetch', 'web_search', 'browser_control', 'create_ui_plugin_bundle', 'update_ui_plugin_ui',
 ]);
@@ -70,13 +91,18 @@ function workspacePath(value: string, root?: string): string | undefined {
   return path.isAbsolute(rel) || /^(?:\.\.)(?:[\\/]|$)/.test(rel) ? undefined : rel;
 }
 
-function toolPaths(tool: string, args: Record<string, unknown>): string[] {
+export function toolPaths(tool: string, args: Record<string, unknown>): string[] {
   const paths = [args.path, args.relPath, args.filePath, args.cwd, args.root, args.targetPath,
     ...(Array.isArray(args.paths) ? args.paths : [])]
     .filter((item): item is string => typeof item === 'string');
   if (tool === 'apply_patch' && typeof args.patch === 'string') {
-    for (const header of args.patch.matchAll(/^(?:---|\+\+\+) ([^\t\r\n]+)/gm)) {
-      if (header[1] !== '/dev/null') paths.push(header[1].replace(/^[ab]\//, ''));
+    // Match the patch engine: a/ and b/ are prefixes only for a paired git header.
+    for (const header of args.patch.matchAll(/^--- ([^\t\r\n]+)[^\r\n]*\r?\n\+\+\+ ([^\t\r\n]+)/gm)) {
+      const [, from, to] = header;
+      const git = (from === '/dev/null' || from.startsWith('a/')) && (to === '/dev/null' || to.startsWith('b/'));
+      for (const file of [from, to]) {
+        if (file !== '/dev/null') paths.push(git ? file.substring('a/'.length) : file);
+      }
     }
   }
   if (args.files && typeof args.files === 'object' && !Array.isArray(args.files)) paths.push(...Object.keys(args.files));
@@ -124,6 +150,7 @@ export function evaluateToolApproval(
     source?: PolicyRule['source'];
     external?: boolean;
     workspaceDir?: string;
+    vaultDir?: string;
   } = {},
 ): { decision: PolicyDecision; requiresApproval: boolean; reason: string } {
   const source = cronContext.getStore() && options.source !== 'subagent' ? 'cron' : options.source ?? 'agent';
@@ -163,18 +190,24 @@ export function evaluateToolApproval(
   if (command.includes('\0') || paths.some(file => file.includes('\0')) ||
       (typeof args.patch === 'string' && args.patch.includes('\0'))) return result('deny', '参数含空字节');
   if (rules.some(r => r.decision === 'deny')) return result('deny', '显式拒绝规则');
-  if (source === 'subagent' && !read) return result('deny', '子代理仅限本地只读操作');
+  const webRead = source === 'subagent' && !options.external && targetTier !== 'L3_RELEASE' &&
+    (toolName === 'web_search' || toolName === 'web_fetch') &&
+    (!options.effect || options.effect === 'read_only') && !command && !outsidePath;
+  if (source === 'subagent' && !read && !webRead) return result('deny', '子代理仅限只读操作');
   if (rules.some(r => r.decision === 'ask')) return result('ask', '显式确认规则');
 
   const fullAuto = source === 'agent' && profile === 'full_auto';
-  const referencesVault = vaultReference.test(command) ||
-    ((!fullAuto || !read) && paths.some(file => vaultPath.test(file)));
+  const protectedPath = (file: string) => referencesProtectedFile(file, options.workspaceDir, options.vaultDir);
+  const operands = command.match(/"[^"]*"|'[^']*'|[^\s"'<>;|&=(),]+/g) ?? [];
+  const referencesVault = operands.some(token => protectedPath(token.replace(/^["']|["']$/g, ''))) ||
+    ((!fullAuto || !read) && paths.some(protectedPath));
   if (referencesVault) {
     const settings = callSettings.get(args) ?? approvalContext.getStore();
     if (!fullAuto || (options.protectVaultFiles ?? settings?.().protectVaultFiles) !== false) {
       return result('ask', '涉及 O-Agent 密钥或数据库');
     }
   }
+  if (webRead && profile !== 'ask_every_time' && !cronContext.getStore()) return result('allow', '子代理公开网络只读');
   if (fullAuto) return result('allow', '全自动');
   if (source === 'cron') {
     // A scheduled task cannot inherit interactive full_auto or a generic allow-all.
@@ -189,38 +222,33 @@ export function evaluateToolApproval(
   return result('ask', command ? '执行命令' : effect);
 }
 
-// Writable subagents use the delegated lease adapter with a reviewer. Their worktree
-// contract allows verification only. Never infer a command's effect from its operands.
-const worktreeChecks = new Set([
-  'git status', 'git diff --check', 'node --version', 'npm --version', 'node --test',
-  'npm run typecheck', 'npm test', 'npm run build',
-]);
-
 /** Pass this adapter to TurnLease.invoke or DagRunOptions.authorize. */
 export function policyAuthorizer(params: ApprovalPolicyOptions & {
   profile: PermissionProfile;
   source: NonNullable<PolicyRule['source']>;
   workspaceDir: string;
+  vaultDir?: string;
   rules: readonly PolicyRule[];
   ask?: (tool: CapabilityContract, input: Record<string, unknown>) => Promise<boolean>;
 }) {
   return async (tool: CapabilityContract, input: Record<string, unknown>) => {
-    if (toolPaths(tool.name, input).some(file => workspacePath(file, params.workspaceDir) === undefined)) return false;
     const args = { ...input };
-    if (typeof args.path === 'string') {
-      const resolved = await safeResolveReal(params.workspaceDir, args.path);
-      args.path = path
-        .relative(await safeResolveReal(params.workspaceDir, '.'), resolved)
-        .split(path.sep)
-        .join('/');
+    if (typeof args.path === 'string' && !args.path.includes('\0')) {
+      try {
+        const root = canonicalPath(path.resolve(params.workspaceDir));
+        const resolved = canonicalPath(path.resolve(params.workspaceDir, args.path));
+        args.path = workspacePath(resolved, root)?.split(path.sep).join('/') ?? resolved;
+      } catch (error) {
+        console.warn('Cannot resolve tool target', error);
+        return false;
+      }
     }
-    const reviewCommand = params.ask && (tool.name === 'run_preset' ||
-      (tool.name === 'run_command' && !worktreeChecks.has(String(args.command))));
     const result = evaluateToolApproval(params.profile, tool.name, args, tool.tier, {
       source: params.source,
       workspaceDir: params.workspaceDir,
       effect: tool.effectClass,
-      rules: reviewCommand ? [...params.rules, { tool: tool.name, decision: 'ask' }] : params.rules,
+      rules: params.rules,
+      vaultDir: params.vaultDir,
       protectVaultFiles: params.protectVaultFiles,
       external: tool.tags.includes('mcp') || tool.tier === 'L3_RELEASE',
     });
@@ -264,7 +292,7 @@ export class ApprovalBroker {
   }
 
   request(
-    params: Omit<PendingApproval, 'id' | 'createdAt'>,
+    params: Omit<PendingApproval, 'id' | 'createdAt'> & { decision?: PolicyDecision },
     signal: AbortSignal,
   ): { approval: PendingApproval; promise: Promise<ApprovalDecision> } {
     const approval: PendingApproval = {
@@ -273,7 +301,7 @@ export class ApprovalBroker {
       createdAt: new Date().toISOString(),
     };
 
-    if (params.reason.startsWith('deny ')) return { approval, promise: Promise.resolve('deny') };
+    if (params.decision === 'deny') return { approval, promise: Promise.resolve('deny') };
     const promise = new Promise<ApprovalDecision>((resolve) => {
       const onAbort = () => {
         if (this.pending.delete(approval.id)) {
