@@ -1,4 +1,4 @@
-import { newId, type ModelUsage, type RunRecord, type RunStatus } from '@harness/protocol';
+import { newId, sha256Hex, type ModelUsage, type RunRecord, type RunStatus } from '@harness/protocol';
 import { createInitialTaskState } from './context-manager.js';
 import { RuntimeHookRegistry } from './hooks.js';
 import type { AgentRuntimeStrategy, RuntimeStrategyRegistryPort } from './ports.js';
@@ -61,8 +61,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   const { invocations, artifacts } = journal;
   const textSegments: string[] = [];
   let continuing = false;
-  let emptyLengthStreak = 0;
   const fragments = new Set<string>();
+  const thinkingFragments = new Set<string>();
   let combinedReasoning = '';
   let stepIndex = 0;
 
@@ -170,19 +170,21 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           transitionTo('budget_exhausted', '已超出任务 Token 预算，停止后续操作');
           break;
         }
-        const thinkingOnlyLength = !brokenCall && response.finishReason === 'length' &&
-          !text.trim() && Boolean(reasoning.trim()) && emptyLengthStreak < 2;
+        const thinkingDigest = !brokenCall && response.finishReason === 'length' && !text.trim() && reasoning.trim()
+          ? sha256Hex(reasoning.trim())
+          : undefined;
+        const thinkingOnlyLength = Boolean(thinkingDigest && !thinkingFragments.has(thinkingDigest));
         if (duplicate || (!brokenCall && response.finishReason === 'length' && !text.trim() && !thinkingOnlyLength)) {
           transitionTo('interrupted', '模型未提供新的续写内容');
           break;
         }
         if (brokenCall || response.finishReason === 'length') {
-          if (thinkingOnlyLength) {
-            emptyLengthStreak++;
+          if (thinkingOnlyLength && thinkingDigest) {
+            thinkingFragments.add(thinkingDigest);
             continuing = false;
             fragments.clear();
           } else {
-            emptyLengthStreak = 0;
+            thinkingFragments.clear();
             continuing = !brokenCall;
             if (continuing) fragments.add(text.trim());
             else fragments.clear();
@@ -206,7 +208,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           continue;
         }
 
-        emptyLengthStreak = 0;
+        thinkingFragments.clear();
         const answer = continuing ? textSegments.at(-1) : response.content;
         continuing = false;
         fragments.clear();

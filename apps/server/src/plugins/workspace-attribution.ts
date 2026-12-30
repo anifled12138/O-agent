@@ -80,7 +80,6 @@ export function createWorkspaceAttributionPlugin(params: {
       hooks.register({
         id: 'plugin:workspace-attribution',
         priority: 30,
-        timeoutMs: 60_000,
         failClosed: false,
         aroundToolExecution: async (ctx, next) => {
           if (!ctx.isWorkspaceLocal) {

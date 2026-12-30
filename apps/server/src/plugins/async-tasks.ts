@@ -10,7 +10,6 @@ import {
 } from '@harness/protocol';
 import { buildSanitizedEnv, safeResolveReal, type KernelPlugin } from '@harness/kernel';
 import { finished } from 'node:stream/promises';
-import { toolInlineChars } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
 import type { ActiveRunManager } from '../run-manager.js';
 import type { AsyncTaskRecord, InboxEventKind } from '../store-async.js';
@@ -36,8 +35,9 @@ interface LiveTaskHandle {
   cancelOn?: string;
 }
 
-// In-memory preview follows runtime policy. Full output always goes to logRelPath.
-const MAX_TAIL_CHARS = toolInlineChars(8192);
+// OS pipe/socket-sized live tail preview window in RAM (64 KiB, matching POSIX PIPE_BUF/socket buffer scale).
+// Complete stdout/stderr is always streamed 100% losslessly to logRelPath on disk.
+const MAX_TAIL_CHARS = 65_536;
 const COALESCE_MS = 250;
 
 function appendTail(current: string, chunk: string): string {

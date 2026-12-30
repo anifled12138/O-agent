@@ -17,7 +17,6 @@ const tool = 'delegate_codex_worker';
 const strategyId = 'external-codex-cli';
 const description = '从 HEAD 创建独立 Git 工作树，以 workspace-write 执行 Codex。共享已有 node_modules，默认保留工作树供审阅，不自动合并或推送。验收命令在工作树内以宿主权限执行。仅 CLI、报告、Git 复核和全部命令通过才成功，上游 Diff 不完整时返回 diffTruncated。';
 const windows = process.platform === 'win32';
-const maxTimeout = 1_800_000;
 const efforts = ['low', 'medium', 'high', 'xhigh'];
 const defaultModel = () => process.env.O_AGENT_CODEX_MODEL?.trim() || 'gpt-6.3-astra';
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -174,8 +173,8 @@ async function delegate(host: TrackPluginExtensionContext, pool: WorktreePoolSer
   args: Record<string, unknown>, ctx: CapabilityExecutionContext, stop: AbortSignal) {
   const errors: string[] = [];
   const checks: Array<Exit & { command: string }> = [];
-  const timeout = AbortSignal.timeout(Number(args.timeoutMs ?? 600_000));
-  const signal = AbortSignal.any([stop, timeout, ...(ctx.signal ? [ctx.signal] : [])]);
+  const timeout = args.timeoutMs === undefined ? undefined : AbortSignal.timeout(Number(args.timeoutMs));
+  const signal = AbortSignal.any([stop, ...(timeout ? [timeout] : []), ...(ctx.signal ? [ctx.signal] : [])]);
   let tree: WorktreeInfo | undefined;
   let scratch: string | undefined;
   let codex: Exit | undefined;
@@ -261,7 +260,7 @@ async function delegate(host: TrackPluginExtensionContext, pool: WorktreePoolSer
       catch (err) { errors.push('工作树清理失败 ' + errorText(err)); }
     }
   }
-  const interrupted = signal.aborted && signal.reason === timeout.reason ? 'budget_exhausted' : 'cancelled';
+  const interrupted = signal.aborted && timeout !== undefined && signal.reason === timeout.reason ? 'budget_exhausted' : 'cancelled';
   if (signal.aborted) errors.unshift(interrupted === 'budget_exhausted' ? 'Codex Worker 超时' : 'Codex Worker 已取消');
   const ok = errors.length === 0 && codex?.exitCode === 0 && checks.every(c => c.exitCode === 0);
   return {
@@ -338,11 +337,11 @@ export function registerCodexWorkerPlugin(host: TrackPluginExtensionContext) {
           effort: { type: 'string', enum: efforts, description: '推理强度，默认 high' },
           verifyCommands: { type: 'array', items: { type: 'string' },
             description: '宿主验收命令，如 npm run typecheck。使用程序名，可用引号包裹参数，不支持 shell 语法。' },
-          timeoutMs: { type: 'integer', minimum: 1, maximum: maxTimeout, description: '总超时毫秒，默认 600000，最大 1800000' },
+          timeoutMs: { type: 'integer', minimum: 1, description: '可选总超时毫秒；省略时不设默认超时（跟随任务取消）' },
           keepWorktree: { type: 'boolean', description: '默认 true，false 将清理工作树并丢弃未提交更改' },
         } as const;
         const contract = makeCoreContract({
-          id: 'core.' + tool, name: tool, pluginId, description, effectClass: 'compensatable', timeoutMs: maxTimeout,
+          id: 'core.' + tool, name: tool, pluginId, description, effectClass: 'compensatable',
           inputSchema: { type: 'object', properties, required: ['task'], additionalProperties: false },
         });
         kernel.registerScopedCapability(scope, contract, async (args, ctx) => {

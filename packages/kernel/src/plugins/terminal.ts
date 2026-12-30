@@ -47,8 +47,6 @@ const waitMsSchema = {
   type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, default: DEFAULT_WAIT_MS,
   description: 'start 最多等待的毫秒数，进程关闭时提前返回',
 } as const;
-// Existing foreground tool default. Only an explicit host policy limits overrides.
-const DEFAULT_TIMEOUT_MS = 120_000;
 
 async function processStats(entry: ManagedBgProcess, tail?: number) {
   const file = await fs.open(await safeResolveReal(entry.cwd, entry.logPath), 'r');
@@ -272,7 +270,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           pluginId,
           effectClass: 'irreversible',
           description:
-            '在工作区执行命令。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。超时返回 timedOut 和 timeoutMs。',
+            '在工作区执行命令。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。默认不强行限时（跟随用户停止或策略上限），显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -280,21 +278,22 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               timeoutMs: {
                 type: 'integer',
                 description:
-                  '正整数毫秒，默认 ' + Math.min(DEFAULT_TIMEOUT_MS, readCfg().maxTimeoutMs ?? Infinity) +
+                  '可选正整数毫秒；省略时不设默认超时（跟随用户停止）' +
                   (readCfg().maxTimeoutMs ? '，策略上限 ' + readCfg().maxTimeoutMs : ''),
               },
             },
             required: ['command'],
           },
-          timeoutMs: readCfg().maxTimeoutMs ?? DEFAULT_TIMEOUT_MS,
+          timeoutMs: readCfg().maxTimeoutMs,
         }),
         async (args, ctx) => {
           const command = String(args.command ?? '').trim();
           if (!command) throw new Error('command 不能为空');
           const cfg = readCfg();
           const maximum = cfg.maxTimeoutMs ?? Infinity;
-          const timeout = Number(args.timeoutMs ?? Math.min(DEFAULT_TIMEOUT_MS, maximum));
-          if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > maximum)
+          const rawTimeout = args.timeoutMs ?? cfg.maxTimeoutMs;
+          const timeout = rawTimeout === undefined ? undefined : Number(rawTimeout);
+          if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > maximum))
             throw new Error('Timeout outside configured bounds');
           const execSpec = resolveTerminalExecution(command, ctx.workspaceDir, cfg);
           const result = (exitCode: number | null, stdout: string, stderr: string, captureError?: string, timedOut = false) => {
@@ -308,7 +307,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             const meta = {
               command, sandboxBackend: execSpec.backend, platform: process.platform, exitCode,
               stdoutBytes, stderrBytes, totalBytes: stdoutBytes + stderrBytes, captureError,
-              ...(timedOut ? { timedOut, timeoutMs: timeout } : {}),
+              ...(timedOut && timeout !== undefined ? { timedOut, timeoutMs: timeout } : {}),
             };
             return {
               output: { ...meta, truncated, stdout: out, stderr: err },
@@ -335,7 +334,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             const stop = () => {
               killing ??= killProcessTree(child).catch(err => { failure = err; });
             };
-            const cancel = scheduleDeadline(timeout, () => { timedOut = true; stop(); });
+            const cancel = timeout === undefined ? () => {} : scheduleDeadline(timeout, () => { timedOut = true; stop(); });
             ctx.signal?.addEventListener('abort', stop, { once: true });
             const closed = new Promise<number | null>(resolve => {
               child.once('error', err => { failure = err; });

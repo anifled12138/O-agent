@@ -150,14 +150,21 @@ export class RuntimeHookRegistry {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let expire!: (reason: Error) => void;
     const deadline = new Promise<never>((_, reject) => { expire = reject; });
-    const pause = () => clearTimeout(timer);
+    const pause = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
     const resume = () => {
-      if (controller.signal.aborted) return;
+      // Only enforce a hook deadline when explicitly configured by the hook author.
+      // Interactive hooks without an explicit timeoutMs follow run cancellation instead of an arbitrary wall-clock cap.
+      if (controller.signal.aborted || hook.timeoutMs === undefined) return;
       timer = setTimeout(() => {
         const error = new HookTimeoutError('Hook timed out: ' + hook.id);
         expire(error);
         controller.abort(error);
-      }, hook.timeoutMs ?? 15_000);
+      }, hook.timeoutMs);
     };
     resume();
     const work = Promise.resolve().then(() => run(controller.signal, pause, resume));
