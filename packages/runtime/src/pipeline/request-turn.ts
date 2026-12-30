@@ -4,10 +4,11 @@ import { assemblePrompt, measurePrompt, type ToolSelection } from './prompt-asse
 import { consumeModelTurn, RetryableRequest } from './stream-consumer.js';
 import type { Conversation, StepContext } from './types.js';
 
-// Bound transient mid-stream retries to 5 attempts with exponential backoff (2s, 4s, 8s, 16s, 32s)
-// so transient network drops self-heal while permanent outages surface clearly instead of hanging forever.
+// Bound transient mid-stream retries to 5 attempts with exponential backoff capped at 60s
+// (5s -> 10s -> 20s -> 40s -> 60s, ~2m15s total recovery window) so 1-minute upstream blips self-heal.
 const MAX_TRANSIENT_RETRIES = 5;
-const TRANSIENT_BASE_BACKOFF_MS = 2_000;
+const TRANSIENT_BASE_BACKOFF_MS = 5_000;
+const TRANSIENT_MAX_BACKOFF_MS = 60_000;
 
 /** Retries stay under the same step lease. Hooks, steering and observations run once. */
 export async function requestTurn(
@@ -84,7 +85,7 @@ export async function requestTurn(
         return;
       }
       const attempt = ++failures;
-      const delayMs = TRANSIENT_BASE_BACKOFF_MS * 2 ** (attempt - 1);
+      const delayMs = Math.min(TRANSIENT_MAX_BACKOFF_MS, TRANSIENT_BASE_BACKOFF_MS * 2 ** (attempt - 1));
       const remaining = (budgetTracker.budget.maxWallClockMs ?? Infinity) - budgetTracker.usage.elapsedMs;
       const waitMs = Math.min(delayMs, remaining, 0x7fffffff);
       params.emit?.({

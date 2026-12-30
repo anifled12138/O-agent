@@ -1,12 +1,37 @@
+// Guard against silent TCP half-open hangs on SSE streams (aligned with Codex stream_idle_timeout_ms = 300_000ms).
+// Timer resets on every received byte; only fires if zero data arrives for 5 full minutes.
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = (() => {
+  const env = Number(process.env.O_AGENT_STREAM_IDLE_TIMEOUT_MS);
+  return Number.isSafeInteger(env) && env > 0 ? env : 300_000;
+})();
+
 /** Decode SSE across arbitrary UTF-8 and CRLF boundaries. A provider decides what counts as completion. */
-async function* frames(res: Response, signal?: AbortSignal) {
+async function* frames(res: Response, signal?: AbortSignal, idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS) {
   if (!res.body) throw new Error('Empty SSE stream');
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let pending = '';
+  const readWithIdleGuard = async () => {
+    if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return reader.read();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void reader.cancel().catch(() => {});
+            reject(new Error(`Stream idle timeout: no data received for ${idleTimeoutMs}ms`));
+          }, idleTimeoutMs);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await readWithIdleGuard();
       pending += decoder.decode(value, { stream: !done });
       const batch = pending.split(/\r?\n\r?\n/);
       pending = done ? '' : batch.pop()!;
@@ -20,7 +45,7 @@ async function* frames(res: Response, signal?: AbortSignal) {
       if (done) return;
     }
   } finally {
-    await reader.cancel();
+    await reader.cancel().catch(() => {});
   }
 }
 

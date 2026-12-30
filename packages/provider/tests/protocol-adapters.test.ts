@@ -491,12 +491,14 @@ describe('HTTP retry policy', () => {
   it('backs off exponentially for 503 without Retry-After and respects long server deadlines', async () => {
     const { client, requests } = await serve((res, _, count) => count < 3 ? json(res, {}, 503) : json(res, chat));
     expect((await client().complete(input)).content).toBe('ok');
-    expect(requests[1].time - requests[0].time).toBeGreaterThanOrEqual(1950);
-    expect(requests[2].time - requests[1].time).toBeGreaterThanOrEqual(3950);
-    expect(retryDelayMs(1, 'invalid')).toBeLessThan(4500);
-    expect(retryDelayMs(9, null)).toBeGreaterThanOrEqual(2000 * 2 ** 9);
+    expect(requests[1].time - requests[0].time).toBeGreaterThanOrEqual(4950);
+    expect(requests[2].time - requests[1].time).toBeGreaterThanOrEqual(9950);
+    expect(retryDelayMs(1, 'invalid')).toBeGreaterThanOrEqual(10_000);
+    expect(retryDelayMs(1, 'invalid')).toBeLessThan(10_500);
+    expect(retryDelayMs(9, null)).toBeGreaterThanOrEqual(60_000);
+    expect(retryDelayMs(9, null)).toBeLessThan(60_500);
     expect(retryDelayMs(0, '86400')).toBe(86_400_000);
-  }, 15_000);
+  }, 25_000);
 
   it.each([408, 500, 502, 504])('retries HTTP %i', async status => {
     const { client, requests } = await serve((res, _, count) => count === 1

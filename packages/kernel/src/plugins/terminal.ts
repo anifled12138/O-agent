@@ -46,10 +46,14 @@ const waitMsSchema = {
   type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, default: DEFAULT_WAIT_MS,
   description: 'start 最多等待的毫秒数，进程关闭时提前返回',
 } as const;
-// Foreground run_command handoff windows when no explicit timeoutMs is set:
+// Foreground run_command handoff window when no explicit timeoutMs is set
+// (aligned with Claude Code's BASH_DEFAULT_TIMEOUT_MS = 120_000ms):
 // instead of killing a still-running build or dev server, promote it to manage_process.
-const FOREGROUND_IDLE_HANDOFF_MS = 30_000;
-const FOREGROUND_MAX_WAIT_MS = 60_000;
+// Silent compilers (tsc, cargo, pytest) can run >30s without stdout, so never trigger early on silence alone.
+const FOREGROUND_DEFAULT_WAIT_MS = (() => {
+  const env = Number(process.env.O_AGENT_COMMAND_WAIT_MS);
+  return Number.isSafeInteger(env) && env >= 100 ? env : 120_000;
+})();
 
 async function processStats(entry: ManagedBgProcess, tail?: number) {
   const file = await fs.open(await safeResolveReal(entry.cwd, entry.logPath), 'r');
@@ -273,7 +277,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           pluginId,
           effectClass: 'irreversible',
           description:
-            '在工作区执行命令。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。未传 timeoutMs 时不会强杀长耗时或常驻进程：超过前台等待窗口（默认 60s 或连续 30s 无输出，可用 waitMs 调整）时自动转入后台 manage_process 并返回 processId 与当前输出；显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
+            '在工作区执行命令。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。未传 timeoutMs 时不会强杀长耗时或常驻进程：超过前台等待窗口（默认 120s，可用 waitMs 调整）时自动转入后台 manage_process 并返回 processId 与当前输出；显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -286,7 +290,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               },
               waitMs: {
                 type: 'integer',
-                description: '可选前台等待毫秒数（>=100，默认 60000，无输出静默 30000）；未传 timeoutMs 且超时仍在运行时自动转后台',
+                description: '可选前台等待毫秒数（>=100，默认 120000，同 Claude Code）；未传 timeoutMs 且超时仍在运行时自动转后台',
               },
             },
             required: ['command'],
@@ -345,7 +349,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             let killing: Promise<void> | undefined;
             let exited = false;
             let promoted = false;
-            let handoffReason: 'idle_no_output' | 'long_running' | undefined;
+            let handoffReason: 'long_running' | undefined;
             const stop = () => {
               killing ??= killProcessTree(child).catch(err => { failure = err; });
             };
@@ -354,32 +358,20 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
 
             const owner = ctx.sessionId ?? ctx.taskId;
             const canAutoBackground = timeout === undefined && Boolean(owner);
-            const totalWaitMs = rawWait ?? FOREGROUND_MAX_WAIT_MS;
-            const idleWaitMs = Math.min(FOREGROUND_IDLE_HANDOFF_MS, totalWaitMs);
-            let totalTimer: NodeJS.Timeout | undefined;
-            let idleTimer: NodeJS.Timeout | undefined;
-            let triggerHandoff!: (reason: 'idle_no_output' | 'long_running') => void;
-            const handoffSignal = new Promise<'idle_no_output' | 'long_running'>(resolve => {
+            const totalWaitMs = rawWait ?? FOREGROUND_DEFAULT_WAIT_MS;
+            let cancelHandoff: (() => void) | undefined;
+            let triggerHandoff!: (reason: 'long_running') => void;
+            const handoffSignal = new Promise<'long_running'>(resolve => {
               triggerHandoff = resolve;
             });
             const clearHandoffTimers = () => {
-              if (totalTimer) { clearTimeout(totalTimer); totalTimer = undefined; }
-              if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
-            };
-            const armIdle = () => {
-              if (!canAutoBackground || exited || promoted) return;
-              if (idleTimer) clearTimeout(idleTimer);
-              idleTimer = setTimeout(() => {
-                if (!exited && !promoted) triggerHandoff('idle_no_output');
-              }, idleWaitMs);
-              idleTimer.unref();
+              cancelHandoff?.();
+              cancelHandoff = undefined;
             };
             if (canAutoBackground) {
-              totalTimer = setTimeout(() => {
+              cancelHandoff = scheduleDeadline(totalWaitMs, () => {
                 if (!exited && !promoted) triggerHandoff('long_running');
-              }, totalWaitMs);
-              totalTimer.unref();
-              armIdle();
+              }, true);
             }
 
             let resolveClose!: (code: number | null) => void;
@@ -402,7 +394,6 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               const readable = child[stream];
               const onData = (chunk: Buffer) => {
                 if (!promoted) {
-                  armIdle();
                   ctx.onOutput?.(stream, decoders[i].write(chunk));
                   writers[i].write(chunk);
                 } else if (bgWriter && !bgWriter.destroyed && !bgWriter.writableEnded) {

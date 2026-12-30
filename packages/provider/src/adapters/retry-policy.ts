@@ -71,11 +71,13 @@ export function transient(error: unknown) {
   return false;
 }
 
-// Default transport retry ceiling: 5 total attempts (1 initial + 4 retries) with exponential backoff (~2s, 4s, 8s, 16s).
+// Default transport retry ceiling: 5 total attempts (1 initial + 4 retries) with exponential backoff
+// capped at 60s per interval (~5s, 10s, 20s, 40s) so 1-minute provider rate-limit/rollout windows self-heal.
 export const DEFAULT_MAX_RETRY_ATTEMPTS = 5;
+const MAX_BACKOFF_MS = 60_000;
 
 function backoff(attempt: number) {
-  return 2_000 * 2 ** attempt + Math.floor(Math.random() * 500);
+  return Math.min(MAX_BACKOFF_MS, 5_000 * 2 ** attempt) + Math.floor(Math.random() * 500);
 }
 
 export function retryDelayMs(attempt: number, header: string | null, now = Date.now()) {
