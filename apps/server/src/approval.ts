@@ -30,7 +30,7 @@ export function normalizePermissionProfile(raw: unknown): PermissionProfile {
   return isPermissionProfile(raw) ? raw : DEFAULT_PERMISSION_PROFILE;
 }
 
-export type ApprovalDecision = 'allow' | 'allow_auto' | 'deny';
+export type ApprovalDecision = 'allow' | 'allow_auto' | 'allow_tool' | 'deny';
 
 export interface PendingApproval {
   id: string;
@@ -212,6 +212,9 @@ export function evaluateToolApproval(
   }
   if (webRead && profile !== 'ask_every_time' && !cronContext.getStore()) return result('allow', '子代理公开网络只读');
   if (fullAuto) return result('allow', '全自动');
+  if (source === 'agent' && rules.some(r => r.source === 'agent' && r.decision === 'allow')) {
+    return result('allow', '本会话已授权该工具');
+  }
   if (source === 'cron') {
     // A scheduled task cannot inherit interactive full_auto or a generic allow-all.
     if (rules.some(r => r.source === 'cron' && r.decision === 'allow')) return result('allow', '定时任务授权规则');
@@ -281,6 +284,7 @@ export class ApprovalBroker {
       resolve: (decision: ApprovalDecision) => void;
     }
   >();
+  private readonly sessionAllowedTools = new Map<string, Set<string>>();
   private readonly listeners = new Set<(event: ApprovalBrokerEvent) => void>();
 
   subscribe(listener: (event: ApprovalBrokerEvent) => void): () => void {
@@ -343,8 +347,24 @@ export class ApprovalBroker {
     const entry = this.pending.get(approvalId);
     if (!entry) return false;
     if (expectedSessionId && entry.info.sessionId !== expectedSessionId) return false;
+    if (decision === 'allow_tool') {
+      let allowed = this.sessionAllowedTools.get(entry.info.sessionId);
+      if (!allowed) {
+        allowed = new Set();
+        this.sessionAllowedTools.set(entry.info.sessionId, allowed);
+      }
+      allowed.add(entry.info.toolName);
+    }
     entry.resolve(decision);
     return true;
+  }
+
+  listSessionAllowedTools(sessionId: string): string[] {
+    return Array.from(this.sessionAllowedTools.get(sessionId) ?? []);
+  }
+
+  clearSessionAllowedTools(sessionId: string): void {
+    this.sessionAllowedTools.delete(sessionId);
   }
 
   get(approvalId: string): PendingApproval | undefined {

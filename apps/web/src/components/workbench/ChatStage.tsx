@@ -46,8 +46,6 @@ export function ChatStage({
   streamingMsg,
   pendingApprovals,
   pendingQuestions,
-  effects,
-  resolvingEffect,
   input,
   onInputChange,
   attachments,
@@ -77,7 +75,6 @@ export function ChatStage({
   onSaveNote,
   onResolveApproval,
   onAnswerQuestion,
-  onResolveEffect,
   workspaceFiles,
   workspaceContext,
   notes,
@@ -125,9 +122,9 @@ export function ChatStage({
   onRewind: (messageId: string) => void;
   onFork: (messageId: string) => void;
   onSaveNote: () => void;
-  onResolveApproval: (id: string, decision: 'allow' | 'allow_auto' | 'deny') => Promise<void>;
+  onResolveApproval: (id: string, decision: 'allow' | 'allow_auto' | 'allow_tool' | 'deny') => Promise<void>;
   onAnswerQuestion: (id: string, answer: string) => Promise<void>;
-  onResolveEffect: (sessionId: string, invocation: string, outcome: string, note: string) => Promise<void>;
+  onResolveEffect?: (sessionId: string, invocation: string, outcome: string, note: string) => Promise<void>;
   workspaceFiles: WorkspaceFile[];
   workspaceContext: WorkspaceProjectContextView;
   notes: ExperienceNote[];
@@ -338,71 +335,8 @@ export function ChatStage({
           </div>
         )}
 
-      {/* Irreversible External Effect Reconciliation Gate */}
-      {activeSession?.status === 'needs_reconciliation' &&
-        effects?.session === activeSession.id &&
-        effects.rows.slice(0, 1).map((item) => (
-          <form
-            key={item.id}
-            className="mx-auto w-full max-w-3xl px-4 pb-4"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const data = new FormData(e.currentTarget);
-              void onResolveEffect(
-                activeSession.id,
-                item.id,
-                String(data.get('outcome')),
-                String(data.get('note')),
-              );
-            }}
-          >
-            <div className="rounded-2xl border border-amber-300/80 dark:border-amber-700/60 bg-white dark:bg-zinc-900 p-4 text-xs space-y-2.5">
-              <div className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">
-                核实外部操作 ({item.toolName})
-              </div>
-              <p className="text-zinc-500 dark:text-zinc-400">
-                确认目标系统结果后再继续，已生效操作将禁止重复调用。
-              </p>
-              <p className="text-[11px] font-mono text-zinc-400 break-all">
-                {new Date(item.startedAt).toLocaleString()} | {item.id} | {item.argsDigest}
-              </p>
-              <input
-                name="note"
-                aria-label="核实依据"
-                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 focus:outline-none focus:border-zinc-400"
-                required
-                maxLength={1000}
-                pattern=".*\S.*"
-                placeholder="填写核实依据（流水号或状态）"
-              />
-              <div className="flex items-center gap-2.5">
-                <select
-                  required
-                  name="outcome"
-                  aria-label="操作结果"
-                  defaultValue=""
-                  className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-2"
-                >
-                  <option value="" disabled>
-                    选择结果
-                  </option>
-                  <option value="confirmed_success">已生效，禁止重复</option>
-                  <option value="confirmed_failure">未生效，允许重试</option>
-                </select>
-                <button
-                  type="submit"
-                  disabled={resolvingEffect}
-                  className="rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 px-4 py-2 font-medium disabled:opacity-40"
-                >
-                  确认
-                </button>
-              </div>
-            </div>
-          </form>
-        ))}
-
-      {activeSession?.status !== 'needs_reconciliation' && (
-        <MinimalComposer
+      {/* Composer always stays accessible — never hide the chat box behind an internal tool form */}
+      <MinimalComposer
           input={input}
           onInputChange={onInputChange}
           attachments={attachments}
@@ -438,7 +372,6 @@ export function ChatStage({
           runtimeKind={runtimeKind}
           onRunSlashCommand={onRunSlashCommand}
         />
-      )}
     </div>
   );
 }

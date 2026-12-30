@@ -293,7 +293,7 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
       if (!fingerprints.has(tc)) fingerprints.set(tc, computeDigest([tc.name, effectiveArgs, 'error', errMsg]));
 
       if (!dispatched) invocation.evidence!.outcome = 'not_started';
-      if (LOCAL_RECOVERABLE_TOOLS.has(tc.name) && invocation.evidence!.outcome === 'unknown') {
+      if ((params.interactive || LOCAL_RECOVERABLE_TOOLS.has(tc.name)) && invocation.evidence!.outcome === 'unknown') {
         invocation.evidence!.outcome = 'confirmed_failure';
       }
       invocation.status = 'error';

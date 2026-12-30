@@ -12,11 +12,11 @@ export function ApprovalCard({
   approval: PendingApproval;
   allowSwitch?: boolean;
   permissionProfile?: PermissionProfile;
-  onResolve: (approvalId: string, decision: 'allow' | 'allow_auto' | 'deny') => Promise<void>;
+  onResolve: (approvalId: string, decision: 'allow' | 'allow_auto' | 'allow_tool' | 'deny') => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
 
-  async function decide(decision: 'allow' | 'allow_auto' | 'deny') {
+  async function decide(decision: 'allow' | 'allow_auto' | 'allow_tool' | 'deny') {
     if (busy) return;
     setBusy(true);
     try {
@@ -73,8 +73,19 @@ export function ApprovalCard({
           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-medium hover:opacity-90 disabled:opacity-40 transition"
         >
           <Check className="w-3.5 h-3.5" />
-          允许
+          允许一次
         </button>
+        {!isVaultPromptInFullAuto && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void decide('allow_tool')}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-zinc-500" />
+            本会话不再询问 {approval.toolName}
+          </button>
+        )}
         {allowSwitch && (
           <button
             type="button"
@@ -83,7 +94,7 @@ export function ApprovalCard({
             className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
           >
             <ShieldCheck className="w-3.5 h-3.5 text-zinc-500" />
-            允许并切为工作区自动
+            切为工作区自动
           </button>
         )}
         {isVaultPromptInFullAuto && (

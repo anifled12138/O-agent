@@ -296,7 +296,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
   );
 
   const handleResolveApproval = useCallback(
-    async (approvalId: string, decision: 'allow' | 'allow_auto' | 'deny') => {
+    async (approvalId: string, decision: 'allow' | 'allow_auto' | 'allow_tool' | 'deny') => {
       const targetSessionId =
         pendingApprovals.find((a) => a.id === approvalId)?.sessionId ?? activeSessionId;
       if (!targetSessionId) return;

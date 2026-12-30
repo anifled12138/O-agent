@@ -202,6 +202,15 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
           ? store.getCustomTool(String(tc.arguments.nameOrId))
           : undefined;
       const mountedCap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
+      const sessionAllowed = approvalBroker.listSessionAllowedTools(session.id);
+      const baseRules = mountedCap?.id === 'core.compact_context' && mountedCap.tier === 'BUILTIN'
+        ? [{ tool: 'compact_context', effect: 'read_only', decision: 'allow' as const }] : [];
+      const sessionRules = sessionAllowed.map((tool) => ({
+        source: 'agent' as const,
+        tool,
+        decision: 'allow' as const,
+      }));
+      const combinedRules = [...baseRules, ...sessionRules];
       return evaluateToolApproval(
         session.permissionProfile,
         tc.name,
@@ -211,8 +220,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
           vaultDir: params.globalDataDir,
           workspaceDir: remoteToolExecutor ? undefined : session.workspaceDir,
           effect: mountedCap?.effectClass,
-          rules: mountedCap?.id === 'core.compact_context' && mountedCap.tier === 'BUILTIN'
-            ? [{ tool: 'compact_context', effect: 'read_only', decision: 'allow' }] : undefined,
+          rules: combinedRules.length ? combinedRules : undefined,
           external: Boolean(
             mountedCap && (mountedCap.tags.includes('mcp') || mountedCap.tier === 'L3_RELEASE'),
           ),
@@ -290,7 +298,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
         const decision = await promise;
         if (decision === 'allow_auto') session.permissionProfile = store.allowWorkspaceAuto(session.id);
         emit({ type: 'approval_resolved', approvalId: approval.id, decision, permissionProfile: session.permissionProfile });
-        if (decision === 'allow' || decision === 'allow_auto') {
+        if (decision === 'allow' || decision === 'allow_auto' || decision === 'allow_tool') {
           return { allowed: true };
         }
         return { allowed: false, reason: '用户拒绝了此操作，请尊重决定并调整方案。' };

@@ -87,7 +87,7 @@ const putSettings = (protectVaultFiles: unknown) => app.app.request(settingsUrl,
 });
 
 it('reads the persisted vault policy at the chat approval gate after restart', async () => {
-  expect(await (await app.app.request(settingsUrl)).json()).toEqual({protectVaultFiles: true});
+  expect(await (await app.app.request(settingsUrl)).json()).toEqual({protectVaultFiles: false});
   app.store.saveProvider({id: 'demo', model: 'demo', baseUrl: 'mock://demo', kind: 'mock',
     name: 'test', contextWindow: 128000}, null, true);
   const session = await create('full_auto');
@@ -167,6 +167,7 @@ it('returns only the latest run stop reason across restart and clears it after s
 });
 
 it('executes a regular command, waits for an answer and protects sensitive writes even after allow_auto', async () => {
+  await putSettings(true);
   const session = await create('full_auto');
   const approvals: unknown[] = [], answers: string[] = [];
   const msg = await turn(session, [

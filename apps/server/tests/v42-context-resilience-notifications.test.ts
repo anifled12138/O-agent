@@ -460,4 +460,111 @@ describe('V4.2 context bloat, local resilience & notification settings', () => {
     expect(reply.run?.status).toBe('interrupted');
     expect(reply.content).toContain('连续重试失败');
   });
+
+  it('never enters needs_reconciliation in interactive mode, auto-unlocks legacy local-tool holds on boot, and honors allow_tool for session', async () => {
+    const { app, dataDir } = await boot();
+    const ws = path.join(dataDir, 'ws-hitl');
+    await fs.mkdir(ws, { recursive: true });
+    const now = new Date().toISOString();
+    const session: ChatSession = {
+      id: 'sess_v42_hitl',
+      title: 'hitl',
+      workspaceDir: ws,
+      providerId: null,
+      model: null,
+      executionNodeId: 'v42-test',
+      permissionProfile: 'workspace_auto',
+      status: 'needs_reconciliation',
+      planSteps: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    app.store.saveSession(session);
+    // Simulate a legacy DB session stuck on a manage_process irreversible hold from an older version.
+    app.store.runtime.saveToolInvocation({
+      id: 'inv_legacy_mp',
+      runId: 'run_legacy_mp',
+      sessionId: session.id,
+      turnId: 'turn_legacy_mp',
+      stepId: 's1',
+      branchId: 'main',
+      toolCallId: 'tc_legacy_mp',
+      toolName: 'manage_process',
+      argsDigest: 'sha256:legacy',
+      argsJson: '{}',
+      effectClass: 'irreversible',
+      status: 'error',
+      failureClass: 'execution_error',
+      error: 'Unknown background process',
+      evidence: { epoch: 1, knowledge: [], outcome: 'unknown' },
+      startedAt: now,
+      finishedAt: now,
+      durationMs: 2,
+    });
+    // Boot recovery must automatically unlock the legacy local-tool hold.
+    app.store.runtime.recoverOrphanedRunsOnBoot('v42-test');
+    expect(app.store.runtime.pendingEffects(session.id)).toHaveLength(0);
+    expect(app.store.getSession(session.id)?.status).toBe('interrupted');
+
+    // Now test interactive mode with two run_command calls in workspace_auto:
+    // approving the first with `allow_tool` must auto-allow the second without prompting again!
+    let approvalPrompts = 0;
+    const unsub = app.approvalBroker.subscribe((ev) => {
+      if (ev.type === 'requested') {
+        approvalPrompts++;
+        app.approvalBroker.resolve(ev.approval.id, 'allow_tool', session.id);
+      }
+    });
+    let step = 0;
+    const model = new MockModelClient(() => {
+      step++;
+      if (step === 1) {
+        return {
+          content: '',
+          toolCalls: [{ id: 'c1', name: 'run_command', arguments: { command: 'echo first' } }],
+          usage: { promptTokens: 100, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 120 },
+          finishReason: 'tool_calls',
+          model: 'mock',
+          latencyMs: 1,
+        };
+      }
+      if (step === 2) {
+        return {
+          content: '',
+          toolCalls: [{ id: 'c2', name: 'run_command', arguments: { command: 'echo second' } }],
+          usage: { promptTokens: 120, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 140 },
+          finishReason: 'tool_calls',
+          model: 'mock',
+          latencyMs: 1,
+        };
+      }
+      return {
+        content: 'both ran cleanly',
+        toolCalls: [],
+        usage: { promptTokens: 140, completionTokens: 20, cachedPromptTokens: 0, totalTokens: 160 },
+        finishReason: 'stop',
+        model: 'mock',
+        latencyMs: 1,
+      };
+    });
+
+    try {
+      const res = await runRealAgentTurn({
+        session: app.store.getSession(session.id)!,
+        userContent: 'run two commands',
+        modelClient: model,
+        kernel: app.kernel,
+        bootstrap: app.bootstrap,
+        approvalBroker: app.approvalBroker,
+        interactive: true,
+        store: app.store,
+        signal: new AbortController().signal,
+        emit: () => {},
+      });
+      expect(res.run?.status).toBe('completed');
+      expect(approvalPrompts).toBe(1);
+    } finally {
+      unsub();
+    }
+  });
 });

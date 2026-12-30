@@ -158,10 +158,10 @@ export function RuntimeOpsPane({
             <ShieldCheck className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
             <div className="space-y-0.5">
               <div className="font-semibold text-zinc-900 dark:text-zinc-100">
-                完全免审模式保护密钥库与数据库
+                完全免审模式保护密钥库与数据库（可选）
               </div>
               <div className="text-[11px] text-zinc-500">
-                开启时，「完全免审」放行一切常规读写与命令，仅对 O-Agent 自身的 .master.key 与 harness.db 询问确认。
+                默认关闭，与 Codex never / Claude Code bypassPermissions 一致全程零打扰；开启后仅在触及 .master.key 或 harness.db 时询问。
               </div>
             </div>
           </div>

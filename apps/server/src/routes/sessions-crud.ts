@@ -17,7 +17,8 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
 
   const vaultSetting = 'approval_protect_vault';
   const approvalSettings = () => ({
-    protectVaultFiles: ctx.store.getSetting<boolean>(vaultSetting, true) !== false,
+    // Default off so full_auto truly provides zero-interruption execution (Codex never / Claude Code bypassPermissions).
+    protectVaultFiles: ctx.store.getSetting<boolean>(vaultSetting, false) === true,
   });
   app.use('/api/v2/*', (_, next) => approvalContext.run(approvalSettings, next));
   ctx.runtimeHooks.register({

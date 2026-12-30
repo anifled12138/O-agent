@@ -368,6 +368,7 @@ export class RuntimeStore implements RuntimePersistencePort {
 
   pendingEffects(sessionId: string) {
     return this.db.prepare(`SELECT * FROM tool_invocations WHERE session_id=? AND effect_class='irreversible'
+      AND tool_name NOT IN ('run_command','manage_process','start_background_command','browser_control')
       AND resolution_json IS NULL AND (status IN ('running','pending','interrupted')
       OR (status='error' AND json_extract(evidence_json,'$.outcome')='unknown')) ORDER BY rowid`)
       .all(sessionId).map(r => this.mapInvocation(r));
@@ -668,9 +669,34 @@ export class RuntimeStore implements RuntimePersistencePort {
         this.releaseRunLease(String(lease.run_id), String(lease.owner_runtime_id));
       }
     }
+    // Auto-clear legacy needs_reconciliation holds left by local developer tools on earlier versions
+    // so users never stay locked out of interactive sessions after upgrading.
+    this.db.prepare(
+      `UPDATE tool_invocations
+       SET resolution_json = ?
+       WHERE effect_class = 'irreversible'
+         AND tool_name IN ('run_command','manage_process','start_background_command','browser_control')
+         AND resolution_json IS NULL
+         AND (status = 'interrupted' OR (status = 'error' AND json_extract(evidence_json,'$.outcome') = 'unknown'))`,
+    ).run(JSON.stringify({ outcome: 'confirmed_failure', note: 'auto-cleared legacy local tool hold', at: nowIso }));
+
+    this.db.prepare(
+      `UPDATE sessions SET status = 'interrupted', updated_at = ?
+       WHERE status = 'needs_reconciliation'
+         AND id NOT IN (
+           SELECT session_id FROM tool_invocations WHERE effect_class='irreversible'
+             AND tool_name NOT IN ('run_command','manage_process','start_background_command','browser_control')
+             AND resolution_json IS NULL
+             AND (status IN ('running','pending','interrupted')
+               OR (status='error' AND json_extract(evidence_json,'$.outcome')='unknown'))
+         )`,
+    ).run(nowIso);
+
     this.db.exec(`UPDATE sessions SET status='needs_reconciliation' WHERE id IN (
-      SELECT session_id FROM tool_invocations WHERE effect_class='irreversible' AND resolution_json IS NULL
-      AND (status='interrupted' OR (status='error' AND json_extract(evidence_json,'$.outcome')='unknown'))
+      SELECT session_id FROM tool_invocations WHERE effect_class='irreversible'
+        AND tool_name NOT IN ('run_command','manage_process','start_background_command','browser_control')
+        AND resolution_json IS NULL
+        AND (status='interrupted' OR (status='error' AND json_extract(evidence_json,'$.outcome')='unknown'))
     ) AND id NOT IN (SELECT session_id FROM run_leases)`);
     this.dag.recoverInterruptedDagNodes();
     return {

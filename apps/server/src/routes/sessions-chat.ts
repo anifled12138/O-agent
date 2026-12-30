@@ -103,7 +103,7 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
     const sessionId = c.req.param('id');
     const approvalId = c.req.param('approvalId');
     const body = (await c.req.json()) as { decision: ApprovalDecision };
-    if (!['allow', 'allow_auto', 'deny'].includes(body.decision)) {
+    if (!['allow', 'allow_auto', 'allow_tool', 'deny'].includes(body.decision)) {
       return c.json({ error: '无效的审批决定' }, 400);
     }
     const ok = ctx.approvalBroker.resolve(approvalId, body.decision, sessionId);
