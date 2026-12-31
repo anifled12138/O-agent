@@ -6,6 +6,7 @@ import * as provider from '@harness/provider';
 import * as protocol from '@harness/protocol';
 import * as budget from '../../packages/runtime/src/request-budget.js';
 import * as estimator from '../../packages/runtime/src/token-estimator.js';
+import * as steeringIntent from '../../packages/runtime/src/steering-intent.js';
 import type { ContextCompactorService } from '@harness/runtime';
 
 // No runtime feature flag exists. Instrument only this trial's service, never
@@ -30,6 +31,7 @@ export function withoutMask(): ContextCompactorService {
     '@harness/protocol': protocol,
     './request-budget.js': budget,
     './token-estimator.js': estimator,
+    './steering-intent.js': steeringIntent,
   };
   const local = createRequire(import.meta.url);
   const result = {} as { defaultContextCompactor: ContextCompactorService };

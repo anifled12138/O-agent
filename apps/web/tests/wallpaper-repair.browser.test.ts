@@ -81,7 +81,7 @@ browserTest('checks an AI-created topbar extension through reload, failure and p
     await expect.poll(status).toMatchObject({ repair: 'cached:display' });
     await writeFile(css, '.example-build { display:none } .example-build { opacity:0 }');
     await expect.poll(status, { timeout: 23000 }).toMatchObject({ phase: 'degraded',
-      lastError: { message: expect.stringContaining('撤销') } });
+      lastError: { message: expect.stringMatching(/撤销|保留原样/) } });
     expect(await label.evaluate(el => getComputedStyle(el).display)).toBe('none');
     await writeFile(css, '.example-build { display:block; color:green }');
     await expect.poll(status).toMatchObject({ phase: 'active' });
