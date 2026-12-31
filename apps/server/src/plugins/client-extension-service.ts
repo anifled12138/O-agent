@@ -10,6 +10,8 @@ import { canonicalJSON, sha256Hex, type ClientExtensionEvent, type ClientExtensi
 import type { RouteRegistrar, ServerRouteContext } from '../routes/context.js';
 import { digest, directory, prepare, relativeFile, snapshot, type Files, localPackage } from '../plugin-bundle-archive.js';
 import { wallpaper, clientManifest } from './builtin-wallpaper-extension.js';
+import { rendererEvidence } from './client-extension-evidence.js';
+import { wallpaperPlanner } from './wallpaper-repair.js';
 
 const key = 'client_extensions_state';
 const base = '/api/v2/client-extensions';
@@ -461,7 +463,9 @@ class Extensions {
     const pair = JSON.stringify([clientId, bootId]);
     const prev = reports.get(pair);
     if (prev && generation < prev.generation) return c.json({ error: 'Stale generation' }, 409);
-    reports.set(pair, { clientId, bootId, generation, source, phase, attemptedRevision, appliedRevision,
+    const repair = id === builtin && phase === 'active' && typeof b.repair === 'string' &&
+      /^(model|local|cached):(display|visibility|opacity)$/.test(b.repair) ? b.repair : undefined;
+    reports.set(pair, { clientId, bootId, generation, source, phase, attemptedRevision, appliedRevision, repair,
       lastError: lastError as ClientExtensionStoredReport['lastError'], online: true, reportedAt: new Date().toISOString() });
     this.reports.set(id, reports);
     active.view = { ...active.view, reports: [...reports.values()] };
@@ -471,6 +475,19 @@ class Extensions {
 
 export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
   const service = new Extensions(ctx);
+  const plan = wallpaperPlanner(ctx);
+  app.post(base + '/oa.wallpaper/repair', async c => {
+    const body = await input(c).catch(() => null);
+    if (!body) return c.json({ error: 'Expected wallpaper evidence' }, 400);
+    const view = service.list().extensions.find(v => v.id === builtin);
+    if (!view?.trusted || !view.enabled || view.error || view.revision !== body.revision ||
+        view.activeSource !== body.source || !view.reports.some(r => r.clientId === body.clientId &&
+          r.bootId === body.bootId && r.phase === 'degraded' && r.generation === body.generation &&
+          r.attemptedRevision === view.revision && r.source === view.activeSource))
+      return c.json({ error: 'Missing current wallpaper failure' }, 409);
+    // Do not block the extension service queue while the model is running.
+    return c.json({ property: await plan(view.revision, body) });
+  });
   app.get(base, c => service.run(() => c.json(service.list())));
   app.get(base + '/events', c => service.run(() => service.events(c.req.raw.signal)));
   app.get('/ext-client/:ticket/:rev/*', c => {
@@ -542,7 +559,11 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
           const out = service.list();
           const ext = out.extensions.find((e) => e.id === id);
           if (!ext) throw new Error(`未找到扩展 ${id}`);
-          return { output: { devRootDir: out.devRootDir, extension: ext }, summary: `已查询扩展 ${id} 实机状态` };
+          const runtime = rendererEvidence(ext);
+          return {
+            output: { devRootDir: out.devRootDir, extension: { ...ext, reports: runtime.reports }, state: runtime.state },
+            summary: `扩展 ${id} 渲染状态：${runtime.state}`,
+          };
         }
         if (action === 'fork_dev') {
           if (!id) throw new Error('fork_dev 操作需要提供扩展 id');

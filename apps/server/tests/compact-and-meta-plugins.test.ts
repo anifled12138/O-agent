@@ -6,6 +6,7 @@ import { MockModelClient, type CompletionResponse } from '@harness/provider';
 import { createInitialTaskState, defaultContextCompactor, resolveCompressAt, type ContextCompactorService } from '@harness/runtime';
 import { registerPromptContributor, runRealAgentTurn, type StreamEvent } from '../src/agent-runner.js';
 import { HarnessServerApp } from '../src/app.js';
+import { runContexts } from '../src/plugins/meta-tools.js';
 import { compactSessionContext, estimateSessionContextTokens } from '../src/compaction.js';
 import type { ChatSession } from '../src/store.js';
 
@@ -196,6 +197,50 @@ describe('compact and run-bound plugins', () => {
     expect(server.store.getSession(session.id)?.compactedUpToMessageId).toBeTruthy();
     expect(events.some(e => e.type === 'context_compacted' && e.afterTokens < e.beforeTokens)).toBe(true);
     expect(compact.mock.calls.every(([p]) => p.compressAt === 50)).toBe(true);
+  });
+
+  it('updates by step ID without losing steps or checkpoints, and rejects ambiguous or stale plans', async () => {
+    const events: StreamEvent[] = [];
+    const release = runContexts(server.kernel).bind('plan-test', {
+      ...turn(new MockModelClient(() => response()), events), priorMessages: [], excluded: new Set(),
+      subagentExtraUsage: response().usage,
+    });
+    const lease = server.kernel.acquireLease();
+    const update = (steps: object[]) => lease.invoke('update_plan', { steps }, {
+      taskId: session.id, sessionId: session.id, runId: 'plan-test', nodeId: 'compact',
+      runtimeId: 'compact', workspaceDir: session.workspaceDir, toolCallId: 'plan',
+    });
+    const read = () => server.store.getSession(session.id)!.planSteps;
+    try {
+      await update([{ id: 'a', title: 'Build', status: 'in_progress' },
+        { id: 'b', title: 'Verify', dependsOn: ['a'] }]);
+      expect(read()[1].status).toBe('pending');
+      await update([{ id: 'a', status: 'done' }]);
+      const checkpoint = read()[0].checkpointId!;
+      expect(server.store.getCheckpoint(checkpoint)?.sessionId).toBe(session.id);
+      await update([{ id: 'a', summary: 'Built' }, { id: 'b', status: 'in_progress' }]);
+      expect(read()).toMatchObject([
+        { title: 'Build', status: 'done', checkpointId: checkpoint, summary: 'Built' },
+        { title: 'Verify', status: 'in_progress', dependsOn: ['a'] },
+      ]);
+      const before = read();
+      await expect(update([{ id: 'unknown', status: 'done' }])).rejects.toThrow(/标题/);
+      await expect(update([{ id: 'a', status: 'done' }, { id: 'a', status: 'failed' }])).rejects.toThrow(/重复/);
+      expect(read()).toEqual(before);
+      const newer = server.store.getSession(session.id)!;
+      newer.planSteps[0].title = 'Edited elsewhere';
+      server.store.saveSession(newer);
+      await expect(update([{ id: 'b', status: 'done' }])).rejects.toThrow(/变化/);
+      expect(read()).toEqual(newer.planSteps);
+      expect(events.filter(e => e.type === 'plan_update')).toHaveLength(3);
+    } finally {
+      release();
+      await lease.release();
+    }
+    await server.shutdown();
+    await open();
+    expect(read()[0].title).toBe('Edited elsewhere');
+    expect(server.store.getCheckpoint(read()[0].checkpointId!)?.sessionId).toBe(session.id);
   });
 
   it('executes through a pinned lease, persists plan + UI + summary and releases the run context', async () => {

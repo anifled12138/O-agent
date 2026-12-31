@@ -253,22 +253,35 @@ export class HeartbeatEngine {
 
     const summary = '失去进程的任务 ' + stale + '，新增失败任务 ' + failed +
       '，待审提案 ' + diagnostics.evolutionInboxPending + '，保留的钩子错误 ' + diagnostics.recentHookErrors.total;
-    const response = await client.complete({
-      signal: this.controller.signal,
-      messages: [
-        { role: 'system', content: instruction },
-        { role: 'user', content: '全局 HEARTBEAT.md\n' + global +
-          (local === undefined ? '' : '\n工作区 .oagent/HEARTBEAT.md\n' + local) + '\n系统诊断\n' + summary },
-      ],
-    });
-    run.tokensUsed = response.usage.totalTokens;
-    this.controller.signal.throwIfAborted();
-    const reply = response.content.trim();
-    if (response.finishReason !== 'stop' || !reply || response.toolCalls.length)
-      throw new Error('心跳模型未返回完整文本 ' + response.finishReason);
-    const ok = /^HEARTBEAT_OK\b[^\r\n]*$/.test(reply);
+    let reply: string;
+    try {
+      const response = await client.complete({
+        signal: this.controller.signal,
+        messages: [
+          { role: 'system', content: instruction },
+          { role: 'user', content: '全局 HEARTBEAT.md\n' + global +
+            (local === undefined ? '' : '\n工作区 .oagent/HEARTBEAT.md\n' + local) + '\n系统诊断\n' + summary },
+        ],
+      });
+      run.tokensUsed = response.usage.totalTokens;
+      this.controller.signal.throwIfAborted();
+      reply = response.content.trim();
+      if (response.finishReason !== 'stop' || !reply || response.toolCalls.length)
+        throw new Error('心跳模型未返回完整文本 ' + response.finishReason);
+    } catch (error) {
+      if (!signals || this.controller.signal.aborted) throw error;
+      run.error = [run.error, describe(error)].filter(Boolean).join('\n');
+      run.outcome = 'alert';
+      run.suppressed = false;
+      run.summary = signals;
+      return;
+    }
+    // Never consume a confirmed failure as a clean heartbeat, even if the model disagrees.
+    const acknowledged = /^HEARTBEAT_OK[.。!！]?$/.test(reply);
+    const ok = acknowledged && !signals;
     run.outcome = ok ? (run.error ? 'error' : 'ok') : 'alert';
     run.suppressed = ok && (config.suppressOk || Boolean(run.error));
-    run.summary = ok ? 'HEARTBEAT_OK' : redact(reply);
+    const note = acknowledged ? '' : redact(reply);
+    run.summary = signals && !note.includes(signals) ? [signals, note].filter(Boolean).join('\n') : note || 'HEARTBEAT_OK';
   }
 }

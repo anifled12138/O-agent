@@ -41,6 +41,13 @@ export type ClientExtensionRegion =
   | (string & {});
 
 export interface ClientExtensionManifestSpec {
+  /** Always-present mount to verify after activation. Never a free-form DOM selector. */
+  maintenance?: {
+    region: ClientExtensionRegion;
+    className: string;
+    requireText?: boolean;
+    repair: 'observe' | 'visibility';
+  };
   /** Relative POSIX path to browser ESM entry module (e.g. "client/entry.mjs"). */
   entry: string;
   /** Optional relative POSIX path to stylesheet (e.g. "client/style.css"). */
@@ -57,6 +64,8 @@ export interface ClientExtensionErrorInfo {
 }
 
 export interface ClientExtensionReport {
+  /** Verified in-memory stylesheet repair, scoped to this boot and revision. */
+  repair?: string;
   clientId: string;
   bootId: string;
   generation: number;

@@ -86,6 +86,29 @@ it('reads renderer reports and forks builtin client files without copying render
   expect((await request(url)).extensions.find((e: { id: string }) => e.id === client).enabled).toBe(false);
 });
 
+it('uses the current boot of each renderer without hiding failures in other windows', async () => {
+  const client = 'oa.wallpaper';
+  const url = '/api/v2/client-extensions';
+  const { revision } = (await request(url)).extensions.find((e: { id: string }) => e.id === client);
+  const report = (clientId: string, bootId: string, phase: string, generation = 1) =>
+    request(url + '/' + client + '/report', { clientId, bootId, generation, phase, source: 'builtin',
+      attemptedRevision: revision, ...(phase === 'active' ? { appliedRevision: revision } : {}) });
+  const state = async () => (await request(base + '/' + client)).plugin.runtime.state;
+  await report('first', 'old', 'degraded', 4);
+  expect(await state()).toBe('failed');
+  await report('first', 'reload', 'active');
+  expect(await state()).toBe('mounted');
+  await report('first', 'old', 'degraded', 5);
+  expect(await state()).toBe('mounted');
+  expect(await invoke('manage_client_extension', { action: 'status', id: client })).toMatchObject({
+    state: 'mounted', extension: { reports: [{ bootId: 'reload', phase: 'active' }] },
+  });
+  await report('second', 'own', 'degraded');
+  expect(await state()).toBe('failed');
+  await report('second', 'own', 'active', 2);
+  expect(await state()).toBe('mounted');
+});
+
 it('persists lifecycle, rejects stale generations and retains the uninstall tombstone', async () => {
   const { plugin } = await op(system, 'fork', { forkName: 'Copy' });
   expect(plugin).toMatchObject({ origin: 'custom', forkOf: system, lifecycle: 'installed' });

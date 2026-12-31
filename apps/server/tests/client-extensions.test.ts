@@ -44,6 +44,21 @@ const list = (): Promise<ClientExtensionListResponse> => json('');
 const current = async () => (await list()).extensions.find(v => v.id === id)!;
 const dev = () => json<{ devDir: string; extension: ClientExtensionView }>(wp + '/fork-dev', 'POST');
 
+it('only diagnoses a current trusted wallpaper failure and accepts finite display states', async () => {
+  const { revision, activeSource: source } = await current();
+  const identity = { clientId: 'page', bootId: 'boot', generation: 1, source };
+  const facts = { ...identity, revision, display: 'none', visibility: 'visible', opacity: '1' };
+  const request = (overrides = {}) => api(wp + '/repair', 'POST', { ...facts, ...overrides });
+  expect((await request()).status).toBe(409);
+  await json(wp + '/report', 'POST', { ...identity, attemptedRevision: revision, phase: 'degraded' });
+  expect((await request({ revision: 'old' })).status).toBe(409);
+  expect((await request({ bootId: 'other' })).status).toBe(409);
+  expect(await (await request({ display: 'arbitrary text' })).json()).toEqual({ property: null });
+  expect(await (await request()).json()).toEqual({ property: null }); // no provider
+  await json(wp + '/dev', 'PUT', { trusted: false });
+  expect((await request()).status).toBe(409);
+});
+
 it('serves a private, revision-bound builtin module without API credentials and revokes grants', async () => {
   expect(await current()).toMatchObject({ activeSource: 'builtin', enabled: true, trusted: true, hasBuiltin: true });
   const t = await ticket();

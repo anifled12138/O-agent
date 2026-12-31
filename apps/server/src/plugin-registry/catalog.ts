@@ -4,6 +4,7 @@ import type { TrackPluginExtensionContext } from '../plugins/extensions/types.js
 import type { PluginBundleManager } from '../plugin-bundle.js';
 import { BundleArchive, digest, type Files } from '../plugin-bundle-archive.js';
 import { wallpaper } from '../plugins/builtin-wallpaper-extension.js';
+import { rendererEvidence } from '../plugins/client-extension-evidence.js';
 
 export interface ClientAdapter {
   list(): Promise<ClientExtensionView[]>;
@@ -90,11 +91,7 @@ export class PluginCatalog {
       if (items.get(p.id)?.kind === 'substrate') continue;
       const builtin = p.activeSource === 'builtin';
       const bundle = p.activeSource === 'installed' ? this.manager.getBundle(p.id) : undefined;
-      const reports = p.reports.filter(r => r.online && r.source === p.activeSource && r.attemptedRevision === p.revision);
-      const bad = reports.find(r => r.phase === 'degraded' || r.phase === 'quarantined');
-      const error = p.error ?? bad?.lastError?.message ?? (bad ? bad.phase : undefined);
-      const active = reports.some(r => r.phase === 'active' && r.appliedRevision === p.revision);
-      const state = !p.enabled ? 'unmounted' : error ? 'failed' : p.trusted && active ? 'mounted' : 'suspended';
+      const { state, error } = rendererEvidence(p);
       add({ id: p.id, name: p.name, description: p.description, category: 'client_extension', version: p.version,
         origin: builtin ? 'system' : 'custom', kind: 'client_extension',
         tools: bundle?.tools ?? [], requires: bundle?.requires ?? [],

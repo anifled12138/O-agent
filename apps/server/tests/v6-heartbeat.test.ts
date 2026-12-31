@@ -135,6 +135,12 @@ it('uses the workspace checklist without rewriting global markdown, suppresses O
   complete.mockResolvedValueOnce(answer('HEARTBEAT_OK。'));
   await engine.runNow({ manual: true });
   expect(notify).not.toHaveBeenCalled();
+  complete.mockResolvedValueOnce(answer('HEARTBEAT_OK。服务中断，请检查日志'));
+  expect(await engine.runNow({ manual: true })).toMatchObject({
+    outcome: 'alert', suppressed: false, summary: expect.stringContaining('服务中断'),
+  });
+  expect(notify).toHaveBeenCalledOnce();
+  notify.mockClear();
   complete.mockResolvedValueOnce(answer('HEARTBEAT_OK\n服务中断，请检查日志'));
   const alert = await engine.runNow({ manual: true });
   expect(alert).toMatchObject({ outcome: 'alert', suppressed: false, summary: expect.stringContaining('服务中断') });
@@ -157,6 +163,25 @@ it('surfaces new failures once through the real notifier and does not lose them 
   expect(await (await run()).json()).toMatchObject({ run: { outcome: 'alert', suppressed: false, tokensUsed: 0 } });
   expect(notify).toHaveBeenCalledWith({ event: 'cron_failed', summary: expect.stringContaining('后台任务失败') });
   expect(await (await run()).json()).toMatchObject({ run: { outcome: 'ok_skipped' } });
+  expect(notify).toHaveBeenCalledOnce();
+});
+
+it.each(['acknowledged', 'unavailable', 'unrelated'])('preserves confirmed failure when model is %s', async mode => {
+  await open();
+  const { engine, complete, notify } = model('HEARTBEAT_OK');
+  if (mode === 'unavailable') complete.mockRejectedValueOnce(new Error('offline'));
+  if (mode === 'unrelated') complete.mockResolvedValueOnce(answer('另一条提醒'));
+  engine.saveChecklist('检查后台任务');
+  const stamp = '2025-01-01T00:00:00.000Z';
+  server.store.async.saveTask({ id: 'failed', sessionId: 's', title: 'test', kind: 'command', isDaemon: false,
+    status: 'failed', ownerPid: process.pid, ownerRuntimeId: 'test', createdAt: stamp, updatedAt: stamp });
+  const alert = await engine.runNow({ manual: true });
+  expect(alert).toMatchObject({
+    outcome: 'alert', suppressed: false, summary: expect.stringContaining('后台任务失败'),
+  });
+  if (mode === 'unavailable') expect(alert.error).toContain('offline');
+  if (mode === 'unrelated') expect(alert.summary).toContain('另一条提醒');
+  expect(await engine.runNow({ manual: true })).toMatchObject({ outcome: 'ok', suppressed: true });
   expect(notify).toHaveBeenCalledOnce();
 });
 

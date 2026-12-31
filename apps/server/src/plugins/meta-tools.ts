@@ -188,7 +188,7 @@ function buildUpdatePlanContract(): CapabilityContract {
     name: 'update_plan',
     effectClass: 'read_only',
     description:
-      '创建或更新长程任务的依赖步骤图（支持 dependsOn 声明步骤间依赖、状态变更与完成摘要；在本机工作区将步骤标记为 done 时自动保存检查点）。',
+      '每步均含 id、title、status 时替换整个计划，否则按 id 增量更新并保留未列步骤。新步骤须有标题，默认 pending。已有步骤可只传 id 和变化字段。本机首次转为 done 时保存检查点。',
     tags: ['plan', 'dag'],
     inputSchema: {
       type: 'object',
@@ -206,7 +206,7 @@ function buildUpdatePlanContract(): CapabilityContract {
               summary: { type: 'string', description: '完成时的简短结果摘要' },
               failureReason: { type: 'string', description: '失败时的原因说明' },
             },
-            required: ['id', 'title', 'status'],
+            required: ['id'],
           },
         },
       },
@@ -266,18 +266,25 @@ function buildAskUserContract(): CapabilityContract {
 
 
 const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor, signal }, args) => {
-  const rawSteps = Array.isArray(args.steps) ? args.steps : [];
-  const prevById = new Map(session.planSteps.map((s) => [s.id, s]));
+  type StepInput = Pick<PlanStep, 'id'> & Partial<Pick<PlanStep,
+    'title' | 'goal' | 'status' | 'dependsOn' | 'summary' | 'failureReason'>>;
+  const rawSteps = args.steps as StepInput[];
+  const previous = session.planSteps;
+  const prevById = new Map(previous.map(s => [s.id, s]));
+  const partial = rawSteps.some(s => s.title === undefined || s.status === undefined);
+  if (partial && prevById.size !== previous.length) throw new Error('原计划 ID 重复，请提交完整计划');
+  const ids = new Set<string>();
+  for (const step of rawSteps) {
+    if (!step.id.trim() || ids.has(step.id)) throw new Error('计划步骤 ID 为空或重复');
+    ids.add(step.id);
+    if (!(step.title ?? prevById.get(step.id)?.title)?.trim())
+      throw new Error(`步骤 ${step.id} 缺少标题，新增步骤必须提供 title`);
+  }
   const stepNow = new Date().toISOString();
 
   let newlyDoneCheckpointId: string | undefined;
   let checkpoint: StoredCheckpoint | undefined;
-  const hasNewlyDone = rawSteps.some((item, idx) => {
-    const s = item as Record<string, unknown>;
-    const sid = String(s.id ?? `step_${idx + 1}`);
-    const prev = prevById.get(sid);
-    return String(s.status) === 'done' && prev?.status !== 'done';
-  });
+  const hasNewlyDone = rawSteps.some(s => s.status === 'done' && prevById.get(s.id)?.status !== 'done');
   if (hasNewlyDone && !remoteToolExecutor) {
     const stepSnap = await captureWorkspaceSnapshot(session.workspaceDir);
     if (stepSnap.captureStatus !== 'complete') throw new Error('未能完整捕获计划检查点');
@@ -291,15 +298,10 @@ const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor
     };
   }
 
-  const nextSteps: PlanStep[] = rawSteps.map((item, idx) => {
-    const s = item as Record<string, unknown>;
-    const sid = String(s.id ?? `step_${idx + 1}`);
+  const changed: PlanStep[] = rawSteps.map(s => {
+    const sid = s.id;
     const prev = prevById.get(sid);
-    const status = (['pending', 'in_progress', 'done', 'failed', 'invalidated'].includes(
-      String(s.status),
-    )
-      ? String(s.status)
-      : 'pending') as PlanStep['status'];
+    const status = s.status ?? prev?.status ?? 'pending';
     const dependsOn = Array.isArray(s.dependsOn)
       ? s.dependsOn.map(String).filter((d) => d && d !== sid)
       : prev?.dependsOn;
@@ -311,22 +313,29 @@ const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor
         : prev?.checkpointId;
     return {
       id: sid,
-      title: String(s.title ?? prev?.title ?? `步骤 ${idx + 1}`),
+      title: s.title ?? prev!.title,
       goal: s.goal ? String(s.goal) : prev?.goal,
       status,
       dependsOn: dependsOn && dependsOn.length > 0 ? dependsOn : undefined,
       revision: prev?.revision ?? 1,
-      summary: s.summary ? String(s.summary) : status === 'done' ? prev?.summary : undefined,
+      summary: s.summary ?? (status === prev?.status ? prev.summary : undefined),
       checkpointId: ckptId,
-      failureReason: s.failureReason ? String(s.failureReason) : undefined,
+      failureReason: s.failureReason ?? (status === prev?.status ? prev.failureReason : undefined),
       updatedAt: stepNow,
     };
   });
 
+  // Updating an existing Map key preserves its position. Newly introduced IDs append.
+  if (partial) for (const step of changed) prevById.set(step.id, step);
+  const nextSteps = partial ? [...prevById.values()] : changed;
   signal.throwIfAborted();
   const saved = store.withSessionWrite(() => {
+    // A checkpoint capture can yield while another turn replaces the plan.
+    const current = store.getSession(session.id);
+    if (!current || JSON.stringify(current.planSteps) !== JSON.stringify(previous))
+      throw new Error('计划已发生变化，请读取最新计划后再更新');
     if (checkpoint) store.saveCheckpoint(checkpoint);
-    store.saveRunSession({ ...session, planSteps: nextSteps, updatedAt: stepNow });
+    store.saveRunSession({ ...current, planSteps: nextSteps, updatedAt: stepNow });
     const verified = store.getSession(session.id);
     if (!verified || JSON.stringify(verified.planSteps) !== JSON.stringify(nextSteps) ||
         (checkpoint && store.getCheckpoint(checkpoint.id)?.workspaceTreeHash !== checkpoint.workspaceTreeHash)) {

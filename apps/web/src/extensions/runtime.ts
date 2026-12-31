@@ -1,3 +1,4 @@
+import { checkWallpaper } from './wallpaper-check';
 import type {
   ClientExtensionErrorInfo,
   ClientExtensionEvent,
@@ -302,6 +303,7 @@ class OpenUiExtensionRuntime {
     }
 
     if (!ext.enabled || !ext.trusted || ext.error) {
+      this.nextGeneration(ext.id);
       const existing = this.activeRecords.get(ext.id);
       if (existing) {
         existing.scope.dispose();
@@ -328,6 +330,8 @@ class OpenUiExtensionRuntime {
       existing.view.activeSource === ext.activeSource
     ) {
       existing.view = ext;
+      const status = this.registry.getSnapshot().statuses.find(s => s.id === ext.id);
+      if (status?.desiredRevision === ext.revision && status.phase !== 'active') return;
       this.registry.setStatus({
         id: ext.id,
         view: ext,
@@ -367,24 +371,7 @@ class OpenUiExtensionRuntime {
         existing.styleRevision = ext.styleRevision;
         existing.view = ext;
 
-        this.registry.setStatus({
-          id: ext.id,
-          view: ext,
-          phase: 'active',
-          desiredRevision: ext.revision,
-          appliedRevision: ext.revision,
-          appliedModuleRevision: existing.moduleRevision,
-          appliedStyleRevision: ext.styleRevision,
-        });
-        void this.sendReport(ext.id, {
-          clientId: this.clientId,
-          bootId: this.bootId,
-          generation: gen,
-          source: ext.activeSource,
-          attemptedRevision: ext.revision,
-          appliedRevision: ext.revision,
-          phase: 'active',
-        });
+        void this.verifyActivation(ext, gen);
         return;
       } catch (err) {
         const errorInfo = serializeError(err);
@@ -495,25 +482,7 @@ class OpenUiExtensionRuntime {
       }
       this.clearActivatingGuard();
 
-      this.registry.setStatus({
-        id: ext.id,
-        view: ext,
-        phase: 'active',
-        desiredRevision: ext.revision,
-        appliedRevision: ext.revision,
-        appliedModuleRevision: ext.moduleRevision,
-        appliedStyleRevision: ext.styleRevision,
-      });
-
-      void this.sendReport(ext.id, {
-        clientId: this.clientId,
-        bootId: this.bootId,
-        generation: gen,
-        source: ext.activeSource,
-        attemptedRevision: ext.revision,
-        appliedRevision: ext.revision,
-        phase: 'active',
-      });
+      void this.verifyActivation(ext, gen);
     } catch (err) {
       // Rollback ONLY staging scope & link — keep previous working revision alive!
       stagingScope.dispose();
@@ -545,6 +514,35 @@ class OpenUiExtensionRuntime {
         phase: 'degraded',
         lastError: errorInfo,
       });
+    }
+  }
+
+  private async verifyActivation(ext: ClientExtensionView, gen: number) {
+    const current = () => this.isCurrentGeneration(ext.id, gen);
+    const identity = { clientId: this.clientId, bootId: this.bootId, generation: gen, source: ext.activeSource };
+    const report = async (message?: string, repair?: string) => {
+      if (!current()) return;
+      const phase = message ? 'degraded' : 'active';
+      const lastError = message ? { message } : undefined;
+      this.registry.setStatus({
+        id: ext.id, view: ext, phase, lastError, desiredRevision: ext.revision, appliedRevision: ext.revision,
+        appliedModuleRevision: ext.moduleRevision, appliedStyleRevision: ext.styleRevision,
+      });
+      await this.sendReport(ext.id, {
+        ...identity, attemptedRevision: ext.revision, appliedRevision: ext.revision, phase, lastError, repair,
+      });
+    };
+    try {
+      if (ext.id === 'oa.wallpaper') this.registry.setStatus({
+        id: ext.id, view: ext, phase: 'activating', desiredRevision: ext.revision,
+      });
+      const link = this.activeRecords.get(ext.id)?.styleLinkEl ?? null;
+      const repair = ext.id === 'oa.wallpaper'
+        ? await checkWallpaper(link, { ...identity, revision: ext.revision }, current, report)
+        : undefined;
+      await report(undefined, repair);
+    } catch (err) {
+      await report(serializeError(err).message);
     }
   }
 
