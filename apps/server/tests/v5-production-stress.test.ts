@@ -217,6 +217,10 @@ it('learns across sessions, attributes only delivered advice and durably archive
   expect(advised.knowledge).toContainEqual(expect.objectContaining({ kind: 'immunity', id }));
   expect(advised.content.at(-1)).toContain(valid);
   expect(Buffer.from(advised.system)).toEqual(Buffer.from(initial.system));
+  // First counterexample is recorded without suspending; a second confirmed counterexample suspends durably.
+  expect(server.store.evolution.getImmunityCard(id)?.status).toBe('active');
+  const retry2 = await run('read the document once more', [missing, valid]);
+  expect(retry2.statuses).toEqual(['error', 'error']);
   expect(server.store.evolution.getImmunityCard(id)).toMatchObject({ status: 'deprecated', falsePositives: 1 });
   expect(server.store.memory.get(pitfallId(id))).toMatchObject({ status: 'archived', enabled: false, counterexamples: 1 });
   const [decision] = (await activity()).decisions;

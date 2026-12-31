@@ -98,6 +98,12 @@ it('learns from nonzero exits across sessions and suspends a delivered correctio
   await resolved(correction, { backgrounded: true });
   expect(evolution.getImmunityCard(card.id)?.status).toBe('active');
   await resolved(correction, failure);
+  // One transient counterexample is recorded without immediately suspending the card.
+  expect(evolution.getImmunityCard(card.id)?.status).toBe('active');
+  await startSession('fourth');
+  await resolved(command, failure);
+  expect((await request()).at(-1)?.content).toContain(correction);
+  await resolved(correction, failure);
   expect(evolution.getImmunityCard(card.id)).toMatchObject({ status: 'deprecated', falsePositives: 1 });
   expect(memory.get(pitfallId(card.id))).toMatchObject({ enabled: false, counterexamples: 1, verifiedSuccessCount: 0 });
 });
@@ -139,11 +145,15 @@ it('learns edit-and-rerun advice and only delivers it after a matching diagnosti
   await edit('edit_file', 'launch.cjs');
   await resolved(command, { exitCode: 0 });
   expect(memory.get(pitfallId(card.id))?.verifiedSuccessCount).toBe(1);
-  await startSession('counterexample');
-  await resolved(command, { status: 'failed', stdout: failure.stderr });
-  expect((await request()).at(-1)?.content).toContain(card.recommendedFix);
-  await edit('write_file', 'launch.cjs');
-  await resolved(command, { status: 'failed', stdout: failure.stderr });
+  // After one verified fix, two distinct post-injection counterexamples outnumber helps and suspend the card.
+  for (const runName of ['counterexample-1', 'counterexample-2']) {
+    await startSession(runName);
+    await resolved(command, { status: 'failed', stdout: failure.stderr });
+    expect((await request()).at(-1)?.content).toContain(card.recommendedFix);
+    await edit('write_file', 'launch.cjs');
+    await resolved(command, { status: 'failed', stdout: failure.stderr });
+    if (runName === 'counterexample-1') expect(evolution.getImmunityCard(card.id)?.status).toBe('active');
+  }
   expect(evolution.getImmunityCard(card.id)?.status).toBe('deprecated');
 });
 
@@ -207,6 +217,11 @@ it('attributes only delivered hints, evaluates multiple cards separately and rec
   expect(await request()).toHaveLength(1);
   await call('git diff --stat', true);
   expect(memory.get(pitfallId(git.id))?.verifiedSuccessCount).toBe(1);
+  await call(failed, false);
+  expect(evolution.getImmunityCard(npm.id)?.status).toBe('active');
+  ctx.runId = 'fourth';
+  await call(failed, false);
+  expect((await request()).at(-1)!.content).toContain(fixed);
   await call(failed, false);
   expect(evolution.getImmunityCard(npm.id)).toMatchObject({ falsePositives: 1, status: 'deprecated' });
   expect(memory.get(pitfallId(npm.id))).toMatchObject({ counterexamples: 1, status: 'archived', enabled: false });

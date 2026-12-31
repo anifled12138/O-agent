@@ -449,22 +449,55 @@ describe('Iteration 2: Pluggable MVCC Branch Staging & Zero-Resident-Token Failu
       };
     });
 
-    await runRealAgentTurn({
-      session: server.store.getSession(session.id)!,
-      userContent: '触发反例验证免疫卡片衰减',
-      modelClient: decayModel,
-      kernel: server.kernel,
-      bootstrap: server.bootstrap,
-      store: server.store,
-      toolManager: server.toolManager,
-      scheduler: server.scheduler,
-      approvalBroker: server.approvalBroker,
-      interactionBroker: server.interactionBroker,
-      hooks: server.runtimeHooks,
-      branchManager: server.branchManager,
-      signal: new AbortController().signal,
-      emit: () => {},
-    });
+    // Two distinct post-injection counterexample runs confirm recurrence and suspend the card.
+    for (const promptText of ['触发反例验证免疫卡片衰减 1', '触发反例验证免疫卡片衰减 2']) {
+      const turnDecayModel = new MockModelClient((_req, idx) => {
+        if (idx === 0) {
+          return {
+            content: '继续尝试原命令',
+            toolCalls: [{ id: `tc_decay_${idx}`, name: 'read_file', arguments: { path: 'missing_a.txt' } }],
+            usage,
+            finishReason: 'tool_calls',
+            model: 'mock',
+            latencyMs: 1,
+          };
+        }
+        if (idx === 1) {
+          return {
+            content: '仍然尝试错误路径触发反例',
+            toolCalls: [{ id: `tc_decay_${idx}`, name: 'read_file', arguments: { path: 'missing_a.txt' } }],
+            usage,
+            finishReason: 'tool_calls',
+            model: 'mock',
+            latencyMs: 1,
+          };
+        }
+        return {
+          content: '确认反例',
+          toolCalls: [],
+          usage,
+          finishReason: 'stop',
+          model: 'mock',
+          latencyMs: 1,
+        };
+      });
+      await runRealAgentTurn({
+        session: server.store.getSession(session.id)!,
+        userContent: promptText,
+        modelClient: turnDecayModel,
+        kernel: server.kernel,
+        bootstrap: server.bootstrap,
+        store: server.store,
+        toolManager: server.toolManager,
+        scheduler: server.scheduler,
+        approvalBroker: server.approvalBroker,
+        interactionBroker: server.interactionBroker,
+        hooks: server.runtimeHooks,
+        branchManager: server.branchManager,
+        signal: new AbortController().signal,
+        emit: () => {},
+      });
+    }
 
     const cardAfterDecay = server.store.evolution.getImmunityCard(cards1[0].id)!;
     expect(cardAfterDecay.falsePositives).toBe(1);
