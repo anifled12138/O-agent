@@ -1,6 +1,7 @@
 import { LoadStatus } from '../LoadStatus';
 import { domainFailure, type DomainState } from '../../services/httpClient';
-import { useEffect, useState } from 'react';
+import type { ProfileImportWarning } from '../../services/platformApi';
+import { useEffect, useRef, useState } from 'react';
 import {
   Cloud,
   Laptop,
@@ -36,6 +37,17 @@ export function CloudDevicesPane({
   const [deviceName, setDeviceName] = useState(cloudLink?.deviceName || 'Windows 桌面端');
   const [token, setToken] = useState('');
   const [saving, setSaving] = useState(false);
+  const [importWarnings, setImportWarnings] = useState<string[]>([]);
+  const refreshTimer = useRef<number | undefined>(undefined);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      window.clearTimeout(refreshTimer.current);
+    };
+  }, []);
 
   const [remoteSessions, setRemoteSessions] = useState<ChatSession[]>([]);
   const [loadingRemote, setLoadingRemote] = useState(false);
@@ -75,6 +87,7 @@ export function CloudDevicesPane({
   }
 
   async function handleImportProfile(file: File) {
+    setImportWarnings([]);
     try {
       const raw = await file.text();
       const profile = JSON.parse(raw) as unknown;
@@ -83,13 +96,20 @@ export function CloudDevicesPane({
         importedTools: number;
         importedNotes: number;
         importedAutomations: number;
+        warnings?: string[] | ProfileImportWarning[];
       }>('/api/v2/profile/import', {
         method: 'POST',
         body: JSON.stringify({ profile }),
       });
+      const warnings = (res.warnings ?? []).map(warning =>
+        typeof warning === 'string' ? warning : `${warning.kind} / ${warning.name}：${warning.reason}`,
+      );
+      setImportWarnings(warnings);
       await onRefresh();
       onToast(
-        `已导入 Profile（应用 ${res.appliedPlugins} 个插件、${res.importedTools} 个工具、${res.importedNotes} 条笔记、${res.importedAutomations} 个定时任务）`,
+        `已导入 Profile（应用 ${res.appliedPlugins} 个插件、${res.importedTools} 个工具、${res.importedNotes} 条笔记、${res.importedAutomations} 个定时任务）` +
+          (warnings.length > 0 ? `，有 ${warnings.length} 条警告` : ''),
+        warnings.length > 0,
       );
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
@@ -104,6 +124,7 @@ export function CloudDevicesPane({
   }, [cloudLink?.cloudUrl, cloudLink?.deviceName]);
 
   async function saveLink(enabled: boolean) {
+    window.clearTimeout(refreshTimer.current);
     setSaving(true);
     try {
       const payload: Record<string, unknown> = {
@@ -116,8 +137,12 @@ export function CloudDevicesPane({
         method: 'PUT',
         body: JSON.stringify(payload),
       });
+      if (!mounted.current) return;
       setToken('');
-      setTimeout(() => void onRefresh(), 700);
+      // Preserve the existing 700 ms follow-up while the cloud connection settles.
+      refreshTimer.current = window.setTimeout(() => {
+        void onRefresh().catch(err => onToast(err instanceof Error ? err.message : String(err), true));
+      }, 700);
       await onRefresh();
       onToast(enabled ? '已保存配置并正在连接云端服务器…' : '已断开云端连接');
     } catch (err) {
@@ -448,6 +473,23 @@ export function CloudDevicesPane({
           </div>
         </div>
 
+        {importWarnings.length > 0 && (
+          <div
+            role="alert"
+            data-testid="cloud-profile-import-warnings"
+            className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200"
+          >
+            <div className="flex items-center justify-between gap-2 font-medium">
+              Profile 导入警告（{importWarnings.length}）
+              <button type="button" onClick={() => setImportWarnings([])} className="hover:underline">
+                关闭
+              </button>
+            </div>
+            <ul className="mt-2 list-disc space-y-1 break-words pl-4">
+              {importWarnings.map((warning, index) => <li key={index}>{warning}</li>)}
+            </ul>
+          </div>
+        )}
         {auditFailure && <LoadStatus label="审计统计" state={auditFailure} retry={loadAudit} />}
         {auditInfo && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
@@ -471,9 +513,17 @@ export function CloudDevicesPane({
             </div>
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-3">
               <div className="text-zinc-400">哈希链完整性</div>
-              <div className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400 mt-1">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                {auditInfo.chain.valid ? '校验通过' : '异常'}
+              <div
+                data-testid="audit-chain-status"
+                className={`inline-flex items-center gap-1 font-medium mt-1 ${auditInfo.chain.valid
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'}`}
+              >
+                {auditInfo.chain.valid ? (
+                  <><ShieldCheck className="w-3.5 h-3.5" />校验通过</>
+                ) : (
+                  <><AlertCircle className="w-3.5 h-3.5" />异常</>
+                )}
               </div>
             </div>
           </div>
