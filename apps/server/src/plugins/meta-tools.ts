@@ -292,6 +292,8 @@ function buildMessageSubagentContract(): CapabilityContract {
   });
 }
 
+const planStatuses: PlanStep['status'][] = ['pending', 'in_progress', 'done', 'failed'];
+
 function buildUpdatePlanContract(): CapabilityContract {
   return makeCoreContract({
     pluginId: 'core:plan',
@@ -306,13 +308,15 @@ function buildUpdatePlanContract(): CapabilityContract {
       properties: {
         steps: {
           type: 'array',
+          description: '至少提供一个计划步骤。',
           items: {
             type: 'object',
             properties: {
               id: { type: 'string', description: '步骤唯一短标识，如 step_1' },
               title: { type: 'string', description: '简洁步骤标题' },
               goal: { type: 'string', description: '可选：该步骤具体目标' },
-              status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'failed'] },
+              // Validate in the handler so the kernel's generic enum error doesn't hide the choices.
+              status: { type: 'string', description: '可选状态：' + planStatuses.join(', ') },
               dependsOn: { type: 'array', items: { type: 'string' }, description: '前置依赖的步骤 id 数组' },
               summary: { type: 'string', description: '完成时的简短结果摘要' },
               failureReason: { type: 'string', description: '失败时的原因说明' },
@@ -380,6 +384,8 @@ function buildAskUserContract(): CapabilityContract {
 const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor, signal }, args) => {
   type StepInput = Pick<PlanStep, 'id'> & Partial<Pick<PlanStep,
     'title' | 'goal' | 'status' | 'dependsOn' | 'summary' | 'failureReason'>>;
+  if (!Array.isArray(args.steps) || !args.steps.length)
+    throw new Error('steps 必须是非空数组');
   const rawSteps = args.steps as StepInput[];
   const previous = session.planSteps;
   const prevById = new Map(previous.map(s => [s.id, s]));
@@ -389,6 +395,8 @@ const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor
   for (const step of rawSteps) {
     if (!step.id.trim() || ids.has(step.id)) throw new Error('计划步骤 ID 为空或重复');
     ids.add(step.id);
+    if (step.status !== undefined && !planStatuses.includes(step.status))
+      throw new Error(`步骤 ${step.id} 的 status 无效，请使用以下值之一：${planStatuses.join(', ')}`);
     if (!(step.title ?? prevById.get(step.id)?.title)?.trim())
       throw new Error(`步骤 ${step.id} 缺少标题，新增步骤必须提供 title`);
   }
@@ -428,9 +436,9 @@ const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor
       title: s.title ?? prev!.title,
       goal: s.goal ? String(s.goal) : prev?.goal,
       status,
-      dependsOn: dependsOn && dependsOn.length > 0 ? dependsOn : undefined,
+      dependsOn,
       revision: prev?.revision ?? 1,
-      summary: s.summary ?? (status === prev?.status ? prev.summary : undefined),
+      summary: s.summary ?? prev?.summary,
       checkpointId: ckptId,
       failureReason: s.failureReason ?? (status === prev?.status ? prev.failureReason : undefined),
       updatedAt: stepNow,
@@ -447,7 +455,10 @@ const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor
     if (!current || JSON.stringify(current.planSteps) !== JSON.stringify(previous))
       throw new Error('计划已发生变化，请读取最新计划后再更新');
     if (checkpoint) store.saveCheckpoint(checkpoint);
-    store.saveRunSession({ ...current, planSteps: nextSteps, updatedAt: stepNow });
+    const next = { ...current, planSteps: nextSteps, updatedAt: stepNow };
+    // Keep the store's lease checks when a DAG owns persisted node state.
+    if (store.dag.listDagNodes(session.id).length) store.saveRunSession(next);
+    else store.saveSession(next);
     const verified = store.getSession(session.id);
     if (!verified || JSON.stringify(verified.planSteps) !== JSON.stringify(nextSteps) ||
         (checkpoint && store.getCheckpoint(checkpoint.id)?.workspaceTreeHash !== checkpoint.workspaceTreeHash)) {

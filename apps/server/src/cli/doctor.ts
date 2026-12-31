@@ -8,6 +8,13 @@ import { EventsStore } from '../store-events.js';
 import { ProvidersStore } from '../store-providers.js';
 import { display, errorMessage, type Args } from './args.js';
 
+function formatStorageSize(bytes: number) {
+  const kb = 1024; // Binary units for SQLite page sizes.
+  if (bytes < kb) return `${bytes} B`;
+  if (bytes < kb * kb) return `${Number((bytes / kb).toFixed(1))} KB`;
+  return `${Number((bytes / (kb * kb)).toFixed(1))} MB`;
+}
+
 function reconcile(file: string) {
   const store = new HarnessStore(file);
   try {
@@ -74,6 +81,13 @@ export async function doctor(dataDir: string, args: Args) {
     summary.push(`Inbox pending: ${beforePending} before, ${afterPending} after. Archived: ${archivedCount}, auto-activated: ${autoActivatedCount}, awaiting human approval: ${pendingHumanApprovalCount}`);
   }
   if (v5) {
+    const { storage, activeRuns, goalPromises } = v5;
+    if (storage)
+      summary.push(`SQLite storage: ${storage.journalMode.toUpperCase()} (${formatStorageSize(storage.estimatedBytes)}, ${storage.pageCount} pages)`);
+    if (activeRuns.total > 0)
+      summary.push(`Active runs: ${activeRuns.total} (${activeRuns.staleCount} stale)`);
+    if (goalPromises.active || goalPromises.healthy || goalPromises.degraded)
+      summary.push(`Goal promises: ${goalPromises.active} active, ${goalPromises.healthy} healthy, ${goalPromises.degraded} degraded`);
     const { immunityCards: cards, compactionCheckpoints: checkpoints, pluginBindings } = v5;
     if (cards.active || cards.candidate || cards.deprecated)
       summary.push(`V5 immunity cards: ${cards.active} active, ${cards.candidate} candidate, ${cards.deprecated} deprecated`);
