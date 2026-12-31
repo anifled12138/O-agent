@@ -73,9 +73,59 @@ it('filters mixed workspaces by source changes and preserves global priority', a
   expect(await commands([])).toEqual([]);
   expect(await commands(['app.py'])).toEqual(['pytest']);
   expect(await commands(['src/lib.rs'])).toEqual(['cargo check', 'cargo test']);
-  expect(await commands(['main.go'])).toEqual(['go test ./...']);
+  expect(await commands(['main.go'])).toEqual(['go vet ./...', 'go test ./...']);
   expect(await commands(['main.tsx', 'README.md'])).toEqual(['npm test', 'npm run build']);
-  expect(await commands()).toEqual(['cargo check', 'npm test', 'pytest', 'cargo test', 'go test ./...', 'npm run build']);
+  expect(await commands()).toEqual([
+    'cargo check', 'go vet ./...', 'npm test', 'pytest', 'cargo test', 'go test ./...', 'npm run build',
+  ]);
+});
+
+it.each([
+  ['mypy.ini', 'mypy', 'typecheck', '[tool.mypy]'],
+  ['.mypy.ini', 'mypy', 'typecheck', '[tool.mypy]'],
+  ['ruff.toml', 'ruff check', 'lint', '[tool.ruff]'],
+  ['.ruff.toml', 'ruff check', 'lint', '[tool.ruff]'],
+])('prefers %s even when pyproject.toml also configures the tool', async (sourceFile, command, kind, header) => {
+  await put(sourceFile);
+  const expected = [expect.objectContaining({ sourceFile, command, kind, safeReadOnly: true })];
+  expect(await discoverVerificationCommands(workspaceDir, [sourceFile])).toEqual(expected);
+  await put('pyproject.toml', header);
+  expect(await discoverVerificationCommands(workspaceDir, ['app.pyi'])).toEqual(expected);
+});
+
+it('orders Python checks from a shared pyproject.toml by kind', async () => {
+  await put('pyproject.toml', '[tool.pytest]\n[tool.ruff]\n[tool.mypy]');
+  const results = await discoverVerificationCommands(workspaceDir, ['pyproject.toml']);
+  expect(results.map(item => [item.kind, item.command, item.sourceFile])).toEqual([
+    ['typecheck', 'mypy', 'pyproject.toml'],
+    ['lint', 'ruff check', 'pyproject.toml'],
+    ['test', 'pytest', 'pyproject.toml'],
+  ]);
+});
+
+it('matches nested Python tool headers and ignores commented headers', async () => {
+  await put('pyproject.toml', '# [tool.mypy]\n  # [tool.ruff]');
+  expect(await commands(['app.py'])).toEqual([]);
+  await put('pyproject.toml', '  [tool.mypy.overrides] # settings\r\n\t[tool.ruff.lint] # rules');
+  expect(await commands(['app.py'])).toEqual(['mypy', 'ruff check']);
+});
+
+it('ignores external mypy and Ruff config links while retaining local checks', async () => {
+  await put('pytest.ini');
+  for (const name of ['mypy.ini', 'ruff.toml']) {
+    const target = join(root, name);
+    const link = join(workspaceDir, name);
+    await writeFile(target, '');
+    try {
+      await symlink(target, link, 'file');
+    } catch (error) {
+      // Windows may require elevated privileges for file links. Junctions remain available.
+      if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+      await mkdir(target + '.dir');
+      await symlink(target + '.dir', link, 'junction');
+    }
+  }
+  expect(await commands(['app.py'])).toEqual(['pytest']);
 });
 
 it('requires pytest configuration and prefers pytest.ini without duplication', async () => {
@@ -92,7 +142,7 @@ it('ignores malformed and nonregular manifests independently', async () => {
   await put('package.json', '{');
   await mkdir(join(workspaceDir, 'pytest.ini'));
   await put('go.mod');
-  expect(await commands()).toEqual(['go test ./...']);
+  expect(await commands()).toEqual(['go vet ./...', 'go test ./...']);
 });
 
 it('ignores external links and resolves a workspace directory alias', async () => {
@@ -107,7 +157,10 @@ it('ignores external links and resolves a workspace directory alias', async () =
     await writeFile(file, JSON.stringify({ scripts: { test: 'jest' } }));
     await symlink(file, join(workspaceDir, 'package.json'));
   }
-  expect(await discoverVerificationCommands(alias)).toEqual([expect.objectContaining({ command: 'go test ./...' })]);
+  expect(await discoverVerificationCommands(alias)).toEqual([
+    { command: 'go vet ./...', kind: 'lint', sourceFile: 'go.mod', reason: 'Run Go static analysis', safeReadOnly: true },
+    expect.objectContaining({ command: 'go test ./...', kind: 'test' }),
+  ]);
 });
 
 it('exposes suggestions through the gate without executing or crediting scripts', async () => {
