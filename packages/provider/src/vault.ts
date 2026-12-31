@@ -1,8 +1,35 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 export const LEGACY_DEV_MASTER_SECRET = 'dev-harness-v2-master-secret-change-in-prod';
+
+// The enc:v1 wire format fixes the GCM nonce at 96 bits and the tag at 128 bits.
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
+
+function decodeBase64(value: string): Buffer {
+  const decoded = Buffer.from(value, 'base64');
+  // Node's decoder tolerates invalid characters and padding. Require the exact v1 encoding.
+  if (decoded.toString('base64') !== value) throw new Error('Corrupted encrypted secret payload');
+  return decoded;
+}
+
+function readMasterKey(keyPath: string): string {
+  const stat = lstatSync(keyPath, { bigint: true });
+  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Expected a regular master key file');
+  // Check the opened file too, including on Windows where O_NOFOLLOW is unavailable.
+  const fd = openSync(keyPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) {
+      throw new Error('Master key file changed while opening');
+    }
+    return readFileSync(fd, 'utf8').trim();
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /**
  * Loads or generates a per-installation random 32-byte master secret stored in `<dataDir>/.master.key` (mode 0600).
@@ -43,7 +70,7 @@ export function loadOrCreateMasterSecret(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
-    const stored = readFileSync(keyPath, 'utf8').trim();
+    const stored = readMasterKey(keyPath);
     // Retain the legacy key length check. Never replace a damaged key on startup.
     if (stored.length < 32 || (created && stored !== generated)) {
       throw new Error('Invalid or unverified master key');
@@ -63,22 +90,22 @@ export class SecretVault {
   private readonly fallbackKeys: Buffer[];
 
   constructor(masterSecret: string, fallbackSecrets: string[] = []) {
+    if (!masterSecret || !masterSecret.trim()) throw new Error('Master secret must not be empty');
     this.key = scryptSync(masterSecret, 'agent-harness-v2-salt', 32);
-    this.fallbackKeys = fallbackSecrets
-      .filter((s) => s && s !== masterSecret)
+    this.fallbackKeys = Array.from(new Set(fallbackSecrets.filter((s) => s && s !== masterSecret)))
       .map((s) => scryptSync(s, 'agent-harness-v2-salt', 32));
   }
 
   encrypt(plaintext: string): string {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.key, iv);
+    const iv = randomBytes(IV_BYTES);
+    const cipher = createCipheriv('aes-256-gcm', this.key, iv, { authTagLength: TAG_BYTES });
     const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
     const tag = cipher.getAuthTag();
     return `enc:v1:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
   }
 
   private decryptWithKey(key: Buffer, iv: Buffer, tag: Buffer, data: Buffer): string {
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES });
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
   }
@@ -98,9 +125,12 @@ export class SecretVault {
     if (parts.length !== 5) {
       throw new Error('Corrupted encrypted secret payload');
     }
-    const iv = Buffer.from(parts[2], 'base64');
-    const tag = Buffer.from(parts[3], 'base64');
-    const data = Buffer.from(parts[4], 'base64');
+    const iv = decodeBase64(parts[2]);
+    const tag = decodeBase64(parts[3]);
+    if (iv.length !== IV_BYTES || tag.length !== TAG_BYTES) {
+      throw new Error('Corrupted encrypted secret payload');
+    }
+    const data = decodeBase64(parts[4]);
     try {
       return { plaintext: this.decryptWithKey(this.key, iv, tag, data), usedFallback: false };
     } catch (primaryErr) {
