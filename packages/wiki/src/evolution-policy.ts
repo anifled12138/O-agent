@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from 'node:util';
 import { redactMemory } from './memory-input.js';
 
 export interface EvolutionProposal {
@@ -34,10 +35,31 @@ export function isAdvisoryCommand(command: string) {
     && !isPermissionAdjacentInstruction(command);
 }
 
+export function editRecoveryAdvice(paths: string[]) {
+  return `优先检查并修复相关文件 (${paths.join(', ')}) 后重试`;
+}
+
+export function editRecoveryPaths(fix: string) {
+  const paths = /^优先检查并修复相关文件 \((.+)\) 后重试$/.exec(fix)?.[1].split(', ');
+  return paths?.every(path => path.split(/[\\/]/).every(part =>
+    part !== '.' && part !== '..' && /^[\p{L}\p{N}_.@-]+$/u.test(part))) ? paths : undefined;
+}
+
+// Diagnostic cards omit the command trigger. Validate the quoted command and
+// the exact file advice in the store's [avoid, fix, pattern, prefix, class] payload.
+function isEditRecovery(p: EvolutionProposal) {
+  if (p.failedCommand !== undefined || p.kind !== 'execution_pitfall') return false;
+  const [avoid, fix, pattern, prefix, failureClass, ...extra] = p.content.split('\n');
+  if (!pattern || prefix !== '' || !failureClass || extra.length || fix !== p.correction) return false;
+  const command = /^命令 (.+?) 报错: /.exec(avoid)?.[1];
+  if (!command || !isAdvisoryCommand(command) || avoid !== `命令 ${command} 报错: ${pattern}`) return false;
+  return !!editRecoveryPaths(fix);
+}
+
 export function classifyEvolutionProposal(p: EvolutionProposal) {
   if (p.executable || p.mutating || !p.content.trim() || isPermissionAdjacentInstruction(p.content))
     return 'approval_required';
-  if (p.toolName === 'run_command' && (!isAdvisoryCommand(p.failedCommand ?? '') ||
+  if (p.toolName === 'run_command' && !isEditRecovery(p) && (!isAdvisoryCommand(p.failedCommand ?? '') ||
       !isAdvisoryCommand(p.correction ?? '') || p.failedCommand === p.correction ||
       commandFamily(p.failedCommand) !== commandFamily(p.correction))) return 'approval_required';
   if (p.toolName !== 'run_command' &&
@@ -71,7 +93,22 @@ export function commandFamily(command?: string) {
 }
 
 export function normalizeErrorSignature(errMsg: string): string {
-  return redactMemory(errMsg)
+  // Keep live diagnostics and replayed evidence comparable despite banners and stack frames.
+  // Redact before splitting so multiline private keys cannot leak into a signature.
+  const clean = redactMemory(stripVTControlCharacters(errMsg));
+  let first = '';
+  let diagnostic = '';
+  for (const match of clean.matchAll(/[^\r\n]+/g)) {
+    const line = match[0].trim();
+    if (!line) continue;
+    first ||= line;
+    if (/\b(?:\w*error|\w*exception|fatal)\b/i.test(line)) {
+      diagnostic = line;
+      break;
+    }
+    if (/\b(?:fail|failed|failure)\b/i.test(line)) diagnostic ||= line;
+  }
+  return (diagnostic || first)
     .replace(/[A-Za-z]:\\[^\s'"]+/g, '<path>')
     .replace(/\/[^\s'"]+/g, '<path>')
     .replace(/\d+/g, '<n>')
