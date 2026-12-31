@@ -202,7 +202,7 @@ export function createInitialTaskState(goal: string, prior?: TaskState): TaskSta
   };
 }
 
-export function recoveryBlock(state?: TaskState, covered?: ChatMessage[]): string {
+export function recoveryBlock(state?: TaskState): string {
   if (!state) return '';
   const fields: [string, (string | undefined)[]][] = [
     ['目标', [state.goal]], ['不可违反约束', [...state.constraints, state.forbidWriteConstraint]],
@@ -215,22 +215,27 @@ export function recoveryBlock(state?: TaskState, covered?: ChatMessage[]): strin
     ['活跃文件', state.activeFiles ?? []], ['已激活工具', state.activatedTools ?? []],
   ];
   const lines = fields.flatMap(([label, values]) => {
-    const clean = [...new Set(values.filter(v => v?.trim() && !covered?.some(m => m.role !== 'system' && m.content.includes(v))))];
+    const clean = [...new Set(values.filter(v => v?.trim()))];
     return clean.length ? [label + '：' + clean.join('、')] : [];
   });
   return lines.length ? ['[工作现场回填]', ...lines].join('\n') : '';
 }
 
 function recover(params: CompactionRequest, before: CompactionRequest['taskState'],
-  view: ChatMessage[], stage: 1 | 2 | 3) {
+  view: ChatMessage[], stage: 1 | 2 | 3, summaryOnly?: ChatMessage[]) {
   const { suffix, audit, hasRequirements } = auditCompactionContinuity(before, view, params.taskState, stage);
-  const covered: ChatMessage[] = [...view, { role: 'user', content: suffix }];
-  // Keep existing plan, goal and next-action recovery without duplicating audited facts.
-  const cleanSummary = stage === 2 && hasRequirements && !suffix;
-  const extra = cleanSummary ? '' : recoveryBlock(params.taskState, covered);
+  // Only suppress recoveryBlock when a Stage 2 model summary itself already states all audited invariants.
+  const summaryComplete = stage === 2 && hasRequirements && !suffix &&
+    (!summaryOnly || !auditCompactionContinuity(before, summaryOnly, params.taskState, stage).suffix);
+  const baseBlock = summaryComplete ? '' : recoveryBlock(params.taskState);
+  const missingFromBlock = suffix && baseBlock
+    ? auditCompactionContinuity(before, [{ role: 'user', content: baseBlock }], params.taskState, stage).suffix
+    : suffix;
+  const block = baseBlock && missingFromBlock
+    ? baseBlock + missingFromBlock.substring(missingFromBlock.indexOf('\n'))
+    : baseBlock || missingFromBlock;
   const custom = params.recovery && params.recovery !== recoveryBlock(before) &&
-    !covered.some(m => m.content.includes(params.recovery!)) ? params.recovery : '';
-  const block = extra && suffix ? extra + suffix.substring(suffix.indexOf('\n')) : extra || suffix;
+    !view.some(m => m.content.includes(params.recovery!)) ? params.recovery : '';
   return { audit, text: [custom, block].filter(Boolean).join('\n') };
 }
 
@@ -470,7 +475,8 @@ export async function compactInTurnMessages(
       .filter(Boolean).join('\n');
   }
   const tail = params.messages.slice(split);
-  const recovery = recover(params, before, [{ role: 'user', content: summary }, ...tail], method === 'model' ? 2 : 3);
+  const summaryMsg: ChatMessage = { role: 'user', content: summary };
+  const recovery = recover(params, before, [summaryMsg, ...tail], method === 'model' ? 2 : 3, [summaryMsg]);
   summary = [focus, summary, recovery.text].filter(Boolean).join('\n');
   const messages: ChatMessage[] = [
     ...system, { role: 'user', content: '[上下文动态压缩摘要]\n' + summary }, ...tail,
