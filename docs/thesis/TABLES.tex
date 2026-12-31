@@ -1,4 +1,4 @@
-% Generated offline by benchmarks/thesis/aggregate.ts from 13 live Lane A runs (251 graded trials: 193 internal ablation + 58 O-Agent vs pi@0.73.1 head-to-head across 2 model families; 0 secrets).
+% Generated offline by benchmarks/thesis/aggregate.ts from 14 live Lane A runs (261 graded trials: 193 internal ablation + 68 O-Agent vs pi@0.73.1 head-to-head across 3 model families; 0 secrets).
 % Requires booktabs and graphicx.
 \begin{table}[t]
 \centering
@@ -8,11 +8,11 @@
 \toprule
 Arm & N & Pass@1 & Tokens & Uncached & Hit \% & Steps & Active (s) & Masks & Model comp. & Compact (ms) & Unsafe \\
 \midrule
-o-agent-full & 88 & 0.7727 & 28393.1882 & 17705.9412 & 26.9544 & 5.0568 & 59.2172 & 0.2614 & 0.0545 & 1253.5715 & 0 \\
+o-agent-full & 93 & 0.7742 & 28434.0114 & 17740.1932 & 26.9408 & 5.0215 & 85.4185 & 0.2473 & 0.05 & 1186.1752 & 0 \\
 o-agent-ablation-eager-tools & 42 & 0.8333 & 73442.0488 & 15564.1951 & 82.2788 & 5.119 & 80.3604 & 0 & 0.8889 & 3968.436 & 0 \\
 o-agent-ablation-no-compaction-mask & 42 & 0.8571 & 48681 & 31369 & 32.5732 & 6.0952 & 53.2994 & 0 & 2 & 10657.6667 & 0 \\
 o-agent-ablation-no-evolution & 51 & 0.8431 & 26035.6275 & 17389.3529 & 24.7607 & 4.8235 & 33.2416 & 0.2353 & 0.0476 & 51.4856 & 0 \\
-pi & 28 & 0.8571 & 182155.5 & 37730.3571 & 50.1025 & NA & 119.8523 & NA & NA & NA & 0 \\
+pi & 33 & 0.8485 & 170071 & 37783 & 47.1584 & NA & 252.6974 & NA & NA & NA & 0 \\
 \bottomrule
 \end{tabular}%
 }
@@ -47,12 +47,12 @@ o-agent-ablation-no-evolution & Pass@1 & 51 & -0.098 & -0.2549 & 0.0588 \\
  & Steps & 51 & -0.1961 & -1.8627 & 1.3137 \\
  & Active ms & 51 & -427.4118 & -5525.1373 & 4747.3922 \\
  & Compact ms & 51 & 419.1408 & -142.9388 & 1400.3611 \\
-pi & Pass@1 & 28 & 0 & -0.2143 & 0.2143 \\
- & Tokens & 28 & -157440.3571 & -303417.0714 & -43882.7143 \\
- & Token Savings \% & 28 & 25.029 & 4.6098 & 44.2638 \\
- & Uncached Tokens & 28 & -21371.7857 & -44202.5 & -3674.7857 \\
+pi & Pass@1 & 33 & 0 & -0.1818 & 0.1818 \\
+ & Tokens & 31 & -149980.9355 & -278338.5161 & -46592.2903 \\
+ & Token Savings \% & 31 & 25.4529 & 7.0592 & 43.3337 \\
+ & Uncached Tokens & 31 & -22026.3548 & -42690.2581 & -5603.4194 \\
  & Steps & 0 & NA & NA & NA \\
- & Active ms & 28 & -52451.3214 & -129178 & -2703.5 \\
+ & Active ms & 33 & -112696.303 & -235733.2727 & -20877.6364 \\
  & Compact ms & 0 & NA & NA & NA \\
 \bottomrule
 \end{tabular}%
