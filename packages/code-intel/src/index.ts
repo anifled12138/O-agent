@@ -33,4 +33,5 @@ export * from './git.js';
 export * from './pool.js';
 export * from './patch.js';
 export * from './lsp.js';
+export { language as sourceLanguage } from './sources.js';
 export * from './plugins.js';

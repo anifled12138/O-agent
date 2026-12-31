@@ -1,7 +1,12 @@
-import { createGitPlugin, createLspPlugin, createPatchPlugin } from '@harness/code-intel';
+import { createGitPlugin, createLspPlugin, createPatchPlugin, sourceLanguage } from '@harness/code-intel';
+import { redactDiagnostic } from '@harness/runtime';
 import { withSessionLock } from '../workspace-attribution.js';
 import type { Scope } from '@harness/kernel';
 import type { TrackPluginExtensionContext } from './types.js';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
 
 export function registerTrack2CodeGitPlugins(ctx: TrackPluginExtensionContext) {
   const {pluginCenter,store,runtimeHooks} = ctx;
@@ -38,11 +43,31 @@ export function registerTrack2CodeGitPlugins(ctx: TrackPluginExtensionContext) {
         async aroundToolExecution(call,next) {
           const result = await next();
           if (!call.isWorkspaceLocal || !['apply_patch','write_file','edit_file','fs_write'].includes(call.toolCall.name)) return result;
-          const out = result.output as {path?:string;files?:{relPath:string;status:string}[]};
-          const paths = out.path ? [out.path] : out.files?.filter(f=>f.status!=='deleted').map(f=>f.relPath);
-          if (!paths?.length) return result;
-          const report = await lsp.inspect(call.workspaceDir,paths,call.hookSignal);
-          return {...result,output:{...out,lsp:report}};
+          const out = result?.output;
+          if (!isRecord(out) || out.error || out.ok === false || out.success === false ||
+            out.status === 'failed' || out.status === 'error' || out.status === 'deleted') return result;
+          const paths = new Set<string>();
+          const add = (file: unknown) => {
+            if (typeof file === 'string' && sourceLanguage(file)) paths.add(file);
+          };
+          add(out.path);
+          add(out.mutatedPath);
+          if (Array.isArray(out.files)) for (const file of out.files) {
+            if (!isRecord(file)) add(file);
+            else if (file.status !== 'deleted' && !file.deleted) add(file.relPath ?? file.path);
+          }
+          if (!Array.isArray(out.files)) add(result.mutatedPath);
+          if (!paths.size) return result;
+          const signal = call.signal && call.hookSignal ? AbortSignal.any([call.signal, call.hookSignal]) : call.signal ?? call.hookSignal;
+          if (signal?.aborted) return result;
+          try {
+            const lspReport = await lsp.inspect(call.workspaceDir, [...paths], signal);
+            return {...result,output:{...out,lsp:lspReport}};
+          } catch (error) {
+            if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) return result;
+            const reason = redactDiagnostic(error instanceof Error ? error.message : String(error));
+            return {...result,output:{...out,lsp:{available:false,status:'unavailable',diagnostics:[],reason}}};
+          }
         },
       },scope);
     })});

@@ -2,7 +2,7 @@ import { planRecovery, type RecoverySamples, type RecoveryAction } from '@harnes
 import type { KernelPlugin } from '@harness/kernel';
 import type { RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
-import { inspectRecovery } from '../recovery-evidence.js';
+import { hasHistoricalEffects, inspectRecovery } from '../recovery-evidence.js';
 
 const hints = {
   retry: '仅在检查服务已恢复后重试一次，仍失败则改换方案。',
@@ -30,14 +30,14 @@ export function recoveryPlugin(store: HarnessStore, hooks: RuntimeHookRegistry):
         }
         if (!recovery || ctx.stopReason || (!ctx.allToolsFailed && !ctx.cycle)) return;
         const session = store.getSession(sessionId);
-        const hasPlan = session && stepId && session.planSteps.some(s => s.id === stepId);
-        const impact = hasPlan ? inspectRecovery(store, session, { kind: 'step', id: stepId }) : undefined;
+        const impact = session && stepId ? inspectRecovery(store, session, { kind: 'step', id: stepId }) : undefined;
+        const blocked = impact ? impact.blockedInvocationIds.length > 0 : session && hasHistoricalEffects(store, session);
         const kind = recovery.failures[0]?.kind ?? 'execution_error';
         const key = 'recovery:observations:' + kind;
         const max = recovery.budget.maxTotalTokens;
         const plan = planRecovery({
           kind, cycle: !!ctx.cycle, repeated: ctx.identicalBatches > 1,
-          effects: impact?.blockedInvocationIds.length ? ['irreversible'] : recovery.failures.map(f => f.effect),
+          effects: blocked ? ['irreversible'] : recovery.failures.map(f => f.effect),
           logChars: Math.max(0, ...recovery.failures.map(f => f.chars)),
           tokensPerRound: usage.totalTokens / Math.max(1, usage.modelRequests),
           remainingTokens: max === undefined ? undefined : max - usage.totalTokens,

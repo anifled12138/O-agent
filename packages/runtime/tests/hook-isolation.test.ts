@@ -6,6 +6,20 @@ import { StepMonitor, createProgressAdvisor } from '../src/step-monitor.js';
 const ctx = { sessionId: 's', runId: 'r', workspaceDir: '.', stepIndex: 1 };
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
+it('groups equivalent sanitized failures while distinguishing hooks', async () => {
+  const fingerprints: string[] = [];
+  const hooks = new RuntimeHookRegistry(failure => fingerprints.push(failure.errorFingerprint));
+  for (const id of ['task-one','task-two']) {
+    hooks.register({id, onRunStart({userPrompt}) { throw userPrompt; }});
+  }
+  for (const userPrompt of ['read  failed Bearer first', 'read failed Bearer second']) {
+    await hooks.emit('onRunStart', {...ctx, userPrompt});
+  }
+  expect(fingerprints).toHaveLength(4);
+  expect(fingerprints[0]).toBe(fingerprints[2]);
+  expect(fingerprints[0]).not.toBe(fingerprints[1]);
+});
+
 it('isolates timed out observers and fails closed for required hooks', async () => {
   const errors: boolean[] = [];
   const hooks = new RuntimeHookRegistry(e => errors.push(e.timedOut));

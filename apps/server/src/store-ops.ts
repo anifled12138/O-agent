@@ -1,21 +1,15 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { redactDiagnostic as redact } from '@harness/runtime';
 import type { DatabaseSync } from 'node:sqlite';
 import { computeDigest, newId, type BackupExportSummary, type InboundTriggerView, type NotificationChannelView,
   type NotificationEventKind, type NotificationLogEntry, type RuntimeLogEntry } from '@harness/protocol';
+
+export { redact };
 
 export class OpsError extends Error {
   constructor(readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 422 | 502 | 503, message: string) {
     super(message);
   }
-}
-
-export function redact(text: string) {
-  return text.replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
-    .replace(/\/ops\/callback\/[^\s"'<>]+/gi, '[callback]')
-    .replace(/\bBearer\s+[^\s,;"']+/gi, 'Bearer [redacted]')
-    .replace(/((?:api[\s_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s,;"']+/gi, '$1[redacted]')
-    .replace(/\b(api[\s_-]?key|token|secret|password)\s+[^\s,;"']+/gi, '$1 [redacted]')
-    .replace(/\b(?:sk-[\w-]+|\d{5,}:[\w-]{15,}|enc:v1:\S+)/g, '[redacted]').slice(0, 500);
 }
 
 type Tables = { channels: NotificationChannelView; triggers: InboundTriggerView };

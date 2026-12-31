@@ -36,6 +36,19 @@ export function indexResourceDependencies(history: ResourceEvidence[], cause: In
   return { seeds, parents };
 }
 
+/** Keep dependency paths through retired producers without adding them back to the plan. */
+export function currentPlanParents(stepId: string, declared: string[], current: Set<string>, deps: Map<string, Set<string>>) {
+  const pending = new Set([...declared, ...(deps.get(stepId) ?? [])]);
+  const parents: string[] = [];
+  // Set iteration visits newly added ancestors once, even across repeated step IDs.
+  for (const parent of pending) {
+    if (parent === stepId) continue;
+    if (current.has(parent)) parents.push(parent);
+    else for (const upstream of deps.get(parent) ?? []) pending.add(upstream);
+  }
+  return parents;
+}
+
 /** One execution per ID, in commit order. Artifacts have immutable, unique IDs. */
 export function executionClosure(history: ExecutionEvidence[], cause: InvalidationCause) {
   const deps = fileDependencies(history);

@@ -171,9 +171,13 @@ export function registerTrack10OpsPlugins(ctx: TrackPluginExtensionContext): voi
           if (event.type === 'asked') notifier.notify({ event: 'question_required',
             summary: '等待回答 | ' + event.question.sessionId + ' | ' + event.question.question.slice(0, 200) });
         }));
-        kernel.events.subscribe(({ kind, taskId }) => {
-          // Never copy event payloads (tool input, prompts, credentials) into the ops log.
-          if (kind === 'run.hook_failed') ops.log('error', 'runtime', kind + ' | ' + taskId);
+        kernel.events.subscribe(({ kind, taskId, payload }) => {
+          // Allow only diagnostic fields. Other payloads can contain prompts and credentials.
+          if (kind === 'run.hook_failed') {
+            const failure = payload as Record<string, unknown> | undefined;
+            ops.log('error', 'runtime', [kind, taskId, failure?.hookId, failure?.stage, failure?.errorMessage]
+              .filter(value => typeof value === 'string').join(' | '));
+          }
           else if (['task.created','task.cancelled','task.paused','context.compacted','approval.resolved'].includes(kind))
             ops.log('info', 'runtime', kind + ' | ' + taskId);
         }, scope);
