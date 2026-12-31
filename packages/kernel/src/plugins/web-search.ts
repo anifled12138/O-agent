@@ -40,12 +40,21 @@ const MAX_RESULTS = 20;
 function sanitizeUrl(raw: string): string | null {
   try {
     const parsed = new URL(raw);
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname || parsed.username) {
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+        !parsed.hostname || parsed.username || parsed.password) {
       return null;
     }
     return parsed.toString();
   } catch {
     return null;
+  }
+}
+
+function parseSearchJson<T>(provider: string, raw: string): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error(`${provider} 返回了无效的 JSON 响应`);
   }
 }
 
@@ -101,7 +110,7 @@ async function searchWithDeepSeek(
       throw new Error(`DeepSeek Search 返回 HTTP ${res.status}${detail}`);
     }
 
-    const parsed = JSON.parse(buf) as {
+    const parsed = parseSearchJson<{
       results?: Array<{
         title?: string;
         url?: string;
@@ -113,7 +122,7 @@ async function searchWithDeepSeek(
         rerank_score?: number;
         authority?: number;
       }>;
-    };
+    }>('DeepSeek Search', buf);
 
     const results: WebSearchResultItem[] = [];
     for (const item of parsed.results ?? []) {
@@ -186,9 +195,9 @@ async function searchWithExa(
       throw new Error(`Exa Search 返回 HTTP ${res.status}`);
     }
 
-    const parsed = JSON.parse(buf) as {
+    const parsed = parseSearchJson<{
       results?: Array<{ url?: string; title?: string; text?: string; highlights?: string[] }>;
-    };
+    }>('Exa Search', buf);
 
     const results: WebSearchResultItem[] = [];
     for (const item of parsed.results ?? []) {
@@ -230,11 +239,23 @@ async function searchWithTavily(
     });
     if (!res.ok) {
       await res.body?.cancel();
+      if (res.status === 401 || res.status === 403) {
+        throw new Error('Tavily Search 鉴权失败，请检查 Tavily API Key');
+      }
+      if (res.status === 402) {
+        throw new Error('Tavily Search 额度已耗尽，请检查 Tavily 控制台余额');
+      }
+      if (res.status === 429) {
+        throw new Error('Tavily Search 触发了速率限制，请稍后重试');
+      }
+      if (res.status >= 500) {
+        throw new Error('Tavily Search 服务暂时不可用');
+      }
       throw new Error(`Tavily Search 返回 HTTP ${res.status}`);
     }
-    const parsed = JSON.parse(await readWebText(res)) as {
+    const parsed = parseSearchJson<{
       results?: Array<{ title?: string; url?: string; content?: string }>;
-    };
+    }>('Tavily Search', await readWebText(res));
     const results: WebSearchResultItem[] = [];
     for (const item of parsed.results ?? []) {
       const cleanUrl = item.url ? sanitizeUrl(item.url) : null;
@@ -310,7 +331,7 @@ export function createWebSearchPlugin(getConfig: () => WebSearchConfig): KernelP
           pluginId,
           effectClass: 'read_only',
           description:
-            '搜索公开互联网网页并返回标题、链接与高质量摘要（支持 site:、-site:、lang:、after:、before:、"精确短语" 等搜索语法）。请勿在搜索词中包含密钥或隐私信息，并在回答中附带参考链接。',
+            '搜索公开互联网网页并返回标题、链接与高质量摘要（支持 site:、-site:、lang:、after:、before:、"精确短语" 等搜索语法）。仅保留不含用户名或密码的 HTTP(S) 链接。请勿在搜索词中包含密钥或隐私信息，并在回答中附带参考链接。',
           inputSchema: {
             type: 'object',
             properties: {
