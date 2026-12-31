@@ -1,7 +1,7 @@
 import { parseJsonArgs } from './tool-arguments.js';
 import { applyGeneration } from '../policy.js';
 import { imageFallback, openAIUsage, sendOpenAI } from './openai-chat.js';
-import { events, errorDetail } from './sse.js';
+import { events, errorDetail, StreamInterruptedError } from './sse.js';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './types.js';
 
 function responseInput(config: ProviderConfig, request: CompletionRequest) {
@@ -67,7 +67,7 @@ interface ResponseEvent {
   message?: string;
 }
 
-function checkStatus(data: ResponseData) {
+function checkStatus(data: ResponseData, apiKey?: string) {
   const status = data.status ?? (data.incomplete_details ? 'incomplete' : 'completed');
   if (!data.error && (status === 'incomplete' || status === 'completed')) {
     if (data.incomplete_details?.reason === 'max_output_tokens') return 'length';
@@ -75,7 +75,7 @@ function checkStatus(data: ResponseData) {
   }
   if (status !== 'completed' || data.error || data.incomplete_details) {
     const detail = data.error ?? data.incomplete_details?.reason ?? status;
-    throw new Error(`OpenAI response ${status}: ${errorDetail(detail)}`);
+    throw new Error(`OpenAI response ${errorDetail(status, apiKey)}: ${errorDetail(detail, apiKey)}`);
   }
 }
 
@@ -131,7 +131,7 @@ export async function completeResponses(
 
   async function consume(): Promise<ResponseData> {
     if (!res.headers.get('content-type')?.includes('text/event-stream')) return await res.json() as ResponseData;
-    for await (const event of events<ResponseEvent>(res, 'OpenAI Responses', request.signal)) {
+    for await (const event of events<ResponseEvent>(res, 'OpenAI Responses', request.signal, config.apiKey)) {
       if (event === '[DONE]') break;
       const index = event.output_index ?? indices.get(event.item_id ?? event.item?.id ?? '') ?? 0;
       switch (event.type) {
@@ -150,7 +150,7 @@ export async function completeResponses(
         case 'response.function_call_arguments.done': {
           const call = calls.get(index);
           if (!call || (event.item_id && call.id && call.id !== event.item_id)) {
-            throw new Error('Missing OpenAI function_call item');
+            throw new StreamInterruptedError('OpenAI Responses', 'Missing OpenAI function_call item');
           }
           call.arguments = event.arguments ?? ((call.arguments ?? '') + (event.delta ?? ''));
           break;
@@ -161,18 +161,18 @@ export async function completeResponses(
         case 'response.failed':
         case 'response.cancelled':
           throw new Error(`${event.type}: ${errorDetail(event.response?.error ??
-            event.response?.incomplete_details?.reason ?? event.message ?? event.type)}`);
+            event.response?.incomplete_details?.reason ?? event.message ?? event.type, config.apiKey)}`);
         case 'response.completed':
-          if (!event.response) throw new Error('Missing completed OpenAI response');
+          if (!event.response) throw new StreamInterruptedError('OpenAI Responses', 'Missing completed OpenAI response');
           return event.response;
       }
     }
-    throw new Error('Interrupted OpenAI Responses stream');
+    throw new StreamInterruptedError('OpenAI Responses', 'missing terminal event');
   }
 
   const data = await consume();
   request.signal?.throwIfAborted();
-  const boundary = checkStatus(data);
+  const boundary = checkStatus(data, config.apiKey);
   // Some gateways only send item snapshots before a response.incomplete event.
   for (const [index, item] of (data.output ?? []).entries()) {
     record(item, indices.get(item.id ?? '') ?? index);

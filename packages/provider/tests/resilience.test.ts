@@ -188,3 +188,41 @@ it('allows immediate local compaction fallback on a rate limit', async () => {
     .rejects.toMatchObject({ status: 429, retryAfterMs: 60000 });
   expect(send).toHaveBeenCalledOnce();
 });
+
+it.each([
+  'Thu, 31 Dec 2026 15:20:00 GMT',
+  'Thursday, 31-Dec-26 15:20:00 GMT',
+  'Thu Dec 31 15:20:00 2026',
+])('honors HTTP date %s in UTC', header => {
+  expect(retryDelayMs(0, header, Date.UTC(2026, 11, 31, 15, 19))).toBe(60000);
+});
+
+it.each(['-1', '1.5', 'tomorrow', 'Jan 1 2099', 'Fri, 31 Feb 2096 00:00:00 GMT',
+  'Sun, 06 Nov 1994 08:49:37 GMT'])('ignores invalid or expired Retry-After %s', async header => {
+  const response = new Response('busy', { status: 503, headers: { 'retry-after': header } });
+  expect((await ProviderHttpError.fromResponse(response)).retryAfterMs).toBeUndefined();
+});
+
+it('uses the larger of the jittered exponential delay and the server floor', () => {
+  vi.spyOn(Math, 'random').mockReturnValue(0.5);
+  expect(retryDelayMs(0, '2')).toBe(5250);
+  expect(retryDelayMs(1, '0')).toBe(10250);
+  expect(retryDelayMs(2, '90')).toBe(90000);
+});
+
+it('bounds network retries and omits echoed credentials and nested causes', async () => {
+  const secret = 'opaque-private-value';
+  const error = Object.assign(new Error(secret), { code: 'ECONNRESET' });
+  const send = vi.spyOn(globalThis, 'fetch').mockRejectedValue(error);
+  const timer = vi.mocked(sleep).mockClear().mockResolvedValue(undefined);
+  try {
+    const pending = fetchWithRetry(config.baseUrl, { headers: { authorization: 'Bearer ' + secret } }, undefined, Infinity);
+    await expect(pending).rejects.toMatchObject({ retryExhausted: true,
+      message: 'Provider network error after 5 attempts: [redacted]' });
+    await expect(pending).rejects.not.toHaveProperty('cause');
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(timer).toHaveBeenCalledTimes(4);
+  } finally {
+    timer.mockReset();
+  }
+});

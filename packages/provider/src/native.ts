@@ -1,3 +1,4 @@
+import { safeDetail } from './adapters/error-detail.js';
 import { randomUUID } from 'node:crypto';
 import type { ToolCallRequest } from '@harness/protocol';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './client.js';
@@ -95,7 +96,12 @@ async function* frames(response: Response): AsyncGenerator<NativeFrame> {
       for (const line of lines) {
         if (type.includes('event-stream') && !line.startsWith('data:')) continue;
         const json = line.replace(/^data:\s*/, '').trim();
-        if (json && json !== '[DONE]') yield JSON.parse(json);
+        if (json && json !== '[DONE]') {
+          let frame: NativeFrame;
+          try { frame = JSON.parse(json); }
+          catch { throw new Error('Invalid native stream frame'); }
+          yield frame;
+        }
       }
       if (done) break;
     }
@@ -119,7 +125,8 @@ export async function nativeCompletion(config: ProviderConfig, request: Completi
   const headers = new Headers({ 'Content-Type': 'application/json' });
   if (config.apiKey) headers.set(gemini ? 'x-goog-api-key' : 'Authorization', (gemini ? '' : 'Bearer ') + config.apiKey);
   const response = await send(url, { method: 'POST', headers, body: JSON.stringify(body) }, request.signal);
-  if (!response.ok) throw await ProviderHttpError.fromResponse(response);
+  const secrets = config.apiKey ? [config.apiKey] : [];
+  if (!response.ok) throw await ProviderHttpError.fromResponse(response, 1, false, secrets);
   let content = '', reasoning = '', finish = '';
   let promptTokens = 0, completionTokens = 0, cachedPromptTokens = 0;
   const calls: SignedCall[] = [];
@@ -130,7 +137,7 @@ export async function nativeCompletion(config: ProviderConfig, request: Completi
   }
   for await (const frame of frames(response)) {
     request.signal?.throwIfAborted();
-    if (frame.error) throw new Error(JSON.stringify(frame.error));
+    if (frame.error) throw new Error(safeDetail(JSON.stringify(frame.error), secrets));
     if (gemini) {
       const candidate = frame.candidates?.[0];
       for (const p of candidate?.content?.parts ?? []) {
@@ -159,7 +166,7 @@ export async function nativeCompletion(config: ProviderConfig, request: Completi
   // A malformed call needs regeneration. Never dispatch a partial batch.
   const malformed = gemini && finish === 'MALFORMED_FUNCTION_CALL';
   const truncated = malformed || finish === 'MAX_TOKENS' || finish === 'length';
-  if (!truncated && finish.toLowerCase() !== 'stop') throw new Error('Incomplete ' + (gemini ? 'Gemini' : 'Ollama') + ' response: ' + finish);
+  if (!truncated && finish.toLowerCase() !== 'stop') throw new Error('Incomplete ' + (gemini ? 'Gemini' : 'Ollama') + ' response: ' + safeDetail(finish, secrets));
   return { content, reasoning: reasoning || undefined, toolCalls: truncated ? [] : calls,
     ...(malformed && { providerFinishReason: finish }),
     finishReason: truncated ? 'length' : calls.length ? 'tool_calls' : 'stop',

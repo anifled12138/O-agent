@@ -1,3 +1,16 @@
+import { safeDetail } from './error-detail.js';
+
+// The runtime classifies "Interrupted ... stream" as transient_network.
+// Recovery belongs to the runtime once deltas may have reached a caller.
+export class StreamInterruptedError extends Error {
+  readonly retryable = true;
+
+  constructor(provider: string, detail: string) {
+    super('Interrupted ' + provider + ' stream: ' + detail);
+    this.name = 'StreamInterruptedError';
+  }
+}
+
 // Guard against silent TCP half-open hangs on SSE streams (aligned with Codex stream_idle_timeout_ms = 300_000ms).
 // Timer resets on every received byte; only fires if zero data arrives for 5 full minutes.
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = (() => {
@@ -6,10 +19,10 @@ export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = (() => {
 })();
 
 /** Decode SSE across arbitrary UTF-8 and CRLF boundaries. A provider decides what counts as completion. */
-async function* frames(res: Response, signal?: AbortSignal, idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS) {
-  if (!res.body) throw new Error('Empty SSE stream');
+async function* frames(res: Response, provider: string, signal?: AbortSignal, idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS) {
+  if (!res.body) throw new StreamInterruptedError(provider, 'Empty SSE stream');
   const reader = res.body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
   let pending = '';
   const readWithIdleGuard = async () => {
     if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return reader.read();
@@ -19,8 +32,7 @@ async function* frames(res: Response, signal?: AbortSignal, idleTimeoutMs = DEFA
         reader.read(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            void reader.cancel().catch(() => {});
-            reject(new Error(`Stream idle timeout: no data received for ${idleTimeoutMs}ms`));
+            reject(new StreamInterruptedError(provider, `Stream idle timeout: no data received for ${idleTimeoutMs}ms`));
           }, idleTimeoutMs);
           if (typeof timer.unref === 'function') timer.unref();
         }),
@@ -44,20 +56,28 @@ async function* frames(res: Response, signal?: AbortSignal, idleTimeoutMs = DEFA
       }
       if (done) return;
     }
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof StreamInterruptedError) throw error;
+    throw new StreamInterruptedError(provider, 'SSE read or UTF-8 decoding failed');
   } finally {
     await reader.cancel().catch(() => {});
   }
 }
 
-export function errorDetail(error: unknown): string {
+export function errorDetail(error: unknown, apiKey?: string): string {
+  return safeDetail(rawDetail(error), apiKey ? [apiKey] : []);
+}
+
+function rawDetail(error: unknown): string {
   if (typeof error === 'string') return error;
   if (error && typeof error === 'object' && 'message' in error) return String(error.message);
   return JSON.stringify(error) ?? 'Unknown provider error';
 }
 
-export async function* events<T>(res: Response, provider: string, signal?: AbortSignal) {
-  for await (const { event, data } of frames(res, signal)) {
-    if (event === 'error') throw new Error(`${provider} SSE error: ${data}`);
+export async function* events<T>(res: Response, provider: string, signal?: AbortSignal, apiKey?: string) {
+  for await (const { event, data } of frames(res, provider, signal)) {
+    if (event === 'error') throw new Error(`${provider} SSE error: ${errorDetail(data, apiKey)}`);
     if (data.trim() === '[DONE]') {
       yield '[DONE]' as const;
       return;
@@ -66,12 +86,12 @@ export async function* events<T>(res: Response, provider: string, signal?: Abort
     try {
       frame = JSON.parse(data);
       if (!frame || typeof frame !== 'object' || Array.isArray(frame)) throw new Error('Expected JSON object');
-    } catch (cause) {
-      throw new Error(`Invalid ${provider} stream frame`, { cause });
+    } catch {
+      throw new StreamInterruptedError(provider, `Invalid ${provider} stream frame`);
     }
     frame.type ??= event;
     if (frame.error || frame.type === 'error') {
-      throw new Error(`${provider} SSE error: ${errorDetail(frame.error ?? frame)}`);
+      throw new Error(`${provider} SSE error: ${errorDetail(frame.error ?? frame, apiKey)}`);
     }
     yield frame as T;
   }

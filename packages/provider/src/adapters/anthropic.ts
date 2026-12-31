@@ -2,7 +2,7 @@ import type { ToolCallRequest } from '@harness/protocol';
 import { parseJsonArgs } from './tool-arguments.js';
 import { applyGeneration, catalog } from '../policy.js';
 import { postCompletion } from './optional-fields.js';
-import { events, errorDetail } from './sse.js';
+import { events, errorDetail, StreamInterruptedError } from './sse.js';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './types.js';
 
 interface AnthropicBlock {
@@ -43,11 +43,11 @@ function isTruncated(reason?: string) {
   return reason === 'max_tokens' || reason === 'model_context_window_exceeded';
 }
 
-async function consumeAnthropic(res: Response, cb: StreamCallbacks, signal?: AbortSignal): Promise<AnthropicMessage> {
+async function consumeAnthropic(res: Response, cb: StreamCallbacks, signal?: AbortSignal, apiKey?: string): Promise<AnthropicMessage> {
   const blocks: AnthropicBlock[] = [];
   const args = new Map<number, string>();
   let message: AnthropicMessage | undefined;
-  for await (const event of events<AnthropicEvent>(res, 'Anthropic', signal)) {
+  for await (const event of events<AnthropicEvent>(res, 'Anthropic', signal, apiKey)) {
     if (event === '[DONE]') break;
     switch (event.type) {
       case 'message_start':
@@ -59,7 +59,7 @@ async function consumeAnthropic(res: Response, cb: StreamCallbacks, signal?: Abo
       case 'content_block_delta': {
         const { index, delta } = event;
         const block = blocks[index];
-        if (!block) throw new Error('Missing Anthropic content block');
+        if (!block || !delta) throw new StreamInterruptedError('Anthropic', 'Missing Anthropic content block');
         if (delta.type === 'text_delta') {
           block.text = (block.text ?? '') + delta.text;
           cb.onTextDelta?.(delta.text);
@@ -74,19 +74,19 @@ async function consumeAnthropic(res: Response, cb: StreamCallbacks, signal?: Abo
         break;
       }
       case 'message_delta':
-        if (!message) throw new Error('Missing Anthropic message_start');
+        if (!message || !event.delta) throw new StreamInterruptedError('Anthropic', 'Missing Anthropic message_start');
         message.stop_reason = event.delta.stop_reason ?? message.stop_reason;
         message.usage = { ...message.usage, ...event.usage };
         break;
       case 'message_stop':
-        if (!message?.stop_reason) throw new Error('Missing Anthropic stop reason');
+        if (!message?.stop_reason) throw new StreamInterruptedError('Anthropic', 'Missing Anthropic stop reason');
         if (!isTruncated(message.stop_reason)) {
           for (const [idx, json] of args) blocks[idx].input = parseJsonArgs(json);
         }
         return { ...message, content: blocks };
     }
   }
-  throw new Error('Interrupted Anthropic stream');
+  throw new StreamInterruptedError('Anthropic', 'missing terminal event');
 }
 
 export async function completeAnthropic(
@@ -171,15 +171,15 @@ export async function completeAnthropic(
   }, request.signal, request.purpose);
   const streamed = res.headers.get('content-type')?.includes('text/event-stream');
   const data: AnthropicMessage = streamed
-    ? await consumeAnthropic(res, callbacks ?? {}, request.signal)
+    ? await consumeAnthropic(res, callbacks ?? {}, request.signal, config.apiKey)
     : ((await res.json()) as AnthropicMessage);
 
   request.signal?.throwIfAborted();
-  if (data.error) throw new Error('Anthropic error: ' + errorDetail(data.error));
+  if (data.error) throw new Error('Anthropic error: ' + errorDetail(data.error, config.apiKey));
   // Some JSON proxies omit stop_reason. SSE always requires both a reason and message_stop.
   const truncated = isTruncated(data.stop_reason);
   if (data.stop_reason && !truncated && !['end_turn', 'stop_sequence', 'tool_use'].includes(data.stop_reason)) {
-    throw new Error('Incomplete Anthropic message: ' + data.stop_reason);
+    throw new Error('Incomplete Anthropic message: ' + errorDetail(data.stop_reason, config.apiKey));
   }
   const thinking = data.content
     ?.filter((b) => b.type === 'thinking')

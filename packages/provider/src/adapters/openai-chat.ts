@@ -2,7 +2,7 @@ import type { CapabilityContract, ChatMessage, ModelUsage } from '@harness/proto
 import { parseJsonArgs } from './tool-arguments.js';
 import { applyGeneration } from '../policy.js';
 import { postCompletion } from './optional-fields.js';
-import { errorDetail, events } from './sse.js';
+import { errorDetail, events, StreamInterruptedError } from './sse.js';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './types.js';
 
 export { parseJsonArgs };
@@ -148,7 +148,7 @@ export async function completeChat(
   const calls = new Map<number, { id: string; name: string; args: string }>();
 
   function consume(chunk: ChatChunk, streamed: boolean) {
-    if (chunk.error) throw new Error('OpenAI error: ' + errorDetail(chunk.error));
+    if (chunk.error) throw new Error('OpenAI error: ' + errorDetail(chunk.error, config.apiKey));
     if (chunk.model) model = chunk.model;
     if (chunk.usage) usage = openAIUsage(chunk.usage, usage);
     const choice = chunk.choices?.[0];
@@ -175,11 +175,11 @@ export async function completeChat(
   }
 
   if (res.headers.get('content-type')?.includes('text/event-stream')) {
-    for await (const chunk of events<ChatChunk>(res, 'OpenAI', request.signal)) {
+    for await (const chunk of events<ChatChunk>(res, 'OpenAI', request.signal, config.apiKey)) {
       if (chunk === '[DONE]') break;
       consume(chunk, true);
     }
-    if (!finish) throw new Error('Interrupted OpenAI stream: missing finish_reason');
+    if (!finish) throw new StreamInterruptedError('OpenAI', 'missing finish_reason');
   } else {
     // Compatible proxies may answer a streaming request with a single JSON message.
     consume(await res.json() as ChatChunk, false);
