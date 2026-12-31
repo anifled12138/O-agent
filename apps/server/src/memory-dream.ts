@@ -1,4 +1,4 @@
-import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { safeResolve, safeResolveReal } from '@harness/kernel';
 import { newId, sha256Hex, type EvolutionInboxItem } from '@harness/protocol';
@@ -11,6 +11,7 @@ type Options = { store: HarnessStore; dataDir: string; workspaceDir?: string };
 type Workspace = Required<Options> & ReturnType<typeof resolveProjectIdentity> & { workspaceHash: string; root: string };
 type Report = {
   skipped: boolean; reason?: string; prunedStaleMemories: number; promotedBullets: number;
+  withdrawnSkills: { rel: string; undoId: string }[];
   crystallizedSkills: string[]; reconciledArchived: number; memoryFilePath?: string;
 };
 type Rollback = () => void;
@@ -32,38 +33,37 @@ function atomic<T>(store: HarnessStore, work: (rollback: Rollback[]) => T) {
   }
 }
 
-function decide(w: Workspace, target: string, action: 'pruned_stale' | 'crystallized_skill', details: object) {
+function decide(w: Workspace, target: string, action: 'pruned_stale' | 'crystallized_skill', details: object,
+  kind = action === 'pruned_stale' ? 'memory' : 'skill') {
   const db = w.store.getRawDb();
   const id = newId('decision');
-  const kind = action === 'pruned_stale' ? 'memory' : 'skill';
   const reason = JSON.stringify(details);
-  db.prepare('UPDATE evolution_decisions SET reversible=0 WHERE target_id=? AND target_kind=? AND reversible=1')
-    .run(target, kind);
+  db.prepare('UPDATE evolution_decisions SET reversible=0 WHERE target_id=? AND target_kind=? AND workspace_hash=? AND reversible=1')
+    .run(target, kind, w.workspaceHash);
   db.prepare(`INSERT INTO evolution_decisions
     (id,workspace_hash,target_id,target_kind,action,reason,automated,reversible,created_at)
     VALUES(?,?,?,?,?,?,1,1,?)`).run(id, w.workspaceHash, target, kind, action, reason, new Date().toISOString());
   if (!db.prepare(`SELECT id FROM evolution_decisions WHERE id=? AND target_id=? AND action=? AND reason=?
       AND workspace_hash=? AND reversible=1 AND automated=1`).get(id, target, action, reason, w.workspaceHash))
     throw new Error('Dream decision missing');
+  return id;
 }
 
 // Only standalone relative file references. Never interpret the tail of a URL,
 // absolute path or traversal as evidence. A link or unreadable path is not proof of deletion.
+function references(body: string) {
+  return body.replaceAll('\\', '/').matchAll(/(?:^|[\s\x60'"(\[：，])(?:\.\/)?((?:(?!\.{1,2}\/)[\p{L}\p{N}_@.-]+\/)*[\p{L}\p{N}_@.-]+\.[a-zA-Z0-9]+)(?=$|[\s\x60'")\],:;。，]|\.(?:\s|$))/gu);
+}
+
 function stale(root: string, text: string) {
-  const refs = text.replaceAll('\\', '/').matchAll(/(?:^|[\s`'"(\[：，])(?:\.\/)?((?:(?!\.{1,2}\/)[\p{L}\p{N}_@.-]+\/)+[\p{L}\p{N}_@.-]+\.[a-zA-Z0-9]+)(?=$|[\s`'")\],:;。，]|\.(?:\s|$))/gu);
   let found = false;
-  for (const [, ref] of refs) {
+  for (const [, ref] of references(text)) {
+    if (!ref.includes('/')) continue;
     const [first] = ref.split('/');
     if (!/^(apps|packages|src|lib|tests?|docs|scripts|config|tools|server|client|public|dist|bin)$/i.test(first)
         && !stat(safeResolve(root, first))) continue;
     found = true;
-    let current = root;
-    for (const part of ref.split('/')) {
-      current = safeResolve(current, part);
-      const info = stat(current);
-      if (!info) break;
-      if (info.isSymbolicLink() || !info.isDirectory() || current === safeResolve(root, ref)) return false;
-    }
+    if (referenceState(root, ref) !== 'missing') return false;
   }
   return found;
 }
@@ -197,7 +197,8 @@ function proposal(w: Workspace, item: EvolutionInboxItem) {
   const slug = 'dream-' + (title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || sha256Hex(body));
   const rel = `.oagent/skills/${slug}/SKILL.md`;
   const markdown = redactMemory(`---\nname: ${slug}\ndescription: ${JSON.stringify(title)}\n---\n\n${body.trim()}\n`);
-  return { item, candidate, rel, markdown };
+  const trigger = typeof p.trigger === 'string' ? stepKey(redactMemory(p.trigger)).toLowerCase() : undefined;
+  return { item, candidate, rel, markdown, trigger };
 }
 
 function skillPath(root: string, rel: string) {
@@ -230,21 +231,140 @@ function publish(file: string, content: string, rollback?: Rollback[]) {
   if (readFileSync(file, 'utf8') !== content) throw new Error('Skill readback failed');
 }
 
+// Only ledger-backed publications are managed. A directory name alone never proves ownership.
+type SkillRecord = {
+  rel: string; digest: string; steps?: string[]; refs?: string[]; trigger?: string;
+};
+type Skill = SkillRecord & { content?: string; restored: boolean };
+
+function steps(markdown: string) {
+  return markdown.replace(/^---\n[\s\S]*?\n---\n/, '').trim().split(/\r?\n/).filter(line => line.trim());
+}
+
+function stepKey(line: string) {
+  return line.normalize('NFKC').trim().replace(/^(?:\d+[.)、]|[-*+])\s*/, '').replace(/\s+/g, ' ');
+}
+
+function overlap(a: string[], b: string[]) {
+  const left = new Set(a.map(stepKey));
+  const right = new Set(b.map(stepKey));
+  let common = 0;
+  for (const step of left) if (right.has(step)) common++;
+  // A strict majority on both sides, or a complete workflow contained in an extension.
+  return common > 0 && (common * 2 > Math.max(left.size, right.size) ||
+    (common > 1 && common === Math.min(left.size, right.size)));
+}
+
+function mergeSkill(content: string, incoming: string[]) {
+  const previous = steps(content);
+  const seen = new Set(previous.map(stepKey));
+  let number = previous.filter(line => /^\d+[.)、]/.test(line)).length;
+  for (const line of incoming) {
+    if (seen.has(stepKey(line))) continue;
+    seen.add(stepKey(line));
+    content += line.replace(/^\d+(?=[.)、])/, () => String(++number)) + '\n';
+  }
+  return content;
+}
+
+// Record actual workspace files at publication, including root files and uncommon directories.
+// A missing parent is evidence only when we previously observed the file.
+function fileReferences(root: string, body: string) {
+  const refs = new Set<string>();
+  for (const [, ref] of references(body)) if (referenceState(root, ref) === 'file') refs.add(ref);
+  return [...refs];
+}
+
+function referenceState(root: string, ref: string) {
+  let current = root;
+  for (const part of ref.split('/')) {
+    current = safeResolve(current, part);
+    const info = stat(current);
+    if (!info) return 'missing';
+    if (info.isSymbolicLink()) return 'unknown';
+    if (!info.isDirectory()) return info.isFile() && current === safeResolve(root, ref) ? 'file' : 'unknown';
+  }
+  return 'unknown';
+}
+
+function removeSkill(file: string, content: string, rollback: Rollback[]) {
+  if (!stat(file)?.isFile() || readFileSync(file, 'utf8') !== content) throw new MemoryInputError('Skill changed');
+  // Move first and verify the actual removed inode. If an editor won the race,
+  // restore its bytes without replacing any newer file at the original path.
+  const staged = file + '.' + newId('retired');
+  renameSync(file, staged);
+  rollback.push(() => {
+    if (!stat(staged)) return publish(file, content);
+    linkSync(staged, file);
+    unlinkSync(staged);
+  });
+  if (!stat(staged)?.isFile() || readFileSync(staged, 'utf8') !== content)
+    throw new MemoryInputError('Skill changed');
+  unlinkSync(staged);
+  if (stat(file)) throw new Error('Skill removal failed');
+}
+
+function managedSkills(w: Workspace, report: Report, rollback: Rollback[]) {
+  const rows = w.store.getRawDb().prepare(`SELECT action, reason, reverted_at FROM evolution_decisions
+    WHERE workspace_hash=? AND target_kind='skill' AND automated=1
+    AND (action='pruned_stale' OR (action='crystallized_skill' AND reverted_at IS NULL))
+    ORDER BY rowid DESC`)
+    .iterate(w.workspaceHash);
+  const skills = new Map<string, Skill>();
+  const restored = new Set<string>();
+  for (const row of rows) {
+    const record: SkillRecord = JSON.parse(String(row.reason));
+    const { rel, digest, refs } = record;
+    if (skills.has(rel)) continue;
+    if (row.reverted_at) {
+      restored.add(rel);
+      continue;
+    }
+    const skill: Skill = { rel, digest, steps: record.steps, trigger: record.trigger, restored: restored.has(rel) };
+    skills.set(rel, skill);
+    if (row.action === 'pruned_stale') continue;
+    const file = skillPath(w.root, rel);
+    if (!stat(file)?.isFile()) continue;
+    const content = readFileSync(file, 'utf8');
+    if (sha256Hex(content) !== digest) continue;
+    skill.steps ??= steps(content);
+    if (!skill.restored && (refs ? refs.some(ref => referenceState(w.root, ref) === 'missing')
+      : stale(w.root, skill.steps.join('\n')))) {
+      if (!stat(w.root)?.isDirectory()) throw new Error('Workspace disconnected');
+      removeSkill(file, content, rollback);
+      const undoId = decide(w, rel, 'pruned_stale', { rel, digest, content, steps: skill.steps }, 'skill');
+      report.withdrawnSkills.push({ rel, undoId });
+    } else skill.content = content;
+  }
+  return skills;
+}
+
 function crystallize(w: Workspace, report: Report, rollback: Rollback[]) {
   const { memory, evolution } = w.store;
   const rows = w.store.getRawDb().prepare(`SELECT data FROM evolution_inbox WHERE workspace_hash=?
     AND (status='pending' OR (status='accepted' AND json_extract(data,'$.payload.memoryId') IS NOT NULL))
     AND json_extract(data,'$.kind') IN ('wiki_note','skill_draft') ORDER BY rowid`).all(w.workspaceHash);
-  const published = new Set<string>();
+  const skills = managedSkills(w, report, rollback);
   for (const row of rows) {
     const plan = proposal(w, JSON.parse(String(row.data)));
     if (!plan) continue;
-    const { item, candidate, rel, markdown } = plan;
+    const { item, candidate, trigger } = plan;
+    const incoming = steps(plan.markdown);
+    const existing = skills.get(plan.rel) ?? [...skills.values()].find(skill =>
+      (trigger && trigger === skill.trigger) || (skill.steps && overlap(skill.steps, incoming)));
+    const rel = existing?.rel ?? plan.rel;
     const file = skillPath(w.root, rel);
-    const key = JSON.stringify([item.payload.content ?? item.payload.steps, item.payload.toolSequence]);
-    if (stat(file) || published.has(key)) continue;
+    if (existing && (!existing.content || existing.restored)) continue;
+    if (!existing && stat(file)) continue;
+    const previous = existing?.content;
+    const markdown = previous ? mergeSkill(previous, incoming) : plan.markdown;
+    if (previous === markdown) continue;
+    if (previous) removeSkill(file, previous, rollback);
     publish(file, markdown, rollback);
-    published.add(key);
+    const merged = steps(markdown);
+    const record = { rel, digest: sha256Hex(markdown), steps: merged,
+      trigger: existing?.trigger || trigger, refs: fileReferences(w.root, merged.join('\n')) };
+    skills.set(rel, { ...record, content: markdown, restored: false });
     if (candidate) {
       evolution.saveCrystallizationCandidate({ ...candidate, status: 'materialized',
         materializedTarget: rel, updatedAt: new Date().toISOString() });
@@ -253,14 +373,14 @@ function crystallize(w: Workspace, report: Report, rollback: Rollback[]) {
     }
     if (item.status === 'pending') memory.resolve(item, 'accepted');
     if (memory.item(item.id)?.status !== 'accepted') throw new Error('Skill acceptance failed');
-    decide(w, item.id, 'crystallized_skill', { rel, digest: sha256Hex(markdown), prior: item.status });
+    decide(w, item.id, 'crystallized_skill', { ...record, previous, prior: item.status });
     report.crystallizedSkills.push(rel);
   }
 }
 
 export async function runSleepTimeDream({ store, dataDir, workspaceDir }: Options): Promise<Report> {
   const report: Report = { skipped: false, prunedStaleMemories: 0, promotedBullets: 0,
-    crystallizedSkills: [], reconciledArchived: 0 };
+    crystallizedSkills: [], withdrawnSkills: [], reconciledArchived: 0 };
   const skip = (reason: string) => ({ ...report, skipped: true, reason });
   const privacy = store.memory.getPrivacySettings();
   if (privacy.autoLearnPaused) return skip('privacy_paused');
@@ -286,7 +406,8 @@ export async function runSleepTimeDream({ store, dataDir, workspaceDir }: Option
     // within the same savepoint, so failure leaves their original evidence pending.
     crystallize(w, report, rollback);
     report.reconciledArchived = store.evolution.reconcilePendingInbox(w.workspaceHash).archivedCount;
-    report.prunedStaleMemories = prune(w);
+    // The workbench verifies the total number of pruned_stale decisions before offering undo.
+    report.prunedStaleMemories = prune(w) + report.withdrawnSkills.length;
     promote(w, report, rollback);
     return report;
   });
@@ -307,7 +428,12 @@ export async function undoDreamDecision(store: HarnessStore, workspaceDir: strin
   const file = details.rel ? await safeResolveReal(root, details.rel) : undefined;
   return atomic(store, rollback => {
     if (!lookup() || realpathSync.native(workspaceDir) !== root) throw new MemoryInputError('Decision changed');
-    if (row.action === 'pruned_stale') {
+    if (row.action === 'pruned_stale' && row.target_kind === 'skill') {
+      if (!file || skillPath(root, details.rel) !== file || stat(file) ||
+          typeof details.content !== 'string' || sha256Hex(details.content) !== details.digest)
+        throw new MemoryInputError('Skill changed');
+      publish(file, details.content, rollback);
+    } else if (row.action === 'pruned_stale') {
       const card = store.memory.get(target);
       if (card?.status !== 'archived' || card.version !== details.version) throw new MemoryInputError('Memory changed');
       if (details.immunityId) {
@@ -334,9 +460,10 @@ export async function undoDreamDecision(store: HarnessStore, workspaceDir: strin
         db.prepare("UPDATE evolution_inbox SET data=json_set(data,'$.status','dismissed') WHERE id=?").run(target);
         if (store.memory.item(target)?.status !== 'dismissed') throw new Error('Inbox undo failed');
       }
-      unlinkSync(file);
-      rollback.push(() => publish(file, content));
-      if (stat(file)) throw new Error('Skill removal failed');
+      if (details.previous !== content) {
+        removeSkill(file, content, rollback);
+        if (details.previous) publish(file, details.previous, rollback);
+      }
     }
     const revertedAt = new Date().toISOString();
     db.prepare('UPDATE evolution_decisions SET reversible=0,reverted_at=? WHERE id=?').run(revertedAt, id);
