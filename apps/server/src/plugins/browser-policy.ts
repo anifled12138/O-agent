@@ -15,16 +15,33 @@ function controlPort(u: URL) {
   return Number(u.port || (u.protocol === 'https:' ? 443 : 80)) === Number(process.env.HARNESS_PORT ?? 8787);
 }
 
+function parseApprovedOrigins(raw?: string): Set<string> {
+  const origins = new Set<string>();
+  for (const item of raw?.split(',') ?? []) {
+    const entry = item.trim();
+    // Check the original shape before URL can collapse paths such as /admin/.. to /.
+    if (!/^https?:\/\/[^/\\@?#\s]+\/?$/i.test(entry)) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      continue;
+    }
+    if (parsed.username || parsed.password || parsed.href !== parsed.origin + '/') continue;
+    origins.add(parsed.origin);
+  }
+  return origins;
+}
+
 export function allowedTarget(raw: unknown, cloud: boolean) {
   const u = target(raw);
   const host = u.hostname.replace(/^\[|\]$|\.$/g, '');
   const internal = isIP(host) ? isPrivateIp(host) : !host.includes('.') || /\.(localhost|local|internal|lan)$/.test(host);
-  if (controlPort(u) && (internal || host === process.env.HARNESS_HOST))
+  if (controlPort(u) && (internal || host.toLowerCase() === process.env.HARNESS_HOST?.trim().toLowerCase()))
     throw new Error('请勿打开 O-Agent 控制端口');
   const configured = process.env.HARNESS_BROWSER_ORIGINS?.trim();
   if (cloud || configured) {
-    const approved = configured?.split(',').map(s => s.trim().replace(/\/$/, ''));
-    if (approved?.includes(u.origin)) return u;
+    if (parseApprovedOrigins(configured).has(u.origin)) return u;
   } else if (!internal || (loopback(u) && Number(u.port) >= 1024)) {
     return u;
   }
