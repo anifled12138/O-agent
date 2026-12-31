@@ -81,7 +81,7 @@ it('runs all five gates and reads back independent reports for all three suites 
   expect(report.cases[0].title).toContain('streamedCommands=2');
   expect(report.cases[1].title).toContain('failed=1, repaired=1');
   expect(report.cases[2].title).toContain('10/10');
-  expect(report.cases[4].title).toMatch(/turns=3, requests=6, prefixBytes=[1-9]\d*, identical=100%/);
+  expect(report.cases[4].title).toMatch(/turns=3, requests=7, prefixBytes=[1-9]\d*, identical=100%/);
   const core = server.kernel.listActiveCapabilities().filter(isCoreTool);
   const tokens = estimateTextTokens(JSON.stringify(core.map(t => ({
     name: t.name, description: t.description, parameters: t.inputSchema,

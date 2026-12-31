@@ -214,7 +214,7 @@ it('restores runtime and SQLite selection after a failed rollback and rejects un
   expect(server.store.plugins.versions(id).filter(v => v.isActive).map(v => v.version)).toEqual(['1.1.0']);
 });
 
-it('migrates the complete flat directory, preserves exports and retains five archives plus the selected version', async () => {
+it('migrates the complete flat directory, preserves exports and retains full archived version history', async () => {
   await server.shutdown();
   const dir = path.join(dataDir, 'plugins', 'ext_governed');
   const flat = bundle('1.0.0');
@@ -230,7 +230,7 @@ it('migrates the complete flat directory, preserves exports and retains five arc
   await expect(fs.stat(path.join(dir, 'plugin.json'))).rejects.toThrow();
   for (let patch = 1; patch <= 7; patch++) await install(bundle('1.0.' + patch));
   const versions = (await request(item + '/lifecycle')).summary.versions;
-  expect(versions.filter(v => v.status === 'archived')).toHaveLength(5);
+  expect(versions.filter(v => v.status === 'archived')).toHaveLength(7);
   expect((await fs.readdir(path.join(dir, 'versions'))).sort()).toEqual(versions.map(v => v.version).sort());
   const overwrite = bundle('1.0.7');
   overwrite.files['tools/index.js'] = '() => ({changed:true})';

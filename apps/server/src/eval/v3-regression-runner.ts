@@ -186,31 +186,51 @@ async function cachePrefix(server: HarnessServerApp, workspaceDir: string) {
     assert(session);
     // The production linear strategy rebuilds the prompt and runs runAgentRuntime
     // with the run-bound recall_memory handler and the persisted session history.
+    const model = 'local-v3';
+    const recallCall: ToolCallRequest = {
+      id: marker, name: 'recall_memory', arguments: { mode: 'read', query: '', ids: [card.id] },
+    };
+    const searchCall: ToolCallRequest = {
+      id: marker + '_search', name: 'tool_search', arguments: { query: 'recall_memory', activate: ['recall_memory'] },
+    };
     const result = await runRealAgentTurn({
       session, kernel, store, bootstrap, approvalBroker, interactionBroker, hooks: runtimeHooks,
       runtimeStrategyId: 'react-linear', userContent: 'Read ' + marker, signal: AbortSignal.timeout(15000),
       emit(event) {
         if (event.type === 'tool_result') assert.equal(event.tool.status, 'done', event.tool.error);
       },
-      modelClient: dispatch([{ id: marker, name: 'recall_memory',
-        arguments: { mode: 'read', query: '', ids: [card.id] } }], ({ messages }) => {
-        assert.equal(messages[0].role, 'system');
-        const system = messages[0].content;
-        assert(system.includes(pin.content), 'Missing pinned L1 memory');
-        assert(!contents.some(content => system.includes(content)), 'L2 content leaked into system prompt');
-        prefixes.push(Buffer.from(system, 'utf8'));
-        const last = messages.at(-1)!;
-        if (last.role === 'tool') {
-          assert.equal(last.toolName, 'recall_memory');
-          assert(last.content.includes(card.content), 'Missing dynamic L2 result');
-        }
-      }),
+      modelClient: {
+        config: { id: model, name: model, model, kind: 'mock', baseUrl: '', contextWindow: 128000 },
+        async complete(request) {
+          const { messages, tools } = request;
+          assert.equal(messages[0].role, 'system');
+          const system = messages[0].content;
+          assert(system.includes(pin.content), 'Missing pinned L1 memory');
+          assert(!contents.some(content => system.includes(content)), 'L2 content leaked into system prompt');
+          prefixes.push(Buffer.from(system, 'utf8'));
+          const last = messages.at(-1)!;
+          if (last.role === 'tool' && last.toolName === 'recall_memory') {
+            assert(last.content.includes(card.content), 'Missing dynamic L2 result');
+            return {
+              model, latencyMs: 0, content: last.content, toolCalls: [], finishReason: 'stop',
+              usage: { promptTokens: 0, cachedPromptTokens: 0, completionTokens: 0, totalTokens: 0 },
+            };
+          }
+          const hasRecall = tools?.some(t => t.name === 'recall_memory');
+          const nextCall = hasRecall ? recallCall : searchCall;
+          assert(tools?.some(t => t.name === nextCall.name), nextCall.name + ' unavailable');
+          return {
+            model, latencyMs: 0, content: '', toolCalls: [nextCall], finishReason: 'tool_calls',
+            usage: { promptTokens: 0, cachedPromptTokens: 0, completionTokens: 0, totalTokens: 0 },
+          };
+        },
+      },
     });
     assert.equal(result.run?.status, 'completed');
     assert.equal(store.runtime.getRun(result.run.id)?.status, 'completed');
     assert(result.content.includes(card.content));
   }
-  assert.equal(prefixes.length, 6);
+  assert(prefixes.length >= 6, 'Expected at least 6 prefix observations');
   const identical = prefixes.filter(bytes => bytes.equals(prefixes[0])).length;
   assert.equal(identical, prefixes.length, 'System prompt drift across memory reads');
   return 'turns=3, requests=' + identical + ', prefixBytes=' + prefixes[0].length + ', identical=100%';

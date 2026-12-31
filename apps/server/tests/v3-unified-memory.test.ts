@@ -207,7 +207,7 @@ it.each(['model', 'local', 'fallback'])('rehydrates the stored and live %s summa
 
 it('persists the local block across restart and declares the intended exposure on both capabilities', async () => {
   const tools = server.kernel.listActiveCapabilities();
-  expect(tools.find(t => t.name === 'recall_memory')?.exposure).toBe('core');
+  expect(tools.find(t => t.name === 'recall_memory')?.exposure).toBe('deferred');
   expect(tools.find(t => t.name === 'compact_context')?.exposure).toBe('deferred');
   server.store.saveMessage({ id: 'old', role: 'user', sessionId: session.id, content: '历史', toolCalls: [],
     createdAt: new Date().toISOString() });
