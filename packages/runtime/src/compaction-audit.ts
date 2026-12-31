@@ -57,11 +57,19 @@ function requirements(state: State) {
 // A longer ID or a backup filename is not proof that the exact item survived.
 function contains(text: string, item: string, prose: boolean) {
   if (prose) return text.includes(item);
-  const part = /[\p{L}\p{N}_/@.\\-]/u;
+  // Each edge is independent: ASCII tokens can touch prose, Unicode names need a delimiter.
+  const asciiPart = /[A-Za-z0-9_/@.\\-]/;
+  const unicodePart = /[\p{L}\p{N}_/@.\\-]/u;
+  const left = asciiPart.test(item[0]) ? asciiPart : unicodePart;
+  const right = asciiPart.test(item.at(-1)!) ? asciiPart : unicodePart;
   for (let i = text.indexOf(item); i >= 0; i = text.indexOf(item, i + 1)) {
+    // A standalone modification verb can introduce a Han path without a space.
+    const verb = '已修改';
+    const start = /^\p{Script=Han}/u.test(item) && text.endsWith(verb, i) ? i - verb.length : i;
+    if (left.test(text[start - 1] ?? '')) continue;
     const end = i + item.length;
-    if (!part.test(text[i - 1] ?? '') && (!part.test(text[end] ?? '') ||
-        (text[end] === '.' && !part.test(text[end + 1] ?? '')))) return true;
+    if (!right.test(text[end] ?? '') ||
+        (text[end] === '.' && !right.test(text[end + 1] ?? ''))) return true;
   }
   return false;
 }

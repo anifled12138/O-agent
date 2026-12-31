@@ -50,6 +50,43 @@ it('does not append text to an already complete summary', async () => {
   expect(result.messages).toEqual([messages[0], { role: 'user', content: '[上下文动态压缩摘要]\n' + clean }, messages.at(-1)]);
 });
 
+it('keeps paths, evidence and task IDs embedded in Chinese prose without recovery', () => {
+  const facts = { unverifiedModifiedFiles: ['apps/server/src/app.ts', 'src/main.ts'],
+    artifactPaths: ['.o-artifacts/run1/out.txt'], activeAsyncTaskIds: ['task_42'] };
+  const content = '已修改apps/server/src/app.ts文件，后台任务task_42仍在运行。查看.o-artifacts/run1/out.txt后继续，请检查src/main.ts并运行测试';
+  const result = auditCompactionContinuity(facts, [{ role: 'user', content }], undefined);
+  expect(result.audit.missingBeforeRecovery).toEqual([]);
+  expect(result.suffix).toBe('');
+});
+
+it.each([
+  ['src/app.ts', 'src/app.ts.'],
+  ['src/app.ts', 'src/app.ts. Next'],
+  ['报告.md', '已修改「报告.md」'],
+  ['报告.md', '已修改 报告.md。'],
+  ['文档/报告.md', '已修改文档/报告.md，请确认'],
+  ['文档/报告.md', '已修改「文档/报告.md」'],
+  ['src/报告', '查看src/报告。'],
+])('accepts exact path %s in %s', (path, content) => {
+  const result = auditCompactionContinuity({ unverifiedModifiedFiles: [path] }, [{ role: 'user', content }], undefined);
+  expect(result.audit.missingBeforeRecovery).toEqual([]);
+  expect(result.suffix).toBe('');
+});
+
+it.each([
+  ['task_1', 'task_10'], ['task_1', 'mytask_1'],
+  ['src/app.ts', 'src/app.ts.bak'], ['src/app.ts', 'old/src/app.ts'], ['src/app.ts', '旧/src/app.ts'],
+  ['src/app.ts', 'my_src/app.ts'], ['app.ts', 'my_app.ts'], ['a', 'apple'], ['a', 'data'],
+  ['报告.md', '旧报告.md'], ['报告.md', '报告.md.bak'],
+  ['文档/报告.md', '旧文档/报告.md'], ['文档/报告.md', '文档/报告.md.bak'],
+  ['src/报告', 'src/报告书'],
+])('recovers %s when only %s survived', (item, content) => {
+  const facts = item.startsWith('task_') ? { activeAsyncTaskIds: [item] } : { unverifiedModifiedFiles: [item] };
+  const result = auditCompactionContinuity(facts, [{ role: 'user', content }], undefined);
+  expect(result.audit.missingBeforeRecovery).toEqual([item]);
+  expect(result.suffix).toContain(item);
+});
+
 it.each([1, 3])('verifies stage %i without model calls', async stage => {
   const input = request('unused');
   const result = await defaultContextCompactor.compact({ ...input, localOnly: true,
