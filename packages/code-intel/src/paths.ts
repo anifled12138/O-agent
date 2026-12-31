@@ -5,7 +5,7 @@ import { safeResolveReal } from '@harness/kernel';
 // Git quotes non-ASCII bytes as octal UTF-8, not Unicode code points.
 export function gitPath(raw: string) {
   if (!raw.startsWith('"')) return raw;
-  if (!raw.endsWith('"')) throw Error('Invalid quoted path');
+  if (raw === '"' || !raw.endsWith('"')) throw Error('Invalid quoted path');
   const escapes: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r',
     '\\': '\\', '"': '"' };
   const bytes: Buffer[] = [];
@@ -20,16 +20,17 @@ export function gitPath(raw: string) {
 
 export function relativeFile(value: unknown): string {
   if (typeof value !== 'string' || !value || /[:\0\r\n]/.test(value)) throw Error('需要工作区相对路径');
-  const rel = value.replaceAll('\\', '/');
-  if (rel.split('/').some(p => !p || p === '.' || p === '..' || /^\.git[ .]*$/i.test(p)
+  const rel = value.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
+  if (!rel || rel.split('/').some(p => !p || p === '.' || p === '..' || /^\.git[ .]*$/i.test(p)
     || (process.platform === 'win32' && /[ .]$/.test(p)))) throw Error('无效工作区路径 ' + value);
   return rel;
 }
 
 export async function filePath(root: string, rel: string) {
-  const resolved = await safeResolveReal(root, relativeFile(rel));
+  const clean = relativeFile(rel);
+  const resolved = await safeResolveReal(root, clean);
   const base = await fs.realpath(root);
-  if (path.relative(resolved, path.resolve(base, rel))) throw Error('不支持符号链接 ' + rel);
+  if (path.relative(resolved, path.resolve(base, clean))) throw Error('不支持符号链接 ' + rel);
   const stat = await fs.lstat(resolved).catch(e => {
     if (e.code !== 'ENOENT') throw e;
   });
