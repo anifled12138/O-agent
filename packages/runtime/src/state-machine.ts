@@ -45,6 +45,9 @@ export class RunStateMachine {
   private readonly history: Array<{ from: RunStatus; to: RunStatus; reason?: string; at: string }> = [];
 
   constructor(initialStatus: RunStatus = 'created') {
+    if (!Object.hasOwn(ALLOWED_TRANSITIONS, initialStatus)) {
+      throw new Error(`Invalid initial run status: ${String(initialStatus)}`);
+    }
     this.status = initialStatus;
   }
 
@@ -97,21 +100,25 @@ export function normalizeRunBudget(partial?: Partial<RunBudget>, interactive = f
   return budget;
 }
 
+function nonNegativeInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+}
+
 // Only restore current counters and reasoning history from persisted runs.
 export function createInitialBudgetUsage(usage: Partial<RunBudgetUsage> = {}): RunBudgetUsage {
   return {
     ...(usage.estimated && { estimated: true }),
-    steps: usage.steps ?? 0,
-    modelRequests: usage.modelRequests ?? 0,
-    promptTokens: usage.promptTokens ?? 0,
-    completionTokens: usage.completionTokens ?? 0,
-    cachedPromptTokens: usage.cachedPromptTokens ?? 0,
-    totalTokens: usage.totalTokens ?? 0,
-    elapsedMs: usage.elapsedMs ?? 0,
-    consecutiveFailures: usage.consecutiveFailures ?? 0,
-    noProgressSteps: usage.noProgressSteps ?? 0,
+    steps: nonNegativeInt(usage.steps),
+    modelRequests: nonNegativeInt(usage.modelRequests),
+    promptTokens: nonNegativeInt(usage.promptTokens),
+    completionTokens: nonNegativeInt(usage.completionTokens),
+    cachedPromptTokens: nonNegativeInt(usage.cachedPromptTokens),
+    totalTokens: nonNegativeInt(usage.totalTokens),
+    elapsedMs: nonNegativeInt(usage.elapsedMs),
+    consecutiveFailures: nonNegativeInt(usage.consecutiveFailures),
+    noProgressSteps: nonNegativeInt(usage.noProgressSteps),
     reasoningDecision: usage.reasoningDecision,
-    reasoningSteps: usage.reasoningSteps,
+    reasoningSteps: usage.reasoningSteps ? [...usage.reasoningSteps] : undefined,
   };
 }
 
@@ -134,10 +141,10 @@ export class BudgetTracker {
   recordModelRequest(tokens: ModelUsage): void {
     if (tokens.estimated) this.usage.estimated = true;
     this.usage.modelRequests += 1;
-    this.usage.promptTokens += tokens.promptTokens;
-    this.usage.completionTokens += tokens.completionTokens;
-    this.usage.cachedPromptTokens += tokens.cachedPromptTokens;
-    this.usage.totalTokens += tokens.totalTokens;
+    this.usage.promptTokens += nonNegativeInt(tokens.promptTokens);
+    this.usage.completionTokens += nonNegativeInt(tokens.completionTokens);
+    this.usage.cachedPromptTokens += nonNegativeInt(tokens.cachedPromptTokens);
+    this.usage.totalTokens += nonNegativeInt(tokens.totalTokens);
     this.refreshElapsed();
   }
 
