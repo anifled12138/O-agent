@@ -39,7 +39,7 @@ const help = [
   '  o-agent settings [get] [--json]',
   '  o-agent api <GET|POST|PUT|PATCH|DELETE> <path> [--body \'{...}\']',
   '  o-agent chat [--session <id>|--resume <id>]',
-  '  o-agent doctor [--json]',
+  '  o-agent doctor [--reconcile] [--prune-cas-temps [--min-age-ms <ms>]] [--json]',
   '  o-agent eval [--suite v3-regression|omemory-bench] [--json]',
   '  o-agent plugins [list|import <bundle.json>|rollback <id> <ver>|uninstall <id>] [--json]',
   '  o-agent mcp list [--json]',
