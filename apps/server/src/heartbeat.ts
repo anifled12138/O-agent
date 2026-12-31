@@ -3,6 +3,8 @@ import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { newId } from '@harness/protocol';
 import type { ModelClient } from '@harness/provider';
+import type { Microkernel } from '@harness/kernel';
+import { verifyActivePromises } from './goal-promises.js';
 import type { HarnessStore } from './store.js';
 import { OpsError, redact, type HeartbeatRun } from './store-ops.js';
 import { collectV5Diagnostics } from './ops/v5-diagnostics.js';
@@ -21,6 +23,7 @@ export interface HeartbeatConfig {
 }
 
 const key = 'heartbeat_config';
+const reportedKey = 'heartbeat_reported_degradations';
 const defaults: HeartbeatConfig = {
   enabled: false, intervalMinutes: 30, activeHoursEnabled: true, activeStart: '09:00', activeEnd: '23:00',
   suppressOk: true, autoConsolidateMemory: true,
@@ -85,6 +88,7 @@ function describe(error: unknown) {
 
 interface HeartbeatOptions {
   store: HarnessStore;
+  kernel?: Microkernel;
   dataDir: string;
   resolveModelClient?: () => ModelClient | undefined;
   notify?: (summary: string, outcome: 'ok' | 'alert') => void | Promise<void>;
@@ -189,13 +193,14 @@ export class HeartbeatEngine {
       id: newId('heartbeat'), triggeredBy: manual ? 'manual' : 'scheduled', createdAt: now.toISOString(),
       outcome: 'error', suppressed: true, summary: '', error: null, tokensUsed: 0, durationMs: 0,
     };
+    let checkedPromises = false;
     try {
       const config = this.getConfig();
       if (!manual && !active(config, now)) {
         run.outcome = 'outside_active_hours';
         run.summary = '当前为静默时段';
       } else {
-        await this.check(run, config);
+        checkedPromises = await this.check(run, config);
       }
     } catch (error) {
       run.outcome = 'error';
@@ -203,7 +208,10 @@ export class HeartbeatEngine {
       run.error = [run.error, describe(error)].filter(Boolean).join('\n');
     }
     run.durationMs = Math.round(performance.now() - start);
-    const saved = this.store.ops.recordHeartbeat(run);
+    const saved = checkedPromises && !this.controller.signal.aborted ? this.store.ops.transaction(() => {
+      this.applyPromiseSignals(run);
+      return this.store.ops.recordHeartbeat(run);
+    }) : this.store.ops.recordHeartbeat(run);
     if (!saved.suppressed && (saved.outcome === 'ok' || saved.outcome === 'alert')) {
       try { await this.options.notify?.(saved.summary, saved.outcome); }
       catch (error) { this.store.ops.log('error', 'heartbeat', saved.id + ' 通知分发失败 ' + describe(error)); }
@@ -213,6 +221,55 @@ export class HeartbeatEngine {
 
   private async check(run: HeartbeatRun, config: HeartbeatConfig) {
     const diagnostics = collectV5Diagnostics(this.store.getRawDb());
+    const { active, healthy, degraded } = diagnostics.goalPromises;
+    // Only independent checklist items and task signals can trigger a model call.
+    try {
+      await this.checkChecklist(run, config, diagnostics);
+    } catch (error) {
+      run.error = [run.error, describe(error)].filter(Boolean).join('\n');
+    }
+    if (!active && !healthy && !degraded) return false;
+    const result = await verifyActivePromises({ store: this.store, kernel: this.options.kernel });
+    if (result.registryUnavailable) {
+      run.error = [run.error, '运行时注册表尚不可用，部分目标承诺未检查'].filter(Boolean).join('\n');
+      if (run.outcome !== 'alert') {
+        run.outcome = 'error';
+        run.suppressed = true;
+        run.summary = '';
+      }
+    }
+    return true;
+  }
+
+  private applyPromiseSignals(run: HeartbeatRun) {
+    // Another verifier can win the write race. Read current rows (including repairs
+    // and cancellations) and commit acknowledgements atomically with the run.
+    const previous = this.store.getSetting<Record<string, string>>(reportedKey, {});
+    const current: Record<string, string> = {};
+    const signals: string[] = [];
+    for (const row of this.store.ops.listPromises(undefined, true)) {
+      if (row.status !== 'degraded') continue;
+      // Unchanged checks preserve lastCheckedAt. Never copy target or evidence into alerts.
+      current[row.id] = JSON.stringify([row.runtimeVersion, row.lastCheckedAt]);
+      if (previous[row.id] !== current[row.id]) signals.push(row.id);
+    }
+    if (!isDeepStrictEqual(previous, current)) {
+      this.store.setSetting(reportedKey, current);
+      if (!isDeepStrictEqual(this.store.getSetting(reportedKey, null), current))
+        throw new Error('目标承诺告警记录写入校验失败');
+    }
+    if (!signals.length) {
+      if (run.outcome === 'ok_skipped' && Object.keys(current).length)
+        run.summary = '目标承诺仍处于降级状态，无新增告警。' + run.summary;
+      return;
+    }
+    const message = redact(signals.length + ' 项目标承诺已降级，请检查承诺记录：' + signals.join('、'));
+    run.summary = run.outcome === 'alert' ? message + '。' + run.summary : message;
+    run.outcome = 'alert';
+    run.suppressed = false;
+  }
+
+  private async checkChecklist(run: HeartbeatRun, config: HeartbeatConfig, diagnostics: ReturnType<typeof collectV5Diagnostics>) {
     const stale = diagnostics.activeRuns.staleCount;
     const failed = this.store.ops.failedTasksSinceHeartbeat();
     const signals = [
@@ -242,7 +299,7 @@ export class HeartbeatEngine {
       if (diagnostics.unavailableTables.length) throw new Error(diagnostics.warnings.join('\n'));
       if (!run.error) {
         run.outcome = 'ok_skipped';
-        run.summary = ['清单无待检查项且系统运行正常', stats].filter(Boolean).join('。');
+        run.summary = ['清单无待检查项', stats].filter(Boolean).join('。');
       }
       return;
     }
