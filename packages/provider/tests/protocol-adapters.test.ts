@@ -7,6 +7,7 @@ import {
   HttpModelClient, fetchProviderModels, probeCapabilities,
   type CompletionRequest, type ModelLimits, type ProviderConfig,
 } from '../src/index.js';
+import { postCompletion } from '../src/adapters/optional-fields.js';
 import { fetchWithRetry, retryDelayMs } from '../src/adapters/retry-policy.js';
 
 interface RequestLog {
@@ -724,5 +725,46 @@ describe('Capability probes', () => {
   it('propagates image authorization failures as inconclusive', async () => {
     const { client } = await serve((res, _, count) => count === 1 ? json(res, probeReply) : json(res, {}, 403));
     await expect(probeCapabilities(client(), { probeVision: true })).rejects.toThrow(/403/);
+  });
+});
+
+describe('optional hint negotiation', () => {
+  it.each(['prompt_cache_key', 'reasoning_effort', 'reasoning', 'thinking', 'stream_options',
+    'parallel_tool_calls', 'verbosity'])('removes only %s and isolates all cache dimensions', async field => {
+    const { requests, client } = await serve((res, req, count) => count === 1
+      ? json(res, { error: { message: "Unsupported parameter: '" + field + "'" } }, 400)
+      : json(res, chat));
+    const config = client().config;
+    const body = { messages: input.messages, stream: true, [field]: true };
+    const send = (override: Partial<ProviderConfig>) => {
+      const target = { ...config, ...override };
+      return postCompletion(target, target.baseUrl, body, {}).then(res => res.json());
+    };
+    await send({});
+    await send({});
+    await send({ id: 'another' });
+    await send({ baseUrl: config.baseUrl + '/other' });
+    await send({ model: 'another' });
+    const stripped = { messages: input.messages, stream: true };
+    expect(requests.map(r => r.body)).toEqual([body, stripped, stripped, body, body, body]);
+  });
+
+  it.each([
+    { param: 'messages', message: 'Unsupported parameter: prompt_cache_key' },
+    { message: 'Unknown field: prompt_cache_key_extra' },
+    { message: 'Invalid tool_call format: unsupported field prompt_cache_key' },
+    { message: 'Invalid API key', param: 'prompt_cache_key' },
+    { message: 'Missing required field', param: 'prompt_cache_key' },
+    { message: 'Unknown model', param: 'prompt_cache_key' },
+    { type: 'authentication_error', param: 'prompt_cache_key' },
+    { message: 'Invalid schema', param: 'tools' },
+    { param: 'temperature' },
+  ])('does not retry or poison capabilities for %j', async error => {
+    const { requests, client } = await serve((res, req, count) => count === 1
+      ? json(res, { error }, 400) : json(res, chat));
+    const request = { ...input, promptCacheKey: 'test' };
+    await expect(client().complete(request)).rejects.toThrow('HTTP 400');
+    await client().complete(request);
+    expect(requests.map(r => r.body.prompt_cache_key)).toEqual(['test', 'test']);
   });
 });

@@ -84,9 +84,12 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
       specs: params.verifiers,
       additionalChecks: params.additionalChecks?.(),
       commandFailures: [...commandFailures.values()],
-      expectedDigests, onArtifact,
+      expectedDigests, deletedFiles: taskState.deletedFiles, onArtifact,
       signal: params.signal,
     });
+    if (report.status === 'passed' && taskState.unverifiedModifiedFiles) {
+      taskState.unverifiedModifiedFiles = taskState.unverifiedModifiedFiles.filter(path => !mutatedPaths.includes(path));
+    }
     lastVerification = report;
     params.persistence?.saveVerification(report);
     params.emit?.({ type: 'verification_completed', report });

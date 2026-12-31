@@ -1,6 +1,7 @@
+import type { RuntimeTaskState as TaskState } from '../steering-intent.js';
 import type {
   CapabilityContract, ChatMessage, EffectClass, ModelUsage, KnowledgeUse, RunArtifactRecord,
-  RunBudget, RunRecord, RunStatus, SteeringMessage, TaskState, ToolCallRequest, ToolInvocationRecord,
+  RunBudget, RunRecord, RunStatus, SteeringMessage, ToolCallRequest, ToolInvocationRecord,
   VerificationReport,
 } from '@harness/protocol';
 import type { Microkernel } from '@harness/kernel';

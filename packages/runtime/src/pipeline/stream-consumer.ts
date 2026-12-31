@@ -75,6 +75,7 @@ export async function consumeModelTurn(
     const detail = [status && 'HTTP ' + status, error?.code, error?.cause?.code, String(error)].filter(Boolean).join(' ');
     const kind = classifyToolFailure(detail);
     const overflow = kind === 'context_overflow' || error?.isContextOverflow === true;
+    if (status === 400 && !overflow) throw error;
     if (!overflow && kind !== 'transient_network' && kind !== 'timeout') throw error;
     throw new RetryableRequest(overflow, detail, error, undefined, error?.retryExhausted === true);
   });

@@ -1,7 +1,7 @@
 import type { ToolCallRequest } from '@harness/protocol';
 import { parseJsonArgs } from './tool-arguments.js';
 import { applyGeneration, catalog } from '../policy.js';
-import { transportAttempts, fetchWithRetry } from './retry-policy.js';
+import { postCompletion } from './optional-fields.js';
 import { events, errorDetail } from './sse.js';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './types.js';
 
@@ -164,19 +164,11 @@ export async function completeAnthropic(
   };
   applyGeneration(body, config, request.maxTokens, request.effort, request.purpose);
 
-  const res = await fetchWithRetry(
-    url,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01',
-        ...(config.apiKey ? { 'x-api-key': config.apiKey } : {}),
-      },
-      body: JSON.stringify(body),
-    },
-    request.signal, transportAttempts(request.purpose),
-  );
+  const res = await postCompletion(config, url, body, {
+    'Content-Type': 'application/json',
+    'anthropic-version': '2023-06-01',
+    ...(config.apiKey ? { 'x-api-key': config.apiKey } : {}),
+  }, request.signal, request.purpose);
   const streamed = res.headers.get('content-type')?.includes('text/event-stream');
   const data: AnthropicMessage = streamed
     ? await consumeAnthropic(res, callbacks ?? {}, request.signal)

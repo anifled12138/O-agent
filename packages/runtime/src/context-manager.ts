@@ -1,3 +1,5 @@
+import type { RuntimeTaskState as TaskState } from './steering-intent.js';
+import { classifySteeringIntent } from './steering-intent.js';
 import { safeResolveReal } from '@harness/kernel';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -6,7 +8,6 @@ import {
   sha256Hex,
   type ChatMessage,
   type RunArtifactRecord,
-  type TaskState,
   type ToolCallRequest,
   type TurnRecord,
 } from '@harness/protocol';
@@ -117,6 +118,7 @@ export function hydrateTurnsToMessages(turns: TurnRecord[], users?: Map<string, 
       continue;
     }
     if (t.role === 'steering') {
+      if (classifySteeringIntent(t.content) === 'status_inquiry') continue;
       raw.push({
         role: 'user',
         content: `[用户在执行期间补充的新约束/引导]\n${t.content}`,
@@ -201,7 +203,9 @@ export function createInitialTaskState(goal: string, prior?: TaskState): TaskSta
 export function recoveryBlock(state?: TaskState): string {
   if (!state) return '';
   const fields: [string, (string | undefined)[]][] = [
-    ['目标', [state.goal]], ['不可违反约束', state.constraints], ['验收条件', state.acceptanceCriteria],
+    ['目标', [state.goal]], ['不可违反约束', [...state.constraints, state.forbidWriteConstraint]],
+    ['后台任务', [...(state.activeAsyncTaskIds ?? []), ...(state.activeBackgroundTaskIds ?? [])]],
+    ['待验证变更', state.unverifiedModifiedFiles ?? []], ['已删除文件', state.deletedFiles ?? []], ['验收条件', state.acceptanceCriteria],
     ['已完成', state.completedSteps], ['关键产物', state.artifacts], ['失败方案', state.failedApproaches],
     ['待确认', state.openQuestions], ['下一步', [state.nextAction]],
     ['活跃文件', state.activeFiles ?? []], ['已激活工具', state.activatedTools ?? []],
@@ -211,6 +215,11 @@ export function recoveryBlock(state?: TaskState): string {
     return clean.length ? [label + '：' + clean.join('、')] : [];
   });
   return lines.length ? ['[工作现场回填]', ...lines].join('\n') : '';
+}
+
+function ensureRecovery(existing: string, state?: TaskState) {
+  const block = recoveryBlock(state);
+  return existing.includes(block) ? existing : [existing, block].filter(Boolean).join('\n');
 }
 
 export const formatTaskStateBlock = recoveryBlock;
@@ -348,7 +357,11 @@ export async function compactInTurnMessages(
 
   const source = { runId: params.runId ?? '', sessionId: params.sessionId ?? '' };
   const plan = maskPlan(params, split);
-  const masked = estimate(active(plan.messages));
+  const recovery = ensureRecovery(params.recovery ?? '', params.taskState);
+  const maskedMessages = plan.messages.slice();
+  if (recovery && !maskedMessages.some(m => m.role === 'user' && m.content.includes(recovery)))
+    maskedMessages.splice(split, 0, { role: 'user', content: recovery });
+  const masked = estimate(active(maskedMessages));
   const commitMask = async () => {
     for (const { relPath, message } of plan.pending) {
       signal?.throwIfAborted();
@@ -362,11 +375,10 @@ export async function compactInTurnMessages(
       (masked <= contextWindow * 0.6 || beforeTokens - masked >= contextWindow * 0.25)) {
     await commitMask();
     return { compacted: true, method: 'mask', maskedCount: plan.count,
-      messages: plan.messages, beforeTokens, afterTokens: masked };
+      messages: maskedMessages, beforeTokens, afterTokens: masked };
   }
 
   const focus = params.focus?.trim() && '保留重点：' + params.focus;
-  const recovery = params.recovery ?? recoveryBlock(params.taskState);
   const prior = recovery ? params.priorSummary?.split('\n[工作现场回填]')[0] : params.priorSummary;
   const suffix: ChatMessage = { role: 'user', content: [instruction, focus, prior].filter(Boolean).join('\n') };
   let summary = '';

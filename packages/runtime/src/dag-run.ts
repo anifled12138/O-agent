@@ -1,5 +1,6 @@
 import { computeDigest, newId, type ModelUsage, type RunRecord, type RunStatus,
   isTerminalRunStatus, type RunBudget, type TerminalRunStatus, type VerificationReport } from '@harness/protocol';
+import { applySteering, writeBlock } from './steering-intent.js';
 import { createInitialTaskState } from './context-manager.js';
 import { runVerificationGate } from './failure-verifier.js';
 import { consumeSteering, publishSteering, steeringContent } from './pipeline/prompt-assembler.js';
@@ -151,6 +152,8 @@ export async function runDagTurn(
       throw new Error('The DAG scheduler owns plan updates');
     const invoke = () => {
       signal.throwIfAborted();
+      const blocked = writeBlock(params, taskState, call.name, ctx.contract?.effectClass);
+      if (blocked) throw blocked;
       return params.toolExecutor ? params.toolExecutor(call, ctx) : ctx.invokeKernel(call.name, call.arguments);
     };
     if (ctx.contract?.effectClass === 'read_only') return invoke();
@@ -163,17 +166,20 @@ export async function runDagTurn(
   // Parent owns the inbox. A node sees all guidance committed before its launch.
   const guidance: string[] = [];
   const nodeArtifacts = new Map<string, Set<string>>();
-  const runNode: DagExecution['runNode'] = async (id, stepId, userPrompt, budget) => {
-    signal.throwIfAborted();
-    const items = consumeSteering(params, runId, branchId, base.stepIndex, () => stepId);
+  const collectSteering = (stepId: string) => {
+    const items = consumeSteering(params, runId, branchId, usage.steps, () => stepId);
     if (items.length) {
+      publishSteering(params, runId, items);
       for (const item of items) {
-        if (item.source !== 'async') taskState.constraints.push(item.content);
-        guidance.push(steeringContent(item));
+        const tools = [...invocations.values()].filter(i => i.status === 'done').map(i => i.toolName);
+        if (applySteering(params, runId, usage.steps, taskState, item, tools)) guidance.push(steeringContent(item));
       }
       taskState.updatedAt = now();
-      publishSteering(params, runId, items);
     }
+  };
+  const runNode: DagExecution['runNode'] = async (id, stepId, userPrompt, budget) => {
+    signal.throwIfAborted();
+    collectSteering(stepId);
     const paths = new Set<string>();
     nodeArtifacts.set(id, paths);
     const local = nodePersistence(persistence, runId, id, paths);
@@ -204,7 +210,10 @@ export async function runDagTurn(
         kernel: nodeKernel(params, runId, stepId), persistence: local, hooks: nodeHooks(hooks),
         signal, budget, toolExecutor, resolveStepId: () => stepId, excludeKernelTools: excluded,
         priorMessages: guidance.map(content => ({ role: 'user', content })),
-        initialTaskState: undefined, userPrompt, userMessage: undefined, userMessageId: undefined, initialGuidance: undefined,
+        initialTaskState: { ...createInitialTaskState(userPrompt), constraints: taskState.constraints,
+          artifacts: taskState.artifacts, deletedFiles: taskState.deletedFiles ??= [],
+          forbidWriteConstraint: taskState.forbidWriteConstraint },
+        userPrompt, userMessage: undefined, userMessageId: undefined, initialGuidance: undefined,
         onContextReady: undefined, inboxIds: undefined, steeringQueue: undefined,
         verifiers: undefined, additionalChecks: undefined,
         emit(event) {
@@ -212,6 +221,7 @@ export async function runDagTurn(
             const invocation = { ...event.invocation, runId, turnId: undefined };
             invocations.set(invocation.id, invocation);
             emit?.({ ...event, invocation });
+            if (event.type === 'tool_result') collectSteering(stepId);
           } else if (event.type === 'artifact_created') {
             const artifact = { ...event.artifact, runId };
             artifacts.set(artifact.id, artifact);
@@ -236,6 +246,7 @@ export async function runDagTurn(
         if (node.status === 'budget_exhausted') nodeBudgetReason = node.budgetExhaustionReason;
         for (const path of node.taskState?.artifacts ?? []) if (!taskState.artifacts.includes(path)) taskState.artifacts.push(path);
       }
+      collectSteering(stepId);
       if (result) {
         for (const inv of result.invocations) invocations.set(inv.id, { ...inv, runId, turnId: undefined });
         for (const artifact of result.artifacts) artifacts.set(artifact.id, { ...artifact, runId });
@@ -273,7 +284,7 @@ export async function runDagTurn(
       verification = await runVerificationGate({
         ...base, attempt: ++attempt, signal, mutatedPaths,
         onArtifact,
-        hasMutations: mutatedPaths.length > 0,
+        hasMutations: mutatedPaths.length > 0, deletedFiles: taskState.deletedFiles,
         specs: params.verifiers, additionalChecks: params.additionalChecks?.(),
       });
       persistence.saveVerification(verification);

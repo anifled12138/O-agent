@@ -60,6 +60,13 @@ export function createCompactionBridge(
       taskId: params.sessionId, kind: 'run.guidance', payload: { ...payload, reason: 'compaction' },
     });
     if (result.compacted) {
+      // Host compactors may omit recovery, or a tool may commit during the summary fork.
+      const required = recoveryBlock(taskState);
+      if (required && !result.messages.some(m => m.role === 'user' && m.content.includes(required))) {
+        const index = result.messages[0]?.role === 'system' ? 1 : 0;
+        result.messages = result.messages.slice();
+        result.messages.splice(index, 0, { role: 'user', content: required });
+      }
       const id = checkpointPrefix + newId('anchor');
       const saved = result.messages.slice(result.messages[0]?.role === 'system' ? 1 : 0);
       if (params.persistence) {
