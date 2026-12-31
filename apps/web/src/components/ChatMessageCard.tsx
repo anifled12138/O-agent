@@ -24,7 +24,7 @@ import type { ChatMessageItem, StructuredDiff, ToolCallTrace, UiArtifactPayload 
 import { memoryApi } from '../services/workbenchApi';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { DiffViewer } from './DiffViewer';
-import { UiArtifactCard } from './UiArtifactCard';
+import { UiArtifactCard, type ArtifactAction } from './UiArtifactCard';
 import { PluginSlotHost } from './plugins/PluginSlotHost';
 import { MessageDecorators } from '../extensions/MessageDecorators';
 
@@ -446,9 +446,11 @@ function ToolStepRow({ tool }: { tool: ToolCallTrace }) {
 function ToolExecutionGroup({
   toolCalls,
   pluginCtx,
+  onArtifactAction,
 }: {
   toolCalls: ToolCallTrace[];
   pluginCtx?: MessagePluginHostContext;
+  onArtifactAction?: ArtifactAction;
 }) {
   const [groupOpen, setGroupOpen] = useState(false);
 
@@ -531,7 +533,7 @@ function ToolExecutionGroup({
 
       {/* Interactive UI cards remain directly accessible */}
       {surfacedArtifacts.map(({ key, artifact }) => (
-        <UiArtifactCard key={key} artifact={artifact} />
+        <UiArtifactCard key={key} artifact={artifact} onArtifactAction={onArtifactAction} />
       ))}
       {surfacedPanels.map(({ key, panel, payload }) => (
         <div
@@ -562,6 +564,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   message,
   isStreaming,
   pluginCtx,
+  onArtifactAction,
   onEditResend,
   onRewind,
   onFork,
@@ -570,6 +573,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   message: ChatMessageItem;
   isStreaming?: boolean;
   pluginCtx?: MessagePluginHostContext;
+  onArtifactAction?: ArtifactAction;
   onEditResend?: (messageId: string, newContent: string) => void;
   onRewind?: (messageId: string) => void;
   onFork?: (messageId: string) => void;
@@ -709,7 +713,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       )}
 
       {message.toolCalls.length > 0 && (
-        <ToolExecutionGroup toolCalls={message.toolCalls} pluginCtx={pluginCtx} />
+        <ToolExecutionGroup toolCalls={message.toolCalls} pluginCtx={pluginCtx} onArtifactAction={onArtifactAction} />
       )}
 
       <div className="prose-chat text-[14.5px] text-zinc-800 dark:text-zinc-100 [&_:not(pre)>code]:bg-zinc-100 dark:[&_:not(pre)>code]:bg-zinc-800">

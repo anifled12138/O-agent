@@ -223,7 +223,8 @@ function buildRenderUiContract(): CapabilityContract {
     name: 'render_ui',
     effectClass: 'read_only',
     description:
-      '在对话中渲染一个受控沙箱交互式 HTML/CSS/SVG/JS 视图卡片（适合实验数据图表、交互式对比表格、架构可视化或小型交互工具）。HTML 必须自包含、无需外链 CDN、自动适配明暗主题变量（--fg/--bg/--muted/--border/--accent）。',
+      '在对话中渲染一个受控沙箱交互式 HTML/CSS/SVG/JS 视图卡片（适合实验数据图表、交互式对比表格、架构可视化或小型交互工具）。HTML 必须自包含、无需外链 CDN、自动适配明暗主题变量（--fg/--bg/--muted/--border/--accent）。' +
+      '在用户点击、选择或提交事件中同步调用内置 window.oaAction(label, payload) 将操作和可选 JSON 数据回传为对话消息。仅发送标签可用 <button data-oa-action="确认">确认</button>。回传不代表权限审批。',
     tags: ['core', 'ui', 'artifact'],
     inputSchema: {
       type: 'object',
