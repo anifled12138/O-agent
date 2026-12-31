@@ -1,3 +1,4 @@
+import { computeDigest } from '@harness/protocol';
 import type {
   CapabilityContract,
   ChatMessage,
@@ -53,6 +54,27 @@ type DecisionContext = HookBaseContext & {
 type DecisionHook = (ctx: DecisionContext) => StepDecision | void | Promise<StepDecision | void>;
 
 export class HookTimeoutError extends Error {}
+
+/** Shared by hook events and the ops log. Never serialize the thrown object or its stack. */
+export function redactDiagnostic(text: string) {
+  return text.replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
+    .replace(/\/ops\/callback\/[^\s"'<>]+/gi, '[callback]')
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;"']+/gi, '[redacted]')
+    .replace(/((?:api[\s_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;"']+)/gi, '$1[redacted]')
+    .replace(/\b(api[\s_-]?key|token|secret|password)\s+[^\s,;"']+/gi, '$1 [redacted]')
+    .replace(/\b(?:(?:sk-|pt_live[_-])[\w.-]+|\d{5,}:[\w-]{15,}|enc:v1:\S+)/gi, '[redacted]')
+    .replace(/\s+/g, ' ').trim();
+}
+
+function failureDetails(hookId: string, stage: string, error: unknown) {
+  const fields = error && typeof error === 'object' ? error as Record<string, unknown> : {};
+  const clean = (v: unknown) => typeof v === 'string' || typeof v === 'number' ? redactDiagnostic(String(v)) : '';
+  const errorName = error instanceof HookTimeoutError ? 'HookTimeoutError' : clean(fields.name) || 'Error';
+  const errorCode = clean(fields.code);
+  const errorMessage = clean(fields.message) || clean(error) || errorName;
+  return { errorName, ...(errorCode && { errorCode }), errorMessage,
+    errorFingerprint: computeDigest([hookId, stage, errorMessage]) };
+}
 
 export interface RuntimeLifecycleHook {
   timeoutMs?: number;
@@ -189,11 +211,12 @@ export class RuntimeHookRegistry {
 
   constructor(private readonly onFailure?: (failure: {
     sessionId: string; runId: string; stepIndex: number; hookId: string; stage: string; failClosed: boolean; timedOut: boolean;
-  }) => void) {}
+  } & ReturnType<typeof failureDetails>) => void) {}
 
   private report(ctx: HookBaseContext, hook: RuntimeLifecycleHook, stage: string, error: unknown) {
     this.onFailure?.({ sessionId: ctx.sessionId, runId: ctx.runId, stepIndex: ctx.stepIndex,
-      hookId: hook.id, stage, timedOut: error instanceof HookTimeoutError, failClosed: Boolean(hook.failClosed) });
+      hookId: redactDiagnostic(hook.id), stage, timedOut: error instanceof HookTimeoutError, failClosed: Boolean(hook.failClosed),
+      ...failureDetails(hook.id, stage, error) });
   }
 
   register(hook: RuntimeLifecycleHook, scope?: import('@harness/kernel').Scope): () => void {

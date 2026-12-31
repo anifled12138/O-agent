@@ -40,7 +40,7 @@ it('mounts live tools, connects patch to CAS, and exposes session-scoped Git and
         taskId:id,sessionId:id,workspaceDir:root,runtimeId:'node',nodeId:'node',toolCallId:invocationId,...access,
       }));
       const result = await run(args.patch,'patch-1');
-      expect(result.output).toMatchObject({lsp:{available:false}});
+      expect(result.output).not.toHaveProperty('lsp');
       expect(await readFile(join(root,'file.txt'),'utf8')).toBe('after\n');
       expect(app.store.workspace.retainedHistory(id)[0]).toMatchObject({reads:['file.txt'],writes:['file.txt']});
       await expect(run(args.patch,'patch-2')).rejects.toThrow();
