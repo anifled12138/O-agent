@@ -12,10 +12,38 @@ it.each(['&&', '||'])('requires parser evidence for %s', operator => {
 it.each([
   ['grep', 'Select-String'], ['head', 'Select-Object -First'], ['tail', 'Select-Object -Last'],
   ['sed', '-replace'], ['awk', '-split'],
+  ['which', 'Get-Command'], ['touch', 'New-Item -ItemType File'],
+  ['wc', 'Measure-Object -Line -Word -Character'], ['export', "$env:NAME = 'VALUE'"],
 ])('names a native replacement for missing %s', (tool, replacement) => {
   const diagnostic = `${tool} : The term '${tool}' is not recognized as the name of a cmdlet`;
   expect(commandRecoveryHint(tool, diagnostic, 'win32')).toContain(replacement);
+  expect(commandRecoveryHint(tool, `${tool} : 无法将“${tool}”项识别为 cmdlet`, 'win32')).toContain(replacement);
+  expect(commandRecoveryHint(tool, diagnostic, 'linux')).toContain('PATH');
   expect(commandRecoveryHint(tool, 'no matching lines', 'win32')).toBeUndefined();
+});
+
+it.each([
+  ['mkdir -p', 'mkdir', 'NewItemCommand', 'PowerShell 请用 New-Item -ItemType Directory -Force 代替 mkdir -p'],
+  ...['la', 'al', 'l', 'a'].map(flag => [`ls -${flag}`, 'Get-ChildItem', 'GetChildItemCommand',
+    'PowerShell 请用 Get-ChildItem -Force 代替 ls -la/-a']),
+  ...['r', 'rf'].map(flag => [`cp -${flag}`, 'Copy-Item', 'CopyItemCommand',
+    'PowerShell 请用 Copy-Item -Recurse -Force 代替 cp -rf']),
+  ['cat -n', 'Get-Content', 'GetContentCommand', 'PowerShell 请用 Get-Content 代替 cat -n'],
+])('requires a matching PowerShell parameter error for %s', (command, cmdlet, source, hint) => {
+  const flag = command.split('-')[1];
+  const id = `FullyQualifiedErrorId : NamedParameterNotFound,Microsoft.PowerShell.Commands.${source}`;
+  const english = `${cmdlet} : A parameter cannot be found that matches parameter name '${flag}'.`;
+  const chinese = `${cmdlet} : 找不到与参数名称“${flag}”匹配的参数。`;
+  for (const diagnostic of [english, chinese, id, `${chinese}\r\n${id}`]) {
+    expect(commandRecoveryHint(command, diagnostic, 'win32')).toBe(hint);
+    expect(commandRecoveryHint(command, diagnostic, 'linux')).toBeUndefined();
+  }
+  expect(commandRecoveryHint(command, 'ENOENT: no such file or directory, open input.txt', 'win32')).toBeUndefined();
+  expect(commandRecoveryHint(command, `${cmdlet} : Access denied`, 'win32')).toBeUndefined();
+  expect(commandRecoveryHint(command, `${cmdlet} : 找不到与参数名称“other”匹配的参数。\n${id}`, 'win32')).toBeUndefined();
+  expect(commandRecoveryHint(command, 'NamedParameterNotFound,Microsoft.PowerShell.Commands.SetItemCommand', 'win32')).toBeUndefined();
+  expect(commandRecoveryHint(`echo ${command}`, id, 'win32')).toBeUndefined();
+  expect(commandRecoveryHint(command + 'x', id, 'win32')).toBeUndefined();
 });
 
 it('distinguishes missing commands from missing input files and unrelated parameter failures', () => {

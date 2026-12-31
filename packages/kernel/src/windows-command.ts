@@ -20,7 +20,22 @@ const replacements = new Map([
   ['tail', 'Select-Object -Last'],
   ['sed', 'ForEach-Object 配合 -replace'],
   ['awk', 'ForEach-Object 配合 -split'],
+  ['which', 'Get-Command'],
+  ['touch', 'New-Item -ItemType File'],
+  ['wc', 'Measure-Object -Line -Word -Character'],
+  ['export', "$env:NAME = 'VALUE'"],
 ]);
+
+const aliasHints = [
+  { alias: 'mkdir', flags: ['p'], source: /^(?:mkdir|New-Item|NewItemCommand)$/i,
+    hint: 'PowerShell 请用 New-Item -ItemType Directory -Force 代替 mkdir -p' },
+  { alias: 'ls', flags: ['la', 'al', 'l', 'a'], source: /^(?:Get-ChildItem|GetChildItemCommand)$/i,
+    hint: 'PowerShell 请用 Get-ChildItem -Force 代替 ls -la/-a' },
+  { alias: 'cp', flags: ['r', 'rf'], source: /^(?:Copy-Item|CopyItemCommand)$/i,
+    hint: 'PowerShell 请用 Copy-Item -Recurse -Force 代替 cp -rf' },
+  { alias: 'cat', flags: ['n'], source: /^(?:Get-Content|GetContentCommand)$/i,
+    hint: 'PowerShell 请用 Get-Content 代替 cat -n' },
+];
 
 /** Match shell diagnostics, never infer a failure from command syntax alone. */
 export function commandRecoveryHint(command: string, diagnostic: string, platform = process.platform) {
@@ -36,6 +51,18 @@ export function commandRecoveryHint(command: string, diagnostic: string, platfor
     if (removeRecursive &&
         /NamedParameterNotFound,Microsoft\.PowerShell\.Commands\.RemoveItemCommand|Remove-Item\s*:.*(?:parameter|参数).*['"“‘]rf['"”’]/i.test(diagnostic))
       return removeHint;
+
+    // Prefer the rejected parameter when available. The error ID alone only identifies the cmdlet.
+    const rejected = /(?:^\s*([\w-]+)\s*:\s*)?(?:A parameter cannot be found that matches parameter name|找不到与参数名称?)\s*['"“‘]([\w-]+)['"”’]/im.exec(diagnostic);
+    const source = /\bNamedParameterNotFound,(?:Microsoft\.PowerShell\.Commands\.)?([\w-]+)\b/i.exec(diagnostic)?.[1]
+      ?? rejected?.[1];
+    if (source) {
+      for (const [, alias, flag] of command.toLowerCase().matchAll(/(?:^|[;|\n])\s*(\w+)\s+-(\w+)(?=\s|[;|]|$)/g)) {
+        if (rejected && rejected[2].toLowerCase() !== flag) continue;
+        const rule = aliasHints.find(item => item.alias === alias && item.flags.includes(flag) && item.source.test(source));
+        if (rule) return rule.hint;
+      }
+    }
   }
   const missing = /(?:^|:\s+|The term\s+|无法将\s*)['"“‘]?([\w.-]+)['"”’]?\s*(?:is not recognized as (?:the name of a cmdlet|an internal or external command)|项?识别为\s*cmdlet|:\s*command not found\b)/im.exec(diagnostic);
   if (windows && missing) {
