@@ -86,7 +86,7 @@ it('pins each destination, strips cross-origin secrets and reads the decoded res
   expect(request.mock.calls[1][0]).toMatchObject({ method: 'GET', path: '/same', headers: { authorization: 'secret' } });
   const last = request.mock.calls[2][0];
   expect(last).toMatchObject({ hostname: '8.8.8.8', servername: 'two.example', agent: false, path: '/end' });
-  expect(last.headers).toEqual({ host: 'two.example', 'accept-encoding': 'gzip, br' });
+  expect(last.headers).toEqual({ host: 'two.example', 'accept-encoding': 'gzip, deflate, br' });
 });
 
 it.each([
