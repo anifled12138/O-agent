@@ -20,6 +20,38 @@ import type {
   SubagentTaskView,
 } from '@harness/api-contracts';
 import { apiFetch, fetchDomain, getDomain, type DomainResult } from './httpClient';
+import type { ChatSession, PlanStep } from '../api';
+
+export interface SessionHandoff {
+  goal: string;
+  completedSteps: string[];
+  completedPlanSteps: PlanStep[];
+  remainingSteps: PlanStep[];
+  constraints: string[];
+  forbidWriteConstraint?: string;
+  verifiedModifiedFiles: string[];
+  unverifiedModifiedFiles: string[];
+  deletedFiles: string[];
+  activeAsyncTaskIds: string[];
+  activeBackgroundTaskIds: string[];
+  artifacts: string[];
+  evidencePaths: string[];
+  nextAction?: string;
+}
+
+export function getSessionHandoff(sessionId: string) {
+  return apiFetch<{ handoff: SessionHandoff }>(`/api/v2/sessions/${encodeURIComponent(sessionId)}/handoff`);
+}
+
+export async function forkSessionWithHandoff(sessionId: string, title?: string) {
+  const result = await apiFetch<{ ok: true; session: ChatSession; handoff: SessionHandoff }>(
+    `/api/v2/sessions/${encodeURIComponent(sessionId)}/handoff-fork`,
+    { method: 'POST', body: JSON.stringify({ title }) },
+  );
+  if (!result?.ok || !result.session?.id || result.session.id === sessionId ||
+      !result.session.compactedSummary || !result.handoff) throw new Error('未收到有效的交接会话');
+  return result;
+}
 
 export interface DagNodeView {
   id: string;
