@@ -349,7 +349,30 @@ export const promisesApi = {
   },
 };
 
+export interface CasStorageStats {
+  objectCount: number;
+  totalBytes: number;
+  orphanTempCount: number;
+  orphanTempBytes: number;
+}
+
+export interface CasPruneResult {
+  ok: true;
+  removedCount: number;
+  freedBytes: number;
+  stats: CasStorageStats;
+}
+
 export const opsApi = {
+  getCasStats() {
+    return fetchDomain(async () => (await apiFetch<{ stats: CasStorageStats }>('/api/v2/ops/cas-stats')).stats, null);
+  },
+  pruneCasTemps(minAgeMs?: number) {
+    return apiFetch<CasPruneResult>('/api/v2/ops/cas/prune-temps', {
+      method: 'POST',
+      body: JSON.stringify(minAgeMs === undefined ? {} : { minAgeMs }),
+    });
+  },
   getV5Diagnostics() {
     return fetchDomain(() => apiFetch<V5Diagnostics>('/api/v2/ops/v5-diagnostics'), null);
   },
