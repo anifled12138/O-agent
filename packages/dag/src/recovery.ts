@@ -86,11 +86,12 @@ export function classifyFailure(params: {
     return 'capability_gap';
   }
   if (
-    msg.includes('timeout') ||
-    msg.includes('econnreset') ||
-    msg.includes('rate limit') ||
-    msg.includes('429') ||
-    msg.includes('503')
+    /\b(?:timeout|timed\s+out|etimedout|econnreset|econnrefused|econnaborted|eai_again|epipe)\b/.test(msg) ||
+    /\b(?:socket\s+hang\s+up|fetch\s+failed|stream\s+interrupted|interrupted\b.*?\bstream)\b/.test(msg) ||
+    /\b(?:rate[_ -]limit|bad[_ -]gateway|service[_ -]unavailable|overloaded)\b/.test(msg) ||
+    /\b(?:http|status|code)\s*(?:[:=]\s*)?(?:408|429|502|503|504)\b/.test(msg) ||
+    // Preserve standalone legacy statuses without matching digits inside IDs.
+    /\b(?:429|503)\b/.test(msg)
   ) {
     return 'transient_tool';
   }
