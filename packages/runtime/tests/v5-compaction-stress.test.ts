@@ -27,6 +27,103 @@ function transcript(stream: boolean) {
 
 const estimateInput = (messages: ChatMessage[]) => messages.reduce((n, m) => n + m.content.length, 0);
 
+async function maskObservation(name: string, args: Record<string, unknown>, content: string,
+  options: { remote?: boolean; history?: ChatMessage[] } = {}) {
+  const id = 'call-' + (options.history?.length ?? 0);
+  const assistant: ChatMessage = { role: 'assistant', content: '', toolCalls: [{ id, name, arguments: args }] };
+  const messages: ChatMessage[] = [...(options.history ?? []), assistant,
+    { role: 'tool', toolCallId: id, content }, { role: 'user', content: 'continue' }];
+  const paths: string[] = [];
+  const result = await compactInTurnMessages({ messages, force: true, estimateInput,
+    workspaceDir: options.remote ? undefined : workspaceDir, contextWindow: config.contextWindow,
+    modelClient: { config, complete: vi.fn() }, onArtifact: a => paths.push(a.relPath) });
+  expect(result).toMatchObject({ method: 'mask', maskedCount: 1 });
+  expect(result.messages.at(-3)).toBe(assistant);
+  const stub = result.messages.at(-2)!.content;
+  expect(stub).toMatch(/^\[观测已折叠，/);
+  expect(stub).not.toMatch(/[\r\n\u00b7]/);
+  expect(stub.length).toBeLessThan(content.length);
+  if (options.remote) expect(paths).toEqual([]);
+  else {
+    expect(paths).toHaveLength(1);
+    expect(paths[0]).toMatch(/^\.o-artifacts\/obs_[\w.-]+\.txt$/);
+    expect(stub).toContain('read_file ' + paths[0]);
+    expect(await readFile(join(workspaceDir, paths[0]), 'utf8')).toBe(content);
+  }
+  return { stub, messages: result.messages };
+}
+
+it('keeps the first buried failure and file range while removing over 95% of a 50 KiB log', async () => {
+  const log = ('x'.repeat(outputBytes / 2) + '\r\nFAIL TypeError: missing item\r\nERROR later\n').padEnd(outputBytes, 'y');
+  const { stub } = await maskObservation('read_file', { path: 'logs/build.log', startLine: 5, endLine: 90 }, log);
+  expect(stub).toContain('read_file(logs/build.log:5-90)');
+  expect(stub).toContain('线索: FAIL TypeError: missing item');
+  expect(stub).not.toContain('later');
+  expect(stub.length).toBeLessThan(log.length * 0.05);
+});
+
+it('decodes command diagnostics and retains the nonzero exit and first command line', async () => {
+  const { stub } = await maskObservation('run_command', { command: 'npm test\r\necho next' },
+    JSON.stringify({ exitCode: 1, stdout: 'x'.repeat(outputBytes), stderr: 'start\nAssertionError: mismatch\nend' }));
+  expect(stub).toContain('run_command(npm test)');
+  expect(stub).toContain('exit=1');
+  expect(stub).toContain('AssertionError: mismatch');
+  expect(stub).not.toContain('next');
+});
+
+it('keeps clean results compact and leaves a previous mask untouched on the next pass', async () => {
+  const clean = JSON.stringify({ exitCode: 0, error: null, stdout: 'ok'.repeat(outputBytes) });
+  const first = await maskObservation('inspect', { private: 'irrelevant' }, clean);
+  expect(first.stub).toMatch(/^\[观测已折叠，inspect -> read_file \.o-artifacts\/obs_[\w.-]+\.txt\]$/);
+  const second = await maskObservation('glob_files', { pattern: '*.ts' }, clean, { history: first.messages });
+  expect(second.stub).toContain('glob_files(*.ts)');
+  expect(second.messages[1]).toBe(first.messages[1]);
+});
+
+it('keeps the query and re-call hint for a remote read without a workspace', async () => {
+  const { stub } = await maskObservation('grep_search', { pattern: 'timeout', path: 'logs/' },
+    'match\n'.repeat(outputBytes), { remote: true });
+  expect(stub).toBe('[观测已折叠，按原参数重新调用 grep_search(timeout, logs/)，调用 ID call-0]');
+});
+
+it('keeps structured failure details even without a conventional error marker', async () => {
+  const { stub } = await maskObservation('edit_file', { path: 'src/main.ts' },
+    JSON.stringify({ status: 'failed', error: { message: 'wrong context\nextra' }, content: 'x'.repeat(outputBytes) }));
+  expect(stub).toContain('edit_file(src/main.ts)');
+  expect(stub).toContain('status=failed | 线索: wrong context]');
+});
+
+it('omits a diagnostic that would make the mask larger than the original', async () => {
+  const { stub } = await maskObservation('run_command', { command: 'build' }, 'ERROR ' + 'x'.repeat(outputBytes));
+  expect(stub).not.toContain('线索');
+});
+
+it('matches out-of-order results, reuses a prior spill and leaves short and already folded results intact', async () => {
+  const pointer = '.o-artifacts/log_original.txt';
+  const prior = '[观测已折叠，read_file(old.log) -> read_file .o-artifacts/obs_old.txt | 线索: FAIL old]';
+  const history: ChatMessage[] = [
+    { role: 'assistant', content: '', toolCalls: [
+      { id: 'short', name: 'write_file', arguments: { path: 'short.txt' } },
+      { id: 'long', name: 'run_command', arguments: { command: 'build' } },
+      { id: 'old', name: 'read_file', arguments: { path: 'old.log' } },
+    ] },
+    { role: 'tool', toolCallId: 'old', content: prior },
+    { role: 'tool', toolCallId: 'long', content: '[完整输出 ' + pointer + '，用 read_file 或 grep_search 检索]\n' +
+      'exitCode: 2\n' + 'x'.repeat(outputBytes) + '\nENOENT missing file' },
+    { role: 'tool', toolCallId: 'short', content: 'done' },
+    { role: 'user', content: 'continue' },
+  ];
+  const onArtifact = vi.fn();
+  const result = await compactInTurnMessages({ messages: history, force: true, estimateInput,
+    workspaceDir, contextWindow: config.contextWindow, modelClient: { config, complete: vi.fn() }, onArtifact });
+  expect(result).toMatchObject({ method: 'mask', maskedCount: 1 });
+  expect(result.messages[1]).toBe(history[1]);
+  expect(result.messages[2].content).toBe('[观测已折叠，run_command(build) -> read_file ' + pointer +
+    ' | exit=2 | 线索: ENOENT missing file]');
+  expect(result.messages[3]).toBe(history[3]);
+  expect(onArtifact).not.toHaveBeenCalled();
+});
+
 async function verifyPairs(view: ChatMessage[], original: ChatMessage[], paths: string[]) {
   expect(new Set(paths).size).toBe(pairs);
   expect(view).toHaveLength(original.length);
