@@ -33,15 +33,20 @@ const IGNORED_FS = new Set(['.git', 'node_modules', 'dist', '.cache']);
 export function normalizeCloudHttpUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^wss?:\/\//i.test(trimmed)) {
-    return trimmed.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/ws\/node$/i, '');
-  }
-  return `http://${trimmed}`;
+  const http = trimmed.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
+  const base = /^https?:\/\//i.test(http) ? http : 'http://' + http;
+  // Match only the path, leaving a hostname such as "ws" intact.
+  return base.replace(/^(https?:\/\/[^/]+(?:\/.*)?)\/ws\/node$/i, '$1').replace(/\/+$/, '');
+}
+
+function sanitizeError(message: string, token: string): string {
+  const safe = token ? message.replaceAll(token, '[redacted]') : message;
+  return safe.replace(/(\bBearer\s+|\btoken\s*=\s*)[^\s&,;]+/gi, '$1[redacted]');
 }
 
 export function httpUrlToNodeWsUrl(httpUrl: string): string {
   const clean = normalizeCloudHttpUrl(httpUrl);
+  if (!clean) return '';
   const wsBase = clean.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
   return `${wsBase}/ws/node`;
 }
@@ -85,7 +90,7 @@ export class CloudLinkClient {
   getStatus(): CloudLinkStatus {
     return {
       enabled: this.config.enabled,
-      cloudUrl: this.config.cloudUrl,
+      cloudUrl: sanitizeError(this.config.cloudUrl, this.config.token),
       hasToken: Boolean(this.config.token),
       deviceName: this.config.deviceName || this.getSelfNodeInfo().name,
       state: this.state,
@@ -130,7 +135,7 @@ export class CloudLinkClient {
     this.state = 'disconnected';
   }
 
-  private disconnectSocket(): void {
+  private disconnectSocket(closeCode?: number): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -141,8 +146,12 @@ export class CloudLinkClient {
       socketAbort.abort();
       this.lastDisconnectedAt = new Date().toISOString();
       if (socket.readyState === WebSocket.CONNECTING) socket.terminate();
-      else socket.close();
+      else socket.close(closeCode);
     }
+  }
+
+  private errorMessage(err: unknown): string {
+    return sanitizeError(err instanceof Error ? err.message : String(err), this.config.token);
   }
 
   private scheduleReconnect(): void {
@@ -156,6 +165,7 @@ export class CloudLinkClient {
       this.reconnectCount++;
       this.connectNow();
     }, delay);
+    this.reconnectTimer.unref?.();
   }
 
   private connectNow(): void {
@@ -170,7 +180,7 @@ export class CloudLinkClient {
       socket = new WebSocket(wsUrl, { handshakeTimeout: 15_000 });
     } catch (err) {
       this.state = 'error';
-      this.lastError = err instanceof Error ? err.message : String(err);
+      this.lastError = this.errorMessage(err);
       this.scheduleReconnect();
       return;
     }
@@ -216,6 +226,7 @@ export class CloudLinkClient {
         };
         socket.send(JSON.stringify(hb));
       }, this.timing.heartbeatMs ?? 15_000);
+      heartbeat.unref?.();
       socketAbort.signal.addEventListener('abort', () => clearInterval(heartbeat), { once: true });
     });
 
@@ -232,7 +243,7 @@ export class CloudLinkClient {
       void this.handleMessage(socket, msg, socketAbort.signal, browserScope).catch(err => {
         if (socketAbort.signal.aborted) return;
         this.state = 'error';
-        this.lastError = err instanceof Error ? err.message : String(err);
+        this.lastError = this.errorMessage(err);
         socketAbort.abort();
         socket.terminate();
       });
@@ -241,7 +252,7 @@ export class CloudLinkClient {
     socket.on('error', (err) => {
       if (this.connection?.socket !== socket) return;
       this.state = 'error';
-      this.lastError = err instanceof Error ? err.message : String(err);
+      this.lastError = this.errorMessage(err);
     });
 
     socket.on('close', (code, reasonBuf) => {
@@ -251,7 +262,7 @@ export class CloudLinkClient {
       this.lastDisconnectedAt = new Date().toISOString();
       if (code === 1008) {
         this.state = 'error';
-        this.lastError = `认证失败（Token 不匹配）: ${reasonBuf.toString('utf8') || 'Unauthorized'}`;
+        this.lastError = this.errorMessage(`认证失败（Token 不匹配）: ${reasonBuf.toString('utf8') || 'Unauthorized'}`);
         return; // Don't loop aggressively on bad token
       }
       if (this.state !== 'error') {
@@ -303,8 +314,10 @@ export class CloudLinkClient {
     if (msg.type === 'node.registered') {
       if (!msg.ok) {
         this.state = 'error';
-        this.lastError = msg.error ?? '云端拒绝注册';
-        socket.close(1008, this.lastError);
+        this.lastError = this.errorMessage(msg.error ?? '云端拒绝注册');
+        // Detach before closing so an abnormal close cannot retry rejected credentials.
+        // Never echo untrusted text into the size-limited WebSocket close frame.
+        this.disconnectSocket(1008);
         return;
       }
       this.state = 'connected';
@@ -333,7 +346,7 @@ export class CloudLinkClient {
           type: 'remote.ack',
           requestId: msg.requestId,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: this.errorMessage(err),
         };
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
       }
@@ -381,7 +394,7 @@ export class CloudLinkClient {
           type: 'remote.ack',
           requestId: msg.requestId,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: this.errorMessage(err),
         };
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
       }
@@ -407,7 +420,7 @@ export class CloudLinkClient {
           type: 'remote.ack',
           requestId: msg.requestId,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: this.errorMessage(err),
         };
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
       }
@@ -429,7 +442,7 @@ export class CloudLinkClient {
           type: 'remote.ack',
           requestId: msg.requestId,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: this.errorMessage(err),
         };
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
       }
@@ -452,7 +465,7 @@ export class CloudLinkClient {
           type: 'remote.ack',
           requestId: msg.requestId,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: this.errorMessage(err),
         };
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(ack));
       }
