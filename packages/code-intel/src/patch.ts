@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { replaceWorkspaceFile, type CapabilityExecutionContext } from '@harness/kernel';
+import { diagnosticLine, nearestHunk, textFormat, replaceWorkspaceFile, type CapabilityExecutionContext } from '@harness/kernel';
 import { sha256Hex } from '@harness/protocol';
 import { exclusive, filePath, gitPath, readText, relativeFile } from './paths.js';
 
@@ -10,7 +10,8 @@ type Plan = { file: string; rel: string; before?: Buffer; after?: Buffer; mode?:
 
 function parse(diff: string) {
   if (typeof diff !== 'string' || diff.includes('\0')) throw Error('需要不含 NUL 的统一 diff');
-  const lines = diff.replaceAll('\r\n','\n').split('\n');
+  const raw = diff.split('\n');
+  const lines = raw.map(line => line.replace(/\r$/, ''));
   if (lines.at(-1) === '') lines.pop(); // terminator, not a blank context line
   const changes: Change[] = [];
   const names = new Set<string>();
@@ -72,11 +73,12 @@ function parse(diff: string) {
       const a = Number(m[2] ?? 1), b = Number(m[4] ?? 1);
       if ((!a && !b) || (a && !Number(m[1])) || (b && !Number(m[3]))) throw Error('无效区块行号');
       while (before.length < a || after.length < b) {
+        const ending = raw[i]?.endsWith('\r') ? '\r\n' : '\n';
         const line = lines[i++];
         if (line === undefined || (line !== '' && !/^[ +\-]/.test(line))) throw Error('区块行数错误 ' + rel);
         const noEol = lines[i] === '\\ No newline at end of file';
         if (noEol) i++;
-        const text = line.slice(1) + (noEol ? '' : '\n');
+        const text = line.slice(1) + (noEol ? '' : ending);
         if (line[0] === '+') origins.push(replaceAt++);
         else {
           if (line[0] !== '-') {
@@ -98,42 +100,52 @@ function parse(diff: string) {
 }
 
 function transform(change: Change, text: string) {
-  const source: string[] = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const { bom, body, mixed, eol } = textFormat(text);
+  const source: string[] = body.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const out: string[] = [];
   let cursor = 0, drift = 0;
   for (const [number, { start, before, after, origins }] of change.hunks.entries()) {
     let index = start + drift;
-    const matches = (n: number) => n >= cursor && n + before.length <= source.length &&
-      before.every((s,k) => s === source[n+k].replace(/\r\n$/, '\n'));
-    if (!matches(index)) {
-      const location = `${change.rel} hunk ${number + 1} (expected start line ${start + 1})`;
-      const mismatch = (reason: string) => {
-        const expected = before[0]?.replace(/\n$/, '').slice(0, 72) ?? '<insertion>';
-        const nearby = source.slice(Math.max(0, start - 1), start + 2);
-        const actual = nearby.length ? nearby.map(line => line.replace(/\n$/, '').slice(0, 46)).join('\n') : '<EOF>';
-        return Error(`${reason} ${location}: expected: ${expected}\nactual: ${actual}`);
-      };
-      if (!before.length) throw mismatch('插入行号越界');
-      let found = -1;
-      for (let n = cursor; n <= source.length - before.length; n++) {
-        if (!matches(n)) continue;
-        if (found >= 0) throw Error(`区块匹配不唯一 ${location}: matches at lines ${found + 1}, ${n + 1}`);
-        found = n;
+    const location = `${change.rel} hunk ${number + 1} (expected start line ${start + 1})`;
+    const signed = bom && start === 0 && before[0]?.startsWith(bom);
+    if (signed) before[0] = before[0].slice(bom.length);
+    const last = signed ? Math.min(0, source.length - before.length) : source.length - before.length;
+    const normalize = (line: string) => line.replace(/\r\n$/, '\n');
+    const exact = (n: number) => before.every((line, k) => line === source[n + k]);
+    // An exact match at the declared position is authoritative. Relocation
+    // and EOL fallback must each be unique, even at the declared position.
+    if (index < cursor || index > last || !exact(index)) {
+      if (!before.length) throw Error('插入行号越界 ' + location);
+      const hits: number[] = [];
+      for (let n = cursor; n <= last; n++) if (exact(n)) hits.push(n);
+      if (!hits.length) {
+        const wanted = before.map(normalize);
+        // Consumed lines still count toward global normalized ambiguity.
+        for (let n = 0; n <= last; n++) {
+          if (wanted.every((line, k) => line === normalize(source[n + k]))) hits.push(n);
+        }
       }
-      if (found < 0) throw mismatch('找不到匹配区块');
-      index = found;
+      if (hits.length > 1) throw Error(`区块匹配不唯一 (Ambiguous) ${location}: matches at lines ${hits.map(n => n + 1).join(', ')}`);
+      if (!hits.length || hits[0] < cursor) {
+        const { label, snippet } = nearestHunk(source, before.join(''), index);
+        const expected = diagnosticLine(before[0]);
+        throw Error(`找不到匹配区块 ${location}: expected: ${expected}\nactual: ${snippet}\n${label}`);
+      }
+      index = hits[0];
       drift = index - start;
     }
     out.push(source.slice(cursor,index).join(''));
     for (const [k, value] of after.entries()) {
       const anchor = source[index + origins[k]] ?? source[index - 1];
-      out.push(anchor?.endsWith('\r\n') ? value.replace(/\n$/, '\r\n') : value);
+      const ending = mixed && anchor?.endsWith('\n') ? (anchor.endsWith('\r\n') ? '\r\n' : '\n') : eol;
+      const line = bom && index === 0 && k === 0 ? value.replace(/^\uFEFF/, '') : value;
+      out.push(ending ? line.replace(/\r?\n$/, ending) : line);
     }
     cursor = index + before.length;
   }
   const result = out.join('') + source.slice(cursor).join('');
   if (change.remove && result) throw Error('删除补丁未覆盖全部内容 ' + change.rel);
-  return result;
+  return bom + result;
 }
 
 async function commit(plan: Plan, reverse: boolean) {

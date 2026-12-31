@@ -4,7 +4,7 @@
 
 ## 代码修改与诊断
 
-- apply_patch 的 patch 参数使用 unified diff，含 ---、+++ 以及 @@ 区块，增删文件用 /dev/null。仅处理 UTF-8 普通文件，禁止路径越界、符号链接、重命名和重复文件。最多 100 个文件，补丁不超过 2 MB，原文件单个不超过 4 MiB、合计不超过 32 MiB。
+- apply_patch 的 patch 参数使用 unified diff，含 ---、+++ 以及 @@ 区块，增删文件用 /dev/null。仅处理 UTF-8 普通文件，禁止路径越界、符号链接和重复路径。保留 BOM 和换行风格。优先按行号精确匹配，漂移或 LF/CRLF 等价匹配必须唯一。候选行仅用于诊断。
 - 先检查所有文件。行号漂移时要求完整旧内容唯一匹配。发布时校验旧内容并逐个替换，结束后读回校验。执行失败逆序补偿。并发冲突会报告回滚不完整，保留外部修改。进程崩溃或断电不具备跨文件事务保证。
 - 启用工作区归因后，运行时通过 onAccess 和 WorkspaceStore.trackFile 记录补丁与还原操作。写入、编辑和补丁成功时附带 lsp 结果。
 - LSP 从运行节点 PATH 查找 typescript-language-server --stdio（TS/JS）、pyright-langserver --stdio（Python，未找到时尝试 pylsp）、gopls（Go）和 rust-analyzer（Rust）。按需启动，结束后关闭。只在可信开发环境使用这些本机程序。缺少服务时工具返回 available=false 及 reason。位置使用从 1 开始的行号和 UTF-16 列号。每批最多检查 4 个文件，最多返回每文件 200 个诊断或位置。LanguageService.diagnostics 保留数组接口，需检查可用性时使用 inspect。

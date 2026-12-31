@@ -1,3 +1,4 @@
+import { nearestHunk, textFormat } from '../text-edit.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '@harness/protocol';
@@ -10,59 +11,27 @@ import { computeStructuredDiff, makeCoreContract, safeResolveReal } from './shar
 const DEFAULT_PAGE_CHARS = 64_000;
 const DEFAULT_PAGE_LINES = 800;
 
-function editHint(text: string, target: string): string {
-  const lines = text.split(/\r?\n/);
-  const snippet = (at: number) => lines.slice(Math.max(0, at - 1), at + 2)
-    .map(line => line.slice(0, 79)).join('\n');
-  const compact = (line: string) => line.replace(/\s+/g, '');
-  const wanted = target.trim().split(/\r?\n/);
-  const normalized = lines.map(compact);
-  const offset = ('\n' + normalized.join('\n') + '\n').indexOf('\n' + wanted.map(compact).join('\n') + '\n');
-  if (offset >= 0) {
-    let at = 0, pos = 0;
-    while (pos < offset) pos += normalized[at++].length + 1;
-    return `indentation/whitespace mismatch near line ${at + 1}:\n${snippet(at)}`;
-  }
-
-  // Rank by shared character pairs so a typo in the middle still gives a useful location.
-  const longest = wanted.map(line => line.trim()).reduce((a, b) => a.length >= b.length ? a : b);
-  const anchor = compact(longest).toLowerCase();
-  const pairs = new Set<string>();
-  for (let i = 1; i < anchor.length; i++) pairs.add(anchor.slice(i - 1, i + 1));
-  let best = -1;
-  const candidates: number[] = [];
-  for (let n = 0; n < normalized.length; n++) {
-    const line = normalized[n].toLowerCase();
-    const shared = new Set<string>();
-    for (let i = 1; i < line.length; i++) {
-      const pair = line.slice(i - 1, i + 1);
-      if (pairs.has(pair)) shared.add(pair);
-    }
-    const score = line === anchor ? 2 : line.includes(anchor) ? 1 : shared.size / (line.length + anchor.length);
-    if (score > best) {
-      best = score;
-      candidates.length = 0;
-    }
-    if (score === best && candidates.length < 3) candidates.push(n + 1);
-  }
-  return `nearest candidate line${candidates.length > 1 ? 's' : ''} ${candidates.join(', ')}:\n` +
-    snippet(candidates[0] - 1);
-}
-
-function editText(rel: string, existingStr: string, targetText: string, replacement: string) {
-  const crlf = existingStr.includes('\r\n');
+function editText(rel: string, raw: string, targetText: string, replacement: string) {
+  const { bom, body: existingStr, mixed, eol } = textFormat(raw);
+  const signed = bom && targetText.startsWith(bom);
+  if (signed) targetText = targetText.slice(bom.length);
+  if (!targetText) throw new Error('Cannot edit the UTF-8 BOM');
   let text = existingStr, target = targetText;
-  if (!existingStr.includes(targetText) && (crlf || targetText.includes('\r\n'))) {
+  let first = signed ? (text.startsWith(target) ? 0 : -1) : text.indexOf(target);
+  if (first < 0 && (existingStr.includes('\r\n') || targetText.includes('\r\n'))) {
     text = existingStr.replaceAll('\r\n', '\n');
     target = targetText.replaceAll('\r\n', '\n');
+    first = signed ? (text.startsWith(target) ? 0 : -1) : text.indexOf(target);
   }
-  const first = text.indexOf(target);
-  if (first < 0) throw new Error(`Target not found in ${rel}: ${editHint(text, target)}`);
+  if (first < 0) {
+    const { label, snippet } = nearestHunk(text.split(/\r?\n/), target);
+    throw new Error(`Target not found in ${rel}: ${label}:\n${snippet}`);
+  }
   let count = 1;
   const positions = [first];
-  for (let pos = text.indexOf(target, first + 1); pos >= 0; pos = text.indexOf(target, pos + 1)) {
+  for (let pos = signed ? -1 : text.indexOf(target, first + 1); pos >= 0; pos = text.indexOf(target, pos + 1)) {
     count++;
-    if (count <= 10) positions.push(pos);
+    positions.push(pos);
   }
   if (count > 1) {
     let line = 1, cursor = 0;
@@ -70,8 +39,10 @@ function editText(rel: string, existingStr: string, targetText: string, replacem
       while (cursor < pos) if (text[cursor++] === '\n') line++;
       return line;
     });
-    throw new Error(`Ambiguous edit in ${rel}: found ${count} occurrences at lines ${lines.join(', ')}` +
-      (count > 10 ? ', ...' : '') + '. Include more surrounding context. The target must be unique.');
+    // Keep the M1 ten-location summary and include every remaining hit below.
+    throw new Error(`Ambiguous edit in ${rel}: found ${count} occurrences at lines ${lines.slice(0, 10).join(', ')}` +
+      (count > 10 ? ', ...' : '') + '. Include more surrounding context. The target must be unique.' +
+      (count > 10 ? ' Remaining lines: ' + lines.slice(10).join(', ') : ''));
   }
 
   // Map the normalized range back to the original so unrelated mixed endings stay intact.
@@ -85,8 +56,13 @@ function editText(rel: string, existingStr: string, targetText: string, replacem
     // An exact leading LF can still be the second half of a CRLF.
     start--;
   }
-  const insert = replacement.replace(/\r?\n/g, crlf ? '\r\n' : '\n');
-  return existingStr.slice(0, start) + insert + existingStr.slice(end);
+  if (bom && start === 0 && replacement.startsWith(bom)) replacement = replacement.slice(bom.length);
+  // Reuse the replaced delimiters in order in a mixed file. Extra
+  // replacement lines use the dominant ending, or the supplied one on ties.
+  const endings = mixed ? existingStr.slice(start, end).match(/\r?\n/g) : null;
+  let next = 0;
+  const insert = replacement.replace(/\r?\n/g, supplied => endings?.[next++] ?? eol ?? supplied);
+  return bom + existingStr.slice(0, start) + insert + existingStr.slice(end);
 }
 
 async function resolveFsPath(workspaceDir: string, targetPath: string, allowOutside?: boolean): Promise<string> {
@@ -181,7 +157,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           exposure: 'core',
           pluginId,
           effectClass: 'read_only',
-          description: '分页读 UTF-8，行列从 1 起，含末行。默认 800 行，用 nextStartLine/nextStartColumn 续读。',
+          description: '分页读 UTF-8，跳过开头 BOM，行列从 1 起，含末行。默认 800 行，用 nextStartLine/nextStartColumn 续读。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -211,6 +187,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           const scan = await scanText(target, (value, n) => {
             if (full || n < start || n > requestedEnd) return;
             if (n === start && column > value.length + 1) throw new Error('Invalid read range');
+            if (n === 1) value = value.replace(/^\uFEFF/, '');
             const line = n === start ? value.slice(column - 1) : value;
             if (n > start && page.length + 1 + line.length > budget) {
               full = true;
@@ -336,7 +313,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           exposure: 'core',
           pluginId,
           effectClass: 'compensatable',
-          description: '替换唯一匹配的 UTF-8 片段。兼容 LF/CRLF，保留文件换行风格。可指定版本，冲突时按提示行号重读。',
+          description: '替换唯一匹配的 UTF-8 片段。精确优先，仅允许唯一 LF/CRLF 等价匹配。保留 BOM 和主换行符，失败提示候选行。可指定版本，冲突时按提示行号重读。',
           inputSchema: {
             type: 'object',
             properties: {

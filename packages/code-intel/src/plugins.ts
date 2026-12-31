@@ -50,7 +50,7 @@ export function createPatchPlugin(setup?:Setup):KernelPlugin {
   return {id:'core:patch',name:'多文件补丁',setup(kernel,scope) {
     setup?.(scope);
     register(kernel,scope,'core:patch')('apply_patch',
-      '应用 UTF-8 统一 diff，使用 --- a/path、+++ b/path、@@ 行号区块，新增或删除用 /dev/null。允许唯一上下文漂移，失败回滚。支持空文件、Git 引号路径及重命名和复制头，忽略模式变更。',
+      '应用 UTF-8 统一 diff，使用 --- a/path、+++ b/path、@@ 行号区块，新增或删除用 /dev/null。精确优先，漂移或 LF/CRLF 等价匹配须唯一。保留 BOM 和换行风格，失配提示候选行，失败回滚。支持空文件、Git 引号路径及重命名和复制头，忽略模式变更。',
       {patch:text},['patch'],(a,c)=>applyPatch(c.workspaceDir,a.patch as string,c),true);
   }};
 }
