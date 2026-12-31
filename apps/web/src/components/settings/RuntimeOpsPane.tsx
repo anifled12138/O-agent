@@ -1,6 +1,6 @@
 import { LoadStatus } from '../LoadStatus';
-import { type DomainState } from '../../services/httpClient';
-import { useCallback, useEffect, useState } from 'react';
+import { type DomainResult, type DomainState } from '../../services/httpClient';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
@@ -20,6 +20,7 @@ import {
   runtimeStrategiesApi,
   type ApprovalSettingsView,
   type RuntimeStrategiesSnapshot,
+  type V5Diagnostics,
 } from '../../services/platformApi';
 import { copyTextToClipboard } from '../../utils/clipboard';
 
@@ -42,9 +43,39 @@ export function RuntimeOpsPane({
   const [switchingStrategy, setSwitchingStrategy] = useState<string | null>(null);
   const [approvalSettings, setApprovalSettings] = useState<ApprovalSettingsView | null>(null);
   const [savingApproval, setSavingApproval] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<DomainResult<V5Diagnostics | null>>();
+  const [reconciling, setReconciling] = useState(false);
+  const diagnosticRequest = useRef(0);
+  const refreshDiagnostics = useCallback(async () => {
+    const request = ++diagnosticRequest.current;
+    const result = await opsApi.getV5Diagnostics();
+    if (request === diagnosticRequest.current) setDiagnostics(result);
+    return result;
+  }, []);
+
+  async function reconcile() {
+    setReconciling(true);
+    try {
+      const { pendingHumanApprovalCount } = await opsApi.reconcileEvolution();
+      const result = await refreshDiagnostics();
+      if (result.source !== 'live' || !result.data || result.data.unavailableTables.includes('evolution_inbox')) {
+        onToast('无法核实待审核建议数量，请刷新诊断', true);
+      } else if (result.data.evolutionInboxPending !== pendingHumanApprovalCount) {
+        onToast('待审核数量已变化，请查看最新诊断', true);
+      } else {
+        onToast(pendingHumanApprovalCount ? `仍有 ${pendingHumanApprovalCount} 条建议需要人工审核` : '已核实，暂无待审核建议');
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '整理建议失败', true);
+      await refreshDiagnostics();
+    } finally {
+      setReconciling(false);
+    }
+  }
 
   const loadAll = useCallback(async () => {
     setLoading(true);
+    void refreshDiagnostics();
     try {
       const [mRes, lRes, rsRes, apRes] = await Promise.all([
         opsApi.getMetrics(),
@@ -63,7 +94,7 @@ export function RuntimeOpsPane({
     } finally {
       setLoading(false);
     }
-  }, [levelFilter, moduleFilter]);
+  }, [levelFilter, moduleFilter, refreshDiagnostics]);
 
   async function handleToggleVaultProtection() {
     if (!approvalSettings) return;
@@ -150,6 +181,11 @@ export function RuntimeOpsPane({
           </button>
         </div>
       </div>
+
+      <LoadStatus label="V5 运行态诊断" state={diagnostics} retry={loadAll} />
+      {diagnostics?.data && (
+        <V5DiagnosticsCard data={diagnostics.data} busy={reconciling} reconcile={reconcile} />
+      )}
 
       <LoadStatus label="审批设置" state={approvalState} retry={loadAll} />
       {approvalSettings && (
@@ -440,5 +476,52 @@ export function RuntimeOpsPane({
         </div>
       </section>
     </div>
+  );
+}
+
+function V5DiagnosticsCard({ data, busy, reconcile }: {
+  data: V5Diagnostics;
+  busy: boolean;
+  reconcile: () => Promise<void>;
+}) {
+  const { evolutionInboxPending: pending, immunityCards: cards, compactionCheckpoints: checkpoints,
+    pluginBindings: plugins, recentHookErrors: errors, unavailableTables } = data;
+  const available = (table: string) => !unavailableTables.includes(table);
+  return (
+    <section aria-label="V5 运行态诊断" className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 divide-y divide-zinc-100 dark:divide-zinc-800 tabular-nums">
+      <h3 className="px-4 py-3 font-semibold text-zinc-900 dark:text-zinc-100">V5 运行态诊断</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+        <span>待整理进化建议 <strong>{available('evolution_inbox') ? pending : '不可用'}</strong></span>
+        {available('evolution_inbox') && pending > 0 && (
+          <button type="button" disabled={busy} onClick={() => void reconcile()}
+            className="rounded-lg bg-zinc-900 px-3 py-1.5 text-white dark:bg-zinc-100 dark:text-zinc-900 disabled:opacity-50">
+            {busy ? '正在整理并核实...' : '一键整理待审核建议'}
+          </button>
+        )}
+      </div>
+      <dl className="grid gap-3 px-4 py-3 sm:grid-cols-2">
+        <div>
+          <dt className="mb-1 text-zinc-500 dark:text-zinc-400">免疫卡片</dt>
+          <dd>{available('immunity_cards') ? `活跃 ${cards.active} / 候选 ${cards.candidate} / 已弃用 ${cards.deprecated}` : '不可用'}</dd>
+        </div>
+        <div>
+          <dt className="mb-1 text-zinc-500 dark:text-zinc-400">压缩检查点</dt>
+          <dd>{available('turns') ? `${checkpoints.count} 个 / 最大 ${checkpoints.maxBytes.toLocaleString()} 字节 / 共 ${checkpoints.totalBytes.toLocaleString()} 字节` : '不可用'}</dd>
+        </div>
+        <div className="sm:col-span-2">
+          <dt className="mb-1 text-zinc-500 dark:text-zinc-400">插件覆盖与健康状态</dt>
+          <dd>自定义覆盖 {available('plugin_bindings') ? plugins.systemOverrides : '不可用'} / 有降级记录的插件 {available('plugin_health_events') ? plugins.degradedPlugins : '不可用'}</dd>
+        </div>
+      </dl>
+      <details className="px-4 py-3">
+        <summary className="cursor-pointer">最近 Hook 错误 {available('ops_error_logs') ? errors.total : '不可用'}</summary>
+        {errors.topFingerprints.map(group => (
+          <div key={group.message} className="mt-2 space-y-1">
+            <p className="break-all font-mono">{group.message}</p>
+            <p className="text-zinc-500 dark:text-zinc-400">{group.count} 次 {group.latestAt && ` / 最近一次 ${new Date(group.latestAt).toLocaleString()}`}</p>
+          </div>
+        ))}
+      </details>
+    </section>
   );
 }

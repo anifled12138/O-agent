@@ -6,6 +6,7 @@ import type { DeliveryQueue } from '../plugins/extensions/track10-ops.js';
 import { required, saveChannel } from '../ops/notifier.js';
 import { TriggerService } from '../ops/webhooks.js';
 import { metrics, recycle } from '../ops/metrics.js';
+import { collectV5Diagnostics } from '../ops/v5-diagnostics.js';
 import { Backups, rotate } from '../ops/migration.js';
 
 async function read(c: Context, max = 256 * 1024) {
@@ -193,6 +194,7 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
     return c.body(events.map(event => JSON.stringify(event) + '\n').join(''));
   });
 
+  routes.get(`${base}/v5-diagnostics`, c => c.json(collectV5Diagnostics(ops.db)));
   routes.get(`${base}/metrics`, async c => c.json(await metrics(ctx)));
   routes.get(`${base}/logs`, c => {
     const level = c.req.query('level');

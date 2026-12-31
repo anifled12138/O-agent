@@ -230,7 +230,23 @@ export interface SaveInboundTriggerInput {
   debounceMs?: number;
 }
 
+export interface V5Diagnostics {
+  evolutionInboxPending: number;
+  immunityCards: { active: number; candidate: number; deprecated: number };
+  compactionCheckpoints: { count: number; totalBytes: number; maxBytes: number };
+  pluginBindings: { systemOverrides: number; degradedPlugins: number };
+  recentHookErrors: { total: number; topFingerprints: { message: string; count: number; latestAt: string }[] };
+  unavailableTables: string[];
+  warnings: string[];
+}
+
 export const opsApi = {
+  getV5Diagnostics() {
+    return fetchDomain(() => apiFetch<V5Diagnostics>('/api/v2/ops/v5-diagnostics'), null);
+  },
+  reconcileEvolution() {
+    return apiFetch<{ pendingHumanApprovalCount: number }>('/api/v2/evolution/reconcile', { method: 'POST' });
+  },
   async listChannels(): Promise<DomainResult<NotificationChannelView[]>> {
     return fetchDomain(
       async () => {
