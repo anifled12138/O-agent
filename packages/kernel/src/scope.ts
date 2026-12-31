@@ -1,6 +1,7 @@
 import { newId } from '@harness/protocol';
 
 export type Disposer = () => void | Promise<void>;
+type DisposalResult = { disposedCount: number; errors: string[] };
 
 /**
  * Spatio-Temporal Disposable Scope.
@@ -13,6 +14,7 @@ export class Scope {
   private readonly disposers: Array<{ label: string; fn: Disposer }> = [];
   private readonly children = new Set<Scope>();
   private disposed = false;
+  private disposing?: Promise<DisposalResult>;
   private readonly drains: Disposer[] = [];
 
   /** Stop admitting new work before resources used by in-flight callbacks are reclaimed. */
@@ -25,6 +27,9 @@ export class Scope {
     public readonly name: string,
     public readonly parent?: Scope,
   ) {
+    if (parent?.isDisposed) {
+      throw new Error(`Cannot attach child scope "${name}" to disposed parent "${parent.name}"`);
+    }
     this.id = newId('scp');
     if (parent) {
       parent.children.add(this);
@@ -55,12 +60,27 @@ export class Scope {
     return new Scope(name, this);
   }
 
-  /** Dispose children first, then unwind own disposers in strict LIFO order. */
-  async dispose(): Promise<{ disposedCount: number; errors: string[] }> {
+  /** Drain, dispose children in reverse order, then unwind effects in LIFO order.
+   * Concurrent callers wait for cleanup. Only the first receives counts and errors.
+   */
+  async dispose(): Promise<DisposalResult> {
     if (this.disposed) {
+      if (this.disposing) await this.disposing;
       return { disposedCount: 0, errors: [] };
     }
     this.disposed = true;
+    // Publish the promise before any synchronous cleanup callback can reenter dispose().
+    let resolve!: (result: Promise<DisposalResult>) => void;
+    this.disposing = new Promise<DisposalResult>(settle => { resolve = settle; });
+    try {
+      resolve(this.disposeResources());
+      return await this.disposing;
+    } finally {
+      this.disposing = undefined;
+    }
+  }
+
+  private async disposeResources(): Promise<DisposalResult> {
     const errors: string[] = [];
     let disposedCount = 0;
 
