@@ -1,5 +1,6 @@
 import { html } from 'hono/html';
 import { Hono, type Context } from 'hono';
+import { workspaceCAS } from '@harness/dag';
 import type { ServerRouteContext } from './context.js';
 import { OpsError } from '../store-ops.js';
 import { verifyActivePromises } from '../goal-promises.js';
@@ -112,6 +113,16 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
         !(ctx.config.authToken && ctx.isValidAuthToken(c.req.header('authorization')?.replace(/^Bearer\s+/i,''))))
       throw new OpsError(403,'请使用同源管理页面');
     await next();
+  });
+  routes.get(base + '/cas-stats', async c => c.json({ stats: await workspaceCAS().stats() }));
+  routes.post(base + '/cas/prune-temps', async c => {
+    const { minAgeMs } = await body(c);
+    if (minAgeMs !== undefined && (typeof minAgeMs !== 'number' || !Number.isFinite(minAgeMs) || minAgeMs < 0))
+      throw new OpsError(400, 'minAgeMs must be a finite non-negative number');
+    const cas = workspaceCAS();
+    const pruned = await cas.pruneOrphanTemps(minAgeMs);
+    const stats = await cas.stats();
+    return c.json({ ok: true, ...pruned, stats });
   });
   routes.get(base + '/promises', c => c.json({ promises: ops.listPromises(c.req.query('sessionId')) }));
   routes.post(base + '/promises/:id/cancel', c => c.json({ promise: ops.cancelPromise(c.req.param('id')!) }));
