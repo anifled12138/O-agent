@@ -15,10 +15,20 @@ function outline(rel:string, text:string) {
 
 const scriptExts = ['.ts','.tsx','.mts','.js','.jsx','.mjs','.cjs','.cts'];
 function scriptTarget(files:Map<string,Outline>, base:string) {
-  const stem = base.replace(/\.(?:js|jsx|mjs|cjs)$/,'');
-  const extensions = base.endsWith('.mjs') ? ['.mts','.mjs'] : base.endsWith('.cjs') ? ['.cts','.cjs'] : scriptExts;
-  return [base,...extensions.map(ext=>stem+ext),...scriptExts.map(ext=>base+'/index'+ext)]
-    .find(file=>files.has(file));
+  const normalized = path.normalize(base).replace(/\/+$/, '') || '.';
+  // An explicit directory import must not resolve to a sibling file like utils.ts.
+  if (!base.endsWith('/') && normalized !== '.') {
+    if (files.has(normalized)) return normalized;
+    const stem = normalized.replace(/\.(?:js|jsx|mjs|cjs)$/,'');
+    const extensions = normalized.endsWith('.mjs') ? ['.mts','.mjs'] : normalized.endsWith('.cjs') ? ['.cts','.cjs'] : scriptExts;
+    for (const ext of extensions) {
+      if (files.has(stem+ext)) return stem+ext;
+    }
+  }
+  for (const ext of scriptExts) {
+    const index = path.join(normalized,'index'+ext);
+    if (files.has(index)) return index;
+  }
 }
 
 function pythonTarget(files:Map<string,Outline>, dir:string, spec:string) {
