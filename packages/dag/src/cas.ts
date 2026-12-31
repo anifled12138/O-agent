@@ -83,6 +83,12 @@ function ignoreRules(prefix: string, content: string): IgnoreRule[] {
 const workers = Number(process.env.UV_THREADPOOL_SIZE) || 4;
 const ioWidth = Math.max(1, Math.min(availableParallelism(), workers));
 
+// A concurrent put can unlink its staging file between listing and inspection.
+function allowMissing(error: NodeJS.ErrnoException) {
+  if (error.code !== 'ENOENT') throw error;
+  return undefined;
+}
+
 export class WorkspaceCAS {
   private readonly index = new Map<string, { fingerprint: string; hash: string; objectStamp: string }>();
   constructor(readonly dir: string, private readonly cacheEntries?: number) {
@@ -132,10 +138,65 @@ export class WorkspaceCAS {
     return hash;
   }
 
+  private async *storageFiles(pattern: RegExp) {
+    const root = path.resolve(this.dir);
+    if (!(await fs.lstat(root).catch(allowMissing))?.isDirectory()) return;
+    for (const shard of await fs.readdir(root, { withFileTypes: true })) {
+      // put stores SHA-256 hex digests under their first byte.
+      if (!shard.isDirectory() || !/^[a-f0-9]{2}$/i.test(shard.name)) continue;
+      const dir = path.join(root, shard.name);
+      for (const name of await fs.readdir(dir)) {
+        if (!pattern.test(name) || !name.toLowerCase().startsWith(shard.name.toLowerCase())) continue;
+        const file = path.join(dir, name);
+        const stat = await fs.lstat(file).catch(allowMissing);
+        if (stat?.isFile()) yield { file, name, stat };
+      }
+    }
+  }
+
+  /** Logical bytes by filename, including staging files from in-progress puts. */
+  async stats() {
+    const result = { objectCount: 0, totalBytes: 0, orphanTempCount: 0, orphanTempBytes: 0 };
+    for await (const { stat, name } of this.storageFiles(/^[a-f0-9]{64}(?:\..*)?$/is)) {
+      if (name.includes('.')) {
+        result.orphanTempCount++;
+        result.orphanTempBytes += stat.size;
+      } else {
+        result.objectCount++;
+        result.totalBytes += stat.size;
+      }
+    }
+    return result;
+  }
+
+  /** Allow active puts a one-minute grace period by default. Bytes are logical file sizes. */
+  async pruneOrphanTemps(minAgeMs = 60_000) {
+    if (!Number.isFinite(minAgeMs) || minAgeMs < 0)
+      throw new RangeError('minAgeMs must be a finite non-negative number');
+    const cutoff = Date.now() - minAgeMs;
+    const result = { removedCount: 0, freedBytes: 0 };
+    // Filter before lstat so cleanup doesn't query metadata for every committed object.
+    for await (const { file, stat } of this.storageFiles(/^[a-f0-9]{64}\.[0-9a-f-]{8,}$/i)) {
+      if (stat.mtimeMs >= cutoff) continue;
+      try {
+        await fs.unlink(file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      result.removedCount++;
+      result.freedBytes += stat.size;
+    }
+    return result;
+  }
+
   async capture(root: string, fresh = false): Promise<WorkspaceManifest> {
     await fs.mkdir(root, { recursive: true });
     const real = await fs.realpath(root);
-    const relStore = path.relative(real, path.resolve(this.dir));
+    // Resolve even a missing store through its existing ancestors (junctions and 8.3 aliases).
+    // Native path.relative compares case-insensitively on Windows for both guards.
+    const store = await safeResolveReal(this.dir, '.');
+    const relStore = path.relative(real, store);
     if (!relStore || (!path.isAbsolute(relStore) && relStore.split(path.sep)[0] !== '..'))
       throw new Error('CAS must be outside the workspace');
     const files: Record<string, string> = Object.create(null);
@@ -166,7 +227,7 @@ export class WorkspaceCAS {
         try {
           const file = await workspacePath(real, rel);
           if (entry.isDirectory()) {
-            if (path.resolve(this.dir) === file) throw new Error('CAS inside workspace');
+            if (!path.relative(store, file)) throw new Error('CAS inside workspace');
             await walk(file, rel + '/', rules);
           } else if (entry.isFile()) {
             const fingerprint = await this.stamp(file);
