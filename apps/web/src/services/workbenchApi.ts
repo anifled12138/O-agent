@@ -19,8 +19,61 @@ import type {
   SubagentRoleProfile,
   SubagentTaskView,
 } from '@harness/api-contracts';
-import { apiFetch, fetchDomain, getDomain, type DomainResult } from './httpClient';
+import { ApiError, apiFetch, fetchDomain, getAuthToken, getDomain, type DomainResult } from './httpClient';
 import type { ChatSession, PlanStep } from '../api';
+
+export interface CheckpointFileChange {
+  path: string;
+  kind: 'modified' | 'added_since_checkpoint' | 'deleted_since_checkpoint';
+}
+
+export interface CheckpointFilesPreview {
+  ok: true;
+  checkpointId: string;
+  createdAt: string;
+  workspaceTreeHash: string;
+  snapshotFileCount: number;
+  changes: CheckpointFileChange[];
+}
+
+export interface RollbackSelectedPathsResult {
+  ok: boolean;
+  status: 'restored' | 'conflict';
+  checkpointId?: string;
+  error?: string;
+  conflicts: string[];
+  restoredPaths: string[];
+  removedPaths: string[];
+  preservedCount: number;
+  verifiedDigests: Record<string, string | null>;
+}
+
+const checkpointPath = (sessionId: string, checkpointId: string) =>
+  `/api/v2/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}`;
+
+export function previewCheckpointFiles(sessionId: string, checkpointId: string): Promise<CheckpointFilesPreview> {
+  return apiFetch<CheckpointFilesPreview>(`${checkpointPath(sessionId, checkpointId)}/files`);
+}
+
+export async function rollbackCheckpointPaths(
+  sessionId: string, checkpointId: string, paths: string[], force?: boolean,
+): Promise<RollbackSelectedPathsResult> {
+  // authFetch converts non-2xx bodies to a single message, losing the conflict paths.
+  const token = getAuthToken();
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const response = await fetch(`${checkpointPath(sessionId, checkpointId)}/rollback-paths`, {
+    method: 'POST', headers, body: JSON.stringify({ paths, force }),
+  });
+  const result: RollbackSelectedPathsResult = await response.json();
+  if (response.status === 409 && result.ok === false && result.status === 'conflict' &&
+      Array.isArray(result.conflicts) && result.conflicts.length) return result;
+  if (!response.ok || !result.ok || result.status !== 'restored' || result.checkpointId !== checkpointId ||
+      !paths.every(path => Object.hasOwn(result.verifiedDigests, path))) {
+    throw new ApiError(response.status, result.error || '无法确认所选文件已撤回');
+  }
+  return result;
+}
 
 export interface SessionHandoff {
   goal: string;

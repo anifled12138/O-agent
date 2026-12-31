@@ -17,11 +17,13 @@ import {
   FileText,
   Image as ImageIcon,
   Brain,
+  FileClock,
   AlertTriangle,
 } from 'lucide-react';
 import type { MountedUiPanelView } from '@harness/api-contracts';
 import type { ChatMessageItem, StructuredDiff, ToolCallTrace, UiArtifactPayload } from '../api';
 import { memoryApi } from '../services/workbenchApi';
+import { CheckpointFileUndoPopover } from './CheckpointFileUndoPopover';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { DiffViewer } from './DiffViewer';
 import { UiArtifactCard, type ArtifactAction } from './UiArtifactCard';
@@ -217,10 +219,12 @@ function extractDiff(output: unknown): StructuredDiff | null {
 
 function ActionIconButton({
   label,
+  expanded,
   onClick,
   children,
 }: {
   label: string;
+  expanded?: boolean;
   onClick: () => void;
   children: ReactNode;
 }) {
@@ -229,6 +233,8 @@ function ActionIconButton({
       type="button"
       onClick={onClick}
       aria-label={label}
+      aria-expanded={expanded}
+      title={expanded === undefined ? undefined : label}
       className="relative group/tip inline-flex items-center justify-center p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
     >
       {children}
@@ -736,6 +742,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
 }) {
   const [copied, setCopied] = useState(false);
   const [showThinking, setShowThinking] = useState(false);
+  const [undoOpen, setUndoOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState(message.content);
   const writeGuard = isStreaming && (steeringGuard || hasWriteGuard(message) || message.toolCalls.some(blockedWrite));
@@ -965,6 +972,11 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               <RotateCcw className="w-3.5 h-3.5" />
             </ActionIconButton>
           )}
+          {message.checkpointId && message.sessionId && (
+            <ActionIconButton label="按文件精准撤回" expanded={undoOpen} onClick={() => setUndoOpen(open => !open)}>
+              <FileClock className="w-3.5 h-3.5" />
+            </ActionIconButton>
+          )}
           {onSaveNote && (
             <ActionIconButton label="总结为经验笔记" onClick={onSaveNote}>
               <BookmarkPlus className="w-3.5 h-3.5" />
@@ -979,6 +991,15 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             </span>
           )}
         </div>
+      )}
+      {!isStreaming && undoOpen && message.checkpointId && message.sessionId && (
+        <CheckpointFileUndoPopover
+          key={message.checkpointId}
+          sessionId={message.sessionId}
+          checkpointId={message.checkpointId}
+          onClose={() => setUndoOpen(false)}
+          onToast={pluginCtx?.onToast}
+        />
       )}
     </div>
   );
