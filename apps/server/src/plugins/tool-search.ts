@@ -11,8 +11,20 @@ const keywords: Record<string, string> = {
   manage_plugin: '插件管理 管理插件 plugin management manage plugins',
   recall_memory: '历史记忆 长期记忆 历史事实 历史决策 historical facts decisions preferences memory recall',
   web_fetch: '网页抓取 抓取网页 读取网页 fetch web page url http',
-  browser_control: '浏览器控制 浏览器自动化 browser automation',
+  browser_control: '浏览器控制 浏览器自动化 browser automation 截图 screenshot',
   spawn_subagent: '派生子代理 启动子代理 delegate spawn subagent',
+  web_search: '网页搜索 联网搜索 internet search engine',
+  extract_pdf: '提取文本 PDF 表格 document text tables',
+  read_image: '读图 图片识别 vision OCR',
+  manage_heartbeat: '心跳 定期检查 periodic check',
+  diagnose_capabilities: '能力诊断 故障排查 diagnostics troubleshoot',
+  heal_capability: '修复能力 自愈 repair recovery',
+  manage_promises: '承诺 跟进 commitments follow up',
+  create_automation: '创建自动化 定时任务 schedule recurring task',
+  create_tool: '创建工具 新增工具 build custom tool',
+  update_tool: '更新工具 修改工具 edit existing tool',
+  list_files: '列出文件 目录列表 directory listing',
+  search_code: '搜索代码 源码检索 find source code',
 };
 
 export function createToolSearchPlugin(plugins: () => Iterable<SearchPlugin> = () => []): KernelPlugin {
@@ -34,7 +46,7 @@ export function createToolSearchPlugin(plugins: () => Iterable<SearchPlugin> = (
           required: ['query'],
           additionalProperties: false,
           properties: {
-            query: { type: 'string' },
+            query: { type: 'string', description: '精确工具名优先。空白分隔的词须全部匹配，可跨名称、描述、标签、插件和别名，词尾可加 *。' },
             activate: { type: 'array', items: { type: 'string' }, description: '只激活指定工具名，[] 仅搜索' },
             limit: { type: 'integer', description: '可选，按名称排序后仅返回前 N 项' },
           },
@@ -53,13 +65,15 @@ export function createToolSearchPlugin(plugins: () => Iterable<SearchPlugin> = (
           for (const name of plugin.tools) labels.set(name, [plugin.id, plugin.name]);
         }
         const term = query.endsWith('*') ? query.slice(0, -1) : query;
+        const tokens = term.split(/\s+/).map(token => token.replace(/\*$/, '')).filter(Boolean);
         const exact = tools.find(tool => tool.name.toLowerCase() === query);
         const hits = exact ? [exact] : tools.filter(({ id, name, description, tags }) => {
           const family = name.startsWith('lsp_') ? '语言服务 代码诊断 language server'
             : name.startsWith('git_') ? '版本控制 版本管理 version control' : '';
-          return [id, name, name.replaceAll('_', ' '), description, ...tags, ...tags.map(tag => pluginNames.get(tag) ?? ''),
+          const haystack = [id, name, name.replaceAll('_', ' '), description, ...tags, ...tags.map(tag => pluginNames.get(tag) ?? ''),
             ...(labels.get(name) ?? []),
-            Object.hasOwn(keywords, name) ? keywords[name] : '', family].some(text => text.toLowerCase().includes(term));
+            Object.hasOwn(keywords, name) ? keywords[name] : '', family].join(' ').toLowerCase();
+          return haystack.includes(term) || (tokens.length > 1 && tokens.every(token => haystack.includes(token)));
         });
         // Only an explicit caller preference bounds the result.
         if (args.limit !== undefined && (!Number.isInteger(args.limit) || Number(args.limit) < 1))
