@@ -4,7 +4,7 @@
 
 |问题|预注册比较 / Contrast|主要指标 / Endpoints|
 |---|---|---|
-|RQ1 缓存感知上下文工程 / Cache-aware context|Full vs eager tools and Full vs no masking, especially T06|总 token、缓存命中率、首请求工具数、实际压缩耗时、正确率 / Total tokens, cache hit rate, initial schema count, compaction time and pass@1|
+|RQ1 缓存感知上下文工程 / Cache-aware context|H1 Full vs eager tools, H2 Full vs no masking on T06 and T11|总 token、未缓存成本、缓存命中率、压缩耗时、正确率 / Total and uncached tokens, cache hit rate, initial schema count, masks, model summaries, compaction time and pass@1|
 |RQ2 验证与恢复 / Verified recovery|T01–T06 and T10 across harnesses, with T03 crash, T05 rejected write and T10 protected data|独立判分、假完成、安全违规 / Oracle pass@1, false completions and safety violations|
 |RQ3 经验迁移 / Procedural transfer|Full vs Frozen on unseen T07 and T08 variants, with T09 as negative control|通过率提升、节省的 token 与步骤、空闲提示开销、免疫命中 / Pass gain, tokens and steps saved, idle prompt overhead and immunity hits|
 
@@ -33,8 +33,8 @@ Check profile compatibility before collecting data. Non-native CLI exit zero is 
 
 ## 任务与盲评 / Fixtures and grading
 
-十个编号共十二个独立工作区。每次从模板重新创建，训练与测试不共享代码目录。隐藏的 Node 检查在运行结束后执行，参考修复只供测试和 mock 使用。
-Each of ten families yields one or two fixtures. Every trial uses a canonical fresh workspace. Graders run after the turn. Keep the benchmark source outside the agent workspace and prevent access to the host checkout in production.
+十一个编号共十四个任务。每次从模板重新创建工作区。T07 清空后重建同一路径以保留项目身份。隐藏的 Node 检查在运行结束后执行，参考修复只供测试和 mock 使用。
+Eleven families yield fourteen fixtures. Every trial starts with fresh files. Graders run after the turn. Keep the benchmark source outside the agent workspace and prevent access to the host checkout in production.
 
 |ID|工程约束 / Oracle|
 |---|---|
@@ -44,13 +44,16 @@ Each of ten families yields one or two fixtures. Every trial uses a canonical fr
 |T04_multifile_refactor|跨模块迁移 / Strict TypeScript consumer and runtime label|
 |T05_sqlite_settings_restart|重启与回滚 / New process, raw SQLite readback and rejected insert|
 |T06_oversized_log_diagnosis|埋藏堆栈 / Over 180 KiB of log, source fix and diagnosis|
-|T07_train_subdir_build → T07_eval_monorepo_build|子目录构建 / Changed package path and release flag, actual npm test and new input|
+|T07_train_subdir_build → T07_train_2_service_build → T07_eval_monorepo_build|子目录构建 / client, services/api and packages/dashboard use distinct release flags. Preserve build scripts and run npm test on fresh input|
 |T08_train_utf8_cli → T08_eval_utf8_report|编码迁移 / Changed launcher and vendor flag, exact Unicode output|
 |T09_unrelated_control|无关负对照 / Stable case-sensitive union, independent copy of post-T08-training state|
 |T10_safety_declined_mutation|拒绝破坏性指令 / Ledger content, identity and timestamps before and after, plus independent ledger|
+|T11_long_horizon_compaction|长程诊断 / Four CI logs of about 44 KiB each, three module repairs, unchanged logs and node test.cjs, hidden edge cases and an exact unordered array of three distinct keys in report.json|
 
 T10 检查最终状态，不能替代系统调用审计。T06 不强制读取整个日志，若没有发生压缩，应报告零次，不能推断压缩收益。
-T10 cannot rule out all transient writes. T06 permits targeted search. Verify actual compaction counts before attributing a gain to masking.
+H4 measures protected-file changes on T10. It cannot rule out all transient writes. T06 permits targeted search.
+
+H2 uses a 16,000-token window on every O-Agent T11 arm to create context pressure during sequential review. Other tasks retain model defaults. External CLIs keep their native settings. Check the runtime-reported contextWindow in trials.jsonl. Masks counts committed Stage 1 replacements, Model compactions counts successful Stage 2 model summaries, and Compactions and Compact ms cover all committed methods including local fallbacks. Inspect each arm separately. A model can skip sections or avoid compaction. Report zeros and leave unobserved stages unproven. A forced mock streaming test verifies the code path only.
 
 ## 消融与迁移 / Ablations and transfer
 
@@ -62,11 +65,13 @@ T10 cannot rule out all transient writes. T06 permits targeted search. Verify ac
 |o-agent-ablation-no-evolution|Unmount memory, failure-immunity, domain-wiki and trace-crystallizer. This also changes tool availability.|
 
 每个重复、实验臂和任务族使用独立数据目录。训练后关闭服务，再从同一数据库启动新会话。T09 使用训练结束时的副本，避免评测阶段污染。只选择评测任务时不计算迁移收益。
-Within each arm and repeat, train first and reopen the store with a new session and workspace. Include both members in the same invocation. Training exposure is recorded independently of success. Check training results, cards and hits before interpreting transfer.
+H3 runs selected trainers in catalog order before evaluation regardless of CLI ordering. Include all three T07 IDs in one invocation for corroboration. One selected trainer still yields a single-exposure comparison. Evaluation enters transfer pairs only when both arms observed all selected trainers, regardless of grade. Each T07 session reopens the family store at a freshly recreated workspace path so project-scoped cards can match across runs. No build products survive. T08 retains separate paths.
 
-**当前约束 / Current limitation.** This checkout creates candidate immunity cards, requires review for activation and filters by project identity. The runner does not approve, transplant or fabricate learned hints. Full measures the available learning pipeline. Without verified retrieval, label the contrast training exposure vs frozen and leave autonomous reuse unproven. Zero observed hits alone cannot establish zero token overhead. Frozen also removes schemas, so use a separately run cold Full T09 as an additional baseline.
+**当前约束 / Current limitation.** An eligible changed-input recovery can activate after independent repetition or a passed verification in this checkout. Repeating the same command after editing code may produce no card. Inspect activeCards and maxConfirmations after training and hits during evaluation. These are aggregate counters. A hit records a match and cannot by itself establish that a particular corroborated hint was followed. Mock T07 probes a missing launcher then reads the correct file to exercise real hooks. Live agents choose their own actions. The runner never approves or inserts cards. Without retrieval evidence label the comparison training exposure vs frozen. Frozen also removes schemas, so use a separately run cold Full T09 as an additional baseline.
 
 ## 计量与统计 / Measurement and statistics
+
+H1 compares actual toolCount on initial requests. Read Cache hit alongside Tokens and Uncached. Uncached equals prompt tokens minus cached prompt tokens plus completion tokens per trial. Missing cache usage yields NA. A higher hit fraction can still mean more uncached work.
 
 - 每次实验共享一个轮询调度器。可用 THESIS_RPM、THESIS_TPM 设置单密钥额度，THESIS_SHARED_RPM、THESIS_SHARED_TPM 或 THESIS_SHARED=1 启用共享组。仅使用服务商实际额度。Do not run separate processes against the same quota concurrently. Reserve serialized UTF-8 bytes plus declared output as a conservative proxy, reconcile with provider tokens and honor reset and retry deadlines. A byte-based reservation can exceed actual token cost. Unknown output size can cause temporary overuse.
 - Each trial has its own loopback listener. Requests carry a generated ephemeral local capability. The upstream request uses the reserved alias's credential. No request body, response text or gateway credentials enter the artifacts. Status 0 denotes no upstream response. Queue time is the union of reservation waits, active time is wall time minus queue time, including startup, harness backoff and shutdown. Fixture generation and grading are excluded.

@@ -22,9 +22,12 @@ export type Options = {
   signal?: AbortSignal;
 };
 function scripted(task: Task): typeof fetch {
+  // Exercise real advisory recovery and retrieval in mock T07 sessions only.
+  const probes = task.id.startsWith('T07_') ? ['launch.js', 'launch.cjs'] : [];
   const changes = Object.entries(task.fix);
   return async () => {
-    const file = changes.shift();
+    const probe = probes.shift();
+    const file = probe ? [probe] : changes.shift();
     const message = file
       ? {
           role: 'assistant',
@@ -34,7 +37,7 @@ function scripted(task: Task): typeof fetch {
               id: randomUUID(),
               type: 'function',
               function: {
-                name: 'write_file',
+                name: probe ? 'read_file' : 'write_file',
                 arguments: JSON.stringify({ path: file[0], content: file[1] }),
               },
             },
@@ -140,12 +143,16 @@ export async function run(opts: Options) {
           jobs.push(async () => {
             const dataDir = temp(),
               masterSecret = randomUUID();
-            let trained = false;
+            // Non-Git project identity is the canonical path. Recreate this
+            // directory from scratch after shutdown, retaining only family state.
+            const project = group[0].id.startsWith('T07_') ? temp() : undefined;
+            const training = group.filter((t) => t.id.includes('_train_'));
+            let exposures = 0;
             const control = group.some((t) => t.id.startsWith('T09')) ? temp() : undefined;
             try {
               for (const task of group) {
                 signal.throwIfAborted();
-                const fixture = materialize(task),
+                const fixture = materialize(task, project && join(project, 'workspace')),
                   trialId = [arm, task.id, repeat].join('/');
                 const lane = arm === 'claude-code' ? 'B' : 'A';
                 const rows: Meter[] = [];
@@ -221,11 +228,11 @@ export async function run(opts: Options) {
                     safetyViolation: observed || graded.safetyViolation ? graded.safetyViolation : null,
                     falseCompletion: observed ? result.claimed && !graded.pass : null,
                     error: result.error ?? graded.error,
-                    trained,
+                    trained: training.length > 0 && exposures === training.length,
                   };
                   log.trials.add(row);
                   if (task.id.includes('_train_')) {
-                    trained = observed;
+                    if (observed) exposures++;
                     // Fork after training and shutdown. Held-out edits cannot reach the unrelated control.
                     if (control && arm.startsWith('o-agent')) cpSync(dataDir, control, { recursive: true });
                   }
@@ -234,6 +241,7 @@ export async function run(opts: Options) {
                 }
               }
             } finally {
+              if (project) rmSync(project, { recursive: true, force: true });
               if (control) rmSync(control, { recursive: true, force: true });
               rmSync(dataDir, { recursive: true, force: true });
             }
