@@ -17,6 +17,8 @@
   --oa-surface-alpha: 0.88;
   --oa-sidebar-alpha: 0.92;
   --oa-backdrop-blur: 12px;
+  --oa-safe-top: 0px;
+  --oa-safe-inline-end: 0px;
 }
 
 html.dark {
@@ -106,6 +108,14 @@ html.dark {
   app-region: no-drag;
 }
 
+/* Frameless desktop safe-area for interactive overlays/modals so native window controls never collide */
+.oa-overlay-surface {
+  top: var(--oa-safe-top, 0px);
+  height: calc(100dvh - var(--oa-safe-top, 0px));
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 /* Native upgrade-proof wallpaper frosted translucency (driven by oa.wallpaper extension or host tokens) */
 html.oa-has-wallpaper .oa-shell-root {
   background-color: transparent !important;
@@ -116,19 +126,19 @@ html.oa-has-wallpaper .oa-stage-surface {
 html.dark.oa-has-wallpaper .oa-stage-surface {
   background-color: rgba(17, 17, 20, var(--oa-surface-alpha, 0.88));
 }
-html.oa-has-wallpaper .oa-sidebar-surface {
+html.oa-has-wallpaper :is(.oa-sidebar-surface, .oa-header-surface) {
   background-color: rgba(247, 247, 248, var(--oa-sidebar-alpha, 0.92)) !important;
   backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
 }
-html.dark.oa-has-wallpaper .oa-sidebar-surface {
+html.dark.oa-has-wallpaper :is(.oa-sidebar-surface, .oa-header-surface) {
   background-color: rgba(11, 11, 14, var(--oa-sidebar-alpha, 0.92)) !important;
   backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
 }
-html.oa-has-wallpaper .oa-header-surface {
-  background-color: rgba(247, 247, 248, var(--oa-sidebar-alpha, 0.92)) !important;
-  backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
+
+/* The wallpaper extension sets separate tints. Use its sidebar tint for both bars. */
+html.oa-wp2-on .oa-shell-root :is(.oa-header-surface, .oa-sidebar-surface) {
+  background-color: rgb(255 255 255 / var(--oa-wp-side-a, 0.63)) !important;
 }
-html.dark.oa-has-wallpaper .oa-header-surface {
-  background-color: rgba(11, 11, 14, var(--oa-sidebar-alpha, 0.92)) !important;
-  backdrop-filter: blur(var(--oa-backdrop-blur, 12px));
+html.dark.oa-wp2-on .oa-shell-root :is(.oa-header-surface, .oa-sidebar-surface) {
+  background-color: rgb(17 18 23 / var(--oa-wp-side-a, 0.63)) !important;
 }

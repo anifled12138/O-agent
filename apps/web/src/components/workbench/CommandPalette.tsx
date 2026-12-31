@@ -135,7 +135,8 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh] px-4 bg-black/40 backdrop-blur-[2px]"
+      data-oa-overlay-surface="command-palette"
+      className="oa-overlay-surface fixed inset-x-0 bottom-0 z-50 flex items-start justify-center pt-[12vh] px-4 bg-black/40 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <div

@@ -28,7 +28,8 @@ export function PermissionDiffModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+      data-oa-overlay-surface="permission-diff"
+      className="oa-overlay-surface fixed inset-x-0 bottom-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div

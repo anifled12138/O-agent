@@ -41,6 +41,29 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('shows task suggestions only wi
     const message = page.locator('[data-oa-region="chat-message"]');
     const composer = page.locator('[data-oa-region="composer"]');
     await message.waitFor();
+    const sidebar = page.locator('[data-oa-region="sidebar"]');
+    const topbar = page.locator('[data-oa-region="topbar"]');
+    const fontSize = (el: Element) => getComputedStyle(el).fontSize;
+    expect(await sidebar.getByText('会话', { exact: true }).evaluate(fontSize)).toBe(
+      await sidebar.getByText(session.title, { exact: true }).evaluate(fontSize),
+    );
+    expect(await topbar.evaluate(el => getComputedStyle(el).borderBottomWidth)).toBe('0px');
+    if (process.env.HARNESS_WALLPAPER_CSS) await page.addStyleTag({ path: process.env.HARNESS_WALLPAPER_CSS });
+    await page.addStyleTag({ content: '* { transition: none !important }' });
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(mode => {
+        document.documentElement.classList.toggle('dark', mode === 'dark');
+        document.documentElement.classList.add('oa-wp2-on');
+      }, theme);
+      const background = (el: Element) => getComputedStyle(el).backgroundColor;
+      expect(await sidebar.evaluate(background)).toBe(await topbar.evaluate(background));
+      const colors = await page.locator([
+        '[aria-label="搜索"] svg', '[aria-label="切换侧边栏"] svg', '[title="快速上手引导"] svg',
+        '[title="切换浅色或深色主题"] svg', '[aria-label="浏览器"] svg',
+      ].join(',')).evaluateAll(icons => icons.map(icon => getComputedStyle(icon).color));
+      expect(colors).toHaveLength(5);
+      expect(new Set(colors).size).toBe(1);
+    }
     for (const width of [1440, 960, 420]) {
       await page.setViewportSize({ width, height: 800 });
       await message.evaluate(async el => {
@@ -54,6 +77,7 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('shows task suggestions only wi
       expect(input.x).toBeCloseTo(history.x);
       expect(input.width).toBeCloseTo(history.width);
       expect(input.y - history.y - history.height).toBeCloseTo(8, 0);
+      expect(800 - input.y - input.height).toBeCloseTo(5);
     }
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByRole('button', { name: '新任务', exact: true }).click();

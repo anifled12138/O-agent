@@ -177,6 +177,7 @@ export function TrajectoryTimeline({
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
+  const [showTechnicalEvents, setShowTechnicalEvents] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -194,30 +195,47 @@ export function TrajectoryTimeline({
         getDomain<{ tasks: AsyncTaskView[] }>(
           `/api/v2/sessions/${session.id}/async-tasks`,
         ),
-        getDomain<{ events: KernelEventRecord[]; nextAfterId?: string }>(
+        getDomain<{ events: KernelEventRecord[]; nextCursor?: string; hasMore?: boolean }>(
           `/api/v2/events?afterId=start&taskId=${encodeURIComponent(session.id)}&limit=500`,
         ),
       ]);
-      setFailure([runRes, branchRes, asyncRes, evRes].find(result => result.source !== 'live'));
+      let partialFailure = [runRes, branchRes, asyncRes, evRes].find(result => result.source !== 'live');
       setRuns(runRes.data?.runs ?? []);
       setInvocations(runRes.data?.latestInvocations ?? []);
       setVerifications(runRes.data?.latestVerifications ?? []);
       setArtifacts(runRes.data?.artifacts ?? []);
       setBranches(branchRes.data?.branches ?? []);
       setAsyncTasks(asyncRes.data?.tasks ?? []);
-      const allEvents: KernelEventRecord[] = [...(evRes.data?.events ?? [])];
-      let cursor = evRes.data?.nextAfterId;
+      const seenEventIds = new Set<string>();
+      const allEvents: KernelEventRecord[] = [];
+      for (const ev of evRes.data?.events ?? []) {
+        if (!seenEventIds.has(ev.id)) {
+          seenEventIds.add(ev.id);
+          allEvents.push(ev);
+        }
+      }
+      let cursor = evRes.data?.hasMore ? evRes.data.nextCursor : undefined;
       while (cursor && evRes.source === 'live') {
-        const nextPage = await getDomain<{ events: KernelEventRecord[]; nextAfterId?: string }>(
+        const nextPage = await getDomain<{ events: KernelEventRecord[]; nextCursor?: string; hasMore?: boolean }>(
           `/api/v2/events?afterId=${encodeURIComponent(cursor)}&taskId=${encodeURIComponent(session.id)}&limit=500`,
         );
+        if (nextPage.source !== 'live') {
+          partialFailure = partialFailure ?? nextPage;
+          break;
+        }
         const batch = nextPage.data?.events ?? [];
         if (batch.length === 0) break;
-        allEvents.push(...batch);
-        cursor = nextPage.data?.nextAfterId && nextPage.data.nextAfterId !== cursor
-          ? nextPage.data.nextAfterId
+        for (const ev of batch) {
+          if (!seenEventIds.has(ev.id)) {
+            seenEventIds.add(ev.id);
+            allEvents.push(ev);
+          }
+        }
+        cursor = nextPage.data?.hasMore && nextPage.data.nextCursor && nextPage.data.nextCursor !== cursor
+          ? nextPage.data.nextCursor
           : undefined;
       }
+      setFailure(partialFailure);
       setEvents(allEvents);
     } finally {
       setLoading(false);
@@ -387,32 +405,65 @@ export function TrajectoryTimeline({
       });
     }
 
-    // 6. Notable Kernel Audit Events (hook alerts, recovery events, budget/task terminal events)
+    // 6. Notable Audit Events (alerts always visible; routine lifecycle chatter hidden unless technical toggle is on)
     for (const ev of events) {
-      const interesting =
+      const isAlert =
         ev.kind.includes('hook_failed') ||
+        ev.kind.includes('failed') ||
+        ev.kind.includes('exhausted') ||
+        ev.kind.includes('interrupted') ||
+        ev.kind.includes('needs_reconciliation');
+      const isCompaction = ev.kind.includes('context.compacted');
+      const isTechnicalLifecycle =
         ev.kind.includes('recovery') ||
         ev.kind.includes('task.') ||
         ev.kind.includes('capability.');
-      if (!interesting) continue;
-      const isAlert = ev.kind.includes('failed') || ev.kind.includes('exhausted');
+      if (!isAlert && !isCompaction && !(showTechnicalEvents && isTechnicalLifecycle)) continue;
+      const epochNum = typeof ev.payload.epoch === 'number'
+        ? ev.payload.epoch
+        : typeof ev.epoch === 'number'
+          ? ev.epoch
+          : undefined;
+      const detail =
+        String(
+          ev.payload.errorMessage ??
+            ev.payload.reason ??
+            ev.payload.summary ??
+            ev.payload.status ??
+            '',
+        ).trim();
+      const hookLabel = typeof ev.payload.hookId === 'string' ? `${ev.payload.hookId}` : '';
+      const subtitle = detail
+        ? (hookLabel ? `${hookLabel}: ${detail}` : detail)
+        : [
+            hookLabel,
+            epochNum !== undefined ? `Epoch #${epochNum}` : '',
+            `Seq #${ev.seq}`,
+            ev.originRuntimeId ? `节点 ${ev.originRuntimeId}` : '',
+          ]
+            .filter(Boolean)
+            .join(' / ');
+      const title = isCompaction
+        ? '上下文整理完成'
+        : ev.kind === 'run.hook_failed'
+          ? `钩子异常 / ${hookLabel || 'hook'}`
+          : `运行事件 / ${ev.kind}`;
       nodes.push({
         id: `ev:${ev.id}`,
         timestamp: ev.timestamp,
         category: ev.kind.includes('recovery') ? 'branches' : isAlert ? 'verification' : 'conversation',
         kind: isAlert ? 'tool_err' : 'event',
-        title: `内核审计 / ${ev.kind}`,
-        subtitle:
-          String(ev.payload.reason ?? ev.payload.summary ?? ev.payload.status ?? '') ||
-          `Epoch #${ev.epoch} / Seq #${ev.seq}`,
+        title,
+        subtitle,
         statusLabel: `Seq #${ev.seq}`,
         statusTone: isAlert ? 'amber' : 'zinc',
+        detailText: detail || subtitle,
         rawPayload: ev,
       });
     }
 
     return nodes.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-  }, [messages, invocations, verifications, branches, asyncTasks, events, abortedBranchIds]);
+  }, [messages, invocations, verifications, branches, asyncTasks, events, abortedBranchIds, showTechnicalEvents]);
 
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -468,7 +519,8 @@ export function TrajectoryTimeline({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[1px] flex justify-end"
+      data-oa-overlay-surface="trajectory-timeline"
+      className="oa-overlay-surface fixed inset-x-0 bottom-0 z-50 bg-black/35 backdrop-blur-[1px] flex justify-end"
       onClick={onClose}
     >
       <div
@@ -501,6 +553,19 @@ export function TrajectoryTimeline({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
+              onClick={() => setShowTechnicalEvents((v) => !v)}
+              aria-pressed={showTechnicalEvents}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs transition ${
+                showTechnicalEvents
+                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                  : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+              }`}
+              title="显示或隐藏底层任务状态切换等技术事件"
+            >
+              技术事件
+            </button>
+            <button
+              type="button"
               onClick={() => void loadData()}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
             >
@@ -510,6 +575,7 @@ export function TrajectoryTimeline({
             <button
               type="button"
               onClick={onClose}
+              aria-label="关闭执行轨迹"
               className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
               title="关闭 (Esc)"
             >

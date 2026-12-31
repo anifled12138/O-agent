@@ -431,7 +431,7 @@ export function MinimalComposer({
         : 'stroke-zinc-900 dark:stroke-zinc-100';
 
   return (
-    <div className="oa-chat-gutter oa-chat-footer pb-4 shrink-0">
+    <div className="oa-chat-gutter oa-chat-footer pb-[5px] shrink-0">
       <div className="relative max-w-3xl mx-auto">
         {/* Floating @ Mention / Slash Command Menu */}
         {popupMode && (

@@ -525,7 +525,8 @@ export default function App() {
 
       {activeTopbarWidget && (
         <div
-          className="fixed inset-0 z-40"
+          data-oa-overlay-surface="topbar-widget"
+          className="oa-overlay-surface fixed inset-x-0 bottom-0 z-40"
           onClick={() => setOpenTopbarWidgetKey(null)}
         >
           <div

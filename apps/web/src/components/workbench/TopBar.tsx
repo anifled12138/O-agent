@@ -23,18 +23,6 @@ import type { PageKey, RightDrawerTab } from '../../state/useWorkbenchUI';
 import { TopbarPluginWidgets } from '../plugins/PluginSlotHost';
 import { ExtensionOutlet } from '../../extensions/ExtensionOutlet';
 
-const SESSION_STATUS_BADGE: Partial<Record<ChatSession['status'], { label: string; className: string }>> = {
-  running: { label: '运行中', className: 'bg-zinc-900/8 text-zinc-700 dark:bg-zinc-100/12 dark:text-zinc-200' },
-  verifying: { label: '验证中', className: 'bg-zinc-900/8 text-zinc-700 dark:bg-zinc-100/12 dark:text-zinc-200' },
-  waiting_approval: { label: '待确认', className: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
-  waiting_user: { label: '待回复', className: 'bg-zinc-900/8 text-zinc-700 dark:bg-zinc-100/12 dark:text-zinc-200' },
-  waiting_async: { label: '后台运行', className: 'bg-zinc-900/8 text-zinc-700 dark:bg-zinc-100/12 dark:text-zinc-200' },
-  budget_exhausted: { label: '已暂停', className: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
-  needs_reconciliation: { label: '待核实', className: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
-  interrupted: { label: '已中断', className: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
-  error: { label: '异常', className: 'bg-rose-500/12 text-rose-700 dark:text-rose-300' },
-};
-
 const DRAWER_BUTTONS: Array<{ id: RightDrawerTab; label: string; icon: typeof Globe }> = [
   { id: 'changes', label: '变更', icon: GitCompareArrows },
   { id: 'browser', label: '浏览器', icon: Globe },
@@ -156,7 +144,7 @@ export function TopBar({
       data-oa-region="topbar"
       className={`oa-header-surface oa-titlebar-drag relative z-20 select-none h-12 px-3.5 ${
         isWinDesktop ? 'pr-[140px]' : ''
-      } ${!sidebarOpen && isMacDesktop ? 'pl-[76px]' : ''} border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-3 shrink-0 bg-[#f7f7f8] dark:bg-[#0b0b0e]`}
+      } ${!sidebarOpen && isMacDesktop ? 'pl-[76px]' : ''} flex items-center justify-between gap-3 shrink-0 bg-[#f7f7f8] dark:bg-[#0b0b0e]`}
     >
       {/* Left: Sidebar toggle + Session context */}
       <div data-oa-region="topbar-left" className="flex items-center gap-2 min-w-0">
@@ -178,7 +166,7 @@ export function TopBar({
           type="button"
           onClick={onToggleSidebar}
           aria-label="切换侧边栏"
-          className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition"
+          className="p-1.5 rounded-lg text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition"
         >
           <PanelLeft className="w-4 h-4" />
         </button>
@@ -209,16 +197,6 @@ export function TopBar({
             <span className="text-[13px] font-semibold tracking-tight truncate max-w-[200px] sm:max-w-[260px]">
               {activeSession?.title ?? '新任务'}
             </span>
-
-            {activeSession && SESSION_STATUS_BADGE[activeSession.status] && (
-              <span
-                className={`shrink-0 text-[10px] px-2 py-0.5 rounded-full font-medium ${
-                  SESSION_STATUS_BADGE[activeSession.status]!.className
-                }`}
-              >
-                {SESSION_STATUS_BADGE[activeSession.status]!.label}
-              </span>
-            )}
 
             {totalSteps > 0 && (
               <button

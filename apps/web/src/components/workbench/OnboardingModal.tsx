@@ -22,7 +22,8 @@ export function OnboardingModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
+      data-oa-overlay-surface="onboarding"
+      className="oa-overlay-surface fixed inset-x-0 bottom-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <div

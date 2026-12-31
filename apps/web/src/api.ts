@@ -568,8 +568,10 @@ export interface KernelEventRecord {
   seq: number;
   kind: string;
   taskId?: string;
-  runtimeId: string;
-  epoch: number;
+  nodeId?: string;
+  originRuntimeId?: string;
+  runtimeId?: string;
+  epoch?: number;
   timestamp: string;
   payload: Record<string, unknown>;
 }

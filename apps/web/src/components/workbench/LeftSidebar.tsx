@@ -21,6 +21,18 @@ import { ExtensionOutlet } from '../../extensions/ExtensionOutlet';
 import { useExtensionRegistry } from '../../extensions/useExtensionRegistry';
 import type { PageKey } from '../../state/useWorkbenchUI';
 
+const SESSION_STATUS_LABEL: Partial<Record<ChatSession['status'], string>> = {
+  running: '运行中',
+  verifying: '验证中',
+  waiting_approval: '待确认',
+  waiting_user: '待回复',
+  waiting_async: '后台运行',
+  budget_exhausted: '已暂停',
+  needs_reconciliation: '待核实',
+  interrupted: '已中断',
+  error: '异常',
+};
+
 function sessionDotClass(status: ChatSession['status']): string {
   switch (status) {
     case 'running':
@@ -153,7 +165,7 @@ export function LeftSidebar({
           onClick={onOpenCommandPalette}
           aria-label="搜索"
           title="搜索 (Ctrl K)"
-          className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition"
+          className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition"
         >
           <Search className="w-4 h-4" />
         </button>
@@ -174,7 +186,7 @@ export function LeftSidebar({
       {/* Session List */}
       <div data-oa-region="sidebar-sessions" className="flex-1 overflow-y-auto px-2 py-1 space-y-0.5">
         <ExtensionOutlet region="sidebar-sessions" position="before" dark={dark} />
-        <div className="px-2.5 pt-1 pb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+        <div className="px-2.5 pt-1 pb-1 text-xs font-medium text-zinc-500 dark:text-zinc-400">
           会话
         </div>
         {sessions.length === 0 ? (
@@ -204,7 +216,7 @@ export function LeftSidebar({
                 }`}
               >
                 <span className="inline-flex items-center gap-2 min-w-0 flex-1">
-                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${sessionDotClass(s.status)}`} />
+                  <span title={SESSION_STATUS_LABEL[s.status]} className={`w-1.5 h-1.5 rounded-full shrink-0 ${sessionDotClass(s.status)}`} />
                   {isEditing ? (
                     <input
                       type="text"
@@ -375,7 +387,7 @@ export function LeftSidebar({
           <button
             type="button"
             onClick={onOpenOnboarding}
-            className="p-1.5 rounded-lg text-zinc-500 hover:bg-zinc-200/50 dark:hover:bg-zinc-800 transition"
+            className="p-1.5 rounded-lg text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition"
             title="快速上手引导"
           >
             <Compass className="w-3.5 h-3.5" />
@@ -383,7 +395,7 @@ export function LeftSidebar({
           <button
             type="button"
             onClick={onToggleDark}
-            className="p-1.5 rounded-lg text-zinc-500 hover:bg-zinc-200/50 dark:hover:bg-zinc-800 transition"
+            className="p-1.5 rounded-lg text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition"
             title="切换浅色或深色主题"
           >
             {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}

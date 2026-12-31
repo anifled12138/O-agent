@@ -50,7 +50,7 @@ export function WorkbenchShell({
         <>
           <div
             onClick={onCloseSidebar}
-            className="fixed inset-0 z-30 bg-black/25 backdrop-blur-[1px] md:hidden"
+            className="oa-overlay-surface fixed inset-x-0 bottom-0 z-30 bg-black/25 backdrop-blur-[1px] md:hidden"
           />
           {sidebar}
         </>
@@ -82,7 +82,7 @@ export function WorkbenchShell({
       </div>
 
       {/* Semantic Overlay Region for floating widgets / clocks / notifications */}
-      <div data-oa-region="overlay" className="fixed inset-0 z-30 pointer-events-none">
+      <div data-oa-region="overlay" className="oa-overlay-surface fixed inset-x-0 bottom-0 z-30 pointer-events-none">
         <ExtensionOutlet region="overlay" position="before" dark={dark} />
         <ExtensionOutlet region="overlay" position="after" dark={dark} />
       </div>
