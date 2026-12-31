@@ -83,9 +83,8 @@ it('sends only core schemas, discovers LSP on demand and restores the prefix aft
   ]);
   expect(names(first)).toEqual([
     'read_file', 'write_file', 'edit_file', 'glob_files', 'grep_search', 'run_command', 'manage_process',
-    'web_fetch', 'ask_user', 'recall_memory', 'tool_search',
+    'ask_user', 'tool_search',
   ]);
-  expect(first.tools!.length).toBeLessThanOrEqual(12);
   for (const name of ['fs_write', 'git_status', 'create_tool', 'lsp_diagnostics', 'render_ui']) {
     expect(names(first)).not.toContain(name);
   }
@@ -108,6 +107,52 @@ it('sends only core schemas, discovers LSP on demand and restores the prefix aft
   expect(names((await turn([], '新的问题'))[0])).toEqual(names(fourth));
 });
 
+it('defers recall and fetch, appends discoveries and retains them when search is disabled', async () => {
+  const mounted = server.kernel.listActiveCapabilities();
+  for (const name of ['recall_memory', 'web_fetch'])
+    expect(mounted.find(tool => tool.name === name)?.exposure).toBe('deferred');
+  const [initial, recall, fetch, again] = await turn(['历史决策', 'fetch web page', 'core:memory'].map(query => ({
+    id: query, name: 'tool_search', arguments: { query },
+  })));
+  expect(names(initial)).not.toContain('recall_memory');
+  expect(names(initial)).not.toContain('web_fetch');
+  expect(names(recall)).toEqual([...names(initial), 'recall_memory']);
+  expect(names(fetch)).toEqual([...names(recall), 'web_fetch']);
+  expect(names(again)).toEqual(names(fetch));
+  await server.pluginCenter.togglePlugin('core:tool-search', false);
+  expect(names((await turn([]))[0])).toEqual(names(fetch).filter(name => name !== 'tool_search'));
+});
+
+it('activates large matching groups in name order and searches plugin display names', async () => {
+  const [initial, group, plugin] = await turn(['core:', '网页正文抓取'].map(query => ({
+    id: query, name: 'tool_search', arguments: { query },
+  })));
+  const { matches, activated } = lastOutput(group);
+  expect(activated).toEqual(matches.map((m: { name: string }) => m.name).sort());
+  expect(activated).toEqual(expect.arrayContaining(['git_status', 'web_fetch', 'recall_memory',
+    'spawn_subagent', 'lsp_diagnostics', 'apply_patch']));
+  expect(names(group)).toEqual([...names(initial), ...activated]);
+  expect(lastOutput(plugin).activated).toEqual(['web_fetch']);
+  expect(names(plugin)).toEqual(names(group));
+});
+
+it('discovers mounted plugins by ID, name, wildcard and bilingual keywords', async () => {
+  await server.pluginCenter.togglePlugin('core:browser', true);
+  const lease = server.kernel.acquireLease();
+  try {
+    for (const [query, expected] of [
+      ['core:bootstrap', 'manage_plugin'], ['插件管理', 'manage_plugin'],
+      ['browser automation', 'browser_control'], ['浏览器与人工接管', 'browser_control'],
+      ['git_*', 'git_status'], ['代码感知', 'lsp_diagnostics'], ['子代理', 'spawn_subagent'],
+    ]) {
+      const { output } = await lease.invoke('tool_search', { query }, context());
+      expect(output.activated, query).toContain(expected);
+    }
+  } finally {
+    await lease.release();
+  }
+});
+
 it('respects exclusions and extras, searches Chinese descriptions and tags, and validates activation names', async () => {
   const requests: CompletionRequest[] = [];
   const extra: CapabilityContract = {
@@ -122,12 +167,12 @@ it('respects exclusions and extras, searches Chinese descriptions and tags, and 
       { id: 'tags', name: 'tool_search', arguments: {
         query: 'CORE:GIT', activate: ['git_diff', 'git_commit', 'fake', 'read_file', 'git_status', 'git_diff'],
       } },
-      { id: 'again', name: 'tool_search', arguments: { query: '*', limit: 1000, activate: [] } },
+      { id: 'again', name: 'tool_search', arguments: { query: '*', activate: [] } },
     ]),
   });
   expect(names(requests[0]).at(-1)).toBe('extra');
-  expect(lastOutput(requests[1])).toMatchObject({ truncated: true, activated: [] });
-  expect(lastOutput(requests[1]).matches).toHaveLength(15);
+  expect(lastOutput(requests[1])).toMatchObject({ truncated: false, activated: [] });
+  expect(lastOutput(requests[1]).matches).toHaveLength(lastOutput(requests[1]).total);
   expect(lastOutput(requests[2])).toMatchObject({ matches: [{ name: 'apply_patch', activated: false }], activated: [] });
   expect(lastOutput(requests[3]).activated).toEqual(['git_diff', 'git_status']);
   expect(lastOutput(requests[3]).matches).toHaveLength(4);
@@ -139,7 +184,7 @@ it('respects exclusions and extras, searches Chinese descriptions and tags, and 
     expect(matches).not.toContainEqual(expect.objectContaining({ name }));
   }
   await server.pluginCenter.togglePlugin('core:tool-search', false);
-  expect(names((await turn([]))[0])).toContain('git_status');
+  expect(names((await turn([]))[0])).not.toContain('git_status');
 });
 
 it('keeps the previous schema when an activation write is lost and retries cleanly', async () => {

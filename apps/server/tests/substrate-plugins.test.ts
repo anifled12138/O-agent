@@ -2,7 +2,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HarnessServerApp } from '../src/app.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -11,6 +11,62 @@ afterEach(async () => {
   while (cleanups.length > 0) {
     await cleanups.pop()!();
   }
+});
+
+it('restores working tools after setup or persistence failures and persists toggles across restart', async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'plugin-rollback-'));
+  const open = async () => {
+    const app = new HarnessServerApp({
+      dataDir, runtimeId: 'rollback', runtimeName: 'test', runtimeKind: 'local', masterSecret: 'test',
+    });
+    await app.init();
+    return app;
+  };
+  let app = await open();
+  cleanups.push(async () => {
+    vi.restoreAllMocks();
+    await app.shutdown();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const id = 'core:workspace-search';
+  const info = () => app.pluginCenter.listPlugins().find(p => p.id === id);
+  const original = info();
+  await expect(app.pluginCenter.replacePlugin(id, () => ({
+    id, name: 'broken', setup() { throw new Error('setup failed'); },
+  }), ['broken'])).rejects.toThrow('setup failed');
+  expect(info()).toEqual(original);
+  const lease = app.kernel.acquireLease();
+  try {
+    await fs.writeFile(path.join(dataDir, 'probe.txt'), 'probe');
+    const result = await lease.invoke('glob_files', { pattern: 'probe.txt' }, {
+      taskId: 't', nodeId: 'n', toolCallId: 'c', workspaceDir: dataDir, runtimeId: 'rollback',
+    });
+    expect(result.output.matches).toContainEqual(expect.objectContaining({ path: 'probe.txt' }));
+  } finally {
+    await lease.release();
+  }
+
+  const key = 'substrate_plugins_enabled';
+  const saved = () => app.store.getSetting<Record<string, boolean>>(key, {})[id];
+  const before = saved();
+  const write = app.store.setSetting.bind(app.store);
+  const spy = vi.spyOn(app.store, 'setSetting').mockImplementationOnce((k, value) => {
+    write(k, value);
+    throw new Error('write failed');
+  });
+  await expect(app.pluginCenter.togglePlugin(id, false)).rejects.toThrow('write failed');
+  expect(saved()).toBe(before);
+  expect(info()).toEqual(original);
+  await app.pluginCenter.togglePlugin(id, false);
+  spy.mockImplementationOnce(() => undefined);
+  await expect(app.pluginCenter.togglePlugin(id, true)).rejects.toThrow('写入校验失败');
+  expect(saved()).toBe(false);
+  expect(app.kernel.listActiveCapabilities().some(c => c.name === 'glob_files')).toBe(false);
+  spy.mockRestore();
+  await app.shutdown();
+  app = await open();
+  expect(info()?.lifecycleState).toBe('unmounted');
+  expect(saved()).toBe(false);
 });
 
 describe('Stage A: Everything-as-a-Plugin Substrate (Search, Diff, Bg Terminal, Exa WebSearch, WebFetch)', () => {
@@ -34,8 +90,9 @@ describe('Stage A: Everything-as-a-Plugin Substrate (Search, Diff, Bg Terminal, 
     const plRes = await server.app.request('/api/v2/plugins');
     expect(plRes.status).toBe(200);
     const { plugins } = (await plRes.json()) as {
-      plugins: Array<{ id: string; enabled: boolean; replaceable: boolean }>;
+      plugins: Array<{ id: string; origin: string; enabled: boolean; replaceable: boolean }>;
     };
+    for (const plugin of plugins) expect(plugin.origin, plugin.id).toBe('system');
     expect(plugins.map((p) => p.id)).toEqual(
       expect.arrayContaining([
         'core:workspace-fs',

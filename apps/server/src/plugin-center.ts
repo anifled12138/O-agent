@@ -81,6 +81,7 @@ interface StoredWebFetchConfig {
 }
 
 export interface SubstratePluginInfo {
+  origin: 'system';
   id: string;
   name: string;
   description: string;
@@ -99,6 +100,7 @@ export interface SubstratePluginInfo {
 }
 
 export interface RegisteredPluginSpec {
+  origin?: 'system';
   id: string;
   name: string;
   description: string;
@@ -124,8 +126,8 @@ function maskKeyHint(key: string): string | undefined {
  * and can be toggled, configured, or hot-replaced without touching the agent loop.
  */
 export class PluginCenter {
-  private readonly specs = new Map<string, RegisteredPluginSpec>();
-  private readonly mountedIds = new Set<string>();
+  private readonly specs = new Map<string, RegisteredPluginSpec & { origin: 'system' }>();
+  private lifecycle = Promise.resolve();
 
   constructor(
     private readonly kernel: Microkernel,
@@ -165,7 +167,7 @@ export class PluginCenter {
       category: 'runtime',
       defaultEnabled: true,
       tools: ['tool_search'],
-      factory: createToolSearchPlugin,
+      factory: () => createToolSearchPlugin(() => this.specs.values()),
     });
 
     this.registerSpec({
@@ -245,8 +247,8 @@ export class PluginCenter {
 
     this.registerSpec({
       id: 'core:subagents',
-      name: '轻量只读子代理',
-      description: '允许主助手在调研大代码库或网页资料时派生独立子上下文代理（spawn_subagent），防止撑爆主对话窗口。',
+      name: '子代理工具入口',
+      description: '向主助手提供创建子代理（spawn_subagent）和发送消息（message_subagent）的工具，执行由子代理调度运行时负责。',
       category: 'runtime',
       defaultEnabled: true,
       tools: ['spawn_subagent', 'message_subagent'],
@@ -260,7 +262,7 @@ export class PluginCenter {
         '赋予助手现场编写 L1/L3 工具、自我检查与热修复源码、确定性回放固化升级、沉淀项目 Skill 与注册定时任务的完整自举闭环。',
       category: 'runtime',
       defaultEnabled: true,
-      tools: ['create_tool', 'inspect_tool', 'update_tool', 'promote_tool', 'save_skill', 'register_automation'],
+      tools: ['manage_plugin', 'create_tool', 'inspect_tool', 'update_tool', 'promote_tool', 'save_skill', 'register_automation'],
       factory: bootstrapPlugin,
     });
 
@@ -436,32 +438,63 @@ export class PluginCenter {
   }
 
   registerSpec(spec: RegisteredPluginSpec): void {
+    if (spec.id === 'core:subagent') {
+      spec = { ...spec, name: '子代理调度运行时', tools: [],
+        description: '负责角色调度与任务执行，工具由子代理工具入口提供。' + spec.description };
+    }
     // Keep preset dependencies and acceptance gates mounted for existing sessions.
     // Only their tool schemas, like code intelligence, are opt-in.
-    if (['core:patch', 'core:git', 'core:lsp', 'core:trace-crystallizer', 'core:acceptance-contract'].includes(spec.id)) {
+    if (['core:web-fetch', 'core:patch', 'core:git', 'core:lsp', 'core:trace-crystallizer', 'core:acceptance-contract'].includes(spec.id)) {
       const { factory } = spec;
       spec = { ...spec, factory: () => withDeferredTools(factory()) };
     }
-    this.specs.set(spec.id, spec);
+    this.specs.set(spec.id, { ...spec, origin: 'system' });
   }
 
-  /**
-   * Replace any substrate plugin's implementation cleanly at runtime (hot-swap plugin factory).
-   */
+  // Serialize lifecycle changes, including compensation, across dependent plugins.
+  private async serialize<T>(change: () => Promise<T>): Promise<T> {
+    const previous = this.lifecycle;
+    let release!: () => void;
+    this.lifecycle = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    try { return await change(); } finally { release(); }
+  }
+
+  private async unmount(id: string) {
+    const { errors } = await this.kernel.unmountPlugin(id);
+    if (errors.length) throw new AggregateError(errors, '插件卸载失败: ' + id);
+    if (this.kernel.getPluginState(id) !== 'unmounted') throw new Error('插件卸载校验失败: ' + id);
+  }
+
+  private async restore(spec: RegisteredPluginSpec, state: ReturnType<Microkernel['getPluginState']>, error: unknown): Promise<never> {
+    try {
+      if (this.kernel.getPluginState(spec.id) !== 'unmounted') await this.unmount(spec.id);
+      if (state !== 'unmounted') await this.kernel.mountPlugin(spec.factory());
+      if (this.kernel.getPluginState(spec.id) !== state) throw new Error('插件恢复校验失败: ' + spec.id);
+    } catch (rollback) {
+      throw new AggregateError([error, rollback], '插件变更及回滚失败: ' + spec.id);
+    }
+    throw error;
+  }
+
   async replacePlugin(pluginId: string, newFactory: () => KernelPlugin, newTools?: string[]): Promise<void> {
-    const spec = this.specs.get(pluginId);
-    if (!spec) throw new Error(`插件不存在: ${pluginId}`);
-    const wasMounted = this.mountedIds.has(pluginId);
-    if (wasMounted) {
-      await this.kernel.unmountPlugin(pluginId);
-      this.mountedIds.delete(pluginId);
-    }
-    spec.factory = newFactory;
-    if (newTools) spec.tools = newTools;
-    if (wasMounted) {
-      await this.kernel.mountPlugin(spec.factory());
-      this.mountedIds.add(pluginId);
-    }
+    return this.serialize(async () => {
+      const spec = this.specs.get(pluginId);
+      if (!spec) throw new Error(`插件不存在: ${pluginId}`);
+      const state = this.kernel.getPluginState(pluginId);
+      const candidate = newFactory();
+      if (candidate.id !== pluginId) throw new Error('替换插件 ID 不匹配: ' + candidate.id);
+      if (state !== 'unmounted') {
+        try {
+          await this.unmount(pluginId);
+          await this.kernel.mountPlugin(candidate);
+          if (this.kernel.getPluginState(pluginId) !== state) throw new Error('插件替换校验失败: ' + pluginId);
+        } catch (error) {
+          return this.restore(spec, state, error);
+        }
+      }
+      this.specs.set(pluginId, { ...spec, factory: newFactory, tools: newTools ?? spec.tools });
+    });
   }
 
   async init(): Promise<void> {
@@ -485,7 +518,6 @@ export class PluginCenter {
       if (spec.id === 'core:vision-model' && !this.visionModels?.settings().selected) shouldEnable = false;
       if (shouldEnable) {
         await this.kernel.mountPlugin(spec.factory());
-        this.mountedIds.add(spec.id);
       }
     }
   }
@@ -502,6 +534,7 @@ export class PluginCenter {
       const lifecycleState = this.kernel.getPluginState(spec.id);
       return {
         id: spec.id,
+        origin: spec.origin,
         name: spec.name,
         description: spec.description,
         category: spec.category,
@@ -521,24 +554,38 @@ export class PluginCenter {
   }
 
   async togglePlugin(pluginId: string, enabled: boolean): Promise<SubstratePluginInfo> {
+    return this.serialize(() => this.applyToggle(pluginId, enabled));
+  }
+
+  private async applyToggle(pluginId: string, enabled: boolean): Promise<SubstratePluginInfo> {
     const spec = this.specs.get(pluginId);
     if (!spec) throw new Error(`插件不存在: ${pluginId}`);
     if (enabled && pluginId === 'core:web-search' && !this.getWebSearchPublicSettings().configured) {
       throw new Error('请先配置联网搜索 API Key，再启用该插件');
     }
 
-    const enabledMap = this.store.getSetting<Record<string, boolean>>('substrate_plugins_enabled', {});
     const state = this.kernel.getPluginState(pluginId);
-    if (enabled && state === 'unmounted') {
-      await this.kernel.mountPlugin(spec.factory());
-      this.mountedIds.add(pluginId);
-    } else if (!enabled && state !== 'unmounted') {
-      await this.kernel.unmountPlugin(pluginId);
-      this.mountedIds.delete(pluginId);
+    const changed = enabled !== (state !== 'unmounted');
+    try {
+      if (changed) {
+        if (enabled) await this.kernel.mountPlugin(spec.factory());
+        else await this.unmount(pluginId);
+      }
+      // Dependencies may suspend a configured plugin until its providers return.
+      if ((this.kernel.getPluginState(pluginId) !== 'unmounted') !== enabled)
+        throw new Error('插件运行状态校验失败: ' + pluginId);
+      const key = 'substrate_plugins_enabled';
+      this.store.withSessionWrite(() => {
+        const current = this.store.getSetting<Record<string, boolean>>(key, {});
+        this.store.setSetting(key, { ...current, [pluginId]: enabled });
+        if (this.store.getSetting<Record<string, boolean>>(key, {})[pluginId] !== enabled)
+          throw new Error('插件启用设置写入校验失败: ' + pluginId);
+      });
+    } catch (error) {
+      if (changed) return this.restore(spec, state, error);
+      throw error;
     }
-    enabledMap[pluginId] = enabled;
-    this.store.setSetting('substrate_plugins_enabled', enabledMap);
-    return this.listPlugins().find((p) => p.id === pluginId)!;
+    return this.listPlugins().find(p => p.id === pluginId)!;
   }
 
   private findSharedDeepSeekKey(): string {
@@ -720,7 +767,7 @@ export class PluginCenter {
   }
 
   async deleteWebSearchKey(): Promise<WebSearchPublicSettings> {
-    if (this.mountedIds.has('core:web-search')) {
+    if (this.kernel.getPluginState('core:web-search') !== 'unmounted') {
       throw new Error('请先停用「联网搜索」插件，再清除已保存的 API Key');
     }
     const prev = this.store.getSetting<StoredWebSearchConfig | null>('plugin_web_search_config', null);
