@@ -10,6 +10,10 @@ import {
 import { registerAppearanceRoutes } from '../appearance.js';
 import type { ServerRouteContext } from './context.js';
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
   // 1. Health
   app.get('/api/v2/health', (c) => {
@@ -30,12 +34,15 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.get('/api/v2/events', (c) => {
     const taskId = c.req.query('taskId') || undefined;
     const kind = c.req.query('kind') || undefined;
-    const limit = Number(c.req.query('limit') ?? 100);
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+    // Keep the audit API's default page size and EventsStore.listEvents ceiling.
+    const rawLimit = c.req.query('limit') ?? '100';
+    const limit = Number(rawLimit);
+    if (!/^[1-9]\d*$/.test(rawLimit) || limit > 1000) {
       return c.json({ error: 'limit must be an integer between 1 and 1000' }, 400);
     }
     const afterId = c.req.query('afterId');
     if (afterId !== undefined) {
+      if (afterId === '') return c.json({ error: 'Unknown event cursor' }, 400);
       const page = ctx.store.replayEvents(afterId, taskId, kind, limit);
       if (!page) return c.json({ error: 'Unknown event cursor' }, 400);
       return c.json(page);
@@ -67,7 +74,7 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
 
   app.put('/api/v2/settings/notifications', async (c) => {
     const body = await c.req.json().catch(() => null);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    if (!isObject(body)) {
       return c.json({ error: '无效的通知设置参数' }, 400);
     }
     const current = readNotificationSettings();
@@ -129,10 +136,10 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
 
   app.put('/api/v2/settings/composer-defaults', async (c) => {
     const body = await c.req.json().catch(() => null);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    if (!isObject(body)) {
       return c.json({ error: '无效的默认模型偏好参数' }, 400);
     }
-    const input = body as Record<string, unknown>;
+    const input = body;
     const current = readComposerDefaults();
     const next: ComposerDefaultsSetting = {
       providerId: current.providerId,
@@ -191,10 +198,22 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
   });
 
   app.post('/api/v2/profile/import', async (c) => {
+    const body = await c.req.json<unknown>().catch(() => null);
+    // HTTP exports wrap the profile, while CLI exports contain the profile itself.
+    const profile = isObject(body) && 'profile' in body ? body.profile : body;
+    if (!isObject(profile) || !('profileVersion' in profile)) {
+      return c.json({ error: '无效的 Profile JSON 格式' }, 400);
+    }
+    // Reject malformed collections before the importer can apply any earlier sections.
+    for (const key of ['mcpServers', 'customTools', 'notes', 'automations'] as const) {
+      const entries = profile[key];
+      if (entries !== undefined && (!Array.isArray(entries) || !entries.every(isObject))) {
+        return c.json({ error: '无效的 Profile JSON 格式' }, 400);
+      }
+    }
     try {
-      const body = (await c.req.json()) as { profile: DeclarativeOAgentProfile };
       const res = await importDeclarativeProfile({
-        profile: body.profile,
+        profile: profile as unknown as DeclarativeOAgentProfile,
         store: ctx.store,
         pluginCenter: ctx.pluginCenter,
         toolManager: ctx.toolManager,
