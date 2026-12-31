@@ -34,8 +34,14 @@ export function wireTask(task: A2ATaskSummary) {
 export function* taskEvents(task: A2ATaskSummary): Generator<TaskEvent> {
   const { id: taskId, contextId, status, artifacts } = wireTask(task);
   for (const artifact of artifacts) {
+    if (!artifact.parts.length) continue;
     const [first, ...rest] = artifact.parts;
     const text = first.kind === 'text' ? first.text : '';
+    if (!text.length) {
+      yield { kind: 'artifact-update', taskId, contextId, artifact: { ...artifact, parts: [...artifact.parts] },
+        append: false, lastChunk: true };
+      continue;
+    }
     for (let start = 0; start < text.length;) {
       let end = Math.min(start + 8192, text.length);
       if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end++;
@@ -66,16 +72,20 @@ export class ArtifactBuffer {
     const { artifactId, name, parts } = artifact;
     const previous = append ? this.items.get(artifactId) : undefined;
     this.items.set(artifactId, { artifactId, name: name ?? previous?.name,
-      parts: previous ? [...previous.parts, ...parts] : parts });
+      parts: previous ? [...previous.parts, ...parts] : [...parts] });
   }
 
-  snapshot() { return [...this.items.values()]; }
+  snapshot() {
+    return Array.from(this.items.values(), artifact => ({ ...artifact, parts: [...artifact.parts] }));
+  }
 }
 
 export class FrameError extends Error {}
 
 // Treat CR as a line ending immediately, even when LF arrives in a later chunk.
 export async function* parseSse<T>(chunks: AsyncIterable<string>, signal?: AbortSignal): AsyncGenerator<T> {
+  signal?.throwIfAborted();
+  let atStart = true;
   let line = '';
   let afterCR = false;
   let data: string[] = [];
@@ -85,8 +95,11 @@ export async function* parseSse<T>(chunks: AsyncIterable<string>, signal?: Abort
     // Comments and other SSE fields carry no JSON payload.
   };
   for await (const chunk of chunks) {
-    let start = 0;
-    for (let i = 0; i < chunk.length; i++) {
+    signal?.throwIfAborted();
+    if (!chunk.length) continue;
+    let start = atStart && chunk.startsWith('\uFEFF') ? 1 : 0;
+    atStart = false;
+    for (let i = start; i < chunk.length; i++) {
       const char = chunk[i];
       const skip = afterCR && char === '\n';
       afterCR = char === '\r';
