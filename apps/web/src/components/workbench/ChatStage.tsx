@@ -413,6 +413,22 @@ export function ChatStage({
             </div>
           ) : (
             <>
+              {activeSession?.status === 'idle' && messages.length > 0 &&
+                messages[0].sessionId === activeSession.id && !streaming && !streamingMsg && !compacting &&
+                !pendingApprovals.length && !pendingQuestions.length && (
+                <div className="flex items-center justify-end gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                  {forkError && <span role="alert">{forkError}</span>}
+                  <button
+                    type="button"
+                    disabled={forking || hasDraft}
+                    title={hasDraft ? '请先处理未发送的内容' : '在同一工作区新建会话，仅保留任务摘要'}
+                    onClick={() => void handleHandoff(activeSession.id)}
+                    className="rounded-lg px-2 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {forking ? '正在交接…' : '无损交接'}
+                  </button>
+                </div>
+              )}
               <MessageHistory
                 key={activeSession?.id}
                 scrollRef={scrollRef}
@@ -446,22 +462,6 @@ export function ChatStage({
               {pendingQuestions.map((q) => (
                 <AskUserCard key={q.id} question={q} onAnswer={onAnswerQuestion} />
               ))}
-              {activeSession?.status === 'idle' && messages.length > 0 &&
-                messages[0].sessionId === activeSession.id && !streaming && !streamingMsg && !compacting &&
-                !pendingApprovals.length && !pendingQuestions.length && (
-                <div className="flex items-center justify-end gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-                  {forkError && <span role="alert">{forkError}</span>}
-                  <button
-                    type="button"
-                    disabled={forking || hasDraft}
-                    title={hasDraft ? '请先处理未发送的内容' : '在同一工作区新建会话，仅保留任务摘要'}
-                    onClick={() => void handleHandoff(activeSession.id)}
-                    className="rounded-lg px-2 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
-                  >
-                    {forking ? '正在交接…' : '无损交接'}
-                  </button>
-                </div>
-              )}
             </>
           )}
         </div>
