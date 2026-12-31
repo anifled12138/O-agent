@@ -4,7 +4,7 @@ import { commandRecoveryHint, createCommandOutputDecoder, decodeCommandOutput, n
 it.each(['&&', '||'])('requires parser evidence for %s', operator => {
   const command = 'echo first ' + operator + ' echo second';
   const error = `The token '${operator}' is not a valid statement separator in this version.`;
-  expect(commandRecoveryHint(command, error, 'win32')).toBe('PowerShell 5.1 涓嶆敮鎸?&&/||锛岃鏀圭敤 ; 骞舵鏌?$LASTEXITCODE');
+  expect(commandRecoveryHint(command, error, 'win32')).toBe('PowerShell 5.1 不支持 &&/||，请改用 ; 并检查 $LASTEXITCODE');
   expect(commandRecoveryHint(command, error, 'linux')).toBeUndefined();
   expect(commandRecoveryHint(command, 'ParserError: missing brace', 'win32')).toBeUndefined();
 });

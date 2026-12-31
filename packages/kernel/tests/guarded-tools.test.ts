@@ -237,7 +237,7 @@ it.runIf(process.platform === 'win32')('reports PowerShell parser failures witho
   try {
     const command = '  echo left && echo right  ';
     const result = await lease.invoke('run_command', { command }, ctx);
-    const recoveryHint = 'PowerShell 5.1 涓嶆敮鎸?&&/||锛岃鏀圭敤 ; 骞舵鏌?$LASTEXITCODE';
+    const recoveryHint = 'PowerShell 5.1 不支持 &&/||，请改用 ; 并检查 $LASTEXITCODE';
     expect(result.output).toMatchObject({ command, exitCode: 1, recoveryHint, stdout: '' });
     expect(result.output.stderr).toContain('InvalidEndOfLine');
     expect(result.summary).toContain(recoveryHint);

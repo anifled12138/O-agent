@@ -31,7 +31,7 @@ export function commandRecoveryHint(command: string, diagnostic: string, platfor
     const token = /(?:token|标记)\s*['"“‘](&&|\|\|)['"”’].*(?:not a valid statement separator|不是有效的语句分隔符)/i.exec(diagnostic);
     if ((token && command.includes(token[1])) ||
         (/&&|\|\|/.test(command) && /FullyQualifiedErrorId\s*:\s*InvalidEndOfLine\b/i.test(diagnostic)))
-      return 'PowerShell 5.1 涓嶆敮鎸?&&/||锛岃鏀圭敤 ; 骞舵鏌?$LASTEXITCODE';
+      return 'PowerShell 5.1 不支持 &&/||，请改用 ; 并检查 $LASTEXITCODE';
 
     if (removeRecursive &&
         /NamedParameterNotFound,Microsoft\.PowerShell\.Commands\.RemoveItemCommand|Remove-Item\s*:.*(?:parameter|参数).*['"“‘]rf['"”’]/i.test(diagnostic))
