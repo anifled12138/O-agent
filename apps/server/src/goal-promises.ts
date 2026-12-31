@@ -8,6 +8,10 @@ import type { HarnessStore } from './store.js';
 import { OpsError, promiseKinds, type GoalPromise } from './store-ops.js';
 
 type Host = { kernel: Microkernel; store: HarnessStore };
+// The route constructs a store-only heartbeat. Share the live registry supplied by
+// the scheduler and promise tools, scoped to the lifetime of that server's store.
+const registries = new WeakMap<HarnessStore, Microkernel>();
+type VerificationHost = { store: HarnessStore; kernel?: Microkernel };
 const version: string = process.env.O_AGENT_BUILD_VERSION || createRequire(import.meta.url)('../package.json').version;
 
 function required(value: unknown, field: string) {
@@ -15,14 +19,15 @@ function required(value: unknown, field: string) {
   return value;
 }
 
-async function check({ kernel, store }: Host, p: GoalPromise) {
+async function check({ kernel, store }: VerificationHost, p: GoalPromise) {
   const target = p.checkTarget;
   if (p.checkKind === 'capability_active') {
+    if (!kernel) throw new Error('Capability registry unavailable');
     const found = kernel.listActiveCapabilities().some(c => c.name === target || c.id === target);
     return { healthy: found, evidence: found ? 'active capability' : 'missing capability' };
   }
   if (p.checkKind === 'extension_active') {
-    const lookup = kernel.getService<(id: string) => Promise<boolean>>('ops.extensionActive');
+    const lookup = kernel?.getService<(id: string) => Promise<boolean>>('ops.extensionActive');
     if (!lookup) throw new Error('Extension registry unavailable');
     const found = await lookup(target);
     return { healthy: found, evidence: found ? 'active extension' : 'missing or inactive extension' };
@@ -48,16 +53,23 @@ async function check({ kernel, store }: Host, p: GoalPromise) {
 }
 
 // Healthy is an ongoing commitment. Explicit checks and session events must detect same-build drift.
-export async function verifyActivePromises(host: Host, options: {
+export async function verifyActivePromises(host: VerificationHost, options: {
   sessionId?: string; onlyOnVersionChange?: boolean; runtimeVersion?: string;
 } = {}) {
   const { ops } = host.store;
+  if (host.kernel) registries.set(host.store, host.kernel);
+  const kernel = host.kernel ?? registries.get(host.store);
   const build = options.runtimeVersion ?? version;
   const checked: GoalPromise[] = [];
   const changes: string[] = [];
+  let registryUnavailable = false;
   for (const p of ops.listPromises(options.sessionId, true, options.onlyOnVersionChange ? build : undefined)) {
     if (ops.getPromise(p.id)?.status === 'cancelled') continue;
-    const result = await check(host, p).catch((error: NodeJS.ErrnoException) => ({
+    if (!kernel && !p.checkKind.startsWith('file_')) {
+      registryUnavailable = true;
+      continue;
+    }
+    const result = await check({ store: host.store, kernel }, p).catch((error: NodeJS.ErrnoException) => ({
       healthy: false, evidence: error.code ?? 'check unavailable or unsafe path',
     }));
     const row = ops.recordPromiseCheck(p, result.healthy ? 'healthy' : 'degraded',
@@ -66,10 +78,11 @@ export async function verifyActivePromises(host: Host, options: {
     checked.push(row);
     if (row.status !== p.status) changes.push(row.id);
   }
-  return { checked, changes };
+  return registryUnavailable ? { checked, changes, registryUnavailable } : { checked, changes };
 }
 
 export async function managePromises(host: Host, sessionId: string, args: Record<string, unknown>) {
+  registries.set(host.store, host.kernel);
   const { ops } = host.store;
   switch (args.action) {
     case 'list': return { promises: ops.listPromises(sessionId) };

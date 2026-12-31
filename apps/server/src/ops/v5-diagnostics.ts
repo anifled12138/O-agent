@@ -83,6 +83,14 @@ export function collectV5Diagnostics(db: DatabaseSync) {
   if (activeRuns.staleCount) warnings.push(`${activeRuns.staleCount} stale active runs have dead owner PIDs. Review activeRuns.staleRunIds and restart the local runtime for orphan recovery.`);
   const evolutionInboxPending = read('evolution_inbox', 0, () =>
     Number(db.prepare("SELECT count(*) AS n FROM evolution_inbox WHERE status='pending'").get()!.n));
+  // Databases predating goal promises have no commitments to check.
+  const emptyPromises = { active: 0, healthy: 0, degraded: 0 };
+  const goalPromises = tables.has('goal_promises') ? read('goal_promises', emptyPromises, () => {
+    const row = db.prepare(`SELECT count(*) FILTER (WHERE status='active') AS active,
+      count(*) FILTER (WHERE status='healthy') AS healthy,
+      count(*) FILTER (WHERE status='degraded') AS degraded FROM goal_promises`).get()!;
+    return { active: Number(row.active), healthy: Number(row.healthy), degraded: Number(row.degraded) };
+  }) : emptyPromises;
   const immunityCards = read('immunity_cards', { candidate: 0, active: 0, deprecated: 0 }, () => {
     const row = db.prepare(`SELECT count(*) FILTER (WHERE status='candidate') AS candidate,
       count(*) FILTER (WHERE status='active') AS active,
@@ -105,6 +113,6 @@ export function collectV5Diagnostics(db: DatabaseSync) {
   if (evolutionInboxPending) warnings.push(`${evolutionInboxPending} pending proposals. Run o-agent doctor --reconcile or POST /api/v2/evolution/reconcile and review remaining approvals.`);
   if (degradedPlugins) warnings.push(`Review health events for ${degradedPlugins} plugins with recorded errors.`);
   if (recentHookErrors.total) warnings.push(`Inspect ${recentHookErrors.total} retained hook failures. Most frequent group occurred ${recentHookErrors.topFingerprints[0].count} times.`);
-  return { activeRuns, evolutionInboxPending, immunityCards, compactionCheckpoints, recentHookErrors,
+  return { activeRuns, goalPromises, evolutionInboxPending, immunityCards, compactionCheckpoints, recentHookErrors,
     pluginBindings: { systemOverrides, degradedPlugins }, warnings, unavailableTables };
 }
