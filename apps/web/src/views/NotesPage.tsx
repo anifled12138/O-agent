@@ -7,6 +7,7 @@ import { type ExperienceNote } from '../api';
 import { memoryApi, type MemoryPrivacySettingsView } from '../services/workbenchApi';
 import { splitTags, type KnowledgeView } from '../components/memory/memoryViews';
 import { WikiHistory } from '../components/memory/WikiHistory';
+import { MarkdownMemory, type MemoryTab } from '../components/memory/MarkdownMemory';
 import { MemoryControls } from '../components/memory/MemoryControls';
 import { MemoryCardViews } from '../components/memory/MemoryCardViews';
 
@@ -21,6 +22,7 @@ export function NotesPage({
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
+  const [tab, setTab] = useState<MemoryTab>('user');
   const [view, setView] = useState<KnowledgeView>('facts');
 
   // O-Memory V2 state
@@ -132,6 +134,7 @@ export function NotesPage({
   return (
     <div id="knowledge-top" className="max-w-5xl mx-auto px-6 py-7 space-y-6">
       <MemoryControls
+        advanced={tab === 'advanced'}
         view={view}
         notes={notes}
         activeWorkspaceDir={activeWorkspaceDir}
@@ -144,7 +147,10 @@ export function NotesPage({
         loadMemoryData={loadMemoryData}
         onRefresh={onRefresh}
         onToast={onToast}
-      />
+      >
+        <MarkdownMemory workspaceDir={activeWorkspaceDir} tab={tab} setTab={setTab} onToast={onToast} />
+      </MemoryControls>
+      <div hidden={tab !== 'advanced'} className="space-y-6">
       <MemoryCardViews
         memSource={memSource}
         view={view}
@@ -319,6 +325,7 @@ export function NotesPage({
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

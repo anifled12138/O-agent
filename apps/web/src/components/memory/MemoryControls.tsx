@@ -21,9 +21,11 @@ function estimateTokensApprox(text: string): number {
 }
 
 export function MemoryControls({
-  view, notes, activeWorkspaceDir, activeMemories, privacy, setPrivacy, privacyState, memSource,
+  children, advanced, view, notes, activeWorkspaceDir, activeMemories, privacy, setPrivacy, privacyState, memSource,
   openNewMemoryForm, loadMemoryData, onRefresh, onToast,
 }: {
+  children: React.ReactNode;
+  advanced: boolean;
   view: KnowledgeView;
   notes: ExperienceNote[];
   activeWorkspaceDir: string | undefined;
@@ -37,6 +39,7 @@ export function MemoryControls({
   onRefresh: () => Promise<void>;
   onToast: (msg: string, err?: boolean) => void;
 }) {
+  const [updating, setUpdating] = useState(false);
   const [exportingMd, setExportingMd] = useState(false);
   const [migratingNotes, setMigratingNotes] = useState(false);
 
@@ -53,13 +56,19 @@ export function MemoryControls({
     [pinnedL1],
   );
   async function handleToggleAutoLearn() {
-    if (!privacy) return;
+    if (!privacy || updating) return;
+    setUpdating(true);
     try {
       const next = await memoryApi.updatePrivacy({ autoLearnPaused: !privacy.autoLearnPaused });
-      setPrivacy(next);
+      const result = await memoryApi.getPrivacy();
+      if (result.source !== 'live' || result.data?.autoLearnPaused !== next.autoLearnPaused)
+        throw new Error('未能确认自动学习状态，请刷新后重试');
+      setPrivacy(result.data);
       onToast(next.autoLearnPaused ? '已暂停后台自动学习提炼' : '已恢复后台自动学习提炼');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '更新隐私设置失败', true);
+    } finally {
+      setUpdating(false);
     }
   }
 
@@ -105,10 +114,11 @@ export function MemoryControls({
           {privacy && (
             <button
               type="button"
+              disabled={updating}
               onClick={() => void handleToggleAutoLearn()}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-medium transition ${
                 privacy.autoLearnPaused
-                  ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300'
+                  ? 'border-zinc-300 dark:border-zinc-600 bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300'
                   : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] text-zinc-700 dark:text-zinc-200'
               }`}
             >
@@ -125,6 +135,12 @@ export function MemoryControls({
             <Download className="w-3.5 h-3.5" />
             {exportingMd ? '导出中...' : '导出 Markdown'}
           </button>
+        </div>
+      </div>
+      <LoadStatus label="隐私设置" state={privacyState} retry={loadMemoryData} />
+      {children}
+      {advanced && (
+        <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
           {notes.length > 0 && memSource?.source === 'live' && (
             <button
               type="button"
@@ -153,10 +169,8 @@ export function MemoryControls({
             </button>
           )}
         </div>
-      </div>
-
-      <LoadStatus label="隐私设置" state={privacyState} retry={loadMemoryData} />
-      {memSource?.source !== 'live' ? (
+      )}
+      {advanced && (memSource?.source !== 'live' ? (
         <LoadStatus label="长期记忆" state={memSource} retry={loadMemoryData} />
       ) : (
         <div className="rounded-2xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -184,10 +198,10 @@ export function MemoryControls({
             </div>
           </div>
         </div>
-      )}
+      ))}
 
       {/* Live Two-Stage Recall Debugger */}
-      {memSource?.source === 'live' && (
+      {advanced && memSource?.source === 'live' && (
         <MemoryRecallSandbox activeWorkspaceDir={activeWorkspaceDir} onToast={onToast} />
       )}
     </>
