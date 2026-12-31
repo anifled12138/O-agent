@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -22,7 +22,7 @@ const options = () => ({
 });
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), 'agents-fanout-'));
+  root = await realpath(await mkdtemp(join(tmpdir(), 'agents-fanout-')));
   repo = join(root, 'repo');
   app = new HarnessServerApp({ dataDir: root, runtimeId: 'fanout', runtimeName: 'test',
     runtimeKind: 'local', masterSecret: 'test' });
