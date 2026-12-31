@@ -13,6 +13,15 @@ function range(query: Record<string, string>) {
   return { offset, limit };
 }
 
+function remoteWorkspacePath(input: string): string | undefined {
+  // The connected node may run Windows even when the server runs Linux.
+  const relative = input.replaceAll('\\', '/');
+  if (!relative || relative.includes('\0') || relative.split('/').includes('..')) return;
+  const normalized = path.posix.normalize(relative);
+  if (path.win32.isAbsolute(normalized) || normalized.startsWith('..')) return;
+  return normalized.replace(/\/$/, '');
+}
+
 // Offsets are bytes. Round the end up to a complete UTF-8 scalar to guarantee progress.
 function preview(bytes: Buffer, offset: number, totalBytes: number, limit?: number) {
   let end = Math.min(bytes.length, limit ?? bytes.length);
@@ -31,6 +40,8 @@ export function registerWorkspaceRoutes(app: Hono, ctx: ServerRouteContext): voi
     const dir = c.req.query('dir') || '.';
     if (dir.split(/[\\/]/).some(part => IGNORED_FS.has(part))) return c.json({ error: 'Excluded directory' }, 400);
     if (session.executionNodeId !== ctx.config.runtimeId) {
+      const normalized = remoteWorkspacePath(dir);
+      if (normalized === undefined) return c.json({ error: '路径越界被拒绝' }, 400);
       try {
         const remote = await ctx.dispatchToLocalNode<{
           workspaceDir: string;
@@ -39,7 +50,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: ServerRouteContext): voi
           type: 'remote.fs_list',
           workspaceDir: session.workspaceDir,
         });
-        const prefix = dir === '.' ? '' : path.posix.normalize(dir.replaceAll('\\', '/')).replace(/\/$/, '') + '/';
+        const prefix = normalized === '.' ? '' : normalized + '/';
         const matches = remote.files.filter(file => file.path.startsWith(prefix));
         const files = matches.slice(offset, limit === undefined ? undefined : offset + limit);
         // Legacy connected nodes do not attest completeness of their scan.
@@ -88,6 +99,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: ServerRouteContext): voi
     if (!page) return c.json({ error: 'Invalid offset or limit' }, 400);
     const { offset, limit } = page;
     if (session.executionNodeId !== ctx.config.runtimeId) {
+      if (remoteWorkspacePath(rel) === undefined) return c.json({ error: '路径越界被拒绝' }, 400);
       try {
         const remote = await ctx.dispatchToLocalNode<{ path: string; content: string }>(
           session.executionNodeId,
@@ -98,6 +110,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: ServerRouteContext): voi
           },
         );
         const bytes = Buffer.from(remote.content);
+        if (offset > bytes.length) return c.json({ error: 'Offset exceeds file size' }, 416);
         const view = preview(bytes.subarray(offset), offset, bytes.length, limit);
         return c.json({ path: rel, ...view, totalBytes: null, truncated: view.truncated || null });
       } catch (err) {
