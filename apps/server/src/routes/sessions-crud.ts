@@ -110,9 +110,13 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
     const lastPauseReason = latest && !['created', 'queued', 'running', 'verifying', 'completed'].includes(latest.status)
       ? latest.stopReason || error || latest.budgetExhaustionReason
       : undefined;
+    const verifications = ctx.store.runtime.listLatestVerificationsByMessageId(session.id);
     return c.json({
       session,
-      messages,
+      messages: messages.map((message) => {
+        const verification = message.role === 'assistant' && verifications.get(message.id);
+        return verification ? { ...message, verification } : message;
+      }),
       isRunning: ctx.runManager.isRunning(session.id),
       lastPauseReason,
       pendingSteering: ctx.runManager.listUserPendingSteering(session.id),
