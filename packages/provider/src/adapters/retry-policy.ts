@@ -53,9 +53,11 @@ function bodyRetryAfterMs(body: string) {
   for (const source of [data?.error, data]) {
     const message = typeof source === 'string' ? source : source?.message;
     if (typeof message !== 'string') continue;
-    const match = /\b(?:retry\s+(?:after|in)|try\s+again\s+in)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?)\b/i.exec(message);
+    const match = /\b(?:retry\s+(?:after|in)|try\s+again\s+in)\s+(\d+(?:\.\d+)?)\s*(?:(ms|milliseconds?)|(m|mins?|minutes?)(?:\s*(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?))?|s|secs?|seconds?)\b/i.exec(message);
     if (match) {
-      const delay = Number(match[1]) * (/^m/i.test(match[2]) ? 1 : 1000);
+      const [, amount, milliseconds, minutes, seconds] = match;
+      const value = Number(amount);
+      const delay = milliseconds ? value : (minutes ? value * 60 + Number(seconds ?? 0) : value) * 1000;
       if (Number.isFinite(delay)) return delay;
     }
   }
@@ -176,6 +178,7 @@ export async function fetchWithRetry(
     signal.throwIfAborted();
     const timeout = timeoutMs === undefined ? undefined : new AbortController();
     const timer = timeout && setTimeout(() => timeout.abort(new Error(`Provider request timed out (${timeoutMs}ms)`)), timeoutMs);
+    timer?.unref?.();
     let response: Response | undefined;
     try {
       // Keep the caller's signal connected to fetch even after the headers arrive.
