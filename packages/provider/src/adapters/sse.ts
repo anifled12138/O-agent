@@ -24,21 +24,33 @@ async function* frames(res: Response, provider: string, signal?: AbortSignal, id
   const reader = res.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let pending = '';
+  let cancelledOnAbort = false;
   const readWithIdleGuard = async () => {
-    if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return reader.read();
+    signal?.throwIfAborted();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     try {
-      return await Promise.race([
-        reader.read(),
-        new Promise<never>((_, reject) => {
+      const guard = new Promise<never>((_, reject) => {
+        if (signal) {
+          onAbort = () => {
+            // Reject first because cancel can resolve the pending read as EOF.
+            reject(signal.reason === undefined ? new DOMException('Aborted', 'AbortError') : signal.reason);
+            cancelledOnAbort = true;
+            void reader.cancel(signal.reason).catch(() => {});
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        if (Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0) {
           timer = setTimeout(() => {
             reject(new StreamInterruptedError(provider, `Stream idle timeout: no data received for ${idleTimeoutMs}ms`));
           }, idleTimeoutMs);
           if (typeof timer.unref === 'function') timer.unref();
-        }),
-      ]);
+        }
+      });
+      return await Promise.race([guard, reader.read()]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
     }
   };
   try {
@@ -61,7 +73,7 @@ async function* frames(res: Response, provider: string, signal?: AbortSignal, id
     if (error instanceof StreamInterruptedError) throw error;
     throw new StreamInterruptedError(provider, 'SSE read or UTF-8 decoding failed');
   } finally {
-    await reader.cancel().catch(() => {});
+    if (!cancelledOnAbort) await reader.cancel().catch(() => {});
   }
 }
 
