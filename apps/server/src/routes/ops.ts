@@ -82,6 +82,7 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
       event: outcome === 'alert' ? 'cron_failed' : 'run_completed', summary: '心跳检查 | ' + summary,
     }),
   });
+  ctx.kernel.provideService(ctx.kernel.rootScope, 'ops.selfManagement', { heartbeat, toolManager: ctx.toolManager });
   ctx.scheduler.setHeartbeatCallback(now => heartbeat.tick(now));
   ctx.kernel.rootScope.beforeDispose(() => heartbeat.close());
   const triggers = () => service<TriggerService>('ops.triggers');
