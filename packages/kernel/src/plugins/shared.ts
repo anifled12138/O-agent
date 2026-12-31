@@ -157,6 +157,56 @@ function isContainedPath(root: string, candidate: string): boolean {
   return normCandidate === normRoot || normCandidate.startsWith(rootWithSep);
 }
 
+function filenameDistance(left: string, right: string) {
+  const chars = Array.from(left);
+  let row = Array.from({ length: chars.length + 1 }, (_, i) => i);
+  for (const ch of right) {
+    const next = [row[0] + 1];
+    for (const [i, original] of chars.entries()) {
+      next.push(Math.min(row[i + 1] + 1, next[i] + 1, row[i] + Number(original !== ch)));
+    }
+    row = next;
+  }
+  return row[chars.length];
+}
+
+async function siblingHints(workspaceDir: string, target: string) {
+  // Even tools with outside access must keep discovery inside the canonical workspace.
+  const root = await fs.realpath(workspaceDir);
+  const parent = await fs.realpath(path.dirname(target));
+  if (!isContainedPath(root, parent)) return [];
+  const wanted = path.basename(target).toLowerCase();
+  const { name, ext } = path.parse(wanted);
+  const closest: { name: string; distance: number }[] = [];
+  for await (const entry of await fs.opendir(parent)) {
+    if (!entry.isFile()) continue;
+    const candidate = entry.name.toLowerCase();
+    const parsed = path.parse(candidate);
+    const distance = filenameDistance(wanted, candidate);
+    // One adjacent transposition costs two ordinary Levenshtein edits.
+    if (distance > 2 && parsed.name !== name && !(ext && parsed.ext === ext)) continue;
+    closest.push({ name: entry.name, distance });
+    closest.sort((a, b) => a.distance - b.distance || a.name.localeCompare(b.name));
+    // Five names keep the requested recovery hint readable on one line without flooding context.
+    if (closest.length > 5) closest.pop();
+  }
+  return closest.map(item => JSON.stringify(item.name));
+}
+
+export async function statWithHints(workspaceDir: string, target: string) {
+  try {
+    return await fs.stat(target);
+  } catch (error) {
+    const missing = error as NodeJS.ErrnoException;
+    if (missing.code !== 'ENOENT') throw error;
+    // Optional, read-only discovery must preserve the original ENOENT even for inaccessible parents.
+    const hints = await siblingHints(workspaceDir, target).catch(() => []);
+    // Keep the first diagnostic line stable for failure-immunity matching across directory changes.
+    if (hints.length) missing.message += '\nDid you mean ' + hints.join(', ') + '?';
+    throw error;
+  }
+}
+
 export function safeResolve(workspaceDir: string, relativePath: string): string {
   const resolvedRoot = path.resolve(workspaceDir);
   const resolvedTarget = path.resolve(resolvedRoot, relativePath || '.');
