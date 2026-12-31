@@ -1,3 +1,4 @@
+import { applySteering } from '../steering-intent.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { newId, sha256Hex, type CapabilityContract, type ChatMessage, type KnowledgeUse, type SteeringMessage, type TurnRecord } from '@harness/protocol';
 import type { TurnLease } from '@harness/kernel';
@@ -155,19 +156,17 @@ export function injectSteering(ctx: RunContext, stepIndex: number, conversation:
   const { params, runRecord: { id: runId }, branchId, getActiveStepId, monitor, taskState } = ctx;
   const steered = consumeSteering(params, runId, branchId, stepIndex, getActiveStepId);
   if (steered.length > 0) {
-    monitor.resetSequence();
+    publishSteering(params, runId, steered);
     for (const s of steered) {
-      if (s.source !== 'async') {
-        conversation.effortPrompt = s.content;
-        taskState.constraints.push(s.content);
-      }
+      if (!applySteering(params, runId, stepIndex, taskState, s, conversation.completedTools)) continue;
+      monitor.resetSequence();
+      if (s.source !== 'async') conversation.effortPrompt = s.content;
       conversation.messages.push({
         role: 'user',
         content: steeringContent(s),
       });
     }
     taskState.updatedAt = new Date().toISOString();
-    publishSteering(params, runId, steered);
   }
 }
 

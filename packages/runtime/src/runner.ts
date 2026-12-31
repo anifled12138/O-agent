@@ -1,4 +1,5 @@
 import { newId, sha256Hex, type ModelUsage, type RunRecord, type RunStatus } from '@harness/protocol';
+import { isInquiry } from './steering-intent.js';
 import { createInitialTaskState } from './context-manager.js';
 import { RuntimeHookRegistry } from './hooks.js';
 import type { AgentRuntimeStrategy, RuntimeStrategyRegistryPort } from './ports.js';
@@ -213,6 +214,8 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         continuing = false;
         fragments.clear();
         if (!response.toolCalls.length) {
+          const pending = params.steeringQueue?.listPending(params.sessionId).filter(item => item.mode === 'steer');
+          if (pending?.length && pending.every(isInquiry)) injectSteering(ctx, stepIndex, conversation);
           await verification.verify(stepIndex, currentStepId, conversation.messages, response, answer);
           continue;
         }
@@ -229,6 +232,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           completedTools: conversation.completedTools, tokenRatio: conversation.calibration.ratio,
         });
         await reviewBatch(step, journal, conversation.messages, assistantTurn.id, batchHooks, batch);
+        injectSteering(ctx, stepIndex, conversation);
       } finally {
         try {
           await lease.release();

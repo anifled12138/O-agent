@@ -1,6 +1,6 @@
+import type { RuntimeTaskState as TaskState } from './steering-intent.js';
 import type {
   ChatMessage, CapabilityContract, ModelUsage,
-  TaskState,
   RunArtifactRecord,
   RunLeaseRecord,
   RunRecord,

@@ -1,7 +1,7 @@
 import type { CapabilityContract, ChatMessage, ModelUsage } from '@harness/protocol';
 import { parseJsonArgs } from './tool-arguments.js';
 import { applyGeneration } from '../policy.js';
-import { transportAttempts, fetchWithRetry, ProviderHttpError } from './retry-policy.js';
+import { postCompletion } from './optional-fields.js';
 import { errorDetail, events } from './sse.js';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './types.js';
 
@@ -116,68 +116,11 @@ interface ChatChunk {
   }>;
 }
 
-const OPTIONAL_OPENAI_FIELDS = ['prompt_cache_key', 'reasoning_effort', 'stream_options'] as const;
-const unsupportedFieldsByEndpoint = new Map<string, Set<string>>();
-
-function detectRejectedOptionalField(err: ProviderHttpError, payload: Record<string, unknown>): string | null {
-  if (err.status !== 400 && err.status !== 422) return null;
-  let param = '';
-  try {
-    const parsed = JSON.parse(err.body) as { error?: { param?: unknown }; param?: unknown };
-    const candidate = parsed?.error?.param ?? parsed?.param;
-    if (typeof candidate === 'string') param = candidate.trim();
-  } catch {
-    // Plain-text error body; fall through to body scan below.
-  }
-  if (param && OPTIONAL_OPENAI_FIELDS.includes(param as (typeof OPTIONAL_OPENAI_FIELDS)[number]) && payload[param] !== undefined) {
-    return param;
-  }
-  if (!/unsupported|unknown|unrecognized|invalid|extra|not allowed|unexpected|forbidden/i.test(err.body)) {
-    return null;
-  }
-  for (const field of OPTIONAL_OPENAI_FIELDS) {
-    if (payload[field] !== undefined && new RegExp(`["'\`\\b]${field}["'\`\\b]`, 'i').test(err.body)) {
-      return field;
-    }
-  }
-  return null;
-}
-
-export async function sendOpenAI(config: ProviderConfig, url: string, body: Record<string, unknown>, signal?: AbortSignal, purpose?: CompletionRequest['purpose']) {
-  const endpointKey = `${url}::${config.model}`;
-  const payload: Record<string, unknown> = { ...body };
-  const knownUnsupported = unsupportedFieldsByEndpoint.get(endpointKey);
-  if (knownUnsupported) {
-    for (const field of knownUnsupported) {
-      delete payload[field];
-    }
-  }
-
-  // Bounded by the finite set of optional enhancement fields that can be stripped on strict proxies.
-  for (let attempt = 0; attempt <= OPTIONAL_OPENAI_FIELDS.length; attempt++) {
-    try {
-      return await fetchWithRetry(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-        },
-        body: JSON.stringify(payload),
-      }, signal, transportAttempts(purpose));
-    } catch (err) {
-      if (!(err instanceof ProviderHttpError)) throw err;
-      const rejected = detectRejectedOptionalField(err, payload);
-      if (!rejected) throw err;
-      delete payload[rejected];
-      let set = unsupportedFieldsByEndpoint.get(endpointKey);
-      if (!set) {
-        set = new Set();
-        unsupportedFieldsByEndpoint.set(endpointKey, set);
-      }
-      set.add(rejected);
-    }
-  }
-  throw new Error('OpenAI request failed after stripping unsupported optional fields');
+export function sendOpenAI(config: ProviderConfig, url: string, body: Record<string, unknown>, signal?: AbortSignal, purpose?: CompletionRequest['purpose']) {
+  return postCompletion(config, url, body, {
+    'Content-Type': 'application/json',
+    ...(config.apiKey ? { Authorization: 'Bearer ' + config.apiKey } : {}),
+  }, signal, purpose);
 }
 
 export async function completeChat(

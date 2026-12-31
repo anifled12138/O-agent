@@ -104,6 +104,7 @@ export interface VerificationInput {
   commandFailures?: string[];
   onArtifact?: (artifact: RunArtifactRecord) => void;
   expectedDigests?: ReadonlyMap<string, string>;
+  deletedFiles?: readonly string[];
   signal?: AbortSignal;
 }
 
@@ -119,6 +120,22 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
   // Default minimum evidence verifier whenever the agent mutated workspace files
   if (input.hasMutations && effectiveSpecs.length === 0) {
     for (const rel of new Set(input.mutatedPaths)) {
+      if (input.deletedFiles?.includes(rel)) {
+        effectiveSpecs.push({
+          id: 'verify_deleted_' + rel, name: '验证文件已删除: ' + rel, kind: 'custom',
+          async run() {
+            const target = await safeResolveReal(input.workspaceDir, rel);
+            try {
+              await fs.lstat(target);
+              return { passed: false, summary: '文件仍然存在: ' + rel };
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+              return { passed: true, summary: '已确认文件不存在: ' + rel };
+            }
+          },
+        });
+        continue;
+      }
       effectiveSpecs.push({
         id: `verify_file_${rel}`,
         name: `验证产物存在: ${rel}`,
