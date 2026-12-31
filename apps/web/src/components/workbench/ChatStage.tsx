@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { MessageHistory } from './MessageHistory';
 import { ConversationRail } from './ConversationRail';
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, Compass, KeyRound, Play, Sparkles } from 'lucide-react';
 import type {
   ChatMessageItem,
@@ -17,7 +17,7 @@ import type {
   WorkspaceFile,
 } from '../../api';
 import type { CompactSavingsView, PendingEffect } from '../../state/useActiveSession';
-import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
+import { forkSessionWithHandoff, type WorkspaceProjectContextView } from '../../services/workbenchApi';
 import { ChatMessageCard, hasWriteGuard, type MessagePluginHostContext } from '../ChatMessageCard';
 import { ApprovalCard } from '../ApprovalCard';
 import { AskUserCard } from '../AskUserCard';
@@ -213,6 +213,57 @@ export function ChatStage({
   }, [messages, onSend, onSteer, providers.length, streaming]);
   const onArtifactAction = activeSession ? handleArtifactAction : undefined;
   const [showCompactedSummary, setShowCompactedSummary] = useState(false);
+  const [forking, setForking] = useState(false);
+  const [forkError, setForkError] = useState('');
+  const pendingFork = useRef<ReturnType<typeof forkSessionWithHandoff> | null>(null);
+  const hasDraft = !!input || attachments.length > 0 || uploadingFiles;
+  const draftRef = useRef(hasDraft);
+  useLayoutEffect(() => { draftRef.current = hasDraft; }, [hasDraft]);
+  useEffect(() => {
+    // The parent registers its focus listener in a passive effect on mount.
+    const sessionId = history.state?.handoffSessionId;
+    if (!sessionId) return;
+    let mounted = true;
+    queueMicrotask(() => {
+      if (mounted) window.dispatchEvent(new CustomEvent('desktop:focus-session', { detail: { sessionId } }));
+    });
+    return () => { mounted = false; };
+  }, []);
+
+  useLayoutEffect(() => {
+    setForkError('');
+    setForking(false);
+    const id = activeSession?.id;
+    return () => {
+      pendingFork.current = null;
+      if (id && history.state?.handoffSessionId === id) {
+        history.replaceState({ ...history.state, handoffSessionId: null }, '');
+      }
+    };
+  }, [activeSession?.id]);
+
+  async function handleHandoff(sessionId: string) {
+    if (pendingFork.current || hasDraft) return;
+    const request = forkSessionWithHandoff(sessionId);
+    pendingFork.current = request;
+    setForkError('');
+    setForking(true);
+    try {
+      const { session } = await request;
+      if (pendingFork.current !== request) return;
+      if (draftRef.current) {
+        throw new Error(`已创建「${session.title}」。请先处理草稿，再刷新页面打开交接会话。`);
+      }
+      // Focus alone cannot add a new session to the workbench's global list.
+      history.replaceState({ ...history.state, handoffSessionId: session.id }, '');
+      location.reload();
+    } catch (error) {
+      if (pendingFork.current !== request) return;
+      pendingFork.current = null;
+      setForking(false);
+      setForkError(error instanceof Error ? error.message : String(error));
+    }
+  }
   const [jumpTarget, setJumpTarget] = useState<{ id: string; nonce: number } | null>(null);
 
   // The history owns the scrollbar. Match its usable width without clipping composer popovers.
@@ -395,6 +446,22 @@ export function ChatStage({
               {pendingQuestions.map((q) => (
                 <AskUserCard key={q.id} question={q} onAnswer={onAnswerQuestion} />
               ))}
+              {activeSession?.status === 'idle' && messages.length > 0 &&
+                messages[0].sessionId === activeSession.id && !streaming && !streamingMsg && !compacting &&
+                !pendingApprovals.length && !pendingQuestions.length && (
+                <div className="flex items-center justify-end gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                  {forkError && <span role="alert">{forkError}</span>}
+                  <button
+                    type="button"
+                    disabled={forking || hasDraft}
+                    title={hasDraft ? '请先处理未发送的内容' : '在同一工作区新建会话，仅保留任务摘要'}
+                    onClick={() => void handleHandoff(activeSession.id)}
+                    className="rounded-lg px-2 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {forking ? '正在交接…' : '无损交接'}
+                  </button>
+                </div>
+              )}
             </>
           )}
         </div>
