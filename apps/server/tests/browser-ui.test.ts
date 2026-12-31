@@ -51,7 +51,8 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('supports the built workbench a
     await effortDialog.getByRole('button', { name: '高', exact: true }).click();
     expect(await modelTrigger.textContent()).toContain('高');
     await page.keyboard.press('Escape');
-    await button('浏览器').click();
+    await button('更多操作').click();
+    await page.getByRole('menuitem', { name: /浏览器/ }).click();
     await button('启用浏览器').click();
     await page.getByLabel('测试页面地址').fill(target);
     await button('打开').click();

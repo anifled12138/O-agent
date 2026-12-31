@@ -102,7 +102,7 @@ export function ToolTabs({
                   : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
               }`}
             >
-              内置模块 ({plugins.length})
+              系统插件 ({plugins.length})
             </button>
             <button
               type="button"
@@ -116,7 +116,7 @@ export function ToolTabs({
                   : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
               }`}
             >
-              扩展插件包与版本
+              自定义插件与版本
             </button>
             {customTools.length > 0 && (
               <button

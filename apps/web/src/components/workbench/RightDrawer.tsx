@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect } from 'react';
-import { Activity, GitCompareArrows, Globe, Terminal, X } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { Activity, Check, ChevronDown, GitCompareArrows, Globe, Terminal, X } from 'lucide-react';
 import type { MountedUiPanelView } from '@harness/api-contracts';
 import type { ChatSession, ContextRecoveryReport } from '../../api';
 import type { BuiltinDrawerTab, RightDrawerTab } from '../../state/useWorkbenchUI';
@@ -12,10 +12,10 @@ import { resolvePluginIcon } from '../plugins/pluginIconMap';
 const BrowserPane = lazy(() => import('../BrowserPane'));
 
 const TABS: Array<{ id: BuiltinDrawerTab; label: string; icon: typeof Globe }> = [
-  { id: 'changes', label: '变更', icon: GitCompareArrows },
+  { id: 'changes', label: '文件变更', icon: GitCompareArrows },
   { id: 'browser', label: '浏览器', icon: Globe },
-  { id: 'tasks', label: '进程', icon: Terminal },
-  { id: 'insights', label: '洞察', icon: Activity },
+  { id: 'tasks', label: '后台任务', icon: Terminal },
+  { id: 'insights', label: '任务详情', icon: Activity },
 ];
 
 export function RightDrawer({
@@ -57,6 +57,8 @@ export function RightDrawer({
   onToast: (msg: string, err?: boolean) => void;
   onClose: () => void;
 }) {
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const switcherRef = useRef<HTMLDivElement | null>(null);
   const activePluginPanel = activeTab.startsWith('plugin:')
     ? drawerPanels.find((p) => `plugin:${p.pluginId}:${p.panelId}` === activeTab) ?? null
     : null;
@@ -67,31 +69,115 @@ export function RightDrawer({
     }
   }, [activeTab, activePluginPanel, onSelectTab]);
 
+  useEffect(() => {
+    if (!switcherOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setSwitcherOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSwitcherOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [switcherOpen]);
+
   const workspaceName = session.workspaceDir.split(/[\\/]/).filter(Boolean).pop() ?? session.workspaceDir;
+  const currentBuiltin = TABS.find((t) => t.id === activeTab);
+  const ActiveIcon = activePluginPanel
+    ? resolvePluginIcon(activePluginPanel.icon)
+    : currentBuiltin?.icon ?? GitCompareArrows;
+  const activeTitle = activePluginPanel?.title ?? currentBuiltin?.label ?? '文件变更';
 
   return (
     <aside className="w-[380px] xl:w-[440px] max-w-full shrink-0 border-l border-zinc-200/90 dark:border-zinc-800/90 bg-[#fafafa] dark:bg-[#0e0e11] flex flex-col min-h-0">
-      {/* Compact Built-in Tab Header */}
-      <div className="h-11 px-2.5 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-2 shrink-0 bg-white dark:bg-[#131317]">
-        <div className="flex items-center gap-0.5 min-w-0">
-          {TABS.map(({ id, label, icon: Icon }) => {
-            const active = activeTab === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => onSelectTab(id)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition shrink-0 ${
-                  active
-                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                    : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{label}</span>
-              </button>
-            );
-          })}
+      {/* Single Clean Contextual Panel Header (No Duplicated Tab Bar) */}
+      <div className="h-11 px-3 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-2 shrink-0 bg-white dark:bg-[#131317]">
+        <div ref={switcherRef} className="relative min-w-0">
+          <button
+            type="button"
+            aria-expanded={switcherOpen}
+            aria-label="切换右侧面板"
+            onClick={() => setSwitcherOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-semibold text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+          >
+            <ActiveIcon className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+            <span className="truncate">{activeTitle}</span>
+            <ChevronDown className={`w-3.5 h-3.5 text-zinc-400 transition-transform ${switcherOpen ? 'rotate-180' : ''}`} />
+          </button>
+
+          {switcherOpen && (
+            <div
+              role="menu"
+              className="absolute left-0 top-full mt-1.5 z-50 w-52 rounded-xl border border-zinc-200/90 dark:border-zinc-700/80 bg-white dark:bg-[#18181d] shadow-xl p-1 text-xs space-y-0.5"
+            >
+              {TABS.map(({ id, label, icon: Icon }) => {
+                const active = activeTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setSwitcherOpen(false);
+                      onSelectTab(id);
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left transition ${
+                      active
+                        ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 font-medium'
+                        : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2 min-w-0">
+                      <Icon className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                      <span className="truncate">{label}</span>
+                    </span>
+                    {active && <Check className="w-3.5 h-3.5 text-zinc-900 dark:text-zinc-100 shrink-0" />}
+                  </button>
+                );
+              })}
+
+              {drawerPanels.length > 0 && (
+                <>
+                  <div className="border-t border-zinc-100 dark:border-zinc-800 my-1" />
+                  <div className="px-2.5 py-0.5 text-[10px] font-medium text-zinc-400">扩展面板</div>
+                  {drawerPanels.map((panel) => {
+                    const tabKey: RightDrawerTab = `plugin:${panel.pluginId}:${panel.panelId}`;
+                    const Icon = resolvePluginIcon(panel.icon);
+                    const active = activeTab === tabKey;
+                    return (
+                      <button
+                        key={tabKey}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setSwitcherOpen(false);
+                          onSelectTab(tabKey);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left transition ${
+                          active
+                            ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 font-medium'
+                            : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60'
+                        }`}
+                        title={`${panel.pluginName} (${panel.pluginId} v${panel.version})`}
+                      >
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <Icon className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          <span className="truncate">{panel.title}</span>
+                        </span>
+                        {active && <Check className="w-3.5 h-3.5 text-zinc-900 dark:text-zinc-100 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         <button
@@ -103,34 +189,6 @@ export function RightDrawer({
           <X className="w-4 h-4" />
         </button>
       </div>
-
-      {/* Dynamic Mounted Plugin Tabs Strip (only shown when >= 1 right_drawer_tab plugin is active) */}
-      {drawerPanels.length > 0 && (
-        <div className="px-2.5 py-1.5 border-b border-zinc-200/70 dark:border-zinc-800/80 bg-zinc-50/80 dark:bg-[#111115] flex flex-wrap items-center gap-1 shrink-0">
-          <span className="text-[10px] font-medium text-zinc-400 mr-1">扩展</span>
-          {drawerPanels.map((panel) => {
-            const tabKey: RightDrawerTab = `plugin:${panel.pluginId}:${panel.panelId}`;
-            const Icon = resolvePluginIcon(panel.icon);
-            const active = activeTab === tabKey;
-            return (
-              <button
-                key={tabKey}
-                type="button"
-                onClick={() => onSelectTab(tabKey)}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition ${
-                  active
-                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-2xs'
-                    : 'bg-white dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                }`}
-                title={`${panel.pluginName} (${panel.pluginId} v${panel.version})`}
-              >
-                <Icon className="w-3 h-3" />
-                <span>{panel.title}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
 
       {/* Active Tab Content */}
       {activeTab === 'changes' && (

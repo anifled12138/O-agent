@@ -31,13 +31,18 @@ export function BuiltinModules({
     <div className="flex-1 flex min-h-0">
       <aside className="w-72 shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/40 flex flex-col min-h-0">
         <div className="p-3.5 border-b border-zinc-200 dark:border-zinc-800 space-y-2.5">
-          <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">内置核心模块</div>
+          <div className="flex items-center justify-between">
+            <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">系统插件</div>
+            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
+              可停用 / 可覆写
+            </span>
+          </div>
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索内置模块或工具名..."
+              placeholder="搜索系统插件或工具名..."
               className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 pl-8 pr-2.5 py-1.5 text-xs focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600"
             />
           </div>
@@ -87,7 +92,7 @@ export function BuiltinModules({
           <SubstratePluginPane plugin={selectedPlugin} onRefresh={onRefresh} onToast={onToast} />
         ) : (
           <div className="flex-1 flex items-center justify-center text-xs text-zinc-400">
-            请从左侧选择一个内置核心模块查看详情与配置。
+            请从左侧选择一个系统插件查看详情、生命周期与自定义覆写选项。
           </div>
         )}
       </div>

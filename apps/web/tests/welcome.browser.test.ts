@@ -59,7 +59,7 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('shows task suggestions only wi
       expect(await sidebar.evaluate(background)).toBe(await topbar.evaluate(background));
       const colors = await page.locator([
         '[aria-label="搜索"] svg', '[aria-label="切换侧边栏"] svg', '[title="快速上手引导"] svg',
-        '[title="切换浅色或深色主题"] svg', '[aria-label="浏览器"] svg',
+        '[title="切换浅色或深色主题"] svg', '[aria-label="更多操作"] svg',
       ].join(',')).evaluateAll(icons => icons.map(icon => getComputedStyle(icon).color));
       expect(colors).toHaveLength(5);
       expect(new Set(colors).size).toBe(1);

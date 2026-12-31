@@ -8,16 +8,17 @@ import {
   ChevronRight,
   ClipboardCheck,
   GitBranch,
-  Inbox,
   List,
   ListChecks,
   PencilLine,
   Play,
   RotateCcw,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type { EvolutionInboxItem } from '@harness/api-contracts';
 import {
+  apiFetch,
   type AcceptanceContractView,
   type ChatSession,
   type ContextRecoveryReport,
@@ -66,8 +67,25 @@ export function InsightsPane({
   const [contract, setContract] = useState<AcceptanceContractView | null>(null);
   const [inboxItems, setInboxItems] = useState<EvolutionInboxItem[]>([]);
   const [inboxSource, setInboxSource] = useState<DomainState>();
-  const [inboxOpen, setInboxOpen] = useState(true);
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(Boolean(session.activeBranchId));
+  const [evolutionActivity, setEvolutionActivity] = useState<{
+    autoActivatedCount?: number;
+    suspendedCount?: number;
+    pendingHumanApprovalCount?: number;
+    decisions?: Array<{
+      id: string;
+      targetId: string;
+      targetKind: string;
+      action: string;
+      reason: string;
+      automated?: boolean;
+      reversible?: boolean;
+      revertedAt?: string | null;
+      createdAt: string;
+    }>;
+  } | null>(null);
 
   const stepIndexMap = useMemo(
     () => new Map(session.planSteps.map((s, i) => [s.id, i + 1])),
@@ -75,15 +93,57 @@ export function InsightsPane({
   );
 
   const loadInsights = useCallback(async () => {
-    const [contractRes, inboxRes] = await Promise.all([
+    const [contractRes, inboxRes, actRes] = await Promise.all([
       getDomain<{ contract: AcceptanceContractView | null }>(`/api/v2/sessions/${session.id}/contract`),
       memoryApi.listEvolutionInbox(session.workspaceDir),
+      getDomain<{
+        autoActivatedCount?: number;
+        suspendedCount?: number;
+        pendingHumanApprovalCount?: number;
+        decisions?: Array<{
+          id: string;
+          targetId: string;
+          targetKind: string;
+          action: string;
+          reason: string;
+          automated?: boolean;
+          reversible?: boolean;
+          revertedAt?: string | null;
+          createdAt: string;
+        }>;
+      }>('/api/v2/evolution/activity'),
     ]);
     setContractState(contractRes);
     setContract(contractRes.data?.contract ?? null);
     setInboxItems(inboxRes.data);
     setInboxSource(inboxRes);
+    if (actRes.source === 'live' && actRes.data) {
+      setEvolutionActivity(actRes.data);
+    }
   }, [session.id, session.workspaceDir]);
+
+  async function handleReconcileBacklog() {
+    setReconciling(true);
+    try {
+      await apiFetch('/api/v2/evolution/reconcile', { method: 'POST', body: JSON.stringify({}) });
+      onToast('已完成自主学习队列整理与去重');
+      await loadInsights();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setReconciling(false);
+    }
+  }
+
+  async function handleUndoDecision(decisionId: string) {
+    try {
+      await apiFetch(`/api/v2/evolution/decisions/${encodeURIComponent(decisionId)}/undo`, { method: 'POST' });
+      onToast('已撤销该条自动学习记录');
+      await loadInsights();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
 
   useEffect(() => {
     void loadInsights();
@@ -288,52 +348,52 @@ export function InsightsPane({
         )}
       </section>
 
-      {/* 2. Acceptance Contract Summary */}
-      <section className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-3 space-y-2 text-xs">
-        <div className="flex items-center justify-between">
-          <span className="inline-flex items-center gap-1.5 font-semibold">
-            <ClipboardCheck className="w-3.5 h-3.5 text-zinc-500" />
-            <span>验收契约</span>
-          </span>
-          {contract && (
-            <span
-              className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
-                contract.status === 'satisfied'
-                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                  : contract.status === 'violated'
-                    ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
-                    : 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300'
-              }`}
-            >
-              {contract.status}
+      {/* 2. Acceptance Criteria Summary (Only shown when configured or failed to load) */}
+      {(contract || (contractState && contractState.source !== 'live')) && (
+        <section className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-3 space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <ClipboardCheck className="w-3.5 h-3.5 text-zinc-500" />
+              <span>验收条件</span>
             </span>
-          )}
-        </div>
-        {contractState?.source !== 'live' ? (
-          <LoadStatus label="验收契约" state={contractState} retry={loadInsights} />
-        ) : contract ? (
-          <div className="space-y-1 text-[11px] text-zinc-600 dark:text-zinc-300">
-            <div className="font-medium text-zinc-800 dark:text-zinc-100">{contract.goal}</div>
-            {contract.requiredFiles.length > 0 && (
-              <div>文件: {contract.requiredFiles.join(', ')}</div>
-            )}
-            {contract.verificationCommands.length > 0 && (
-              <div className="font-mono text-[10px] text-zinc-500">
-                命令: {contract.verificationCommands.join(' | ')}
-              </div>
-            )}
-            {contract.browserCheck && (
-              <div className="text-zinc-700 dark:text-zinc-300">
-                页面: {contract.browserCheck.url} ({contract.browserCheck.expected.length} 项)
-              </div>
+            {contract && (
+              <span
+                className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
+                  contract.status === 'satisfied'
+                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : contract.status === 'violated'
+                      ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                      : 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300'
+                }`}
+              >
+                {contract.status === 'satisfied' ? '已通过' : contract.status === 'violated' ? '未满足' : '生效中'}
+              </span>
             )}
           </div>
-        ) : (
-          <div className="text-[11px] text-zinc-400">暂无验收契约</div>
-        )}
-      </section>
+          {contractState?.source !== 'live' ? (
+            <LoadStatus label="验收条件" state={contractState} retry={loadInsights} />
+          ) : contract ? (
+            <div className="space-y-1 text-[11px] text-zinc-600 dark:text-zinc-300">
+              <div className="font-medium text-zinc-800 dark:text-zinc-100">{contract.goal}</div>
+              {contract.requiredFiles.length > 0 && (
+                <div>文件: {contract.requiredFiles.join(', ')}</div>
+              )}
+              {contract.verificationCommands.length > 0 && (
+                <div className="font-mono text-[10px] text-zinc-500">
+                  命令: {contract.verificationCommands.join(' | ')}
+                </div>
+              )}
+              {contract.browserCheck && (
+                <div className="text-zinc-700 dark:text-zinc-300">
+                  页面: {contract.browserCheck.url} ({contract.browserCheck.expected.length} 项)
+                </div>
+              )}
+            </div>
+          ) : null}
+        </section>
+      )}
 
-      {/* 3. Auto-Distilled Evolution Inbox (Track 5 Contract) */}
+      {/* 3. Calm Autonomous Learning & Experience Summary */}
       <section className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#16161a] overflow-hidden">
         <button
           type="button"
@@ -342,22 +402,66 @@ export function InsightsPane({
         >
           <span className="inline-flex items-center gap-1.5">
             {inboxOpen ? <ChevronDown className="w-3.5 h-3.5 text-zinc-400" /> : <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />}
-            <Inbox className="w-3.5 h-3.5 text-zinc-500" />
-            <span>待审核沉淀</span>
+            <Sparkles className="w-3.5 h-3.5 text-zinc-500" />
+            <span>自主学习记录</span>
           </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="text-[11px] font-normal tabular-nums text-zinc-400">{pendingInbox.length}</span>
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-normal tabular-nums text-zinc-400">
+            {evolutionActivity?.autoActivatedCount ? (
+              <span>已生效 {evolutionActivity.autoActivatedCount}</span>
+            ) : null}
+            {pendingInbox.length > 0 ? <span>待确认 {pendingInbox.length}</span> : <span>自动维护中</span>}
           </span>
         </button>
 
         {inboxOpen && (
-          <div className="px-3 pb-3 pt-1 border-t border-zinc-100 dark:border-zinc-800/80 space-y-2">
+          <div className="px-3 pb-3 pt-2 border-t border-zinc-100 dark:border-zinc-800/80 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+              <span>低风险避坑经验由 Agent 自动沉淀与淘汰，高风险脚本需你确认。</span>
+              {pendingInbox.length > 0 && (
+                <button
+                  type="button"
+                  disabled={reconciling}
+                  onClick={() => void handleReconcileBacklog()}
+                  className="shrink-0 px-2 py-0.5 rounded-md border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+                >
+                  {reconciling ? '整理中...' : '一键整理'}
+                </button>
+              )}
+            </div>
+
+            {evolutionActivity?.decisions && evolutionActivity.decisions.length > 0 && (
+              <div className="space-y-1.5">
+                {evolutionActivity.decisions.slice(0, 5).map((dec) => (
+                  <div
+                    key={dec.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200/70 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 px-2.5 py-1.5 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-zinc-700 dark:text-zinc-200 truncate">{dec.reason}</div>
+                      <div className="text-[10px] text-zinc-400 font-mono">
+                        {dec.action} ({dec.targetKind})
+                      </div>
+                    </div>
+                    {dec.reversible && !dec.revertedAt && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUndoDecision(dec.id)}
+                        className="shrink-0 px-1.5 py-0.5 rounded text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
+                      >
+                        撤销
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {inboxSource?.source !== 'live' ? (
-              <LoadStatus label="自动沉淀队列" state={inboxSource} retry={loadInsights} />
+              <LoadStatus label="学习队列" state={inboxSource} retry={loadInsights} />
             ) : pendingInbox.length === 0 ? (
-              <div className="text-[11px] text-zinc-400 py-2">暂无待审核的自动沉淀建议</div>
+              <div className="text-[11px] text-zinc-400 py-1">当前无需人工干预的学习项</div>
             ) : (
-              pendingInbox.map((item) => (
+              pendingInbox.slice(0, 8).map((item) => (
                 <div
                   key={item.id}
                   className="rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-2.5 text-xs space-y-1.5"

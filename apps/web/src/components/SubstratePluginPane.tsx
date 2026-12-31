@@ -11,6 +11,8 @@ import {
   AlertCircle,
   Loader2,
   Save,
+  GitFork,
+  RotateCcw,
   Wrench,
 } from 'lucide-react';
 import { apiFetch, type SubstratePluginInfo } from '../api';
@@ -51,6 +53,52 @@ export function SubstratePluginPane({
 }) {
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [registryMeta, setRegistryMeta] = useState<{
+    lifecycle?: string;
+    generation?: number;
+    hasUserOverride?: boolean;
+    overrideBundleId?: string;
+    health?: { status: string; lastError?: string };
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<{ plugin?: typeof registryMeta }>(`/api/v2/plugin-registry/${encodeURIComponent(plugin.id)}`)
+      .then((res) => {
+        if (!cancelled) setRegistryMeta(res.plugin ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setRegistryMeta(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [plugin.id, plugin.enabled]);
+
+  async function handleSystemLifecycleOp(action: 'fork' | 'restore_system' | 'reload') {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v2/plugin-registry/${encodeURIComponent(plugin.id)}/operations`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action,
+          ...(registryMeta?.generation !== undefined ? { expectedGeneration: registryMeta.generation } : {}),
+        }),
+      });
+      await onRefresh();
+      onToast(
+        action === 'fork'
+          ? `已将系统插件 ${plugin.name} 派生为可编辑自定义副本`
+          : action === 'restore_system'
+            ? `已恢复系统插件 ${plugin.name} 默认实现`
+            : `已热重载系统插件 ${plugin.name}`,
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   // Web search / fetch / terminal specific config state
   const ws = plugin.webSearchSettings;
@@ -236,14 +284,48 @@ export function SubstratePluginPane({
                   {plugin.id}
                 </span>
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
-                  可插拔
+                  系统插件
                 </span>
+                {registryMeta?.hasUserOverride && (
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300">
+                    已自定义覆写
+                  </span>
+                )}
+                {registryMeta?.lifecycle === 'degraded' && (
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-700 dark:text-rose-300">
+                    运行降级
+                  </span>
+                )}
                 {plugin.lifecycleState === 'suspended' && (
                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
                     级联挂起（等待上游依赖）
                   </span>
                 )}
               </div>
+              {registryMeta && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleSystemLifecycleOp('fork')}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+                  >
+                    <GitFork className="w-3 h-3" />
+                    派生自定义副本
+                  </button>
+                  {registryMeta.hasUserOverride && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleSystemLifecycleOp('restore_system')}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      恢复系统默认
+                    </button>
+                  )}
+                </div>
+              )}
               {plugin.requires && plugin.requires.length > 0 && (
                 <div className="text-[11px] font-mono text-zinc-400">
                   声明依赖：{plugin.requires.join(', ')}
