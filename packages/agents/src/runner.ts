@@ -14,6 +14,8 @@ const excludedTools = new Set([
 ]);
 
 export interface AgentTask extends SubagentTaskView {
+  routing?: Role['routing'];
+  artifactPaths?: string[];
   endedAt?: string;
   usage: ModelUsage;
   decisions: Array<ReasoningStageDecision & { step: number }>;
@@ -89,7 +91,7 @@ export async function executeTask(input: Execution) {
   const history: ChatMessage[] = [
     { role: 'system', content: [role.systemPrompt, '工作区 ' + dir,
       tree ? '只在此目录工作，不提交，不操作 Git 元数据。仅用 run_command 执行验证。' : '仅限只读调研。',
-      '报告依据和未完成事项。'].join('\n') },
+      '简要报告结论、依据、产物路径和未完成事项，不要复制工具记录或原始输出。'].join('\n') },
     ...(input.history ?? []).filter(m => m.role !== 'system'),
     { role: 'user', content: task.prompt },
   ];
@@ -103,6 +105,11 @@ export async function executeTask(input: Execution) {
     signal.throwIfAborted();
     task.status = 'running';
     task.modelUsed = model.config.model;
+    if (role.routing) {
+      task.routing = role.routing;
+      if (model.config.id !== role.routing.providerId || task.modelUsed !== role.routing.model)
+        throw new Error('Subagent model binding changed before execution');
+    }
     if (tree) {
       if (input.remote) throw new Error('远程会话不支持可写工作树');
       task.worktreePath = dir;
@@ -183,6 +190,11 @@ export async function executeTask(input: Execution) {
           task.status = 'completed';
           task.finishedAt = new Date().toISOString();
           save?.(task);
+          // The async inbox serializes diff directly. Keep patches in the audited task only.
+          if (task.routing) {
+            const summary = [task.summary, ...(task.artifactPaths ?? [])].join('\n');
+            return { task: { ...task, summary, diff: undefined }, history };
+          }
           return { task, history };
         }
         continuation = '';
@@ -227,8 +239,9 @@ export async function executeTask(input: Execution) {
             runId: task.id, sessionId: task.sessionId, toolCallId: call.id, toolName: call.name,
             contextWindow: model.config.contextWindow });
           // Keep full data inline on disk failure. Parent artifacts survive fan-in cleanup.
-          const content = spilled.artifact ? spilled.inlineContent + '\n' + path.join(input.workspaceDir, spilled.artifact.relPath)
-            : rawOutput;
+          const artifactPath = spilled.artifact && path.join(input.workspaceDir, spilled.artifact.relPath);
+          if (artifactPath) (task.artifactPaths ??= []).push(artifactPath);
+          const content = artifactPath ? spilled.inlineContent + '\n' + artifactPath : rawOutput;
           const r = (output ?? {}) as Record<string, unknown>;
           let ok = r.ok !== false && !r.error && r.success !== false;
           if (call.name === 'run_command' || call.name === 'run_preset') {

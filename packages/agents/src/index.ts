@@ -30,6 +30,7 @@ export interface SubagentOrchestratorService {
   launch(input: SubagentLaunchInput): Promise<SubagentTaskView>;
 }
 export * from './roles.js';
+export * from './routing.js';
 export * from './runner.js';
 export * from './worktree.js';
 export * from './fanout.js';
