@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, readFile, writeFile, symlink, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
@@ -121,8 +121,8 @@ it('clears malformed rollback metadata and falls back to the packaged runtime', 
 
 it('keeps the last usable runtime when a staged or active bundle disappears', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'o-agent-fallback-'));
-  const previous = path.join(dir, 'previous');
-  const current = path.join(dir, 'current');
+  const previous = path.join(dir, 'runtime-bundles', 'previous');
+  const current = path.join(dir, 'runtime-bundles', 'current');
   try {
     for (const file of ['apps/server/dist/index.js', 'apps/web/dist/index.html']) {
       await mkdir(path.dirname(path.join(previous, file)), { recursive: true });
@@ -158,7 +158,7 @@ it('stages, verifies, activates, and rolls back a hot runtime bundle cleanly', a
   const root = await mkdtemp(path.join(os.tmpdir(), 'o-agent-hot-test-'));
   const userDataDir = path.join(root, 'userData');
   const tempDir = path.join(root, 'tmp');
-  const srcV1 = path.join(root, 'src-v1');
+  const srcV1 = path.join(userDataDir, 'runtime-bundles', 'src-v1');
   const srcV2 = path.join(root, 'src-v2');
   await mkdir(path.join(srcV1, 'apps', 'server', 'dist'), { recursive: true });
   await mkdir(path.join(srcV1, 'apps', 'web', 'dist'), { recursive: true });
@@ -214,10 +214,29 @@ it('stages, verifies, activates, and rolls back a hot runtime bundle cleanly', a
       fetchImpl: async () => { throw Error('unexpected download'); },
     })).resolves.toMatchObject({ updated: true, kind: 'hot-runtime' });
     expect(activeVersion).toBe('2.0.2');
+    const pointer = path.join(userDataDir, 'active-runtime.json');
+    expect(JSON.parse(await readFile(pointer, 'utf8'))).toMatchObject({
+      runtimeDir: staged.runtimeDir, previousRuntimeDir: srcV1, previousVersion: '2.0.1',
+    });
 
     const rolled = await clearOrRollbackRuntimePointer(userDataDir);
     expect(rolled?.version).toBe('2.0.1');
+    expect(JSON.parse(await readFile(pointer, 'utf8'))).toEqual(rolled);
     expect(readActiveRuntimePointer(userDataDir)?.runtimeDir).toBe(srcV1);
+
+    // The effective fallback alone must not mask a stale pointer on disk.
+    await expect(checkForUpdate({
+      app: { getVersion: () => '2.0.1', getPath: () => userDataDir },
+      getActiveRuntimeVersion: () => '2.0.1',
+      deferredHotStaged: staged, idle: async () => true,
+      applyHotRuntime: async () => {
+        await rm(path.join(staged.runtimeDir, 'apps/web/dist/index.html'));
+        throw Error('launch failed');
+      },
+    })).rejects.toThrow('launch failed');
+    expect(JSON.parse(await readFile(pointer, 'utf8'))).toMatchObject({
+      version: '2.0.1', runtimeDir: srcV1, rolledBackFrom: staged.version,
+    });
 
     // Verify silent Windows major-reinstall helper args
     const args = buildSilentWindowsReinstallArgs({
@@ -352,6 +371,53 @@ it('publishes a verified installer handoff before quitting without claiming inst
     expect(quit).toHaveReturnedWith(expect.objectContaining({
       kind: 'major-installer', installerStarted: true, updated: false, deferred: true,
     }));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  'missing server', 'missing web', 'directory', 'empty', 'invalid manifest',
+  'invalid server package', 'outside root', 'linked parent', 'broken link',
+])('rejects %s without replacing the active pointer', async issue => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'o-agent-integrity-'));
+  const previous = path.join(dir, 'runtime-bundles', 'previous');
+  const candidate = path.join(dir, issue === 'outside root' ? 'runtime-bundles-other' : 'runtime-bundles', 'candidate');
+  const server = 'apps/server/dist/index.js';
+  const web = 'apps/web/dist/index.html';
+  const pointer = path.join(dir, 'active-runtime.json');
+  try {
+    for (const bundle of [previous, candidate]) {
+      for (const file of [server, web, 'manifest.json']) {
+        await mkdir(path.dirname(path.join(bundle, file)), { recursive: true });
+        await writeFile(path.join(bundle, file), file === 'manifest.json' ? '{}' : bundle);
+      }
+    }
+    const old = { version: '2.0.1', runtimeDir: previous };
+    await writeActiveRuntimePointer(dir, old);
+    const before = await readFile(pointer);
+    const original = await stat(pointer, { bigint: true });
+    const entry = path.join(candidate, server);
+    switch (issue) {
+      case 'missing server': await rm(entry); break;
+      case 'missing web': await rm(path.join(candidate, web)); break;
+      case 'directory': await rm(entry); await mkdir(entry); break;
+      case 'empty': await writeFile(entry, ''); break;
+      case 'invalid manifest': await writeFile(path.join(candidate, 'manifest.json'), '{'); break;
+      case 'invalid server package': await writeFile(path.join(candidate, 'apps/server/package.json'), 'null'); break;
+      case 'linked parent':
+      case 'broken link':
+        await rm(path.dirname(entry), { recursive: true });
+        await symlink(path.join(previous, issue === 'linked parent' ? 'apps/server/dist' : 'absent'),
+          path.dirname(entry), 'junction');
+        break;
+    }
+    await expect(writeActiveRuntimePointer(dir, { version: '2.0.2', runtimeDir: candidate }))
+      .rejects.toMatchObject({ code: 'INVALID_RUNTIME_BUNDLE', bundleDir: candidate, artifact: expect.any(String) });
+    expect(await readFile(pointer)).toEqual(before);
+    expect(await stat(pointer, { bigint: true })).toMatchObject({ ino: original.ino, mtimeNs: original.mtimeNs });
+    expect(readActiveRuntimePointer(dir)).toEqual(old);
+    expect(await readFile(path.join(previous, server), 'utf8')).toBe(previous);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

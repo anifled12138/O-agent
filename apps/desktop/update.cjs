@@ -122,19 +122,61 @@ function readPointerMetadata(userDataDir) {
   }
 }
 
-function hasRuntimeFiles(dir) {
-  if (typeof dir !== 'string' || !path.isAbsolute(dir) || dir.includes('\0')) return false;
+function canonicalBundlesRoot(userDataDir) {
+  const user = fsSync.realpathSync.native(userDataDir);
+  const root = fsSync.realpathSync.native(getRuntimeBundlesRoot(userDataDir));
+  if (path.relative(getRuntimeBundlesRoot(user), root) !== '') {
+    throw Error('runtime-bundles resolves outside its expected location');
+  }
+  return root;
+}
+
+function validateRuntimeBundle(bundleDir, userDataDir) {
+  let artifact = 'runtime-bundles';
   try {
-    return ['apps/server/dist/index.js', 'apps/web/dist/index.html'].every(file =>
-      fsSync.statSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile());
-  } catch (err) {
-    if (err.code === 'ENOTDIR') return false;
-    throw err;
+    const root = canonicalBundlesRoot(userDataDir);
+    if (typeof bundleDir !== 'string' || !path.isAbsolute(bundleDir)) throw Error('Expected an absolute bundle path');
+    const dir = fsSync.realpathSync.native(bundleDir);
+    // Staging and hot-push both create direct children. Pruning operates on that same unit.
+    if (path.relative(root, path.dirname(dir)) !== '' || !fsSync.lstatSync(bundleDir).isDirectory()) {
+      throw Error('Expected a directory directly under ' + root);
+    }
+    const required = ['apps/server/dist/index.js', 'apps/web/dist/index.html'];
+    const manifests = ['manifest.json', 'runtime-manifest.json', 'windows-update.json', 'package.json', 'apps/server/package.json'];
+    for (artifact of [...required, ...manifests]) {
+      const file = path.join(dir, artifact);
+      const stat = fsSync.lstatSync(file, { throwIfNoEntry: false });
+      const manifest = manifests.includes(artifact);
+      if (!stat && manifest) continue;
+      if (!stat?.isFile() || !stat.size || path.relative(file, fsSync.realpathSync.native(file)) !== '') {
+        throw Error('Expected a non-empty regular file inside the bundle');
+      }
+      if (manifest) {
+        const value = JSON.parse(fsSync.readFileSync(file, 'utf8'));
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Expected a JSON object');
+      }
+    }
+    return dir;
+  } catch (cause) {
+    throw Object.assign(new Error('热更新包缺少或损坏 ' + artifact + ': ' + cause.message, { cause }), {
+      code: 'INVALID_RUNTIME_BUNDLE', bundleDir, artifact,
+    });
   }
 }
 
-function previousRuntime(raw) {
-  if (!hasRuntimeFiles(raw?.previousRuntimeDir)) return null;
+function hasRuntimeFiles(dir, userDataDir) {
+  if (!dir) return false;
+  try {
+    validateRuntimeBundle(dir, userDataDir);
+    return true;
+  } catch (error) {
+    if (error.code !== 'INVALID_RUNTIME_BUNDLE') throw error;
+    return false;
+  }
+}
+
+function previousRuntime(raw, userDataDir) {
+  if (!hasRuntimeFiles(raw?.previousRuntimeDir, userDataDir)) return null;
   return {
     version: typeof raw.previousVersion === 'string' && raw.previousVersion.trim() ? raw.previousVersion : 'bundled',
     runtimeDir: raw.previousRuntimeDir,
@@ -144,17 +186,16 @@ function previousRuntime(raw) {
 
 function readActiveRuntimePointer(userDataDir) {
   const raw = readPointerMetadata(userDataDir);
-  if (!hasRuntimeFiles(raw?.runtimeDir)) return previousRuntime(raw);
+  if (!hasRuntimeFiles(raw?.runtimeDir, userDataDir)) return previousRuntime(raw, userDataDir);
   return raw;
 }
 
 async function writeActiveRuntimePointer(userDataDir, payload) {
-  if (!hasRuntimeFiles(payload.runtimeDir)) throw Error('热更新包缺少必需的服务端或前端产物');
-  await fs.mkdir(userDataDir, { recursive: true });
+  validateRuntimeBundle(payload.runtimeDir, userDataDir);
   const pointerPath = getActiveRuntimePointerPath(userDataDir);
   await writeUpdateJson(pointerPath, payload);
   const verified = readActiveRuntimePointer(userDataDir);
-  if (!verified || verified.runtimeDir !== payload.runtimeDir) {
+  if (!verified || verified.runtimeDir !== payload.runtimeDir || verified.version !== payload.version) {
     throw Error('热更新指针回读校验失败');
   }
   return verified;
@@ -165,13 +206,14 @@ async function clearOrRollbackRuntimePointer(userDataDir, failedDir) {
   try {
     const current = readPointerMetadata(userDataDir);
     // Another push may have replaced the failed bundle while health checks ran.
-    if (failedDir && current?.runtimeDir !== failedDir && hasRuntimeFiles(current?.runtimeDir)) return current;
-    const previous = previousRuntime(current);
+    if (failedDir && current?.runtimeDir !== failedDir && hasRuntimeFiles(current?.runtimeDir, userDataDir)) return current;
+    const previous = previousRuntime(current, userDataDir);
     // Startup may already have tried the fallback after the active files disappeared.
     if (previous && previous.runtimeDir !== (failedDir ?? current.runtimeDir)) {
       return await writeActiveRuntimePointer(userDataDir, { ...previous, updatedAt: new Date().toISOString() });
     }
     await fs.rm(pointerPath, { force: true });
+    if (fsSync.lstatSync(pointerPath, { throwIfNoEntry: false })) throw Error('热更新指针清除失败');
     return null;
   } catch (err) {
     console.error('[O-Agent] 热更新回滚失败', err);
@@ -179,14 +221,17 @@ async function clearOrRollbackRuntimePointer(userDataDir, failedDir) {
   }
 }
 
-async function extractArchive(archivePath, targetDir) {
-  await fs.rm(targetDir, { recursive: true, force: true });
-  await fs.mkdir(targetDir, { recursive: true });
-  const tarCmd = process.platform === 'win32' ? 'tar.exe' : 'tar';
-  await execFileAsync(tarCmd, ['-xf', archivePath, '-C', targetDir], { windowsHide: true });
-  if (!hasRuntimeFiles(targetDir)) {
+async function extractArchive(archivePath, userDataDir, version) {
+  await fs.mkdir(getRuntimeBundlesRoot(userDataDir), { recursive: true });
+  const root = canonicalBundlesRoot(userDataDir);
+  const targetDir = await fs.mkdtemp(path.join(root, version + '-'));
+  try {
+    const tarCmd = process.platform === 'win32' ? 'tar.exe' : 'tar';
+    await execFileAsync(tarCmd, ['-xf', archivePath, '-C', targetDir], { windowsHide: true });
+    return validateRuntimeBundle(targetDir, userDataDir);
+  } catch (error) {
     await fs.rm(targetDir, { recursive: true, force: true }).catch(err => console.warn('[O-Agent] 更新清理失败', err));
-    throw Error('热更新包缺少必需的服务端或前端产物');
+    throw error;
   }
 }
 
@@ -194,28 +239,29 @@ async function extractArchive(archivePath, targetDir) {
  * Prune old extracted runtime bundles, keeping only the active + previous version.
  */
 async function pruneOldRuntimeBundles(userDataDir, keepDirs) {
-  const root = getRuntimeBundlesRoot(userDataDir);
-  if (!fsSync.existsSync(root)) return;
-  const keepSet = new Set(keepDirs.filter(Boolean).map((d) => path.resolve(d).toLowerCase()));
+  if (!fsSync.existsSync(getRuntimeBundlesRoot(userDataDir))) return;
+  const root = canonicalBundlesRoot(userDataDir);
+  const keepSet = new Set(keepDirs.filter(Boolean).map(d => fsSync.realpathSync.native(d)));
   const entries = await fs.readdir(root, { withFileTypes: true });
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const full = path.resolve(path.join(root, entry.name));
-    if (!keepSet.has(full.toLowerCase())) {
+    if (!keepSet.has(fsSync.realpathSync.native(full))) {
       await fs.rm(full, { recursive: true, force: true }).catch(err => console.warn('[O-Agent] 更新清理失败', err));
     }
   }
 }
 
 async function stageHotRuntimeUpdate({ userDataDir, tempDir, releaseBaseUrl, plan, fetchImpl = fetch }) {
+  if (!isValidSemver(plan.version) || !plan.file || /[\\/:]/.test(plan.file) || ['.', '..'].includes(plan.file)) {
+    throw Error('Invalid runtime version or archive filename');
+  }
   const tmp = await fs.mkdtemp(path.join(tempDir, 'oagent-hot-'));
   const archiveFile = path.join(tmp, plan.file);
-  const bundlesRoot = getRuntimeBundlesRoot(userDataDir);
-  const targetDir = path.join(bundlesRoot, `${plan.version}-${Date.now().toString(36)}`);
   try {
     const res = await fetchImpl(releaseBaseUrl + plan.file, { signal: AbortSignal.timeout(180000) });
     await download(res, archiveFile, plan.sha256);
-    await extractArchive(archiveFile, targetDir);
+    const targetDir = await extractArchive(archiveFile, userDataDir, plan.version);
     return {
       version: plan.version,
       runtimeDir: targetDir,
@@ -401,7 +447,7 @@ async function checkForUpdate({
   const userDataDir = app.getPath('userData');
   const shellVersion = app.getVersion();
   const currentVersion = getActiveRuntimeVersion?.() || shellVersion;
-  const available = deferredHotStaged && hasRuntimeFiles(deferredHotStaged.runtimeDir);
+  const available = deferredHotStaged && hasRuntimeFiles(deferredHotStaged.runtimeDir, userDataDir);
   const pending = !checkOnly && available && newer(deferredHotStaged.version, isValidSemver(currentVersion) ? currentVersion : shellVersion)
     && await idle() ? deferredHotStaged : null;
   const { manifest, notModified } = pending
@@ -438,23 +484,25 @@ async function checkForUpdate({
     }
     if (!applyHotRuntime || !getActiveRuntimeVersion) throw Error('当前环境不支持热更新');
     const prev = readActiveRuntimePointer(userDataDir);
-    await writeActiveRuntimePointer(userDataDir, {
-      version: staged.version,
-      runtimeDir: staged.runtimeDir,
-      sha256: staged.sha256,
-      commit: staged.commit,
-      previousVersion: prev?.version || shellVersion,
-      previousRuntimeDir: prev?.runtimeDir || null,
-      updatedAt: new Date().toISOString(),
-    });
     try {
+      await writeActiveRuntimePointer(userDataDir, {
+        version: staged.version,
+        runtimeDir: staged.runtimeDir,
+        sha256: staged.sha256,
+        commit: staged.commit,
+        previousVersion: prev?.version || shellVersion,
+        previousRuntimeDir: prev?.runtimeDir || null,
+        updatedAt: new Date().toISOString(),
+      });
       if (await applyHotRuntime(staged) === false || getActiveRuntimeVersion() !== staged.version ||
           readActiveRuntimePointer(userDataDir)?.runtimeDir !== staged.runtimeDir) {
         throw Error('热更新未生效');
       }
     } catch (err) {
-      if (readActiveRuntimePointer(userDataDir)?.runtimeDir === staged.runtimeDir) {
-        await clearOrRollbackRuntimePointer(userDataDir);
+      // A failed readback or launch can leave the new pointer on disk even when startup selects the fallback.
+      const current = readPointerMetadata(userDataDir);
+      if (current?.runtimeDir === staged.runtimeDir && current.version === staged.version && prev?.runtimeDir !== staged.runtimeDir) {
+        await clearOrRollbackRuntimePointer(userDataDir, staged.runtimeDir);
       }
       throw err;
     }
@@ -504,6 +552,7 @@ module.exports = {
   checkOfflineUpdate,
   verifyUpdateBundle,
   classifyUpdate,
+  validateRuntimeBundle,
   stageHotRuntimeUpdate,
   readActiveRuntimePointer,
   writeActiveRuntimePointer,
