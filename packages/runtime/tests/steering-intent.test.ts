@@ -5,22 +5,37 @@ import { classifySteeringIntent, compactInTurnMessages, createInitialTaskState, 
 import type { RunAgentParams } from '../src/runner.js';
 
 it.each(['先告诉我做到哪了', '现在做到哪了', '进度怎么样？', '目前进展', "what's the status", 'where are we at',
+  '现在怎么样了', '跑完没', '进展如何', '做到哪步了', 'any update', 'how is it progressing', "what's the progress",
   '鍏堝憡璇夋垜鍋氬埌鍝簡', '鐜板湪鍋氬埌鍝簡', '杩涘害鎬庝箞鏍?', '鐩墠杩涘睍'])('isolates %s', text => {
   expect(classifySteeringIntent(text)).toBe('status_inquiry');
 });
 
 it.each(['别再改文件', '不要再修改文件', '停止改代码', '不要改任何文件', 'stop editing files',
+  '先只排查不修改', '只分析不改代码', '只看别改', '只排查不要改', '别改了，先看看', '不要改了',
+  '先别写文件', '暂时不要修改', '先别动代码', '先不要改动', '不要修改样式，请修复后端 API',
+  'read-only only', 'stay read-only', "don't touch anything", 'do not make any changes',
+  "just inspect, don't edit", 'only analyze, no edits', 'stop making changes',
   'do not modify files', 'read only from now on', '鍒啀鏀规枃浠?', '涓嶈鍐嶄慨鏀规枃浠?', '鍋滄鏀逛唬鐮?', '涓嶈鏀逛换浣曟枃浠?'])('recognizes %s', text => {
   expect(classifySteeringIntent(text)).toBe('forbid_constraint');
 });
 
+it.each(['别忘了修改 README', '不要忘记修改文件', '请修改 config.ts', '修复不要重复调用的 bug',
+  '修复不要修改文件的 bug', '汇报进度并修复失败的测试', '进展如何？请修复测试', 'any update? fix the tests',
+  'make the field read-only'])('keeps actionable instructions as supplements: %s', text => {
+  expect(classifySteeringIntent(text)).toBe('supplement');
+});
+
 it('preserves mixed requests and allows reads under a write ban', () => {
+  expect(classifySteeringIntent('改为使用 PostgreSQL')).toBe('direction_change');
   expect(classifySteeringIntent('目前进展？再编辑文件')).toBe('supplement');
   expect(classifySteeringIntent("what's the status? switch to docs")).toBe('direction_change');
   expect(classifySteeringIntent('现在做到哪了？不要再修改文件')).toBe('forbid_constraint');
   const state = createInitialTaskState('work');
   const params = {} as RunAgentParams;
   expect(writeBlock(params, state, 'write_file')).toBeUndefined();
+  state.constraints.push('先只排查不修改');
+  expect(writeBlock(params, state, 'write_file')?.constraint).toBe('先只排查不修改');
+  state.constraints.pop();
   state.forbidWriteConstraint = '别再改文件';
   for (const name of ['write_file', 'edit_file', 'apply_patch', 'delete_file'])
     expect(writeBlock(params, state, name)).toBeDefined();
