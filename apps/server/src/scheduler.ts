@@ -2,12 +2,31 @@ import { cronContext } from './approval.js';
 import { newId, type RunStatus } from '@harness/protocol';
 import type { HarnessStore, ScheduledJob as JobRecord } from './store.js';
 
-function parseCronField(field: string, min: number, max: number): Set<number> {
+const cronMacros = new Map([
+  ['@hourly', '0 * * * *'],
+  ['@daily', '0 0 * * *'],
+  ['@midnight', '0 0 * * *'],
+  ['@weekly', '0 0 * * 0'],
+  ['@monthly', '0 0 1 * *'],
+  ['@yearly', '0 0 1 1 *'],
+  ['@annually', '0 0 1 1 *'],
+]);
+const monthNames = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+const weekdayNames = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+
+function parseCronField(field: string, min: number, max: number, names?: string[], explicitMax = max): Set<number> {
+  function endpoint(token: string) {
+    if (/^\d+$/.test(token)) return Number(token);
+    const index = names?.indexOf(token.toUpperCase());
+    if (index === undefined || index < 0) throw new Error(`无效的 Cron 字段: "${field}"`);
+    return min + index;
+  }
+
   const values = new Set<number>();
   const parts = field.trim().split(',');
   for (const part of parts) {
     const stepSplit = part.split('/');
-    if (!/^(?:\*|\d+(?:-\d+)?)(?:\/\d+)?$/.test(part)) throw new Error(`无效的 Cron 字段: "${field}"`);
+    if (!/^(?:\*|(?:\d+|[a-z]{3})(?:-(?:\d+|[a-z]{3}))?)(?:\/\d+)?$/i.test(part)) throw new Error(`无效的 Cron 字段: "${field}"`);
     const rangePart = stepSplit[0];
     const step = stepSplit[1] !== undefined ? Number(stepSplit[1]) : 1;
     if (!Number.isInteger(step) || step <= 0) {
@@ -18,19 +37,19 @@ function parseCronField(field: string, min: number, max: number): Set<number> {
     let end = max;
     if (rangePart !== '*') {
       if (rangePart.includes('-')) {
-        const [a, b] = rangePart.split('-').map(Number);
-        if (!Number.isInteger(a) || !Number.isInteger(b) || a < min || b > max || a > b) {
+        const [a, b] = rangePart.split('-').map(endpoint);
+        if (!Number.isInteger(a) || !Number.isInteger(b) || a < min || b > explicitMax || a > b) {
           throw new Error(`无效的 Cron 范围: "${part}"`);
         }
         start = a;
         end = b;
       } else {
-        const v = Number(rangePart);
-        if (!Number.isInteger(v) || v < min || v > max) {
+        const v = endpoint(rangePart);
+        if (!Number.isInteger(v) || v < min || v > explicitMax) {
           throw new Error(`无效的 Cron 数值: "${part}"`);
         }
         start = v;
-        end = stepSplit[1] !== undefined ? max : v;
+        end = stepSplit[1] !== undefined ? Math.max(v, max) : v;
       }
     }
     for (let x = start; x <= end; x += step) {
@@ -49,20 +68,26 @@ export interface ParsedCron {
 }
 
 /**
- * Validates and parses a standard 5-field Cron expression:
- * `minute(0-59) hour(0-23) dayOfMonth(1-31) month(1-12) dayOfWeek(0-6)`
+ * Parses a recurring Vixie macro or a five-field expression:
+ * `minute(0-59) hour(0-23) dayOfMonth(1-31) month(1-12/JAN-DEC) dayOfWeek(0-7/SUN-SAT)`
  */
 export function parseCronExpression(expr: string): ParsedCron {
-  const fields = expr.trim().split(/\s+/);
+  const trimmed = expr.trim();
+  const expanded = trimmed.startsWith('@') ? cronMacros.get(trimmed.toLowerCase()) : trimmed;
+  if (expanded === undefined) throw new Error(`无效的 Cron 宏: "${trimmed}"`);
+  const fields = expanded.split(/\s+/);
   if (fields.length !== 5) {
     throw new Error('Cron 表达式必须包含 5 个字段（分 时 日 月 周），例如 "0 8 * * *"');
   }
+  // Keep implicit steps within 0-6. Fold explicit Sunday 7 only after stepping the range.
+  const daysOfWeek = parseCronField(fields[4], 0, 6, weekdayNames, 7);
+  if (daysOfWeek.delete(7)) daysOfWeek.add(0);
   return {
     minutes: parseCronField(fields[0], 0, 59),
     hours: parseCronField(fields[1], 0, 23),
     daysOfMonth: parseCronField(fields[2], 1, 31),
-    months: parseCronField(fields[3], 1, 12),
-    daysOfWeek: parseCronField(fields[4], 0, 6),
+    months: parseCronField(fields[3], 1, 12, monthNames),
+    daysOfWeek,
   };
 }
 
