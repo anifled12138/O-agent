@@ -1,5 +1,6 @@
 import { LoadStatus } from '../LoadStatus';
 import { HeartbeatPanel } from './HeartbeatPanel';
+import { PromisesPanel } from './PromisesPanel';
 import { getDomain, type DomainResult } from '../../services/httpClient';
 import { useEffect, useState } from 'react';
 import {
@@ -32,6 +33,7 @@ export function AutomationsPane({
   return (
     <div className="space-y-5">
       <HeartbeatPanel onToast={onToast} />
+      <PromisesPanel />
       <CronSchedules onOpenSession={onOpenSession} onToast={onToast} />
     </div>
   );
