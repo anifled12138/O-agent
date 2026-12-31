@@ -150,6 +150,47 @@ export function ChatStage({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  // onSend is fire-and-forget. Wait for the server's user_message before acknowledging a card.
+  const pendingAction = useRef<{
+    prompt: string;
+    previousIds: Set<string>;
+    resolve: (accepted: boolean) => void;
+  } | null>(null);
+  useLayoutEffect(() => () => {
+    pendingAction.current?.resolve(false);
+    pendingAction.current = null;
+  }, [activeSession?.id]);
+
+  useLayoutEffect(() => {
+    const pending = pendingAction.current;
+    if (!pending) return;
+    const accepted = messages.some(message =>
+      message.role === 'user' && message.content === pending.prompt &&
+      !pending.previousIds.has(message.id));
+    if (accepted || !streaming) {
+      pendingAction.current = null;
+      pending.resolve(accepted);
+    }
+  }, [messages, streaming]);
+
+  const handleArtifactAction = useCallback(async (prompt: string) => {
+    if (streaming) return onSteer(prompt, 'steer');
+    if (pendingAction.current) return false;
+    if (!providers.length) {
+      onSend(prompt); // Use the composer's missing-provider guidance.
+      return false;
+    }
+    return new Promise<boolean>((resolve, reject) => {
+      pendingAction.current = { prompt, previousIds: new Set(messages.map(message => message.id)), resolve };
+      try {
+        onSend(prompt);
+      } catch (error) {
+        pendingAction.current = null;
+        reject(error);
+      }
+    });
+  }, [messages, onSend, onSteer, providers.length, streaming]);
+  const onArtifactAction = activeSession ? handleArtifactAction : undefined;
   const [showCompactedSummary, setShowCompactedSummary] = useState(false);
   const [jumpTarget, setJumpTarget] = useState<{ id: string; nonce: number } | null>(null);
 
@@ -305,13 +346,16 @@ export function ChatStage({
                 scrollRef={scrollRef}
                 messages={messages}
                 jumpTarget={jumpTarget}
+                onArtifactAction={onArtifactAction}
                 pluginCtx={pluginCtx}
                 onEditResend={onEditResend}
                 onRewind={onRewind}
                 onFork={onFork}
                 onSaveNote={onSaveNote}
               />
-              {streamingMsg && <ChatMessageCard message={streamingMsg} isStreaming pluginCtx={pluginCtx} />}
+              {streamingMsg && (
+                <ChatMessageCard message={streamingMsg} isStreaming pluginCtx={pluginCtx} onArtifactAction={onArtifactAction} />
+              )}
               {pendingApprovals.map((appr) => (
                 <ApprovalCard
                   allowSwitch={permissionProfile === 'ask_every_time'}

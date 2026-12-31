@@ -1,10 +1,37 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Download, Maximize2, Minimize2, Sparkles } from 'lucide-react';
 import type { UiArtifactPayload } from '../api';
 
-function buildSandboxedSrcDoc(rawHtml: string, isDark: boolean): string {
+export type ArtifactAction = (prompt: string) => Promise<boolean>;
+
+function buildSandboxedSrcDoc(rawHtml: string, isDark: boolean, nonce?: string): string {
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none';" />`;
-  const themeStyle = `${cspMeta}<style>
+  // Keep the nonce in a closure and require a user gesture even for calls from the correct frame.
+  const bridge = nonce ? `<script>(() => {
+    document.currentScript.remove();
+    const nonce = '${nonce}';
+    const post = window.parent.postMessage.bind(window.parent);
+    let gesture;
+    for (const type of ['click', 'change', 'submit']) {
+      window.addEventListener(type, event => {
+        if (event.isTrusted && navigator.userActivation.isActive) gesture = event;
+      }, true);
+    }
+    Object.defineProperty(window, 'oaAction', { value(label, payload) {
+      if (!gesture?.eventPhase) return;
+      gesture = null;
+      post({ type: 'oa_ui_artifact_action', nonce,
+        label: String(label || '').trim(), payload: payload === undefined ? null : payload }, '*');
+    } });
+    document.addEventListener('click', event => {
+      const button = event.target.closest?.('[data-oa-action]');
+      if (button) {
+        event.preventDefault();
+        window.oaAction(button.dataset.oaAction);
+      }
+    });
+  })();</script>` : '';
+  const themeStyle = `${cspMeta}${bridge}<style>
     :root {
       --bg: ${isDark ? '#111114' : '#ffffff'};
       --fg: ${isDark ? '#f4f4f5' : '#18181b'};
@@ -28,16 +55,26 @@ function buildSandboxedSrcDoc(rawHtml: string, isDark: boolean): string {
     th { background: var(--surface); }
   </style>`;
 
-  if (/<head([^>]*)>/i.test(rawHtml)) {
-    return rawHtml.replace(/<head([^>]*)>/i, `<head$1>${themeStyle}`);
-  }
-  if (/<html([^>]*)>/i.test(rawHtml)) {
-    return rawHtml.replace(/<html([^>]*)>/i, `<html$1><head><meta charset="utf-8" />${themeStyle}</head>`);
+  // Only accept a document prefix. A later <head> must never put scripts before the CSP.
+  const prefix = rawHtml.match(/^\s*(?:<!doctype\s+html\s*>\s*)?(<html\b[^>]*>\s*)?(<head\b[^>]*>)?/i);
+  if (prefix && (prefix[1] || prefix[2])) {
+    const head = prefix[2] || '<head>';
+    return `<!doctype html>${prefix[1] || '<html>'}${head}<meta charset="utf-8" />${themeStyle}${rawHtml.slice(prefix[0].length)}`;
   }
   return `<!doctype html><html><head><meta charset="utf-8" />${themeStyle}</head><body>${rawHtml}</body></html>`;
 }
 
-export function UiArtifactCard({ artifact }: { artifact: UiArtifactPayload }) {
+export function UiArtifactCard({ artifact, onArtifactAction }: {
+  artifact: UiArtifactPayload;
+  onArtifactAction?: ArtifactAction;
+}) {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const sending = useRef(false);
+  const [status, setStatus] = useState('');
+  const [nonce] = useState(() =>
+    // 128 bits of randomness, including on HTTP deployments without randomUUID.
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''),
+  );
   const [showCode, setShowCode] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [isDark, setIsDark] = useState(
@@ -53,11 +90,38 @@ export function UiArtifactCard({ artifact }: { artifact: UiArtifactPayload }) {
     return () => obs.disconnect();
   }, []);
 
-  const srcDoc = useMemo(() => buildSandboxedSrcDoc(artifact.html, isDark), [artifact.html, isDark]);
+  useEffect(() => {
+    if (!onArtifactAction) return;
+    const receive = async (event: MessageEvent) => {
+      const frame = iframeRef.current?.contentWindow;
+      const data = event.data;
+      if (!frame || event.source !== frame || data?.type !== 'oa_ui_artifact_action' ||
+          data.nonce !== nonce || sending.current || typeof data.label !== 'string') return;
+      const label = data.label.trim();
+      if (!label) return;
+      sending.current = true;
+      setStatus('回传中');
+      try {
+        const json = JSON.stringify(data.payload, null, 2);
+        const empty = !json || json === 'null' || json === '""' || json === '{}' || json === '[]';
+        const prompt = `[界面交互: ${artifact.title}] ${label}` +
+          (empty ? '' : `\n\`\`\`json\n${json}\n\`\`\``);
+        setStatus(await onArtifactAction(prompt) ? `已回传 ${label}` : '回传失败');
+      } catch {
+        setStatus('回传失败');
+      } finally {
+        sending.current = false;
+      }
+    };
+    window.addEventListener('message', receive);
+    return () => window.removeEventListener('message', receive);
+  }, [artifact.title, nonce, onArtifactAction]);
+
+  const srcDoc = useMemo(() => buildSandboxedSrcDoc(artifact.html, isDark, nonce), [artifact.html, isDark, nonce]);
   const height = expanded ? Math.min(Math.max(artifact.height * 1.6, 520), 820) : artifact.height;
 
   function handleDownload() {
-    const blob = new Blob([srcDoc], { type: 'text/html;charset=utf-8' });
+    const blob = new Blob([buildSandboxedSrcDoc(artifact.html, isDark)], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -75,6 +139,11 @@ export function UiArtifactCard({ artifact }: { artifact: UiArtifactPayload }) {
           <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
             视图
           </span>
+          {status && (
+            <span role="status" className="truncate rounded bg-zinc-200/70 dark:bg-zinc-800 px-1.5 py-0.5 text-zinc-600 dark:text-zinc-300">
+              {status}
+            </span>
+          )}
         </span>
         <div className="flex items-center gap-1 shrink-0 text-zinc-400">
           <button
@@ -110,6 +179,7 @@ export function UiArtifactCard({ artifact }: { artifact: UiArtifactPayload }) {
         </pre>
       ) : (
         <iframe
+          ref={iframeRef}
           title={artifact.title}
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
