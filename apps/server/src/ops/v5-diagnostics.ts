@@ -60,6 +60,28 @@ function inspectActiveRuns(db: DatabaseSync, warnings: string[]) {
   return { total, staleCount: staleRunIds.length, staleRunIds };
 }
 
+function inspectStorage(db: DatabaseSync, warnings: string[]) {
+  function read(name: 'journal_mode' | 'page_size' | 'page_count') {
+    try {
+      const value = db.prepare(`PRAGMA ${name}`).get()?.[name];
+      if (name === 'journal_mode') {
+        if (typeof value === 'string' && value) return value.toLowerCase();
+      } else if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+        return value;
+      }
+      throw Error('Missing or invalid result');
+    } catch (error) {
+      warnings.push(`Cannot read PRAGMA ${name}. ${redactDiagnostic(String(error))}`);
+      return name === 'journal_mode' ? 'unknown' : 0;
+    }
+  }
+  const journalMode = String(read('journal_mode'));
+  const pageSizeBytes = Number(read('page_size'));
+  const pageCount = Number(read('page_count'));
+  // Logical database size. Journal mode does not indicate outstanding WAL frames.
+  return { journalMode, pageSizeBytes, pageCount, estimatedBytes: pageSizeBytes * pageCount, walActive: journalMode === 'wal' };
+}
+
 export function collectV5Diagnostics(db: DatabaseSync) {
   const warnings: string[] = [];
   const unavailableTables: string[] = [];
@@ -113,6 +135,6 @@ export function collectV5Diagnostics(db: DatabaseSync) {
   if (evolutionInboxPending) warnings.push(`${evolutionInboxPending} pending proposals. Run o-agent doctor --reconcile or POST /api/v2/evolution/reconcile and review remaining approvals.`);
   if (degradedPlugins) warnings.push(`Review health events for ${degradedPlugins} plugins with recorded errors.`);
   if (recentHookErrors.total) warnings.push(`Inspect ${recentHookErrors.total} retained hook failures. Most frequent group occurred ${recentHookErrors.topFingerprints[0].count} times.`);
-  return { activeRuns, goalPromises, evolutionInboxPending, immunityCards, compactionCheckpoints, recentHookErrors,
+  return { storage: inspectStorage(db, warnings), activeRuns, goalPromises, evolutionInboxPending, immunityCards, compactionCheckpoints, recentHookErrors,
     pluginBindings: { systemOverrides, degradedPlugins }, warnings, unavailableTables };
 }
