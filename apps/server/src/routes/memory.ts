@@ -4,6 +4,7 @@ import { MemoryInputError } from '@harness/wiki';
 import { computeWorkspaceHash, resolveProjectIdentity } from '../plugins/project-identity.js';
 import { pitfallId } from '../store-memory.js';
 import type { ServerRouteContext } from './context.js';
+import { appendDailyMemory, listMemoryFiles, memorySlot, readMemoryFile, validateWorkspaceDir, writeMemoryFile } from '../memory-files.js';
 
 class InputError extends Error {
   constructor(message: string, readonly status: 400 | 404 | 409 = 400) { super(message); }
@@ -179,6 +180,39 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
   routes.post('/memory/recall', async c => {
     const input = await body(c);
     return c.json(memory.recall(input, context(input)));
+  });
+  function fileLocation(input: Record<string, unknown>) {
+    const { workspaceDir, date } = input;
+    if (workspaceDir !== undefined && (typeof workspaceDir !== 'string' || !workspaceDir.trim()))
+      throw new InputError('工作区无效');
+    if (workspaceDir) validateWorkspaceDir(workspaceDir);
+    if (date !== undefined && typeof date !== 'string') throw new InputError('日期无效');
+    return { dataDir: ctx.config.dataDir, workspaceDir, date };
+  }
+
+  routes.get('/memory/files', c => {
+    c.header('Cache-Control', 'no-store');
+    return c.json(listMemoryFiles(fileLocation(c.req.query())));
+  });
+  routes.get('/memory/files/:slot', c => {
+    c.header('Cache-Control', 'no-store');
+    return c.json(readMemoryFile(fileLocation(c.req.query()), memorySlot(c.req.param('slot'))));
+  });
+  routes.put('/memory/files/:slot', async c => {
+    const input = await body(c);
+    if (typeof input.content !== 'string') throw new InputError('需要文本内容');
+    return c.json({ ok: true, ...writeMemoryFile(fileLocation(input), memorySlot(c.req.param('slot')), input.content) });
+  });
+  routes.post('/memory/flush', async c => {
+    const input = await body(c);
+    const { summary, keyFacts = [] } = input;
+    if (typeof summary !== 'string' || !summary.trim() || !Array.isArray(keyFacts) ||
+        keyFacts.some(f => typeof f !== 'string')) throw new InputError('需要摘要和有效的要点列表');
+    const loc = fileLocation(input);
+    const { sessionId, projectId } = context({ sessionId: input.sessionId, workspaceDir: loc.workspaceDir });
+    const facts = [sessionId && '会话：' + sessionId, projectId && '项目：' + projectId, ...keyFacts].filter(Boolean);
+    const { filePath, bytes, updatedAt } = appendDailyMemory({ dataDir: ctx.config.dataDir }, summary, facts);
+    return c.json({ ok: true, filePath, bytes, updatedAt });
   });
   routes.get('/memory/:id', c => c.json({ memory: current(c.req.param('id')) }));
   routes.patch('/memory/:id', async c => {
