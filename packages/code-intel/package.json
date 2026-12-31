@@ -13,9 +13,10 @@
   "dependencies": {
     "@harness/protocol": "2.0.0",
     "@harness/kernel": "2.0.0",
+    "@harness/runtime": "2.0.0",
     "typescript": "^5.8.3"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -b tsconfig.json"
   }
 }

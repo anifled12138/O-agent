@@ -30,6 +30,7 @@ export interface CodeIntelService {
 }
 
 export * from './git.js';
+export * from './verify-discovery.js';
 export * from './pool.js';
 export * from './patch.js';
 export * from './lsp.js';

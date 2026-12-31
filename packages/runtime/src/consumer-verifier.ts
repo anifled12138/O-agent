@@ -2,6 +2,7 @@ import { safeResolveReal } from '@harness/kernel';
 import { sha256Hex, type VerificationReport } from '@harness/protocol';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, normalize, resolve, sep } from 'node:path';
+import { discoverVerificationCommands, type SuggestedVerificationCommand } from './verify-discovery.js';
 
 export interface DeliveryAssertion {
   kind: 'file_exists' | 'json_valid' | 'file_deleted' | 'command_passed';
@@ -11,6 +12,7 @@ export interface DeliveryAssertion {
 }
 
 export interface DeliveryEvidence {
+  suggestedVerificationCommands?: SuggestedVerificationCommand[];
   verifiedAssertions: DeliveryAssertion[];
   unverifiedFiles: string[];
   failedAssertions: Array<{ kind: string; target: string; detail: string }>;
@@ -110,8 +112,12 @@ export async function runConsumerAcceptanceChecks(input: ConsumerAcceptanceInput
       failedAssertions.push({ kind, target, detail: error instanceof Error ? error.message : String(error) });
     }
   }
+  const honestStatus = failedAssertions.length ? 'failed' : unverifiedFiles.length ? 'partially_verified' : 'verified';
   return {
     verifiedAssertions, unverifiedFiles, failedAssertions,
-    honestStatus: failedAssertions.length ? 'failed' : unverifiedFiles.length ? 'partially_verified' : 'verified',
+    honestStatus,
+    ...(honestStatus === 'partially_verified' && {
+      suggestedVerificationCommands: await discoverVerificationCommands(input.workspaceDir, unverifiedFiles),
+    }),
   };
 }
