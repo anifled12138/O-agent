@@ -105,6 +105,16 @@ const minute = 60_000;
 const catchUpLimit = 5;
 const lookback = 31 * 24 * 60 * minute;
 
+function requiredText(value: unknown, message: string): string {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text) throw new Error(message);
+  return text;
+}
+
+function validateEnabled(enabled: unknown): void {
+  if (enabled !== undefined && typeof enabled !== 'boolean') throw new Error('enabled 必须是布尔值');
+}
+
 function cronMatcher(expr: string, timezone?: string) {
   const parsed = parseCronExpression(expr);
   if (timezone !== undefined && (typeof timezone !== 'string' || /^[+-]/.test(timezone))) {
@@ -267,11 +277,10 @@ export class CronScheduler {
     timezone?: string;
     misfirePolicy?: MisfirePolicy;
   }): ScheduledJob {
-    const name = input.name?.trim();
-    const prompt = input.prompt?.trim();
+    const name = requiredText(input.name, '任务名称不能为空');
+    const prompt = requiredText(input.prompt, '执行指令不能为空');
     const cron = input.cronExpression?.trim();
-    if (!name) throw new Error('任务名称不能为空');
-    if (!prompt) throw new Error('执行指令不能为空');
+    validateEnabled(input.enabled);
 
     const now = new Date().toISOString();
     const job: ScheduledJob = {
@@ -299,18 +308,23 @@ export class CronScheduler {
     patch: Partial<Pick<ScheduledJob, 'name' | 'cronExpression' | 'prompt' | 'enabled' | 'workspaceDir' | 'timezone' | 'misfirePolicy'>>,
   ): ScheduledJob {
     const existing = this.getJob(id);
+    if (patch.name !== undefined) existing.name = requiredText(patch.name, '任务名称不能为空');
+    if (patch.prompt !== undefined) existing.prompt = requiredText(patch.prompt, '执行指令不能为空');
+    const cron = patch.cronExpression === undefined
+      ? existing.cronExpression
+      : requiredText(patch.cronExpression, 'Cron 表达式不能为空');
+    validateEnabled(patch.enabled);
+    if (patch.workspaceDir !== undefined) {
+      if (typeof patch.workspaceDir !== 'string') throw new Error('工作区路径必须是字符串');
+      existing.workspaceDir = patch.workspaceDir.trim() || undefined;
+    }
     const reset = (patch.enabled !== undefined && patch.enabled !== existing.enabled) ||
-      (patch.cronExpression !== undefined && patch.cronExpression.trim() !== existing.cronExpression) ||
+      cron !== existing.cronExpression ||
       (patch.timezone !== undefined && patch.timezone !== existing.timezone);
     if (patch.timezone !== undefined) existing.timezone = patch.timezone;
     if (patch.misfirePolicy !== undefined) existing.misfirePolicy = patch.misfirePolicy;
-    if (patch.cronExpression !== undefined) {
-      existing.cronExpression = patch.cronExpression.trim();
-    }
-    if (patch.name !== undefined && patch.name.trim()) existing.name = patch.name.trim();
-    if (patch.prompt !== undefined && patch.prompt.trim()) existing.prompt = patch.prompt.trim();
-    if (patch.enabled !== undefined) existing.enabled = Boolean(patch.enabled);
-    if (patch.workspaceDir !== undefined) existing.workspaceDir = patch.workspaceDir.trim() || undefined;
+    existing.cronExpression = cron;
+    if (patch.enabled !== undefined) existing.enabled = patch.enabled;
     existing.updatedAt = new Date().toISOString();
     return this.save(existing, reset ? 'reschedule' : 'configure');
   }
