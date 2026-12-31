@@ -1,3 +1,4 @@
+import { normalizeExitCode } from '@harness/kernel';
 import { defaultPreview, notificationBatch, taskNotification } from './task-notification.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { SteeringError, type SteeringPatch, type InterruptInput } from '@harness/runtime';
@@ -149,7 +150,7 @@ export class AsyncTaskStore {
         t.isDaemon ? 1 : 0,
         t.status,
         t.pid ?? null,
-        t.exitCode ?? null,
+        normalizeExitCode(t.exitCode ?? null),
         t.logRelPath ?? null,
         t.resultSummary ?? null,
         t.error ?? null,
@@ -175,11 +176,12 @@ export class AsyncTaskStore {
     kind: InboxEventKind; message: string;
   }, cancelTimers: string[] = []): boolean {
     if (task.status === 'running') throw new Error('Expected terminal status');
+    const exitCode = normalizeExitCode(task.exitCode ?? null);
     this.db.exec('SAVEPOINT finalize_task');
     try {
       const changed = this.db.prepare(`UPDATE async_tasks SET status=?,exit_code=?,error=?,result_summary=?,
         updated_at=?,ended_at=?,log_rel_path=? WHERE id=? AND session_id=? AND status='running' AND owner_runtime_id=? AND owner_pid=?`)
-        .run(task.status, task.exitCode ?? null, task.error ?? null, task.resultSummary ?? null,
+        .run(task.status, exitCode, task.error ?? null, task.resultSummary ?? null,
           task.updatedAt, task.endedAt ?? task.updatedAt, task.logRelPath ?? null, task.id, task.sessionId, task.ownerRuntimeId, task.ownerPid);
       if (changed.changes) {
         if (task.status === 'completed' || task.status === 'failed') {
@@ -196,7 +198,7 @@ export class AsyncTaskStore {
             .get(event.id, notification.message)) throw new Error('Notification persistence failed');
         }
         const saved = this.getTask(task.id);
-        if (saved?.status !== task.status || saved.exitCode !== task.exitCode || !saved.endedAt)
+        if (saved?.status !== task.status || saved.exitCode !== (exitCode ?? undefined) || !saved.endedAt)
           throw new Error('Task finalization failed');
       }
       this.db.exec('RELEASE finalize_task');
@@ -462,7 +464,8 @@ export class AsyncTaskStore {
       sandboxBackend: r.sandbox_backend === 'bwrap' || r.sandbox_backend === 'host' ? r.sandbox_backend : undefined,
       cwd: r.cwd ? String(r.cwd) : undefined,
       pid: r.pid !== null && r.pid !== undefined ? Number(r.pid) : undefined,
-      exitCode: r.exit_code !== null && r.exit_code !== undefined ? Number(r.exit_code) : undefined,
+      // A database can move between hosts. POSIX child codes never occupy the high DWORD range.
+      exitCode: r.exit_code == null ? undefined : normalizeExitCode(Number(r.exit_code), 'win32') ?? undefined,
       logRelPath: r.log_rel_path ? String(r.log_rel_path) : undefined,
       resultSummary: r.result_summary ? String(r.result_summary) : undefined,
       error: r.error ? String(r.error) : undefined,

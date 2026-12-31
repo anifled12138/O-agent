@@ -4,7 +4,7 @@ import { existsSync, promises as fs, createWriteStream } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { finished } from 'node:stream/promises';
-import { StringDecoder } from 'node:string_decoder';
+import { buildWindowsShellCommand, createCommandOutputDecoder, normalizeExitCode } from '../windows-command.js';
 import { constants } from 'node:buffer';
 import { scheduleDeadline } from '../deadline.js';
 import { killProcessTree } from '../process-tree.js';
@@ -145,9 +145,7 @@ function resolveTerminalExecution(
   // Host shell execution
   if (process.platform === 'win32') {
     return {
-      file: 'powershell.exe',
-      args: ['-NoProfile', '-NonInteractive', '-Command',
-        '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; ' + command],
+      ...buildWindowsShellCommand(command),
       backend: 'host',
     };
   }
@@ -335,38 +333,39 @@ export function createTerminalExecutor(readCfg: () => TerminalSandboxConfig) {
     };
     for (const stream of ['stdout', 'stderr'] as const) {
       const pipe = child[stream]!;
-      const decoder = new StringDecoder();
+      const decoder = createCommandOutputDecoder();
       pipe.on('error', fail);
-      pipe.on('data', (chunk: Buffer) => {
+      const capture = (text: string, raw?: Buffer) => {
         if (writer.destroyed) return;
-        if (!writer.write(chunk)) {
-          pipe.pause();
-          writer.once('drain', () => pipe.resume());
+        // Preserve POSIX raw logs. Windows logs and foreground offsets use UTF-8.
+        const chunk = process.platform === 'win32' ? Buffer.from(text) : raw;
+        if (chunk?.length) {
+          if (!writer.write(chunk)) {
+            pipe.pause();
+            writer.once('drain', () => pipe.resume());
+          }
+          bytes += chunk.length;
+          if (params.previewChars !== undefined) {
+            const last = runs.at(-1);
+            if (last?.stream === stream) last.end = bytes;
+            else runs.push({ stream, end: bytes });
+          }
         }
-        bytes += chunk.length;
-        if (params.previewChars !== undefined) {
-          const last = runs.at(-1);
-          if (last?.stream === stream) last.end = bytes;
-          else runs.push({ stream, end: bytes });
-          const text = decoder.write(chunk);
+        if (params.previewChars !== undefined && text) {
           if (params.previewChars) preview[stream] = (preview[stream] + text).slice(-params.previewChars);
           try { params.onOutput?.(stream, text); } catch (err) { fail(err as Error); }
         }
-      });
+      };
+      pipe.on('data', (chunk: Buffer) => capture(decoder.write(chunk), chunk));
       writer.once('error', () => pipe.resume());
-      pipe.once('end', () => {
-        const tail = decoder.end();
-        if (tail) {
-          try { params.onOutput?.(stream, tail); } catch (err) { fail(err as Error); }
-        }
-      });
+      pipe.once('end', () => capture(decoder.end()));
     }
     const closed = new Promise<number | null>(resolve => child.once('close', code => {
       pipesClosed = true;
       cancel?.();
       signal?.removeEventListener('abort', abort);
       writer.end();
-      resolve(code);
+      resolve(normalizeExitCode(code));
     }));
     const completion = closed.then(async exitCode => {
       await flushed;
