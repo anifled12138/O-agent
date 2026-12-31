@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -219,6 +219,88 @@ async function persistedWorkbench() {
   onTestFinished(() => rm(dataDir, { recursive: true, force: true }));
   return workbench(undefined, dataDir, false);
 }
+
+live('verifies heartbeat settings, checklist and manual ledger after reload and restart', async () => {
+  const dataDir = await mkdtemp(resolve(tmpdir(), 'v6-heartbeat-'));
+  onTestFinished(() => rm(dataDir, { recursive: true, force: true }));
+  const app = await workbench(undefined, dataDir);
+  const { page } = app;
+  const path = resolve(dataDir, 'HEARTBEAT.md');
+  const checklist = '# 心跳清单\n\n- [x] 已核对后台任务\n';
+  const panel = page.getByRole('region', { name: '自主心跳巡检' });
+  const editor = panel.getByLabel('HEARTBEAT.md', { exact: true });
+  const toggle = panel.getByRole('switch', { name: '启用定时心跳' });
+  const minutes = panel.getByRole('spinbutton');
+  const runNow = panel.getByRole('button', { name: '立即巡检' });
+  async function openPanel() {
+    await page.locator('[data-oa-region="sidebar"]').getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '定时', exact: true }).click();
+    await panel.getByText(path, { exact: true }).waitFor();
+    await page.getByRole('heading', { name: '定时任务' }).waitFor();
+  }
+  await openPanel();
+  await panel.getByText('已关闭', { exact: true }).waitFor();
+  await editor.fill(checklist);
+  await panel.getByRole('button', { name: '保存清单' }).click();
+  await page.getByText('心跳清单已保存', { exact: true }).waitFor();
+  expect(await readFile(path, 'utf8')).toBe(checklist);
+  await toggle.check();
+  await minutes.fill('45');
+  await panel.getByRole('button', { name: '15 分钟', exact: true }).click();
+  await panel.getByLabel('开始', { exact: true }).fill('08:15');
+  await panel.getByLabel('结束', { exact: true }).fill('22:30');
+  await panel.getByLabel('空闲时自动整理记忆').uncheck();
+  expect(await runNow.isDisabled()).toBe(true);
+  await panel.getByRole('button', { name: '保存配置' }).click();
+  await panel.getByText('已启用', { exact: true }).waitFor();
+  const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/ops/heartbeat/run'));
+  await runNow.click();
+  const { run } = await (await response).json();
+  expect(run).toMatchObject({ triggeredBy: 'manual', outcome: 'ok_skipped', tokensUsed: 0, error: null });
+  async function verify() {
+    const row = panel.locator(`tr[data-run-id="${run.id}"]`);
+    await row.getByText('零消耗跳过', { exact: true }).waitFor();
+    expect(await row.innerText()).toContain(run.summary);
+    expect(await toggle.isChecked()).toBe(true);
+    expect(await minutes.inputValue()).toBe('15');
+    expect(await panel.getByLabel('开始', { exact: true }).inputValue()).toBe('08:15');
+    expect(await editor.inputValue()).toBe(checklist);
+    expect(await readFile(path, 'utf8')).toBe(checklist);
+    expect(app.store.getSetting('heartbeat_config', null)).toMatchObject({
+      enabled: true, intervalMinutes: 15, activeStart: '08:15', activeEnd: '22:30', autoConsolidateMemory: false,
+    });
+    expect(app.store.ops.listHeartbeatRuns()).toContainEqual(run);
+  }
+  await verify();
+  await page.reload();
+  await openPanel();
+  await verify();
+  await app.restart();
+  await openPanel();
+  await verify();
+});
+
+live('retains the heartbeat draft when a concurrent checklist write wins before readback', async () => {
+  const { page } = await persistedWorkbench();
+  await page.locator('[data-oa-region="sidebar"]').getByRole('button', { name: '设置', exact: true }).click();
+  await page.getByRole('button', { name: '定时', exact: true }).click();
+  const editor = page.getByLabel('HEARTBEAT.md', { exact: true });
+  const save = page.getByRole('button', { name: '保存清单', exact: true });
+  const draft = '# 本地修改\n';
+  await editor.fill(draft);
+  const route = '/api/v2/ops/heartbeat/checklist';
+  await page.route(route, async request => {
+    const response = await request.fetch();
+    await page.request.put(route, { data: { content: '# 另一位用户修改' }, failOnStatusCode: true });
+    await request.fulfill({ response });
+  }, { times: 1 });
+  await save.click();
+  await page.getByText('心跳清单回读不一致，请核对后重试', { exact: true }).waitFor();
+  expect(await editor.inputValue()).toBe(draft);
+  await save.click();
+  await page.getByText('心跳清单已保存', { exact: true }).waitFor();
+  expect(await (await page.request.get(route, { failOnStatusCode: true })).json()).toMatchObject({ content: draft });
+});
 
 async function checkLayout(section: Locator) {
   await section.scrollIntoViewIfNeeded();

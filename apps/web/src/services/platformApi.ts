@@ -241,6 +241,77 @@ export interface V5Diagnostics {
   warnings: string[];
 }
 
+export interface HeartbeatConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  activeHoursEnabled: boolean;
+  activeStart: string;
+  activeEnd: string;
+  timezone?: string;
+  suppressOk: boolean;
+  autoConsolidateMemory: boolean;
+  workspaceDir?: string;
+}
+
+export interface HeartbeatRun {
+  id: string;
+  triggeredBy: 'manual' | 'scheduled';
+  outcome: 'outside_active_hours' | 'ok_skipped' | 'ok' | 'alert' | 'error';
+  suppressed: boolean;
+  summary: string;
+  error: string | null;
+  tokensUsed: number;
+  durationMs: number;
+  createdAt: string;
+}
+
+export interface HeartbeatState {
+  config: HeartbeatConfig;
+  checklist: string;
+  checklistPath: string;
+  workspaceChecklistPath: string | null;
+  running: boolean;
+  nextRunAt: string | null;
+  runs: HeartbeatRun[];
+}
+
+const heartbeatPath = '/api/v2/ops/heartbeat';
+const readHeartbeat = () => apiFetch<HeartbeatState>(heartbeatPath);
+
+export const heartbeatApi = {
+  getState: readHeartbeat,
+
+  async updateConfig(patch: Partial<HeartbeatConfig>) {
+    // PUT replaces the configuration, including fields outside the editor.
+    const config = { ...(await readHeartbeat()).config, ...patch };
+    await apiFetch(heartbeatPath, { method: 'PUT', body: JSON.stringify(config) });
+    const state = await readHeartbeat();
+    if ((Object.keys(config) as (keyof HeartbeatConfig)[]).some(key => state.config[key] !== config[key])) {
+      throw new Error('心跳配置回读不一致，请核对后重试');
+    }
+    return state;
+  },
+
+  async saveChecklist(content: string) {
+    const saved = await apiFetch<{ checklistPath: string; content: string }>(heartbeatPath + '/checklist', {
+      method: 'PUT', body: JSON.stringify({ content }),
+    });
+    const state = await readHeartbeat();
+    if (state.checklistPath !== saved.checklistPath || state.checklist !== content) {
+      throw new Error('心跳清单回读不一致，请核对后重试');
+    }
+    return state;
+  },
+
+  async runNow() {
+    const result = await apiFetch<{ run: HeartbeatRun }>(heartbeatPath + '/run', { method: 'POST' });
+    const state = await readHeartbeat();
+    const run = state.runs.find(item => item.id === result.run.id && item.triggeredBy === 'manual');
+    if (!run || run.outcome !== result.run.outcome) throw new Error('未能核实本次手动巡检记录');
+    return { state, run };
+  },
+};
+
 export const opsApi = {
   getV5Diagnostics() {
     return fetchDomain(() => apiFetch<V5Diagnostics>('/api/v2/ops/v5-diagnostics'), null);
