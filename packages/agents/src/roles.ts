@@ -38,6 +38,8 @@ export function allowance(field: string, ...values: unknown[]) {
   return limit;
 }
 
+const effortTiers = new Set(['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'on', 'auto']);
+
 export function validateRole(input: Partial<Role>, id: string, previous?: Role): Role {
   const r = { ...previous, ...input };
   const field = (s: unknown) => {
@@ -49,6 +51,13 @@ export function validateRole(input: Partial<Role>, id: string, previous?: Role):
   for (const flag of [r.requireTests, r.requireDiff, r.writable])
     if (flag !== undefined && typeof flag !== 'boolean') throw new Error('角色验证标志无效');
   if (r.capabilities !== undefined && !Array.isArray(r.capabilities)) throw new Error('Invalid role capabilities');
+  const capabilities = r.capabilities === undefined ? undefined : [...new Set(Array.from(r.capabilities, c => {
+    const cap = field(c);
+    if (!cap) throw new Error('Invalid role capabilities');
+    return cap;
+  }))];
+  const defaultEffort = typeof r.defaultEffort === 'string' ? r.defaultEffort.trim() : r.defaultEffort ?? null;
+  if (defaultEffort !== null && !effortTiers.has(defaultEffort)) throw new Error('无效的默认思考强度');
   const mode = r.mode ?? 'read_only';
   if (mode !== 'read_only' && mode !== 'writable_worktree') throw new Error('无效子代理模式');
   const base = mode === 'read_only' ? presets[0] : presets[1];
@@ -61,10 +70,10 @@ export function validateRole(input: Partial<Role>, id: string, previous?: Role):
     description: field(r.description ?? ''),
     systemPrompt: field(r.systemPrompt ?? base.systemPrompt),
     allowedTools: !tools.length || tools.includes('*') ? ['*'] : [...new Set(tools)],
-    writable: r.writable, capabilities: r.capabilities?.map(field),
+    writable: r.writable, capabilities,
     providerId: optional(input.explicitProviderId === undefined ? r.providerId : input.explicitProviderId),
     modelId: optional(input.explicitModel === undefined ? r.modelId : input.explicitModel),
-    defaultEffort: optional(r.defaultEffort),
+    defaultEffort,
     requireDiff: r.requireDiff, requireTests: r.requireTests,
     maxSteps: allowance('maxSteps', r.maxSteps),
     maxTokens: allowance('maxTokens', r.maxTokens),
@@ -74,7 +83,11 @@ export function validateRole(input: Partial<Role>, id: string, previous?: Role):
 }
 
 export function resolveRole(roles: Role[], args: Record<string, unknown>) {
-  const requested = String(args.roleId ?? args.role ?? '').trim();
+  if ((args.roleId != null && typeof args.roleId !== 'string') ||
+      (args.role != null && typeof args.role !== 'string') ||
+      (args.mode !== undefined && args.mode !== 'read_only' && args.mode !== 'writable_worktree'))
+    throw new Error('角色不存在或模式不匹配');
+  const requested = (args.roleId ?? args.role ?? '').trim();
   const role = roles.find(r => r.id === requested) ?? (!args.roleId ? roles.find(r => r.name === requested) : undefined)
     ?? (!args.roleId && roles.find(r => r.id === (args.mode === 'writable_worktree' ? 'implementer' : 'researcher')));
   if (!role || (args.mode && args.mode !== role.mode)) throw new Error('角色不存在或模式不匹配');
