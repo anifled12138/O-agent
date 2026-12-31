@@ -13,7 +13,22 @@ import { wallpaper, clientManifest } from './builtin-wallpaper-extension.js';
 import { rendererEvidence } from './client-extension-evidence.js';
 import { extensionPlanner } from './extension-repair.js';
 
+import { registerUiAuthoring } from './meta-tools.js';
+import { authorFiles, authorManifest, checkModule, diagnostic, invalid, regions, validated } from '../plugin-bundle.js';
+
+const actions = ['list', 'status', 'fork_dev', 'scaffold', 'set_dev', 'publish_dev', 'delete_dev'];
 const key = 'client_extensions_state';
+
+async function preflight(raw: Files, id: string) {
+  const manifest = authorManifest(raw['plugin.json']);
+  if (manifest.id !== id) invalid('manifest.id', 'Expected ' + id);
+  if (!manifest.client) invalid('manifest.client', 'Missing client entry and execution');
+  const { entry, style } = manifest.client;
+  if (typeof raw[entry] !== 'string') invalid('manifest.client.entry', 'Missing UTF-8 file ' + entry);
+  if (style && typeof raw[style] !== 'string') invalid('manifest.client.style', 'Missing UTF-8 file ' + style);
+  await checkModule(entry, String(raw[entry]));
+  capture(raw, id);
+}
 const base = '/api/v2/client-extensions';
 const builtin = wallpaper.manifest.id;
 type State = Partial<Pick<ClientExtensionView, 'enabled' | 'devEnabled' | 'trusted' | 'trustReason'>>;
@@ -303,22 +318,40 @@ class Extensions {
 
   async create(id: string, body: Record<string, unknown>, scaffold: boolean) {
     validateId(id);
-    await this.watchRoot(true);
+    const supplied = authorFiles(body.files === undefined ? {} : body.files);
     if (body.trusted !== undefined && typeof body.trusted !== 'boolean') throw Error('Invalid trust');
     let files: Files;
     if (scaffold) {
-      if (!nonempty(body.id) || !nonempty(body.name) || ['description', 'entryCode', 'styleCss'].some(k =>
-        body[k] !== undefined && typeof body[k] !== 'string')) throw Error('Invalid scaffold');
+      for (const field of ['description', 'entryCode', 'styleCss'])
+        if (body[field] !== undefined && typeof body[field] !== 'string') invalid(field, 'Expected text');
+      if (body.manifest !== undefined && Object.hasOwn(supplied, 'plugin.json'))
+        invalid('manifest', 'Supply manifest or files[plugin.json], not both');
+      const explicit = body.manifest !== undefined || Object.hasOwn(supplied, 'plugin.json');
+      if (!explicit && !nonempty(body.name)) invalid('name', 'Required display name for scaffold');
       if (this.manager.getBundle(id) || id === builtin) throw Error('Use fork-dev for an existing extension');
-      const manifest = clientManifest(id, body.name, String(body.description ?? ''));
+      const manifest = explicit ? authorManifest(body.manifest === undefined ? supplied['plugin.json'] : body.manifest)
+        : clientManifest(id, String(body.name), String(body.description ?? ''));
+      delete supplied['plugin.json'];
+      if (!manifest.client) invalid('manifest.client', 'Missing trusted-main client');
       // prepare() validates the same manifest on scaffold, reload and import.
       if (body.maintenance !== undefined)
         manifest.client!.maintenance = body.maintenance as ClientExtensionView['client']['maintenance'];
-      files = { 'plugin.json': JSON.stringify(manifest, null, 2),
-        'client/entry.mjs': String(body.entryCode ?? 'export async function activate(ctx) { ctx.host.toast(ctx.extensionId); }'),
-        'client/style.css': String(body.styleCss ?? '') };
+      const { entry, style } = manifest.client;
+      if (body.entryCode !== undefined && Object.hasOwn(supplied, entry)) invalid('entryCode', 'Duplicate ' + entry);
+      if (body.styleCss !== undefined && (!style || Object.hasOwn(supplied, style))) invalid('styleCss', 'Missing or duplicate style path');
+      files = { ...supplied, 'plugin.json': JSON.stringify(manifest, null, 2) };
+      if (body.entryCode !== undefined || (!explicit && !Object.hasOwn(files, entry)))
+        files[entry] = String(body.entryCode ?? 'export async function activate(ctx) { ctx.host.toast(ctx.extensionId); }');
+      if (style && (body.styleCss !== undefined || (!explicit && !Object.hasOwn(files, style))))
+        files[style] = String(body.styleCss ?? '');
+      authorFiles(files);
     } else files = await this.baseline(id);
+    await preflight(files, id);
     const devDir = path.join(this.devRootDir, id);
+    try { await directory(this.devRootDir); await fs.lstat(devDir); invalid('id', 'Development directory already exists'); }
+    catch (e) { if (!missing(e)) throw e; }
+    if (body.dryRun) return validated(files);
+    await this.watchRoot(true);
     await fs.mkdir(devDir);
     try {
       for (const [name, data] of Object.entries(files)) {
@@ -358,6 +391,7 @@ class Extensions {
 
   async publish(id: string, body: Record<string, unknown>) {
     const raw = await this.devFiles(id);
+    await preflight(raw, id);
     const { manifest, info } = capture(raw, id);
     if (manifest.client?.maintenance) {
       const view = this.active.get(id)?.view;
@@ -374,7 +408,11 @@ class Extensions {
       const [major, minor, patch] = version.split(/[+-]/)[0].split('.');
       version = major + '.' + minor + '.' + (BigInt(patch) + 1n);
     }
-    const published = await this.manager.importBundle(localPackage({ ...manifest, version }, raw));
+    const pkg = localPackage(authorManifest({ ...manifest, version }), raw);
+    const preview = this.manager.previewUpgrade(pkg);
+    if (!preview.compatible) invalid('manifest.engineVersion', String(preview.incompatibleReason));
+    if (body.dryRun) return validated(raw, preview.requiresApproval ? ['Upgrade requires approval'] : []);
+    const published = await this.manager.importBundle(pkg);
     try {
       const checked = await this.manager.checkedBundle(id);
       if (published.version !== version || checked.rec.manifest.version !== version ||
@@ -486,6 +524,7 @@ class Extensions {
 }
 
 export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
+  registerUiAuthoring(ctx);
   const service = new Extensions(ctx);
   const plan = extensionPlanner(ctx);
   app.post(base + '/:id/repair', async c => {
@@ -543,9 +582,11 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
         properties: {
           action: {
             type: 'string',
-            enum: ['list', 'status', 'fork_dev', 'scaffold', 'set_dev', 'publish_dev', 'delete_dev'],
-            description: '操作类型',
+            description: '操作类型 / actions: ' + actions.join(', '),
           },
+          dryRun: { type: 'boolean', description: 'scaffold/fork_dev/publish_dev 只校验并返回 normalizedFiles、warnings，不写入' },
+          files: { type: 'object', description: 'scaffold 相对路径到 UTF-8 源码，支持 Windows 分隔符及 plugin.json' },
+          manifest: { type: 'object', description: 'scaffold 可选完整 plugin.json，替代 name 模板' },
           id: { type: 'string', description: '扩展 ID（如 oa.wallpaper 或 custom.clock）' },
           name: { type: 'string', description: 'scaffold 时使用的显示名称' },
           description: { type: 'string', description: 'scaffold 时使用的简短说明' },
@@ -554,10 +595,10 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
             type: 'object', additionalProperties: false, required: ['region', 'className', 'repair'],
             description: 'scaffold 创建常驻 UI 时填写。激活和热更新后验收唯一可见节点。条件显示面板请勿声明。发布前须修正源码并通过无临时修复的验收。',
             properties: {
-              region: { type: 'string', description: 'ctx.mount 使用的区域' },
+              region: { type: 'string', description: 'ctx.mount 使用的区域: ' + regions.join(', ') },
               className: { type: 'string', description: '插件独有的 CSS 类名，不带点' },
               requireText: { type: 'boolean', description: '节点须有非空文字' },
-              repair: { type: 'string', enum: ['observe', 'visibility'], description: '仅诊断或允许临时移除单条隐藏样式' },
+              repair: { type: 'string', description: 'observe 仅诊断，visibility 允许临时移除单条隐藏样式' },
             },
           },
           styleCss: { type: 'string', description: 'scaffold 时可选的 client/style.css 初始样式' },
@@ -573,12 +614,17 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
       const action = String(args.action ?? '').trim();
       const id = typeof args.id === 'string' ? args.id.trim() : '';
       return service.run(async () => {
+        if (!actions.includes(action)) invalid('action', 'Unknown action', actions);
+        if (args.dryRun && !['scaffold', 'fork_dev', 'publish_dev'].includes(action))
+          invalid('action', 'dryRun supports authoring only', ['scaffold', 'fork_dev', 'publish_dev']);
+        if (action !== 'scaffold' && (args.files !== undefined || args.manifest !== undefined))
+          invalid('files', 'Only scaffold accepts manifest/files. Edit the development copy before publish_dev.');
+        if (action !== 'list' && !id) invalid('id', 'Required extension ID');
         if (action === 'list') {
           const out = service.list();
           return { output: { ...out }, summary: `已列出 ${out.extensions.length} 个开放前端扩展` };
         }
         if (action === 'status') {
-          if (!id) throw new Error('status 操作需要提供扩展 id');
           const out = service.list();
           const ext = out.extensions.find((e) => e.id === id);
           if (!ext) throw new Error(`未找到扩展 ${id}`);
@@ -589,32 +635,31 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
           };
         }
         if (action === 'fork_dev') {
-          if (!id) throw new Error('fork_dev 操作需要提供扩展 id');
           const out = await service.create(id, args, false);
-          return { output: { ...out }, summary: `已将 ${id} 派生至开发热重载目录` };
+          return { output: { ...out }, summary: args.dryRun ? '预检通过，未写入' : `已将 ${id} 派生至开发热重载目录` };
         }
         if (action === 'scaffold') {
-          if (!id) throw new Error('scaffold 操作需要提供扩展 id');
           const out = await service.create(id, args, true);
-          return { output: { ...out }, summary: `已创建实时前端扩展 ${id}` };
+          return { output: { ...out }, summary: args.dryRun ? '预检通过，未写入' : `已创建实时前端扩展 ${id}` };
         }
         if (action === 'set_dev') {
-          if (!id) throw new Error('set_dev 操作需要提供扩展 id');
-          const { action: _action, id: _id, ...patch } = args;
+          const { action: _action, id: _id, dryRun: _dry, ...patch } = args;
           const out = await service.update(id, patch);
           return { output: { ...out }, summary: `已更新扩展 ${id} 状态` };
         }
         if (action === 'publish_dev') {
-          if (!id) throw new Error('publish_dev 操作需要提供扩展 id');
           const out = await service.publish(id, args);
-          return { output: { ...out }, summary: `已发布扩展 ${id} 正式版` };
+          return { output: { ...out }, summary: args.dryRun ? '预检通过，未写入' : `已发布扩展 ${id} 正式版` };
         }
         if (action === 'delete_dev') {
-          if (!id) throw new Error('delete_dev 操作需要提供扩展 id');
           const out = await service.remove(id);
           return { output: { ...out }, summary: `已删除扩展 ${id} 开发副本` };
         }
-        throw new Error(`不支持的操作: ${action}`);
+        invalid('action', 'Unknown action', actions);
+      }).catch(error => {
+        const output = { ...diagnostic(error), actions };
+        if (args.dryRun) return { output, summary: output.error.message };
+        throw new Error(JSON.stringify(output), { cause: error });
       });
     },
   );

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +10,8 @@ import { legacyBundleKey, replaceLegacyTool, toolBundleId, validateToolName } fr
 import { bundleLimit, checkPath, fileLimit, scanUi, validPanel } from './plugins/ui-plugin-files.js';
 import type { WorkspacePresetScript } from './plugins/trace-crystallizer.js';
 import type { BundleVersion } from './store-plugins.js';
-import { digest, packageFiles, portableFiles, prepare, snapshot } from './plugin-bundle-archive.js';
+import { digest, relativeFile, packageFiles, portableFiles, prepare, snapshot } from './plugin-bundle-archive.js';
+import { validateManifest } from './plugins/extensions/track9-plugin-lifecycle.js';
 import { BundleLifecycle } from './plugin-bundle-lifecycle.js';
 import type {
   BundleDraft, InternalBundleRecord, LoadedPluginBundleView, PluginBundleChangeEvent, PortablePluginBundlePackage,
@@ -20,6 +22,137 @@ export type {
   PortablePluginBundlePackage,
 } from './plugin-bundle-types.js';
 export const BUNDLE_MANAGER_SERVICE = 'plugins.bundles';
+
+export const slots = ['sidebar_nav', 'right_drawer_tab', 'settings_tab', 'message_card_renderer', 'topbar_widget'];
+// Only mounted ExtensionOutlet regions can satisfy renderer maintenance evidence.
+export const regions = ['background', 'overlay', 'sidebar-sessions', 'sidebar-footer',
+  'topbar-left', 'topbar-actions', 'composer-toolbar'];
+
+export function invalid(field: string, message: string, allowed?: string[]): never {
+  throw Object.assign(new Error(field + ': ' + message + (allowed ? ' 可选值 / allowed: ' + allowed.join(', ') : '')),
+    { field, allowed });
+}
+
+export function diagnostic(error: unknown) {
+  const { field, allowed } = (error ?? {}) as { field?: string; allowed?: string[] };
+  return { ok: false, valid: false, normalizedFiles: [], warnings: [],
+    error: { field: field ?? 'plugin.json', message: String(error), allowed }, slots, regions };
+}
+
+export function validated(files: Record<string, unknown>, warnings: string[] = []) {
+  return { ok: true, valid: true, normalizedFiles: Object.keys(files).sort(), warnings };
+}
+
+function authorPath(value: unknown, field: string) {
+  if (typeof value !== 'string') invalid(field, 'Expected a relative path');
+  try { return relativeFile(value.replaceAll('\\', '/').replace(/^(\.\/)+/, '')); }
+  catch { return invalid(field, '非法路径 / use a relative path without drives or traversal: ' + JSON.stringify(value)); }
+}
+
+export function authorFiles(raw: unknown) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('files', 'Expected a UTF-8 file map');
+  const files: Record<string, string> = Object.create(null);
+  const names = new Set<string>();
+  const folders = new Set<string>();
+  for (const [key, value] of Object.entries(raw)) {
+    const field = 'files[' + JSON.stringify(key) + ']';
+    const name = authorPath(key, field);
+    const lower = name.toLowerCase();
+    if (typeof value !== 'string') invalid(field, 'Expected UTF-8 text');
+    if (names.has(lower) || folders.has(lower)) invalid(field, '重复路径 / duplicate or conflicting path: ' + name);
+    for (let i = lower.indexOf('/'); i !== -1; i = lower.indexOf('/', i + 1)) {
+      const parent = lower.substring(0, i);
+      if (names.has(parent) || parent === 'plugin.json') invalid(field, 'File conflicts with directory ' + parent);
+      folders.add(parent);
+    }
+    names.add(lower);
+    files[name] = value;
+  }
+  return files;
+}
+
+export function authorManifest(raw: unknown) {
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw.replace(/^\uFEFF/, '')); }
+    catch (e) { invalid('plugin.json', 'Invalid manifest JSON: ' + String(e)); }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('manifest', 'Expected a JSON object');
+  const m = structuredClone(raw) as PortablePluginBundlePackage['manifest'];
+  for (const key of ['id', 'name', 'version'] as const)
+    if (typeof m[key] !== 'string' || !m[key].trim()) invalid('manifest.' + key, 'Required non-empty string');
+  for (const key of ['tools', 'skills', 'uiPanels', 'requires', 'settingsSchema'] as const)
+    if (m[key] !== undefined && !Array.isArray(m[key])) invalid('manifest.' + key, 'Expected an array');
+  if (m.client !== undefined) {
+    const c = m.client;
+    if (c?.execution !== 'trusted-main') invalid('manifest.client.execution', 'Expected trusted-main');
+    c.entry = authorPath(c.entry, 'manifest.client.entry');
+    if (c.style !== undefined) c.style = authorPath(c.style, 'manifest.client.style');
+    if (c.maintenance !== undefined) {
+      const a = c.maintenance;
+      if (!regions.includes(a?.region)) invalid('manifest.client.maintenance.region', 'Unknown region', regions);
+      if (!['observe', 'visibility'].includes(a.repair))
+        invalid('manifest.client.maintenance.repair', 'Unknown repair', ['observe', 'visibility']);
+      if (typeof a.className !== 'string' || !/^[a-zA-Z_][\w-]*$/.test(a.className))
+        invalid('manifest.client.maintenance.className', 'Expected a CSS class name without a dot');
+    }
+  }
+  const ids = new Set<string>();
+  const permissions = ['read_session_meta', 'invoke_own_tools', 'read_own_kv', 'write_own_kv',
+    'notify_toast', 'open_workspace_file', 'request_chat_prompt'];
+  for (const [i, p] of (m.uiPanels ?? []).entries()) {
+    const field = 'manifest.uiPanels[' + i + ']';
+    if (!slots.includes(p?.slot)) invalid(field + '.slot', 'Unknown slot', slots);
+    if (!p.id || ids.has(p.id)) invalid(field + '.id', 'Expected a unique panel ID');
+    ids.add(p.id);
+    if (typeof p.title !== 'string' || !p.title.trim()) invalid(field + '.title', 'Required panel title');
+    if (!Array.isArray(p.permissions) || p.permissions.some(value => !permissions.includes(value)))
+      invalid(field + '.permissions', 'Expected an array of permissions', permissions);
+    if (p.renderMode !== undefined && !['sandbox_html', 'declarative'].includes(p.renderMode))
+      invalid(field + '.renderMode', 'Unknown render mode', ['sandbox_html', 'declarative']);
+    if (p.renderMode === 'sandbox_html' && !p.entry) invalid(field + '.entry', 'Required ui/*.html path');
+    if (p.entry !== undefined) p.entry = authorPath(p.entry, field + '.entry');
+    if (!validPanel(p)) invalid(field, 'Check panel id and entry (sandbox_html needs ui/*.html, declarative uses declarativeSchema)');
+  }
+  for (const [i, tool] of (m.tools ?? []).entries()) {
+    const field = 'manifest.tools[' + i + ']';
+    if (!tool?.name) invalid(field + '.name', 'Required tool name');
+    tool.entry = authorPath(tool.entry, field + '.entry');
+  }
+  if (m.skills) m.skills = m.skills.map((v, i) => authorPath(v, 'manifest.skills[' + i + ']'));
+  if (m.presetsFile !== undefined) m.presetsFile = authorPath(m.presetsFile, 'manifest.presetsFile');
+  // Use the lifecycle validator for ID and SemVer syntax, including prerelease identifiers.
+  try { validateManifest({ id: m.id, name: m.name, version: m.version, description: m.description }); }
+  catch (error) { invalid(String(error).includes('SemVer') ? 'manifest.version' : 'manifest.id', String(error)); }
+  return m;
+}
+
+// Parse with the host V8 grammar without importing the module or resolving its dependencies.
+export async function checkModule(name: string, source: string) {
+  const child = spawn(process.execPath, ['--check', '--input-type=module'], {
+    windowsHide: true, env: { ...process.env, NODE_OPTIONS: '', ELECTRON_RUN_AS_NODE: '1' },
+  });
+  const errors: Buffer[] = [];
+  child.stderr.on('data', chunk => errors.push(chunk));
+  child.stdout.resume();
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+    child.stdin.once('error', reject);
+    child.stdin.end(source);
+  });
+  if (code !== 0) invalid(name, 'ESM syntax error: ' + Buffer.concat(errors).toString().trim());
+}
+
+// Preserve localPackage's symbol-keyed binary assets and the legacy import contract.
+function normalizePackage(pkg: PortablePluginBundlePackage) {
+  const manifest = structuredClone(pkg.manifest);
+  if (manifest?.client) {
+    manifest.client.entry = authorPath(manifest.client.entry, 'manifest.client.entry');
+    if (manifest.client.style !== undefined)
+      manifest.client.style = authorPath(manifest.client.style, 'manifest.client.style');
+  }
+  return { ...pkg, manifest, files: authorFiles(pkg.files ?? {}) };
+}
 
 function singleToolBundle(input: BundleDraft, previous?: PortablePluginBundlePackage): PortablePluginBundlePackage {
   const prior = previous?.manifest;
@@ -168,7 +301,7 @@ export class PluginBundleManager {
   }
 
   previewUpgrade(pkg: PortablePluginBundlePackage) {
-    return this.versions.previewUpgrade(pkg);
+    return this.versions.previewUpgrade(normalizePackage(pkg));
   }
 
   lifecycle(id: string) {
@@ -180,7 +313,7 @@ export class PluginBundleManager {
   }
 
   async installVersion(pkg: PortablePluginBundlePackage, approveEscalation = false) {
-    const files = packageFiles(pkg);
+    const files = packageFiles(normalizePackage(pkg));
     const { manifest } = prepare(files, '');
     return this.exclusive(() => this.versions.installPrepared(files, manifest, approveEscalation));
   }
@@ -200,14 +333,17 @@ export class PluginBundleManager {
         (previous ? nextVersion(previous.manifest.version, versions) : '1.0.0');
       // After an interrupted first mount, the archive permits an exact byte-for-byte retry.
       if (previous && versions.some(v => v.version === version)) throw new Error('请使用新版本号');
-      const patch = input.bundle?.files ?? input.files;
+      const rawPatch = input.bundle?.files ?? input.files;
+      const patch = rawPatch === undefined ? undefined : authorFiles(rawPatch);
       if (input.sourceCode !== undefined && (manifest || patch)) throw new Error('单脚本和多文件不能混用');
       const pkg: PortablePluginBundlePackage = manifest || (previous && patch) ? {
         format: 'o-agent-plugin-bundle/v2', exportedAt: new Date().toISOString(),
         manifest: { ...(manifest ?? previous!.manifest), apiVersion: 2, version },
         files: manifest ? patch ?? {} : { ...previous!.files, ...patch },
       } : singleToolBundle({ ...input, id, version }, previous);
+      pkg.manifest = authorManifest(pkg.manifest);
       const files = packageFiles(pkg);
+      if (pkg.manifest.client) await checkModule(pkg.manifest.client.entry, String(files[pkg.manifest.client.entry] ?? ''));
       let total = 0;
       for (const [file, content] of Object.entries(files)) {
         checkPath(file);
