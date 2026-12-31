@@ -17,7 +17,7 @@ export function withKnowledge(message: ChatMessage, knowledge: KnowledgeUse[]): 
 
 const CORE_DEFAULT_TOOLS = [
   'read_file', 'write_file', 'edit_file', 'glob_files', 'grep_search', 'run_command',
-  'manage_process', 'web_fetch', 'ask_user', 'recall_memory', 'tool_search',
+  'manage_process', 'ask_user', 'tool_search',
 ];
 const coreOrder = new Map(CORE_DEFAULT_TOOLS.map((name, index) => [name, index]));
 function declaredCore(contract: CapabilityContract): boolean {
@@ -72,8 +72,7 @@ export function selectTools(
 export function restoreActivations({ params, branchId, taskState }: RunContext) {
   const activatedTools = new Set(taskState.activatedTools);
   // A new goal in the same session does not inherit the previous task's other state.
-  if (!params.initialTaskState && params.persistence && params.kernel.listActiveCapabilities(params.branchId)
-    .some(tool => tool.name === 'tool_search')) {
+  if (!params.initialTaskState && params.persistence) {
     const lastTurn = params.persistence.listTurnsBySession(params.sessionId, 1).at(-1);
     if (lastTurn && (lastTurn.branchId ?? 'main') === branchId) {
       const prior = params.persistence.getRun(lastTurn.runId)?.taskState?.activatedTools;
@@ -182,11 +181,19 @@ export function prepareTools(ctx: RunContext, lease: TurnLease, externalWorker?:
     .filter((c) => !params.excludeKernelTools?.has(c.name)).sort(byName);
   const extras = params.extraTools ?? [];
   const available = new Map(kernelTools.map(tool => [tool.name, tool]));
+  // The external-<provider> local dispatcher explicitly selects core:worker-<provider>.
+  // Its entry point is run-local and must not leak into later model turns.
+  if (externalWorker && params.runtimeStrategyId?.startsWith('external-')) {
+    const pluginId = params.runtimeStrategyId.replace(/^external-/, 'core:worker-');
+    for (const tool of kernelTools) {
+      if (tool.tags.includes(pluginId)) activatedTools.add(tool.name);
+    }
+  }
   const deferred = !externalWorker && available.has('tool_search');
-  const core = deferred ? coldStartTools(available) : kernelTools.filter(declaredCore);
+  const core = coldStartTools(available);
   const coreNames = new Set(core.map(t => t.name));
   const exposedTools = policy.limits?.tools === false ? []
-    : deferred ? selectTools(available, extras, activatedTools, core) : [...kernelTools, ...[...extras].sort(byName)];
+    : selectTools(available, extras, activatedTools, core);
   const activate = (names: unknown[]) => {
     const next = new Set(activatedTools);
     for (const name of names) {

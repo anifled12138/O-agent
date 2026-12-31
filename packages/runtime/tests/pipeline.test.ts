@@ -21,6 +21,28 @@ import { ToolJournal, type RuntimeEvent, type StepContext } from '../src/pipelin
 import { createVerificationLoop } from '../src/pipeline/verification-loop.js';
 import { RuntimeHookRegistry } from '../src/hooks.js';
 
+  it('keeps the ordered fallback lean even when search is excluded', async () => {
+    const core = ['read_file', 'write_file', 'edit_file', 'glob_files', 'grep_search', 'run_command',
+      'manage_process', 'ask_user', 'tool_search'];
+    const { kernel } = ctx.params;
+    for (const name of [...core, 'web_fetch', 'recall_memory', 'other'].reverse()) {
+      kernel.registerScopedCapability(kernel.rootScope, { ...contract(name), exposure: undefined },
+        async () => ({ output: {}, summary: name }));
+    }
+    const lease = kernel.acquireLease();
+    try {
+      const names = () => prepareTools(ctx, lease).exposedTools.map(t => t.name);
+      expect(names()).toEqual(core);
+      ctx.params.excludeKernelTools = new Set(['tool_search']);
+      const withoutSearch = core.filter(name => name !== 'tool_search');
+      expect(names()).toEqual(withoutSearch);
+      ctx.taskState.activatedTools = ['web_fetch'];
+      expect(names()).toEqual([...withoutSearch, 'web_fetch']);
+    } finally {
+      await lease.release();
+    }
+  });
+
 const usage = { promptTokens: 4, completionTokens: 3, cachedPromptTokens: 0, totalTokens: 7 };
 const call: ToolCallRequest = { id: 'command', name: 'run_command', arguments: { command: 'test' } };
 const contract = (name: string, description = name) => makeCoreContract({
