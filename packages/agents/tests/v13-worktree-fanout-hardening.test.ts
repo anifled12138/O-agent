@@ -15,7 +15,7 @@ const trees = new Set<TaskWorktree>();
 
 beforeEach(async () => {
   kernel = new Microkernel('fanout-test');
-  base = await mkdtemp(join(tmpdir(), 'agents-hardening-'));
+  base = await realpath(await mkdtemp(join(tmpdir(), 'agents-hardening-')));
   repo = join(base, 'repo');
   await mkdir(repo);
   git('init', '-q');
@@ -29,7 +29,7 @@ afterEach(async () => {
   await kernel.shutdown();
   for (const tree of trees) await tree.rollback();
   trees.clear();
-  await rm(base, { recursive: true, force: true });
+  await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 function clean() {
@@ -150,6 +150,8 @@ it('propagates parent timeout to interrupted and queued jobs', async () => {
   const timeoutMs = 1;
   const model = new MockModelClient(() => {
     vi.advanceTimersByTime(timeoutMs);
+    // Restore real timers immediately so rollback retries on slower Windows CI runners never deadlock on fake delay().
+    vi.useRealTimers();
     return partial;
   });
   const result = await runFanOutSubagents({ ...batch(model), parentBudget: { timeoutMs } });

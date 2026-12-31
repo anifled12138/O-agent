@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { lstatSync } from 'node:fs';
-import { mkdtemp, readdir, realpath, rm, unlink } from 'node:fs/promises';
+import { mkdtemp, readdir, realpath, rm, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -32,8 +32,17 @@ function canonical(file: string) {
 // Inspect the link itself, including dangling links and a replaced checkout root.
 async function detachLinks(file: string) {
   const stat = lstatSync(file, { throwIfNoEntry: false });
-  if (stat?.isSymbolicLink()) await unlink(file);
-  else if (stat?.isDirectory()) {
+  if (stat?.isSymbolicLink()) {
+    try {
+      await unlink(file);
+    } catch (error) {
+      if (process.platform === 'win32' && ['EPERM', 'EISDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+        await rmdir(file);
+      } else {
+        throw error;
+      }
+    }
+  } else if (stat?.isDirectory()) {
     for (const entry of await readdir(file, { withFileTypes: true })) {
       if (entry.isDirectory() || entry.isSymbolicLink()) await detachLinks(path.join(file, entry.name));
     }
