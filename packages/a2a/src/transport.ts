@@ -2,6 +2,20 @@ import { isIP } from 'node:net';
 import { isPrivateIp, pinnedFetch } from '@harness/kernel';
 import { FrameError, parseSse } from './streaming.js';
 
+function parseLoopbackOrigins(raw?: string): Set<string> {
+  const origins = new Set<string>();
+  for (const part of raw?.split(',') ?? []) {
+    const entry = part.trim();
+    // URL also normalizes shorthand IPv4 addresses and dot segments. Require literal opt-in.
+    if (!/^https?:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/i.test(entry)) continue;
+    let parsed: URL;
+    try { parsed = new URL(entry); } catch { continue; }
+    if (parsed.username || parsed.password || parsed.href !== parsed.origin + '/') continue;
+    origins.add(parsed.origin);
+  }
+  return origins;
+}
+
 export function endpoint(raw: string, localMcp = false): URL {
   if (typeof raw !== 'string' || raw.length > 8192) throw new Error('Invalid endpoint');
   let url: URL;
@@ -10,8 +24,8 @@ export function endpoint(raw: string, localMcp = false): URL {
     throw new Error('Use a URL without credentials, query or fragment');
   const host = url.hostname.replace(/^\[|\]$/g, '');
   if (host === '127.0.0.1' || host === '::1') {
-    const allowed = (process.env.O_AGENT_LOOPBACK_ORIGINS ?? '').split(',').map(x => x.trim());
-    if ((localMcp || allowed.includes(url.origin)) && ['http:', 'https:'].includes(url.protocol)) return url;
+    const allowed = parseLoopbackOrigins(process.env.O_AGENT_LOOPBACK_ORIGINS);
+    if ((localMcp || allowed.has(url.origin)) && ['http:', 'https:'].includes(url.protocol)) return url;
   }
   if (url.protocol !== 'https:' || /(^|\.)localhost\.?$/i.test(host) || (isIP(host) && isPrivateIp(host)))
     throw new Error('Only public HTTPS endpoints are allowed');
@@ -46,17 +60,25 @@ export class PeerError extends Error {
   }
 }
 
+const credentialKey = /authorization|set-cookie|cookie|password|client[_-]?secret|secret|refresh[_-]?token|token|x-api-key|(?:api|private|access)[_-]?key/i;
+const providerToken = /(?:pt_live_|sk-)[A-Za-z0-9_-]+/;
+const providerTokens = new RegExp(providerToken.source, 'g');
+const inlineCredential = new RegExp(
+  String.raw`((?:${credentialKey.source})["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:(?:Basic|Bearer)\s+)?\S+)`, 'gi');
+
 export function peerError(error: unknown, token?: string, status?: number) {
   const detail = error as { message?: unknown; code?: number; data?: unknown } | undefined;
   const clean = (value: string) => (token ? value.replaceAll(token, '[redacted]') : value)
     .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
-    .replace(/((?:password|secret|token|api[_-]?key)\s*[:=]\s*)\S+/gi, '$1[redacted]');
+    .replace(providerTokens, '[redacted]')
+    .replace(/((?:set-)?cookie\s*:\s*)[^\r\n]+/gi, '$1[redacted]')
+    .replace(inlineCredential, '$1[redacted]');
   const redact = (value: unknown): unknown => {
     if (typeof value === 'string') return clean(value);
     if (Array.isArray(value)) return value.map(redact);
     if (!value || typeof value !== 'object') return value;
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [clean(key),
-      /authorization|cookie|password|secret|token|api[_-]?key/i.test(key) ? '[redacted]' : redact(item)]));
+      credentialKey.test(key) || providerToken.test(key) ? '[redacted]' : redact(item)]));
   };
   const fallback = status ? 'Remote HTTP ' + status : 'Invalid A2A error';
   return new PeerError(typeof detail?.message === 'string' ? clean(detail.message) : fallback,
