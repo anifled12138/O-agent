@@ -29,12 +29,13 @@ export function redactMemory(text: string) {
     .replace(/([a-z][a-z\d+.-]*:\/\/)[^\s/"'<>@]+@/gi, '$1[redacted]@')
     .replace(/(\b(?:authorization|cookie|set-cookie)["']?\s*[:=：])[^\r\n]*/gi, '$1 [redacted]')
     .replace(/\bBearer\s+[^\s,;"'<>]+/gi, 'Bearer [redacted]')
-    // Recovery hints include command lines. A credential option is explicit
-    // syntax even when a shell separates its value with whitespace.
-    .replace(/(--(?:api[_-]?key|token|password|passwd|secret)[ \t]+|(?:api[ _-]?key|token|secret|password|passwd|authorization|signature|密钥|令牌|密码)["']?\s*[:=：]\s*)(?:"(?:\\.|[^"\\\r\n])*"?|'[^'\r\n]*'?|(?:Bearer\s+)?[^\s,;"'&<>]+)/gi,
+    // Recovery hints include both --option=value and --option value.
+    .replace(/(--(?:api[_-]?key|token|password|passwd|secret)(?:[ \t]*=[ \t]*|[ \t]+)|(?:api[ _-]?key|token|secret|password|passwd|authorization|signature|密钥|令牌|密码)["']?\s*[:=：]\s*)(?:"(?:\\.|[^"\\\r\n])*"?|'[^'\r\n]*'?|(?:Bearer\s+)?[^\s,;"'&<>]+)/gi,
       (match, prefix: string) => {
         const quote = match[prefix.length];
         return prefix + (quote === '"' || quote === "'" ? quote + '[redacted]' + quote : '[redacted]');
       })
+    // A final hyphen is part of the token. V28 requires at least 20 characters after AIza.
+    .replace(/\b(?:pt_live_[\w-]+|whsec_[\w-]+|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[\w-]+)/g, '[redacted]')
     .replace(/\b(?:sk-[\w-]+|gh[pousr]_[\w-]+|github_pat_[\w-]+|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, '[redacted]');
 }
