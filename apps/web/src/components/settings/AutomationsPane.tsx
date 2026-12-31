@@ -15,12 +15,15 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, type ScheduledJob } from '../../api';
+import { describeCronExpression } from '../../utils/cronPreview';
 
 const CRON_PRESETS = [
   { label: '每 15 分钟', expr: '*/15 * * * *' },
-  { label: '每小时整点', expr: '0 * * * *' },
+  { label: '每小时', expr: '@hourly' },
   { label: '每天早 8 点', expr: '0 8 * * *' },
-  { label: '每周一早 9 点', expr: '0 9 * * 1' },
+  { label: '每天零点', expr: '@daily' },
+  { label: '工作日早 9 点', expr: '0 9 * * MON-FRI' },
+  { label: '每周一早 9 点', expr: '0 9 * * MON' },
 ];
 
 export function AutomationsPane({
@@ -45,6 +48,7 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
   const [cron, setCron] = useState('0 8 * * *');
+  const preview = describeCronExpression(cron);
   const [prompt, setPrompt] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -59,7 +63,11 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
   }, []);
 
   async function handleCreate() {
-    if (!name.trim() || !prompt.trim()) return;
+    if (!preview.valid || busyId !== null) return;
+    if (!name.trim() || !prompt.trim()) {
+      onToast('请填写任务名称和执行指令', true);
+      return;
+    }
     setBusyId('create');
     try {
       const { job } = await apiFetch<{ job: ScheduledJob }>('/api/v2/automations', {
@@ -71,11 +79,14 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
           enabled: true,
         }),
       });
+      const saved = (await loadJobs())?.find(item => item.id === job.id);
+      if (!saved?.enabled || saved.cronExpression !== cron.trim() ||
+          saved.name !== name.trim() || saved.prompt !== prompt.trim()) {
+        throw new Error('未能确认定时任务已按配置启用，请刷新列表核对');
+      }
       setCreating(false);
       setName('');
       setPrompt('');
-      const current = await loadJobs();
-      if (!current?.some(item => item.id === job.id && item.enabled)) throw new Error('未能确认定时任务已启用');
       onToast('已创建定时自动化任务');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
@@ -91,7 +102,8 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
         method: 'PATCH',
         body: JSON.stringify({ enabled: !job.enabled }),
       });
-      await loadJobs();
+      const saved = (await loadJobs())?.find(item => item.id === job.id);
+      if (saved?.enabled !== !job.enabled) throw new Error('未能确认定时任务的启用状态');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -133,7 +145,7 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
   }
 
   return (
-    <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-5">
+    <section aria-label="定时任务" className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">定时任务</h2>
@@ -152,7 +164,10 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
       </div>
 
       {creating && (
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-3 text-xs">
+        <form
+          onSubmit={event => { event.preventDefault(); void handleCreate(); }}
+          className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-4 space-y-3 text-xs"
+        >
           <div className="flex items-center justify-between">
             <span className="font-medium text-zinc-800 dark:text-zinc-200">配置定时任务</span>
             <button type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
@@ -162,8 +177,10 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-zinc-500 mb-1">任务名称</label>
+              <label htmlFor="cron-name" className="block text-zinc-500 mb-1">任务名称</label>
               <input
+                id="cron-name"
+                required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="例如：每日 AI 论文早报"
@@ -171,13 +188,23 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
               />
             </div>
             <div>
-              <label className="block text-zinc-500 mb-1">Cron 表达式（分 时 日 月 周）</label>
+              <label htmlFor="cron-expression" className="block text-zinc-500 mb-1">Cron 表达式（5 段或 @daily / @weekly 等快捷宏）</label>
               <input
+                id="cron-expression"
+                aria-invalid={!preview.valid}
+                aria-describedby="cron-preview"
                 value={cron}
                 onChange={(e) => setCron(e.target.value)}
-                placeholder="0 8 * * *"
+                placeholder="0 8 * * * 或 @daily / @weekly"
                 className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 font-mono"
               />
+              <p id="cron-preview" data-testid="cron-preview" aria-live="polite" className="mt-1.5 text-zinc-600 dark:text-zinc-400">
+                {preview.valid ? `执行周期：${preview.summary}` : (
+                  <span data-testid="cron-error" className="flex items-center gap-1 font-medium text-zinc-900 dark:text-zinc-100">
+                    <AlertCircle className="size-3.5 shrink-0" />{preview.error}
+                  </span>
+                )}
+              </p>
             </div>
           </div>
 
@@ -185,6 +212,7 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
             {CRON_PRESETS.map((p) => (
               <button
                 key={p.expr}
+                aria-pressed={cron === p.expr}
                 type="button"
                 onClick={() => setCron(p.expr)}
                 className={`px-2 py-0.5 rounded-lg border text-[11px] transition ${
@@ -193,14 +221,16 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
                     : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
                 }`}
               >
-                {p.label} ({p.expr})
+                {p.label}
               </button>
             ))}
           </div>
 
           <div>
-            <label className="block text-zinc-500 mb-1">触发时发给助手的指令</label>
+            <label htmlFor="cron-prompt" className="block text-zinc-500 mb-1">触发时发给助手的指令</label>
             <textarea
+              id="cron-prompt"
+              required
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               rows={3}
@@ -218,15 +248,14 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
               取消
             </button>
             <button
-              type="button"
-              disabled={busyId === 'create' || !name.trim() || !prompt.trim()}
-              onClick={() => void handleCreate()}
+              type="submit"
+              disabled={busyId !== null || !preview.valid}
               className="px-4 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
             >
               保存并启用
             </button>
           </div>
-        </div>
+        </form>
       )}
 
       {result?.source !== 'live' ? (
@@ -238,6 +267,7 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
       ) : (
         <div className="space-y-2.5">
           {jobs.map((job) => {
+            const schedule = describeCronExpression(job.cronExpression);
             const isBusy = busyId === job.id || job.lastStatus === 'running';
             return (
               <div
@@ -249,9 +279,10 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
                     <div className="flex items-center gap-2 flex-wrap">
                       <Clock className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                       <span className="font-semibold text-zinc-900 dark:text-zinc-100">{job.name}</span>
-                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                      <span className="break-all font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                         {job.cronExpression}
                       </span>
+                      {schedule.valid && <span className="text-zinc-600 dark:text-zinc-400">{schedule.summary}</span>}
                       <span className="text-[11px] text-zinc-400">已运行 {job.runCount} 次</span>
                     </div>
                     <p className="text-zinc-600 dark:text-zinc-400 line-clamp-2">{job.prompt}</p>
@@ -260,7 +291,7 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={busyId !== null || isBusy}
                       onClick={() => void handleRunNow(job)}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
                     >
@@ -279,10 +310,11 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
                     )}
                     <button
                       type="button"
+                      disabled={busyId !== null}
                       onClick={() => void handleToggle(job)}
                       className={`px-2 py-1 rounded-lg text-[11px] font-medium ${
                         job.enabled
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
                           : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-500'
                       }`}
                     >
@@ -290,6 +322,7 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
                     </button>
                     <button
                       type="button"
+                      disabled={busyId !== null}
                       onClick={() => void handleDelete(job)}
                       className="p-1 rounded-lg text-zinc-400 hover:text-rose-500"
                     >
