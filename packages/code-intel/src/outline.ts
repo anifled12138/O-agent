@@ -32,7 +32,8 @@ export function scriptOutline(relPath:string, text:string) {
     } else if (ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isEnumDeclaration(node)) {
       const name = node.name?.text ?? 'default';
       const kind = ts.isClassDeclaration(node) ? 'class' : ts.isEnumDeclaration(node) ? 'enum' : 'interface';
-      out.add(kind,name,line(node.name ?? node),header(node,node.members.pos-1));
+      const brace = node.getChildren(source).find(child=>child.kind === ts.SyntaxKind.OpenBraceToken);
+      out.add(kind,name,line(node.name ?? node),header(node,brace?.getStart(source) ?? node.members.pos));
       if (ts.isEnumDeclaration(node)) continue;
       for (const member of node.members) {
         if (!member.name || !visible(member)) continue;
@@ -63,5 +64,14 @@ export function scriptOutline(relPath:string, text:string) {
       }
     }
   }
+  // Dynamic imports can occur inside bodies that the symbol outline skips.
+  function collectDynamicImports(node:ts.Node) {
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const spec = node.arguments[0];
+      if (spec && ts.isStringLiteralLike(spec)) out.imports.add(spec.text);
+    }
+    ts.forEachChild(node,collectDynamicImports);
+  }
+  collectDynamicImports(source);
   return out;
 }

@@ -116,7 +116,8 @@ function rustUses(out:Outline, spec:string) {
 
 export function rustOutline(text:string) {
   const out = new Outline();
-  const code = mask(text,/\/\/[^\n]*|\/\*[\s\S]*?\*\/|r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|#!?\[[^\]]*\]/g);
+  // Match one character or escape so adjacent lifetimes stay in the header.
+  const code = mask(text,/\/\/[^\n]*|\/\*[\s\S]*?\*\/|r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'|#!?\[[^\]]*\]/gu);
   const scopes:(string|undefined)[] = [];
   for (const {stmt,line,delimiter} of headers(code,true)) {
     let container:string|undefined;
