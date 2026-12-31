@@ -231,6 +231,7 @@ export interface SaveInboundTriggerInput {
 }
 
 export interface V5Diagnostics {
+  activeRuns?: { total: number; staleCount: number; staleRunIds: string[] };
   evolutionInboxPending: number;
   immunityCards: { active: number; candidate: number; deprecated: number };
   compactionCheckpoints: { count: number; totalBytes: number; maxBytes: number };

@@ -1,16 +1,18 @@
+import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { getRequestListener } from '@hono/node-server';
-import { chromium, type Page } from 'playwright-core';
+import { chromium, type Locator, type Page } from 'playwright-core';
 import { expect, it, onTestFinished } from 'vitest';
 import { HarnessServerApp } from '../../server/src/app.js';
+import { pitfallId } from '../../server/src/store-memory.js';
 
 const live = it.runIf(process.env.HARNESS_BROWSER_UI === '1');
 
-async function workbench(steering?: string, dataDir = ':memory:') {
+async function workbench(steering?: string, dataDir = ':memory:', desktop = true) {
   const createApp = () => new HarnessServerApp({
     dataDir, runtimeId: 'v5', runtimeName: 'V5', runtimeKind: 'local',
     masterSecret: 'test', webDistDir: resolve('apps/web/dist'),
@@ -29,7 +31,7 @@ async function workbench(steering?: string, dataDir = ':memory:') {
   const browser = await chromium.launch({ executablePath: process.env.HARNESS_BROWSER_PATH, chromiumSandbox: true });
   onTestFinished(() => browser.close());
   const page = await browser.newPage({ baseURL: host, viewport: { width: 1440, height: 900 } });
-  await page.addInitScript(() => {
+  if (desktop) await page.addInitScript(() => {
     Object.assign(globalThis, { oDesktop: { isDesktop: true, platform: 'win32' } });
   });
   const post = async (route: string, data: object) =>
@@ -52,7 +54,7 @@ async function workbench(steering?: string, dataDir = ':memory:') {
     await server.init();
     await page.goto(host);
   }
-  return { page, pending, post, restart };
+  return { page, pending, post, restart, session, get store() { return server.store; } };
 }
 
 async function openAction(page: Page, name: string) {
@@ -210,4 +212,136 @@ live('compares archived files and retains deprecation across a server restart', 
   await page.getByRole('button', { name: '恢复启用' }).click();
   await page.getByText('enabled', { exact: true }).waitFor();
   expect(await read()).toMatchObject({ appliedVersion: '1.1.0', runtime: { state: 'mounted' } });
+});
+
+async function persistedWorkbench() {
+  const dataDir = await mkdtemp(resolve(tmpdir(), 'v5-evolution-'));
+  onTestFinished(() => rm(dataDir, { recursive: true, force: true }));
+  return workbench(undefined, dataDir, false);
+}
+
+async function checkLayout(section: Locator) {
+  await section.scrollIntoViewIfNeeded();
+  expect(await section.evaluate(root => {
+    const bounds = root.getBoundingClientRect();
+    return [root, ...root.querySelectorAll<HTMLElement>('*')].filter(el => {
+      const rect = el.getBoundingClientRect();
+      if (!rect.width) return false;
+      return (el.scrollWidth > el.clientWidth && el.clientWidth > 0) ||
+        rect.left < Math.max(0, bounds.left) || rect.right > Math.min(innerWidth, bounds.right);
+    }).map(el => el.outerHTML);
+  })).toEqual([]);
+}
+
+live('reads active owners and reconciles the exact SQLite backlog across reload', async () => {
+  const { page, store, session } = await persistedWorkbench();
+  const db = store.getRawDb();
+  for (const id of ['legacy-a', 'legacy-b', 'legacy-c']) {
+    store.memory.propose({ id, workspaceHash: 'ws', kind: 'immunity_card', title: id,
+      summary: 'Missing legacy card', payload: { cardId: id }, confidence: 1 });
+  }
+  const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  expect(exited.status).toBe(0);
+  const now = new Date().toISOString();
+  const insert = db.prepare(`INSERT INTO runs (id, session_id, status, budget_json, usage_json,
+    owner_runtime_id, owner_pid, workspace_dir, user_prompt, created_at, updated_at)
+    VALUES (?, ?, 'running', '{}', '{}', 'v5', ?, ?, 'diagnostic', ?, ?)`);
+  insert.run('live', session.id, process.pid, session.workspaceDir, now, now);
+  const staleId = 'stale-' + session.id + '-' + session.id;
+  insert.run(staleId, session.id, exited.pid, session.workspaceDir, now, now);
+  const card = page.getByRole('region', { name: 'V5 运行态诊断' });
+  const reconcile = card.getByRole('button', { name: '一键整理待审核建议' });
+  async function openDiagnostics() {
+    await page.locator('[data-oa-region="sidebar"]').getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '监控', exact: true }).click();
+    await card.waitFor();
+  }
+  async function verifyCounts(expected: number) {
+    const pending = db.prepare("SELECT count(*) AS n FROM evolution_inbox WHERE status='pending'").get()!.n;
+    expect(pending).toBe(expected);
+    const runs = db.prepare("SELECT id, owner_pid FROM runs WHERE status='running'").all();
+    const stale = runs.filter(row => row.owner_pid === exited.pid);
+    expect(runs).toHaveLength(2);
+    expect(stale.map(row => row.id)).toEqual([staleId]);
+    await card.getByText('待整理进化建议 ' + pending, { exact: true }).waitFor();
+    await card.getByText('活跃运行 ' + runs.length, { exact: true }).waitFor();
+    await card.getByText('僵死运行 ' + stale.length, { exact: true }).waitFor();
+    expect(await reconcile.count()).toBe(expected ? 1 : 0);
+  }
+  await openDiagnostics();
+  await verifyCounts(3);
+  await card.getByText('查看僵死运行 ID').click();
+  await card.getByText(staleId, { exact: true }).waitFor();
+  for (const width of [420, 340]) {
+    await card.evaluate((el, w) => { el.style.width = w + 'px'; }, width);
+    expect((await card.boundingBox())!.width).toBe(width);
+    await checkLayout(card);
+  }
+  const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/evolution/reconcile'));
+  await reconcile.click();
+  expect(await (await response).json()).toMatchObject({ archivedCount: 3, pendingHumanApprovalCount: 0 });
+  await verifyCounts(0);
+  await page.reload();
+  await openDiagnostics();
+  await verifyCounts(0);
+  expect(db.prepare("SELECT count(*) AS n FROM evolution_inbox WHERE status='dismissed'").get()!.n).toBe(3);
+});
+
+live('undoes a real automatic activation and retains its reversal in the narrow learning drawer', async () => {
+  const app = await persistedWorkbench();
+  const { page, session, store } = app;
+  const now = new Date().toISOString();
+  const card = {
+    id: 'learned-path', workspaceHash: 'ws', toolName: 'read_file', errorPattern: 'File missing',
+    failureClass: 'execution_error', avoidAction: 'Read old path', recommendedFix: 'read_file(current.txt)',
+    confidence: 1, hits: 0, falsePositives: 0, confirmations: 0, status: 'candidate', createdAt: now, updatedAt: now,
+  } as const;
+  store.evolution.saveVerifiedCard(card);
+  for (const run of ['first', 'second']) store.evolution.recordRecovery(card, run, false);
+  const read = () => app.store.getRawDb().prepare(`SELECT id, action, reason, automated, reversible, reverted_at
+    FROM evolution_decisions WHERE target_id=?`).get(card.id)!;
+  const decision = read();
+  expect(decision).toMatchObject({ action: 'auto_activated', automated: 1, reversible: 1, reverted_at: null });
+  expect(store.evolution.getImmunityCard(card.id)?.status).toBe('active');
+  expect(store.memory.get(pitfallId(card.id))?.enabled).toBe(true);
+  const learning = page.locator('section').filter({ has: page.getByText('自主学习记录', { exact: true }) });
+  const undo = learning.getByRole('button', { name: '撤销', exact: true });
+  async function openLearning() {
+    await openAction(page, '任务详情');
+    await learning.getByText('自主学习记录').click();
+    await learning.getByText(String(decision.reason), { exact: true }).waitFor();
+    await learning.getByText('auto_activated (immunity_card)', { exact: true }).waitFor();
+  }
+  async function checkWidths() {
+    for (const width of [1440, 960]) {
+      await page.setViewportSize({ width, height: 900 });
+      await checkLayout(learning);
+    }
+    const drawer = page.locator('aside').filter({ has: learning });
+    for (const width of [420, 340]) {
+      await drawer.evaluate((el, w) => { el.style.width = w + 'px'; }, width);
+      expect((await drawer.boundingBox())!.width).toBe(width);
+      await checkLayout(learning);
+    }
+  }
+  async function verifyUndo() {
+    await learning.getByText('已撤销', { exact: true }).waitFor();
+    expect(await undo.count()).toBe(0);
+    expect(read()).toMatchObject({ id: decision.id, reversible: 0, reverted_at: expect.any(String) });
+    expect(app.store.evolution.getImmunityCard(card.id)?.status).toBe('deprecated');
+    expect(app.store.memory.get(pitfallId(card.id))).toMatchObject({ enabled: false, status: 'archived' });
+    await checkWidths();
+  }
+  await openLearning();
+  await undo.waitFor();
+  await checkWidths();
+  await undo.click();
+  await verifyUndo();
+  await page.reload();
+  await page.locator('[data-oa-region="sidebar"]').getByText(session.title, { exact: true }).click();
+  await openLearning();
+  await verifyUndo();
+  await app.restart();
+  expect(read()).toMatchObject({ id: decision.id, reversible: 0, reverted_at: expect.any(String) });
+  expect(app.store.memory.get(pitfallId(card.id))?.enabled).toBe(false);
 });
