@@ -2,11 +2,10 @@ import type { RuntimeTaskState as TaskState } from '../steering-intent.js';
 import type {
   CapabilityContract, ChatMessage, EffectClass, ModelUsage, KnowledgeUse, RunArtifactRecord,
   RunBudget, RunRecord, RunStatus, SteeringMessage, ToolCallRequest, ToolInvocationRecord,
-  VerificationReport,
 } from '@harness/protocol';
 import type { Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
-import type { VerificationSpec } from '../failure-verifier.js';
+import type { VerificationSpec, RuntimeVerificationReport as VerificationReport } from '../failure-verifier.js';
 import type { RuntimeHookRegistry } from '../hooks.js';
 import type { CompactionOptions, CompactionResult, RuntimePersistencePort } from '../ports.js';
 import type { BudgetTracker } from '../state-machine.js';

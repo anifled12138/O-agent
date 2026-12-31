@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import { buildSanitizedEnv, buildWindowsShellCommand, createCommandOutputDecoder, normalizeExitCode, safeResolveReal } from '@harness/kernel';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { dirname } from 'node:path';
+import { resolveConsumerFile, runConsumerAcceptanceChecks, type DeliveryEvidence } from './consumer-verifier.js';
 import {
   newId,
   type RunArtifactRecord,
@@ -108,42 +109,20 @@ export interface VerificationInput {
   signal?: AbortSignal;
 }
 
+export interface RuntimeVerificationReport extends VerificationReport {
+  deliveryEvidence?: DeliveryEvidence;
+}
+
 /**
  * Independent Post-Execution Verification Gate.
  * - Pure Q&A turns with no mutations and no explicit specs are marked `skipped`.
  * - Workspace-mutating turns automatically verify that mutated files exist & are non-corrupt,
  *   plus any configured command/custom verifiers (e.g. typecheck / unit tests).
  */
-export async function runVerificationGate(input: VerificationInput): Promise<VerificationReport> {
+export async function runVerificationGate(input: VerificationInput): Promise<RuntimeVerificationReport> {
   const effectiveSpecs: VerificationSpec[] = [...(input.specs ?? [])];
 
-  // Default minimum evidence verifier whenever the agent mutated workspace files
-  if (input.hasMutations && effectiveSpecs.length === 0) {
-    for (const rel of new Set(input.mutatedPaths)) {
-      if (input.deletedFiles?.includes(rel)) {
-        effectiveSpecs.push({
-          id: 'verify_deleted_' + rel, name: '验证文件已删除: ' + rel, kind: 'custom',
-          async run() {
-            const target = await safeResolveReal(input.workspaceDir, rel);
-            try {
-              await fs.lstat(target);
-              return { passed: false, summary: '文件仍然存在: ' + rel };
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-              return { passed: true, summary: '已确认文件不存在: ' + rel };
-            }
-          },
-        });
-        continue;
-      }
-      effectiveSpecs.push({
-        id: `verify_file_${rel}`,
-        name: `验证产物存在: ${rel}`,
-        kind: 'file_exists',
-        relPath: rel,
-      });
-    }
-  }
+  const hasFiles = input.mutatedPaths.length > 0 || Boolean(input.deletedFiles?.length);
 
   if (!input.specs?.length && !input.additionalChecks?.length) {
     for (const [index, failure] of (input.commandFailures ?? []).entries()) {
@@ -157,7 +136,7 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
   }
 
   effectiveSpecs.push(...(input.additionalChecks ?? []));
-  if (effectiveSpecs.length === 0) {
+  if (!hasFiles && effectiveSpecs.length === 0) {
     return {
       id: newId('ver'),
       runId: input.runId,
@@ -175,13 +154,7 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
     const started = performance.now();
     try {
       if (spec.kind === 'file_exists' && spec.relPath) {
-        let abs: string;
-        if (isAbsolute(spec.relPath) && !spec.relPath.startsWith('\\\\') && !spec.relPath.startsWith('//')) {
-          const resolved = resolve(spec.relPath);
-          abs = await fs.realpath(resolved).catch(() => resolved);
-        } else {
-          abs = await safeResolveReal(input.workspaceDir, spec.relPath);
-        }
+        const abs = await resolveConsumerFile(input.workspaceDir, spec.relPath);
         const st = await fs.stat(abs).catch(() => null);
         const digest = input.expectedDigests?.get(spec.relPath);
         const passed = Boolean(st?.isFile() && (!digest || 'sha256:' + sha256Hex(await fs.readFile(abs)) === digest));
@@ -229,6 +202,27 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
     }
   }
 
+  // Verify after configured checks so even a passing build cannot mask a
+  // missing or corrupt deliverable. Failures use the existing repair loop.
+  let deliveryEvidence: DeliveryEvidence | undefined;
+  if (hasFiles) {
+    const started = performance.now();
+    deliveryEvidence = await runConsumerAcceptanceChecks({
+      workspaceDir: input.workspaceDir, modifiedFiles: input.mutatedPaths,
+      deletedFiles: input.deletedFiles, expectedDigests: input.expectedDigests,
+      existingVerification: { checks },
+    });
+    const failures = deliveryEvidence.failedAssertions.filter(a => a.kind !== 'verification');
+    checks.push({
+      id: 'consumer_acceptance', name: '交付文件验收', kind: 'custom',
+      passed: failures.length === 0,
+      summary: failures.length
+        ? failures.map(a => [a.kind, a.target, a.detail].join(': ')).join('\n')
+        : deliveryEvidence.unverifiedFiles.length ? '文件可读，代码尚无测试或构建证据' : '交付文件检查通过',
+      durationMs: Math.round(performance.now() - started),
+    });
+  }
+
   const failedChecks = checks.filter((c) => !c.passed);
   const status = failedChecks.length === 0 ? 'passed' : 'failed';
   const summary =
@@ -244,6 +238,7 @@ export async function runVerificationGate(input: VerificationInput): Promise<Ver
     sessionId: input.sessionId,
     attempt: input.attempt,
     status,
+    ...(deliveryEvidence && { deliveryEvidence }),
     checks,
     summary,
     createdAt: new Date().toISOString(),
