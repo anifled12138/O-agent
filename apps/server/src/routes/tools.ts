@@ -1,7 +1,21 @@
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import type { PermissionManifest } from '@harness/protocol';
 import type { ToolAssertion } from '../tool-manager.js';
 import type { ServerRouteContext } from './context.js';
+
+async function readJsonObject(c: Context, { optional = false } = {}): Promise<Record<string, unknown>> {
+  const text = await c.req.text();
+  if (optional && text === '') return {};
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new Error('需要 JSON 对象');
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body))
+    throw new Error('需要 JSON 对象');
+  return body as Record<string, unknown>;
+}
 
 export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.get('/api/v2/tools', (c) => {
@@ -14,7 +28,7 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
 
   app.post('/api/v2/tools/create', async (c) => {
     try {
-      const body = (await c.req.json()) as {
+      const body = (await readJsonObject(c)) as {
         name: string;
         description: string;
         sourceCode: string;
@@ -57,7 +71,7 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.patch('/api/v2/tools/:id', async (c) => {
     try {
       const id = c.req.param('id');
-      const body = (await c.req.json()) as {
+      const body = (await readJsonObject(c)) as {
         description?: string;
         sourceCode?: string;
         sampleInput?: Record<string, unknown>;
@@ -79,7 +93,7 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.post('/api/v2/tools/:id/test', async (c) => {
     try {
       const id = c.req.param('id');
-      const body = (await c.req.json().catch(() => ({}))) as {
+      const body = (await readJsonObject(c, { optional: true })) as {
         input?: Record<string, unknown>;
         sourceCode?: string;
         permissions?: Partial<PermissionManifest>;
@@ -101,7 +115,7 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.post('/api/v2/tools/:id/promote', async (c) => {
     try {
       const id = c.req.param('id');
-      const body = (await c.req.json().catch(() => ({}))) as {
+      const body = (await readJsonObject(c, { optional: true })) as {
         permissions?: Partial<PermissionManifest>;
         assertions?: ToolAssertion[];
       };
@@ -118,7 +132,8 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.post('/api/v2/tools/:id/assertions', async (c) => {
     try {
       const id = c.req.param('id');
-      const body = (await c.req.json()) as { assertions: ToolAssertion[] };
+      const body = await readJsonObject(c);
+      if (!Array.isArray(body.assertions)) return c.json({ error: 'assertions 必须是数组' }, 400);
       ctx.toolManager.setAssertions(id, body.assertions);
       return c.json({ ok: true });
     } catch (err) {
@@ -129,7 +144,10 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.post('/api/v2/tools/:id/secrets', async (c) => {
     try {
       const id = c.req.param('id');
-      const body = (await c.req.json()) as { name: string; value: string };
+      const body = await readJsonObject(c);
+      if (typeof body.name !== 'string' || !body.name.trim())
+        return c.json({ error: 'name 必须是非空字符串' }, 400);
+      if (typeof body.value !== 'string') return c.json({ error: 'value 必须是字符串' }, 400);
       ctx.toolManager.setSecret(id, body.name, body.value);
       return c.json({ ok: true });
     } catch (err) {
@@ -140,8 +158,9 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.post('/api/v2/tools/:id/toggle', async (c) => {
     try {
       const id = c.req.param('id');
-      const body = (await c.req.json()) as { enabled: boolean };
-      const tool = await ctx.toolManager.setEnabled(id, Boolean(body.enabled));
+      const body = await readJsonObject(c);
+      if (typeof body.enabled !== 'boolean') return c.json({ error: 'enabled 必须是布尔值' }, 400);
+      const tool = await ctx.toolManager.setEnabled(id, body.enabled);
       return c.json({ ok: true, tool });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -151,9 +170,10 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.post('/api/v2/tools/:id/rollback', async (c) => {
     try {
       const id = c.req.param('id');
-      const body = (await c.req.json()) as { version: string };
-      if (!body.version) return c.json({ error: '请指定要回滚的目标版本号' }, 400);
-      const tool = await ctx.toolManager.rollbackTool(id, body.version);
+      const body = await readJsonObject(c);
+      if (typeof body.version !== 'string' || !body.version.trim())
+        return c.json({ error: '请指定要回滚的目标版本号' }, 400);
+      const tool = await ctx.toolManager.rollbackTool(id, body.version.trim());
       return c.json({ ok: true, tool });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -161,7 +181,14 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
   });
 
   app.delete('/api/v2/tools/:id', async (c) => {
-    await ctx.toolManager.deleteTool(c.req.param('id'));
+    const id = c.req.param('id');
+    try {
+      await ctx.toolManager.deleteTool(id);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+    if (ctx.toolManager.listAllTools().some((tool) => tool.id === id))
+      return c.json({ error: '删除后工具仍然存在' }, 500);
     return c.json({ ok: true });
   });
 }
