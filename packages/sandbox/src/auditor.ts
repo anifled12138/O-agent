@@ -88,6 +88,9 @@ function staticValues(checker: ts.TypeChecker, file: ts.SourceFile) {
   function fold(node: ts.Expression): string | undefined {
     if (ts.isStringLiteralLike(node)) return node.text;
     if (ts.isParenthesizedExpression(node)) return evalStaticString(node.expression);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      return evalStaticString(node.right);
+    }
     if (ts.isIdentifier(node)) {
       const values = initializers(node).map(evalStaticString);
       return values.find(value => ['constructor', 'prototype', '__proto__'].includes(value ?? ''))
@@ -97,6 +100,18 @@ function staticValues(checker: ts.TypeChecker, file: ts.SourceFile) {
       const left = evalStaticString(node.left);
       const right = evalStaticString(node.right);
       if (left !== undefined && right !== undefined) return left + right;
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && node.expression.name.text === 'join' && ts.isArrayLiteralExpression(node.expression.expression)) {
+      const separator = node.arguments.length ? evalStaticString(node.arguments[0]) : ',';
+      if (separator === undefined) return undefined;
+      let result = '';
+      for (const [i, element] of node.expression.expression.elements.entries()) {
+        const value = evalStaticString(element);
+        if (value === undefined) return undefined;
+        result = (result + (i ? separator : '') + value).slice(0, maxPolicyPrefix);
+      }
+      return result;
     }
     if (ts.isTemplateExpression(node)) {
       let result = node.head.text;
@@ -120,7 +135,9 @@ function staticValues(checker: ts.TypeChecker, file: ts.SourceFile) {
     let name: string | undefined;
     if (node.kind === ts.SyntaxKind.ThisKeyword) name = 'this';
     else if (ts.isParenthesizedExpression(node)) name = rootName(node.expression);
-    else if (ts.isIdentifier(node)) {
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      name = rootName(node.right);
+    } else if (ts.isIdentifier(node)) {
       const roots = initializers(node).map(rootName);
       name = roots.find(root => restricted.has(root ?? '')) ?? roots[0];
       if (!checker.getSymbolAtLocation(node)?.declarations?.length || node.text === 'broker') name = node.text;
@@ -212,7 +229,8 @@ function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset:
       const owner = rootName(callee.expression);
       const method = memberName(callee);
       const target = rootName(first);
-      if (owner === 'Reflect' && method === 'get' && second) {
+      if (second && ((owner === 'Reflect' && method === 'get')
+        || ((owner === 'Reflect' || owner === 'Object') && method === 'getOwnPropertyDescriptor'))) {
         checkMember(node, target, evalStaticString(second));
       }
       if (l1 && owner === 'Object' && method === 'getOwnPropertyDescriptor'
