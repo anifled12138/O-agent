@@ -79,7 +79,7 @@ describe.each(['L1', 'L3'])('B: %s worker lifecycle', tier => {
     await expect(run("() => { let c='con'+'structor'; return Object[c]('return process')() }"))
       .rejects.toThrow(/no-proto-pollution/);
     // Dynamic data access passes audit. The guest Function must still reject compilation.
-    await expect(run("x => { const k=['con','structor'].join(''); return x[k][k]('return process')() }"))
+    await expect(run("x => { const k=['con',x.n === 41 ? 'structor' : ''].join(''); return x[k][k]('return process')() }"))
       .rejects.toThrow(/code generation/i);
   });
 

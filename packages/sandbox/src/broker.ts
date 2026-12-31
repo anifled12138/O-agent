@@ -1,7 +1,10 @@
+import { pipeline } from 'node:stream/promises';
+import { createBrotliDecompress, createGunzip } from 'node:zlib';
+import { isPrivateIp, requestHop, type FetchOptions } from './https.js';
 import net from 'node:net';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { scheduleDeadline, pinnedFetch, isPrivateIp, safeResolveReal } from '@harness/kernel';
+import { scheduleDeadline, safeResolveReal } from '@harness/kernel';
 import type { PermissionManifest } from '@harness/protocol';
 
 export interface BrokerViolationEvent {
@@ -12,7 +15,10 @@ export interface BrokerViolationEvent {
   timestamp: string;
 }
 
-export { isPrivateIp } from '@harness/kernel';
+export { isPrivateIp };
+
+// WHATWG Fetch HTTP-redirect fetch step 4 bounds even chains of unique URLs.
+const maxRedirects = 20;
 
 /**
  * Zero-Trust Host Resource Broker.
@@ -103,56 +109,88 @@ export class HostResourceBroker {
     return { bytes };
   }
 
-  async httpsFetch(
-    rawUrl: string,
-    init?: { method?: string; headers?: Record<string, string>; body?: string },
-  ): Promise<{ status: number; body: string; totalBytes: number; truncated: boolean }> {
-    let parsed: URL;
+  private target(raw: string, base?: URL) {
+    let url: URL;
     try {
-      parsed = new URL(rawUrl);
+      url = new URL(raw, base);
     } catch {
-      this.deny('http.fetch', rawUrl, 'Malformed URL');
+      this.deny('http.fetch', '[invalid URL]', 'Malformed URL');
     }
-    if (parsed.protocol !== 'https:') {
-      this.deny('http.fetch', rawUrl, 'Only HTTPS protocol is allowed by broker policy');
+    if (url.username || url.password) this.deny('http.fetch', url.origin, 'URL credentials are prohibited');
+    if (url.protocol !== 'https:') this.deny('http.fetch', url.origin, 'Only HTTPS protocol is allowed by broker policy');
+    url.hash = '';
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    if (!this.manifest.netHttpsHosts.some(h => h.toLowerCase() === host)) {
+      this.deny('http.fetch', url.href, `Host "${host}" is not in manifest netHttpsHosts allowlist`);
     }
-    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    if (!this.manifest.netHttpsHosts.map((h) => h.toLowerCase()).includes(host)) {
-      this.deny('http.fetch', rawUrl, `Host "${host}" is not in manifest netHttpsHosts allowlist`);
+    if (/(^|\.)localhost\.?$/.test(host) || (net.isIP(host) && isPrivateIp(host))) {
+      this.deny('http.fetch', url.href, `Direct private/loopback IP "${host}" blocked`);
     }
-    if (net.isIP(host) && isPrivateIp(host)) {
-      this.deny('http.fetch', rawUrl, `Direct private/loopback IP "${host}" blocked`);
-    }
+    return { url, host };
+  }
+
+  /** HTTPS only. Revalidate each manual redirect under one deadline and strip cross-origin credentials. */
+  async httpsFetch(rawUrl: string, init: FetchOptions = {}, parent?: AbortSignal) {
     const controller = new AbortController();
+    const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
     const cancel = scheduleDeadline(this.manifest.timeoutMs, () => controller.abort());
     try {
-      const res = await pinnedFetch(parsed, {
-        method: init?.method ?? 'GET', headers: init?.headers, body: init?.body,
-        redirect: 'error', signal: controller.signal,
-      }).catch(err => {
-        if (controller.signal.aborted) throw err;
-        return this.deny('http.fetch', rawUrl, String(err));
-      });
-      const decoder = new TextDecoder();
-      let body = '';
-      let totalBytes = 0;
-      const reader = res.body?.getReader();
-      try {
-        while (reader) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          totalBytes += value.byteLength;
-          // The manifest heap quota also protects the host from oversized RPCs.
-          if (totalBytes > this.manifest.maxMemoryMb * 1024 ** 2) {
-            await reader.cancel();
-            this.deny('http.fetch', rawUrl, 'Response exceeds manifest memory quota');
+      let target = this.target(rawUrl);
+      const seen = new Set<string>();
+      for (;;) {
+        const { url, host } = target;
+        const method = init.method?.toUpperCase() ?? 'GET';
+        const key = method + ' ' + url.href;
+        if (seen.has(key) || seen.size > maxRedirects) this.deny('http.fetch', url.href, 'Redirect loop or limit exceeded');
+        seen.add(key);
+        const res = await requestHop(url, host, init, signal).catch(err => {
+          signal.throwIfAborted();
+          return this.deny('http.fetch', url.href, String(err));
+        });
+        const status = res.statusCode ?? 500;
+        if ([301, 302, 303, 307, 308].includes(status)) {
+          res.destroy();
+          if (!res.headers.location) this.deny('http.fetch', url.href, 'Missing redirect Location');
+          target = this.target(res.headers.location, url);
+          if ((status === 303 && method !== 'HEAD') || (status !== 307 && status !== 308 && method === 'POST')) {
+            const headers = new Headers(init.headers);
+            for (const name of ['content-type', 'content-encoding', 'content-language', 'content-location']) headers.delete(name);
+            init = { method: 'GET', headers: Object.fromEntries(headers.entries()) };
           }
-          body += decoder.decode(value, { stream: true });
+          if (url.origin !== target.url.origin) {
+            if (init.body !== undefined || !['GET', 'HEAD'].includes(init.method?.toUpperCase() ?? 'GET')) {
+              this.deny('http.fetch', target.url.href, 'Cross-origin write redirect prohibited');
+            }
+            init = { method: init.method };
+          }
+          continue;
         }
-      } finally {
-        reader?.releaseLock();
+
+        const decoder = new TextDecoder();
+        let body = '';
+        let totalBytes = 0;
+        const consume = async (chunks: AsyncIterable<Buffer>) => {
+          for await (const chunk of chunks) {
+            totalBytes += chunk.byteLength;
+            // Apply the manifest heap quota to decoded bytes, including compressed responses.
+            if (totalBytes > this.manifest.maxMemoryMb * 1024 ** 2) {
+              this.deny('http.fetch', url.href, 'Response exceeds manifest memory quota');
+            }
+            body += decoder.decode(chunk, { stream: true });
+          }
+        };
+        const encoding = res.headers['content-encoding']?.toLowerCase();
+        if (method === 'HEAD' || [204, 205, 304].includes(status)) res.destroy();
+        else if (!encoding || encoding === 'identity') await pipeline(res, consume, { signal });
+        else if (encoding === 'gzip' || encoding === 'br') {
+          await pipeline(res, encoding === 'gzip' ? createGunzip() : createBrotliDecompress(), consume, { signal });
+        } else {
+          res.destroy();
+          this.deny('http.fetch', url.href, 'Unsupported Content-Encoding');
+        }
+        signal.throwIfAborted();
+        return { status, body: body + decoder.decode(), totalBytes, truncated: false };
       }
-      return { status: res.status, body: body + decoder.decode(), totalBytes, truncated: false };
     } finally {
       cancel();
     }

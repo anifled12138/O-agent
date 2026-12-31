@@ -13,14 +13,19 @@ function checkLimits(timeoutMs: number, maxMemoryMb: number) {
     throw new RangeError('Expected positive worker deadline and heap quota');
 }
 
-function workerDeadline(worker: Worker, label: string, timeoutMs: number, reject: (error: Error) => void) {
+function workerDeadline(worker: Worker, label: string, timeoutMs: number, reject: (error: Error) => void, signal?: AbortSignal) {
+  const controller = new AbortController();
+  const pending = new Set<Promise<void>>();
   let settled = false;
+  const abort = () => finish(() => reject(signal?.reason));
   const finish = (deliver: () => void) => {
     if (settled) return;
     settled = true;
     cancel();
-    // Do not release the caller until the worker has actually exited.
-    void worker.terminate().then(deliver).catch(reject);
+    signal?.removeEventListener('abort', abort);
+    controller.abort();
+    // Join the worker and any already dispatched host operations before returning.
+    void Promise.all([worker.terminate(), ...pending]).then(deliver).catch(reject);
   };
   const cancel = scheduleDeadline(timeoutMs, () => {
     finish(() => reject(workerError(`${label} timed out after ${timeoutMs}ms`, true)));
@@ -29,7 +34,17 @@ function workerDeadline(worker: Worker, label: string, timeoutMs: number, reject
   worker.on('exit', (code) => {
     finish(() => reject(workerError(`${label} worker exited unexpectedly (code=${code})`)));
   });
-  return { finish, settled: () => settled };
+  worker.on('messageerror', error => finish(() => reject(error)));
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  function track(operation: Promise<void>) {
+    pending.add(operation);
+    void operation.then(() => pending.delete(operation), error => {
+      pending.delete(operation);
+      finish(() => reject(error));
+    });
+  }
+  return { finish, settled: () => settled, track, rpcSignal: controller.signal };
 }
 
 export function validateJsonSchema(
@@ -165,9 +180,12 @@ export async function runPureFragment(params: {
   input: Record<string, unknown>;
   inputSchema?: JsonSchema;
   outputSchema?: JsonSchema;
+  /** Cancellation joins the worker before rejecting with the signal reason. */
+  signal?: AbortSignal;
   timeoutMs?: number;
   maxMemoryMb?: number;
 }): Promise<{ output: Record<string, unknown>; durationMs: number }> {
+  params.signal?.throwIfAborted();
   const audit = auditCapabilitySource(params.sourceCode, 'L1_FRAGMENT');
   if (!audit.passed) {
     throw new Error(
@@ -201,7 +219,7 @@ export async function runPureFragment(params: {
       },
     });
 
-    const { finish } = workerDeadline(worker, 'L1 fragment', timeoutMs, reject);
+    const { finish } = workerDeadline(worker, 'L1 fragment', timeoutMs, reject, params.signal);
     worker.on('message', (msg: { ok: boolean; resultJson?: string; error?: string; timeout?: boolean }) => {
       finish(() => {
         if (!msg.ok) {
@@ -242,9 +260,12 @@ export async function runBrokeredCapability(params: {
   broker: HostResourceBroker;
   inputSchema?: JsonSchema;
   outputSchema?: JsonSchema;
+  /** Cancellation joins the worker before rejecting with the signal reason. */
+  signal?: AbortSignal;
   timeoutMs?: number;
   maxMemoryMb?: number;
 }): Promise<{ output: Record<string, unknown>; durationMs: number }> {
+  params.signal?.throwIfAborted();
   const audit = auditCapabilitySource(params.sourceCode, 'L3_RELEASE');
   if (!audit.passed) {
     throw new Error(
@@ -280,9 +301,9 @@ export async function runBrokeredCapability(params: {
       },
     });
 
-    const { finish, settled } = workerDeadline(worker, 'L3 capability', timeoutMs, reject);
+    const { finish, settled, track, rpcSignal } = workerDeadline(worker, 'L3 capability', timeoutMs, reject, params.signal);
 
-    worker.on('message', async (msg: {
+    async function handleMessage(msg: {
       type: 'rpc' | 'done' | 'secret_sync';
       id?: number;
       name?: string;
@@ -291,7 +312,7 @@ export async function runBrokeredCapability(params: {
       ok?: boolean;
       resultJson?: string;
       error?: string;
-    }) => {
+    }) {
       if (settled()) return;
       if (msg.type === 'secret_sync') {
         let ok = false;
@@ -327,7 +348,8 @@ export async function runBrokeredCapability(params: {
           } else if (msg.method === 'http.fetch') {
             value = await params.broker.httpsFetch(
               String(a[0] ?? ''),
-              a[1] as { method?: string; headers?: Record<string, string>; body?: string } | undefined,
+              (a[1] ?? undefined) as Parameters<HostResourceBroker['httpsFetch']>[1],
+              rpcSignal,
             );
           } else if (msg.method === 'secret.get') {
             value = params.broker.getSecret(String(a[0] ?? ''));
@@ -363,7 +385,8 @@ export async function runBrokeredCapability(params: {
           }
         });
       }
-    });
+    }
+    worker.on('message', msg => track(handleMessage(msg)));
   });
 
   if (typeof rawOutput !== 'object' || rawOutput === null || Array.isArray(rawOutput)) {
