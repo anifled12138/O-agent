@@ -235,18 +235,29 @@ async function extractArchive(archivePath, userDataDir, version) {
   }
 }
 
+function runtimeBundleKey(dir) {
+  try {
+    const canonical = fsSync.realpathSync.native(dir);
+    return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
 /**
  * Prune old extracted runtime bundles, keeping only the active + previous version.
  */
 async function pruneOldRuntimeBundles(userDataDir, keepDirs) {
   if (!fsSync.existsSync(getRuntimeBundlesRoot(userDataDir))) return;
   const root = canonicalBundlesRoot(userDataDir);
-  const keepSet = new Set(keepDirs.filter(Boolean).map(d => fsSync.realpathSync.native(d)));
+  const keepSet = new Set(keepDirs.filter(Boolean).map(runtimeBundleKey).filter(key => key !== null));
   const entries = await fs.readdir(root, { withFileTypes: true });
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const full = path.resolve(path.join(root, entry.name));
-    if (!keepSet.has(fsSync.realpathSync.native(full))) {
+    const key = runtimeBundleKey(full);
+    if (key !== null && !keepSet.has(key)) {
       await fs.rm(full, { recursive: true, force: true }).catch(err => console.warn('[O-Agent] 更新清理失败', err));
     }
   }
