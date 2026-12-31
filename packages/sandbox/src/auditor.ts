@@ -2,7 +2,7 @@ import ts from 'typescript';
 import type { StaticAuditIssue, StaticAuditReport } from '@harness/protocol';
 
 const messages = {
-  'no-child-process': 'Direct child_process access is prohibited.',
+  'no-child-process': 'Direct access to child_process, worker_threads or cluster is prohibited.',
   'no-direct-fs': 'Direct filesystem access is prohibited. Declare paths and use broker.fs.',
   'no-direct-net': 'Direct network modules are prohibited. Declare hosts and use broker.http.',
   'no-eval': 'Dynamic eval and Function construction are prohibited.',
@@ -19,8 +19,9 @@ const messages = {
 };
 type Rule = keyof typeof messages;
 const globals = new Set(['globalThis', 'global', 'self', 'window']);
-const networkModules = new Set(['net', 'dgram', 'http', 'https', 'http2', 'tls']);
-const randomMethods = new Set(['randomUUID', 'getRandomValues', 'randomBytes']);
+const networkModules = new Set(['net', 'dgram', 'http', 'https', 'http2', 'tls', 'dns']);
+const randomMethods = new Set(['randomUUID', 'getRandomValues', 'randomBytes', 'randomInt',
+  'randomFill', 'randomFillSync', 'generateKey', 'generateKeySync', 'generateKeyPair', 'generateKeyPairSync']);
 const restricted = new Set([...globals, 'this', 'Object', 'Reflect', 'Function', 'Array', 'Error',
   'Promise', 'String', 'Number', 'Boolean', 'RegExp', 'Map', 'Set', 'Math', 'Date', 'Atomics',
   'performance', 'crypto', 'module', 'broker', 'broker.http', 'JSON', 'Proxy']);
@@ -29,7 +30,7 @@ const reflection = new Set(['getOwnPropertyDescriptors', 'getPrototypeOf', 'setP
 // Bound symbolic folding against exponential concatenation. Keep one extra
 // character to distinguish exact matches from prefixes of longer identifiers.
 const maxPolicyPrefix = Math.max(...[...restricted, ...reflection, ...randomMethods,
-  'getOwnPropertyDescriptor', 'node:child_process/', 'XMLHttpRequest'].map(key => key.length)) + 1;
+  'getOwnPropertyDescriptor', 'node:child_process/', 'node:worker_threads/', 'XMLHttpRequest'].map(key => key.length)) + 1;
 
 // A single in-memory JS file gives us public syntax diagnostics and lexical bindings.
 // Never resolve imports, load ambient declarations or read files on behalf of a candidate.
@@ -168,7 +169,7 @@ function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset:
   }
 
   function checkModule(node: ts.Node, name: string) {
-    if (name === 'child_process') report(node, 'no-child-process');
+    if (name === 'child_process' || name === 'worker_threads' || name === 'cluster') report(node, 'no-child-process');
     if (name === 'fs') report(node, 'no-direct-fs');
     if (networkModules.has(name)) report(node, 'no-direct-net');
   }
@@ -188,7 +189,7 @@ function scan(file: ts.SourceFile, checker: ts.TypeChecker, l1: boolean, offset:
     if (name === '__proto__') report(node, 'no-proto-pollution');
     if (name === 'process') report(node, 'no-process-env');
     if (name === 'eval' || name === 'Function') report(node, 'no-eval');
-    if (l1 && (name === 'fetch' || name === 'XMLHttpRequest' || name === 'WebSocket')) {
+    if (l1 && (name === 'fetch' || name === 'XMLHttpRequest' || name === 'WebSocket' || name === 'EventSource')) {
       report(node, 'l1-no-fetch');
     }
   }
