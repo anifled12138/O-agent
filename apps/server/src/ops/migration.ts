@@ -9,6 +9,23 @@ import { OpsError, type OpsStore } from '../store-ops.js';
 type FileInfo = { path: string; sha256: string; sizeBytes: number };
 const checksum = (raw: string) => createHash('sha256').update(raw).digest('hex');
 
+async function samePath(a: string, b: string): Promise<boolean> {
+  async function canonical(file: string): Promise<string> {
+    try {
+      return await fs.realpath(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // Preserve data directory aliases even when the archive has been deleted.
+      const absolute = path.resolve(file);
+      const parent = path.dirname(absolute);
+      if (parent === absolute) return absolute;
+      return path.resolve(await canonical(parent), path.basename(absolute));
+    }
+  }
+  const [left, right] = await Promise.all([canonical(a), canonical(b)]);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
 async function files(root: string, rel = '', skipManifest = false): Promise<FileInfo[]> {
   const dir = path.join(root, rel);
   if (!(await fs.lstat(dir)).isDirectory()) throw new Error('Expected directory');
@@ -99,12 +116,16 @@ export class Backups {
   }
 
   async verify(id: string) {
+    if (!id || id === '.' || id.includes('..') || /[\\/:\0]/.test(id)) throw new OpsError(404, '备份不存在');
     const summary = this.ops.backups().find(b => b.backupId === id);
-    if (!summary || summary.archivePath !== path.resolve(this.dataDir,'backups',id)) throw new OpsError(404, '备份不存在');
+    if (!summary) throw new OpsError(404, '备份不存在');
+    const expectedArchivePath = path.resolve(this.dataDir, 'backups', id);
     try {
+      if (!await samePath(summary.archivePath, expectedArchivePath)) throw new OpsError(404, '备份不存在');
       if (!(await fs.lstat(path.dirname(summary.archivePath))).isDirectory()) throw new Error('Unsafe directory');
       await verify(summary);
-    } catch {
+    } catch (error) {
+      if (error instanceof OpsError && error.status === 404) throw error;
       this.ops.saveBackup({ ...summary, verified: false });
       throw new OpsError(422, '清单、文件或数据库完整性校验失败');
     }
