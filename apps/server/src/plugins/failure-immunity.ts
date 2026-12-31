@@ -4,7 +4,7 @@ import type { KernelPlugin } from '@harness/kernel';
 import { withKnowledge, type RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
 import type { ImmunityCard } from '../store-evolution.js';
-import { commandFamily, normalizeErrorSignature, redactMemory } from '@harness/wiki';
+import { commandFamily, editRecoveryAdvice, editRecoveryPaths, normalizeErrorSignature, redactMemory } from '@harness/wiki';
 import { pitfallId } from '../store-memory.js';
 
 export { computeWorkspaceHash } from './project-identity.js';
@@ -17,6 +17,26 @@ function commandOf(toolName: string, args: Record<string, unknown>) {
   return command ? redactMemory(command) : undefined;
 }
 
+interface ToolOutput {
+  backgrounded?: boolean;
+  status?: string;
+  exitCode?: number;
+  error?: unknown;
+  stderr?: unknown;
+  stdout?: unknown;
+  path?: string;
+  files?: { relPath: string }[];
+}
+
+function diagnosticSignature(error: unknown, output?: ToolOutput) {
+  for (const source of [error, output?.error, output?.stderr, output?.stdout]) {
+    if (typeof source !== 'string') continue;
+    const signature = normalizeErrorSignature(source);
+    if (signature) return signature;
+  }
+  return '';
+}
+
 interface PendingFailureTrace {
   workspaceHash: string;
   runId: string;
@@ -26,9 +46,10 @@ interface PendingFailureTrace {
   errorSignature: string;
   avoidSummary: string;
   input: string;
+  editOffset: number;
 }
 
-type Hint = { card: ImmunityCard; input: string };
+type Hint = { card: ImmunityCard; input: string; counted?: boolean };
 
 export function createFailureImmunityPlugin(params: {
   store: HarnessStore;
@@ -39,11 +60,21 @@ export function createFailureImmunityPlugin(params: {
   evolution.bindMemory(memory);
   const recoveredByRun = new Map<string, ImmunityCard[]>();
   const recentFailures = new Map<string, PendingFailureTrace[]>();
+  const recentEditsByRun = new Map<string, { workspaceHash: string; path: string }[]>();
   const queued = new Map<string, Map<string, Hint>>();
-  const delivered = new Map<string, Map<string, Hint>>();
+  type DeliveredHint = Hint & { editOffset: number };
+  const delivered = new Map<string, Map<string, DeliveredHint>>();
+
+  function pathsSince(runId: string, workspaceHash: string, offset: number) {
+    const edits = recentEditsByRun.get(runId) ?? [];
+    const paths = new Set<string>();
+    for (let i = offset; i < edits.length; i++)
+      if (edits[i].workspaceHash === workspaceHash) paths.add(edits[i].path);
+    return paths;
+  }
 
   function queue(run: string, card: ImmunityCard, input: string) {
-    if (delivered.get(run)?.has(card.id)) return;
+    if (delivered.get(run)?.has(card.id) || queued.get(run)?.has(card.id)) return;
     const hints = queued.get(run) ?? new Map<string, Hint>();
     hints.set(card.id, { card, input });
     queued.set(run, hints);
@@ -66,6 +97,7 @@ export function createFailureImmunityPlugin(params: {
       scope.effect('clear-failure-immunity-hook', () => {
         recoveredByRun.clear();
         recentFailures.clear();
+        recentEditsByRun.clear();
         queued.clear();
         delivered.clear();
       });
@@ -93,8 +125,9 @@ export function createFailureImmunityPlugin(params: {
           messages.push(withKnowledge({ role: 'user', content: lines.join('\n') },
             valid.map(({ card }, i) => ({ kind: 'immunity', id: card.id, version: 'hint-v1',
               digest: 'sha256:' + sha256Hex(lines[i]) }))));
-          const sent = delivered.get(runId) ?? new Map<string, Hint>();
-          for (const hint of valid) sent.set(hint.card.id, hint);
+          const sent = delivered.get(runId) ?? new Map<string, DeliveredHint>();
+          const editOffset = recentEditsByRun.get(runId)?.length ?? 0;
+          for (const hint of valid) sent.set(hint.card.id, { ...hint, editOffset });
           delivered.set(runId, sent);
         },
         afterToolCall: (ctx) => {
@@ -103,42 +136,49 @@ export function createFailureImmunityPlugin(params: {
           const toolName = toolCall.name;
           const command = commandOf(toolName, toolCall.arguments);
           const input = command ?? redactMemory(toolName + '(' + JSON.stringify(toolCall.arguments) + ')');
-          const errorSignature = normalizeErrorSignature(ctx.error ?? '');
+          const output = ctx.output as ToolOutput | undefined;
+          if (ctx.ok && (output?.backgrounded || output?.status === 'running')) return;
+          const effectiveOk = ctx.ok && output?.status !== 'failed' &&
+            !(typeof output?.exitCode === 'number' && output.exitCode !== 0);
+          const errorSignature = effectiveOk ? '' : diagnosticSignature(ctx.error, output);
           const now = new Date().toISOString();
-          const output = ctx.output as { backgrounded?: boolean; status?: string; exitCode?: number } | undefined;
-          if (ctx.ok && (output?.backgrounded || output?.status === 'running' ||
-              output?.status === 'failed' || (output?.exitCode != null && output.exitCode !== 0))) return;
 
           const sent = delivered.get(runId);
           for (const [id, hint] of sent ?? []) {
             if (hint.card.toolName !== toolName || hint.card.workspaceHash !== workspaceHash) continue;
             const card = current(hint);
             if (!card) { sent?.delete(id); continue; }
-            const followed = input === card.recommendedFix;
+            const advisedPaths = !card.commandPrefix && input === hint.input
+              ? editRecoveryPaths(card.recommendedFix) : undefined;
+            const changed = advisedPaths && pathsSince(runId, workspaceHash, hint.editOffset);
+            const followed = input === card.recommendedFix || (changed && advisedPaths?.every(path => changed.has(path)));
             const repeated = input === hint.input || (!command && !!card.errorPattern && errorSignature === card.errorPattern);
             if (!followed && !repeated) continue;
-            if (!ctx.ok) evolution.suspend(card);
+            if (!effectiveOk) evolution.suspend(card);
             else if (followed) memory.recordVerifiedSuccess([pitfallId(id)]);
             sent?.delete(id);
           }
 
-          if (!ctx.ok && errorSignature) {
+          if (!effectiveOk && errorSignature) {
             for (const card of evolution.listImmunityCards({ workspaceHash, toolName, status: 'active' }))
               if (active(card) && !card.commandPrefix && card.errorPattern &&
                   errorSignature.toLowerCase().includes(card.errorPattern.toLowerCase())) queue(runId, card, input);
           }
           // A match counts as a hit, but carries no outcome until the request hook delivers it.
           for (const hint of queued.get(runId)?.values() ?? []) {
-            if (hint.input !== input || hint.card.toolName !== toolName) continue;
+            if (hint.counted || hint.input !== input || hint.card.toolName !== toolName) continue;
             memory.transaction(() => {
               const card = current(hint);
               if (card) evolution.saveVerifiedCard({ ...card, hits: card.hits + 1, updatedAt: now });
             });
+            hint.counted = true;
           }
 
-          if (!ctx.ok) {
+          const edits = recentEditsByRun.get(runId) ?? [];
+          if (!effectiveOk) {
             const failures = recentFailures.get(runId) ?? [];
             failures.push({ workspaceHash, runId, toolName, commandPrefix: command, input,
+              editOffset: edits.length,
               failureClass: ctx.failureClass ?? 'execution_error', errorSignature,
               avoidSummary: command ? `${toolName}(${command})` : input });
             recentFailures.set(runId, failures);
@@ -147,16 +187,30 @@ export function createFailureImmunityPlugin(params: {
 
           const failures = recentFailures.get(runId);
           if (!failures) return;
+          const paths = toolName === 'apply_patch' && Array.isArray(output?.files)
+            ? output.files.map(file => file.relPath)
+            : toolName === 'write_file' || toolName === 'edit_file' ? [output?.path ?? toolCall.arguments.path] : [];
+          for (const path of paths) {
+            if (typeof path !== 'string' || !path.trim()) continue;
+            edits.push({ workspaceHash, path: redactMemory(path) });
+            recentEditsByRun.set(runId, edits);
+          }
           const index = failures.findLastIndex(f => f.workspaceHash === workspaceHash && f.toolName === toolName &&
             commandFamily(f.commandPrefix) === commandFamily(command));
           if (index < 0) return;
           const failed = failures.splice(index, 1)[0];
-          if (failed.input === input || (!failed.commandPrefix && !failed.errorSignature)) return;
+          if (!failed.commandPrefix && !failed.errorSignature) return;
+          const rerun = failed.input === input;
+          // Each failure owns a cursor, including when the same file is edited twice.
+          const editedPaths = rerun ? pathsSince(runId, workspaceHash, failed.editOffset) : undefined;
+          if (editedPaths && (!failed.errorSignature || !editedPaths.size)) return;
           const pending = recoveredByRun.get(runId) ?? [];
           pending.push({
-            id: newId('imm'), workspaceHash, toolName, commandPrefix: failed.commandPrefix,
+            id: newId('imm'), workspaceHash, toolName, commandPrefix: rerun ? undefined : failed.commandPrefix,
             errorPattern: failed.errorSignature, failureClass: failed.failureClass,
-            avoidAction: `避免直接触发 ${failed.avoidSummary}`, recommendedFix: input,
+            avoidAction: !rerun ? `避免直接触发 ${failed.avoidSummary}`
+              : failed.commandPrefix ? `命令 ${failed.commandPrefix} 报错: ${failed.errorSignature}` : failed.avoidSummary,
+            recommendedFix: editedPaths ? editRecoveryAdvice([...editedPaths]) : input,
             confidence: 0.55, hits: 0, falsePositives: 0, confirmations: 1, status: 'candidate',
             createdAt: now, updatedAt: now,
           });
@@ -166,6 +220,7 @@ export function createFailureImmunityPlugin(params: {
           const pending = recoveredByRun.get(runId) ?? [];
           recoveredByRun.delete(runId);
           recentFailures.delete(runId);
+          recentEditsByRun.delete(runId);
           delivered.delete(runId);
           queued.delete(runId);
           if (!pending.length || status !== 'completed' || (branchId && branchId !== 'main')) return;

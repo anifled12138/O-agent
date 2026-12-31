@@ -21,11 +21,16 @@ async function open() {
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), 'immunity-'));
   await open();
+  await startSession('first');
+});
+
+async function startSession(runId: string) {
   const res = await server.app.request('/api/v2/sessions', { method: 'POST',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspaceDir: path.join(root, 'ws') }) });
   const { session } = await res.json() as { session: { id: string; workspaceDir: string } };
-  ctx = { sessionId: session.id, workspaceDir: session.workspaceDir, stepIndex: 1, runId: 'first' };
-});
+  expect(server.store.getSession(session.id)?.workspaceDir).toBe(session.workspaceDir);
+  ctx = { sessionId: session.id, workspaceDir: session.workspaceDir, stepIndex: 1, runId };
+}
 
 afterEach(async () => {
   await server.shutdown();
@@ -55,6 +60,130 @@ async function request() {
   expect(messages[0].content).toBe('stable');
   return messages;
 }
+
+async function resolved(command: string, output: Record<string, unknown>) {
+  const toolCall = { id: command, name: 'run_command', arguments: { command } };
+  await server.runtimeHooks.runBeforeToolCall({ ...ctx, toolCall });
+  await server.runtimeHooks.emit('afterToolCall', { ...ctx, toolCall, durationMs: 1, ok: true, output });
+}
+
+async function edit(name: string, path: string, ok = true) {
+  const patch = name === 'apply_patch';
+  const toolCall = { id: name, name, arguments: patch ? { patch: 'diff' } : { path } };
+  await server.runtimeHooks.emit('afterToolCall', { ...ctx, toolCall, durationMs: 1, ok,
+    output: patch ? { files: [{ relPath: path, status: 'modified' }] } : { path } });
+}
+
+it('learns from nonzero exits across sessions and suspends a delivered correction that exits nonzero', async () => {
+  const failure = { exitCode: 1, stderr: 'Error: Run from package directory with BUILD_MODE=release' };
+  const command = 'npm run build';
+  const correction = 'npm run build -- --mode=release';
+  const first = ctx.sessionId;
+  for (const run of ['first', 'second']) {
+    if (run === 'second') await startSession(run);
+    await resolved(command, failure);
+    await resolved(correction, { exitCode: 0 });
+    await server.runtimeHooks.emit('onRunEnd', { ...ctx, status: 'completed' });
+    if (run === 'first') expect(server.store.evolution.listImmunityCards()).toMatchObject([
+      { status: 'candidate', confirmations: 1, errorPattern: failure.stderr, failureClass: 'execution_error' }]);
+  }
+  expect(ctx.sessionId).not.toBe(first);
+  await startSession('third');
+  const { evolution, memory } = server.store;
+  const [card] = evolution.listImmunityCards();
+  expect(card).toMatchObject({ status: 'active', confirmations: 2, commandPrefix: command });
+  await resolved(command, failure);
+  expect((await request()).at(-1)?.content).toContain(correction);
+  await resolved(correction, { status: 'running' });
+  await resolved(correction, { backgrounded: true });
+  expect(evolution.getImmunityCard(card.id)?.status).toBe('active');
+  await resolved(correction, failure);
+  expect(evolution.getImmunityCard(card.id)).toMatchObject({ status: 'deprecated', falsePositives: 1 });
+  expect(memory.get(pitfallId(card.id))).toMatchObject({ enabled: false, counterexamples: 1, verifiedSuccessCount: 0 });
+});
+
+it('learns edit-and-rerun advice and only delivers it after a matching diagnostic across restart', async () => {
+  const command = 'npm test';
+  const failure = { exitCode: 1, stderr: 'starting tests\nError: invalid launch on line 42\n    at /tmp/run.js' };
+  const first = ctx.sessionId;
+  for (const run of ['first', 'second']) {
+    if (run === 'second') await startSession(run);
+    await resolved(command, failure);
+    await edit('write_file', 'before.cjs');
+    await resolved(command, failure);
+    await edit(run === 'first' ? 'edit_file' : 'apply_patch', 'launch.cjs');
+    await resolved(command, { exitCode: 0 });
+    await server.runtimeHooks.emit('onRunEnd', { ...ctx, status: 'completed' });
+    if (run === 'first') expect(server.store.evolution.listImmunityCards()).toMatchObject([
+      { status: 'candidate', confirmations: 1, errorPattern: 'Error: invalid launch on line <n>' }]);
+  }
+  expect(ctx.sessionId).not.toBe(first);
+  await server.shutdown();
+  await open();
+  const { evolution, memory } = server.store;
+  const [card] = evolution.listImmunityCards();
+  expect(card).toMatchObject({ status: 'active', confirmations: 2, commandPrefix: undefined, hits: 0,
+    recommendedFix: '优先检查并修复相关文件 (launch.cjs) 后重试' });
+  expect(memory.get(pitfallId(card.id))?.enabled).toBe(true);
+  await startSession('clean');
+  await resolved(command, { exitCode: 0 });
+  expect(await request()).toHaveLength(1);
+  await startSession('third');
+  await resolved(command, { exitCode: 1, stderr: 'unrelated' });
+  expect(await request()).toHaveLength(1);
+  await resolved(command, { exitCode: 1, stderr: 'Error: invalid launch on line 77' });
+  await resolved(command, failure);
+  expect((await request()).at(-1)?.content).toContain(card.recommendedFix);
+  expect(await request()).toHaveLength(1);
+  expect(evolution.getImmunityCard(card.id)?.hits).toBe(1);
+  await edit('edit_file', 'launch.cjs');
+  await resolved(command, { exitCode: 0 });
+  expect(memory.get(pitfallId(card.id))?.verifiedSuccessCount).toBe(1);
+  await startSession('counterexample');
+  await resolved(command, { status: 'failed', stdout: failure.stderr });
+  expect((await request()).at(-1)?.content).toContain(card.recommendedFix);
+  await edit('write_file', 'launch.cjs');
+  await resolved(command, { status: 'failed', stdout: failure.stderr });
+  expect(evolution.getImmunityCard(card.id)?.status).toBe('deprecated');
+});
+
+it('requires successful intervening edits and a diagnostic, and redacts failed-status stdout', async () => {
+  const command = 'npm test';
+  await resolved(command, { status: 'failed', stdout: 'Error: unrelated' });
+  await edit('edit_file', 'ignored.cjs', false);
+  await resolved(command, { exitCode: 0 });
+  await resolved(command, { exitCode: 1 });
+  await edit('write_file', 'ignored.cjs');
+  await resolved(command, { exitCode: 0 });
+  await resolved(command, { status: 'failed', stderr: ' ', stdout: 'Error: token=private' });
+  await edit('write_file', 'launch.cjs');
+  await resolved(command, { exitCode: 0 });
+  await server.runtimeHooks.emit('onRunEnd', { ...ctx, status: 'completed' });
+  expect(server.store.evolution.listImmunityCards()).toMatchObject([
+    { status: 'candidate', errorPattern: 'Error: token=[redacted]' }]);
+});
+
+it('keeps unsafe commands, paths and sensitive diagnostics pending even after repeated edits', async () => {
+  for (const run of ['first', 'second']) {
+    if (run === 'second') await startSession(run);
+    for (const [command, path, stderr] of [
+      ['npm test && node script.js', 'launch.cjs', 'Error: bad launch'],
+      ['npm test', 'launch.cjs; echo injected', 'Error: bad launch'],
+      ['npm test', 'launch.cjs', 'Error: token=private'],
+    ]) {
+      await resolved(command, { exitCode: 1, stderr });
+      await edit('write_file', path);
+      await resolved(command, { exitCode: 0 });
+    }
+    await server.runtimeHooks.emit('onRunEnd', { ...ctx, status: 'completed' });
+  }
+  const cards = server.store.evolution.listImmunityCards();
+  expect(cards).toHaveLength(3);
+  for (const card of cards) {
+    expect(card).toMatchObject({ status: 'candidate', confirmations: 2 });
+    expect(server.store.memory.item(card.id)?.status).toBe('pending');
+  }
+});
 
 it('attributes only delivered hints, evaluates multiple cards separately and records verified fixes', async () => {
   for (const id of ['first', 'second']) {
