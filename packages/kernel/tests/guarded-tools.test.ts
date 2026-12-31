@@ -209,3 +209,48 @@ it('scans raw bytes beyond 10 MiB with exact line cursors and rejects inverted r
     expect(await fs.readFile(file, 'utf8')).toBe('test\0binary');
   } finally { await cleanup(); }
 });
+
+it('round trips Chinese PowerShell through read_file and edit_file with the original BOM and CRLF', async () => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const file = path.join(ctx.workspaceDir, 'x.ps1');
+    const original = Buffer.from('\uFEFF# 中文\r\nWrite-Output "你好"\r\n');
+    await fs.writeFile(file, original);
+    const { output } = await lease.invoke('read_file', {path:'x.ps1', endLine:2}, ctx);
+    expect(output.content).toBe('# 中文\nWrite-Output "你好"');
+    const result = await lease.invoke('edit_file', {path:'x.ps1', target:output.content,
+      replacement:'# 测试\nWrite-Output "世界"'}, ctx);
+    expect(await fs.readFile(file)).toEqual(Buffer.from('\uFEFF# 测试\r\nWrite-Output "世界"\r\n'));
+    expect(result.compensation).toMatchObject({previousContentBase64:original.toString('base64')});
+  } finally { await cleanup(); }
+});
+
+it.each([
+  ['one\r\ntwo\n', 'one\ntwo', 'new\r\nline\n'],
+  ['one\r\ntwo\r\none\ntwo\n', 'one\ntwo', 'one\r\ntwo\r\nnew\nline\n'],
+  ['one\ntwo\nthree\r\n', 'one\r\ntwo', 'new\nline\nthree\r\n'],
+  ['\uFEFFone\r\ntwo', '\uFEFFone', '\uFEFFnew\r\nline\r\ntwo'],
+])('prefers strict matches and preserves untouched bytes in %j', async (source, target, expected) => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const file = path.join(ctx.workspaceDir, 'x');
+    await fs.writeFile(file, source);
+    await lease.invoke('edit_file', {path:'x', target, replacement:'new\nline'}, ctx);
+    expect(await fs.readFile(file)).toEqual(Buffer.from(expected));
+  } finally { await cleanup(); }
+});
+
+it.each([
+  [Buffer.from('\uFEFFone\r\ntwo\r\none\r\ntwo\r\n'), 'one\ntwo', /Ambiguous.*lines 1, 3/],
+  [Buffer.from('first\nsecond\nWrite-Output "你好"\nlast'), 'Write-Output "您好"', /line 3:[\s\S]*Write-Output "你好"/],
+  [Buffer.from([0xff, 65]), 'A', /utf/i],
+  [Buffer.from('A\0'), 'A', /Binary/],
+] as const)('refuses unsafe edits without touching %j', async (bytes, target, message) => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const file = path.join(ctx.workspaceDir, 'x');
+    await fs.writeFile(file, bytes);
+    await expect(lease.invoke('edit_file', {path:'x', target, replacement:'new'}, ctx)).rejects.toThrow(message);
+    expect(await fs.readFile(file)).toEqual(bytes);
+  } finally { await cleanup(); }
+});

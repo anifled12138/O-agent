@@ -202,3 +202,53 @@ it('preserves the sole working copy when unstaging in an unborn repository', asy
   expect(await readFile(join(root,'new.txt'),'utf8')).toBe('x\r\ny\r\n');
   expect((await gitStatus(root)).files[0].status).toBe('untracked');
 });
+
+const scriptPatch = '--- a/x.ps1\n+++ b/x.ps1\n@@ -1,2 +1,2 @@\n-# 中文\n-你好\n+# 测试\n+世界\n';
+
+it('preserves BOM bytes and CRLF on line one and rolls them back on a later failure', async () => {
+  const {root} = await fixture();
+  const file = join(root,'x.ps1');
+  const original = Buffer.from('\uFEFF# 中文\r\n你好\r\n');
+  await writeFile(file,original);
+  const diff = scriptPatch + '--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+new\n';
+  await expect(applyPatch(root,diff,{onAccess(kind,name) {
+    if (kind === 'write' && name === 'new') throw Error('injected');
+  }})).rejects.toThrow('injected');
+  expect(await readFile(file)).toEqual(original);
+  await applyPatch(root,diff);
+  expect(await readFile(file)).toEqual(Buffer.from('\uFEFF# 测试\r\n世界\r\n'));
+  expect(await readFile(join(root,'new'),'utf8')).toBe('new\n');
+});
+
+it.each([
+  [Buffer.from('\uFEFF# 中文\r\n你好\r\n# 中文\r\n你好\r\n'), /Ambiguous.*lines 1, 3/],
+  [Buffer.from('a\nb\nc\nd\n# 中文\n您好\n'), /# 中文\n您好[\s\S]*line 5/],
+  [Buffer.from('# 中文\0\n你好\n'), /二进制/],
+  [Buffer.from([0xff]), /utf/i],
+] as const)('rejects ambiguous, missing or binary patch inputs %j before publishing', async (bytes, message) => {
+  const {root} = await fixture();
+  const file = join(root,'x.ps1');
+  await writeFile(file, bytes);
+  await expect(applyPatch(root,'--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+new\n' + scriptPatch))
+    .rejects.toThrow(message);
+  expect(await readFile(file)).toEqual(bytes);
+  expect(await readdir(root)).toEqual(['x.ps1']);
+});
+
+it('prefers the exact LF hunk over a normalized match at the header position', async () => {
+  const {root} = await fixture();
+  const file = join(root,'x.ps1');
+  await writeFile(file,'# 中文\r\n你好\r\n# 中文\n你好\n');
+  await applyPatch(root,scriptPatch);
+  expect(await readFile(file,'utf8')).toBe('# 中文\r\n你好\r\n# 测试\n世界\n');
+});
+
+it('counts normalized duplicates even when an earlier exact hunk consumed one', async () => {
+  const {root} = await fixture();
+  const file = join(root,'x');
+  const original = Buffer.from('old\r\nold\r\n');
+  await writeFile(file, original);
+  const diff = '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\r\n+one\n@@ -2 +2 @@\n-old\n+two\n';
+  await expect(applyPatch(root, diff)).rejects.toThrow(/Ambiguous.*lines 1, 2/);
+  expect(await readFile(file)).toEqual(original);
+});

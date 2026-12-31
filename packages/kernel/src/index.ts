@@ -13,3 +13,4 @@ export * from './plugins/terminal.js';
 export * from './plugins/terminal-execution.js';
 export * from './plugins/web-fetch.js';
 export * from './plugins/web-search.js';
+export * from './text-edit.js';
