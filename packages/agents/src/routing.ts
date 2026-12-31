@@ -47,8 +47,9 @@ export function resolveSubagentModelRouting(parent: RoutingModel, role: Partial<
   const available = candidates.filter(c => c.enabled !== false && c.healthy !== false && c.usable !== false
     && c.providerId && c.model);
   if (providerId || model) {
-    const pin = available.find(c => c.providerId === (providerId || parent.providerId)
-      && (model ? c.model === model : c.isDefault));
+    const providerModels = available.filter(c => c.providerId === (providerId || parent.providerId));
+    const pin = model ? providerModels.find(c => c.model === model)
+      : providerModels.find(c => c.isDefault) ?? (providerModels.length === 1 ? providerModels[0] : undefined);
     if (!pin) throw new Error('Pinned subagent model is unavailable');
     return decision(pin, 'role_explicit', 'explicit');
   }
@@ -62,8 +63,8 @@ export function resolveSubagentModelRouting(parent: RoutingModel, role: Partial<
 
   const current = candidates.find(c => c.providerId === parent.providerId && c.model === parent.model);
   if (!fast(parent) && !(current && fast(current)) && (role.mode === 'read_only' || role.writable === false
-    || /read[_ -]?only|scout|research|summari|explor|triage/i.test(identity))) {
-    const options = available.filter(c => c.model !== parent.model && fast(c));
+    || /read[_ -]?only|scout|research|summari|explor|triage|调研|审查|审阅|分析|总结|只读|检索/i.test(identity))) {
+    const options = available.filter(c => (c.providerId !== parent.providerId || c.model !== parent.model) && fast(c));
     const chosen = options.find(c => c.providerId === parent.providerId) ?? options[0];
     if (chosen) return decision(chosen, 'fast_tier_auto', 'fast');
   }
