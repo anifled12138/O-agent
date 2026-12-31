@@ -56,13 +56,14 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('recovers a failed health read 
     const errors: string[] = [];
     page.on('pageerror', err => errors.push(err.message));
     page.setDefaultTimeout(6000);
+    await page.addInitScript(() => localStorage.setItem('o_agent_onboarding_seen_v2', '1'));
     await page.goto('http://127.0.0.1:' + address.port);
     await page.getByPlaceholder('输入访问口令 (Token)').fill(authToken);
     await page.getByRole('button', { name: '解锁进入' }).click();
-    await page.getByText('设置与设备', { exact: true }).click();
+    await page.locator('[data-oa-region="sidebar"]').getByRole('button', { name: '设置', exact: true }).click();
     await page.route('**/api/v2/eval/health', route =>
       route.fulfill({ status: 503, json: { error: '节点离线' } }), { times: 1 });
-    await page.getByText('评测与健康', { exact: true }).click();
+    await page.getByRole('button', { name: '评测', exact: true }).click();
     const alert = page.getByRole('alert').filter({ hasText: '节点离线' });
     await alert.getByRole('button', { name: '重试' }).click();
     await page.getByText('SHA-256 审计链', { exact: true }).waitFor();
