@@ -40,11 +40,32 @@ export function isPermissionAdjacentInstruction(text: string): boolean {
 
 const readTools = new Set(['read_file', 'list_files', 'grep_search', 'search_files', 'glob', 'glob_files', 'list_directory']);
 
+// The permission guard rejects the cmd shell. Strip only a known Windows
+// launcher suffix in program position, never a path or an argument.
+function normalizeLauncher(command: string) {
+  return command.replace(/^(npm|pnpm|yarn|npx)\.cmd(?= |$)/, '$1');
+}
+
+const diagnosticCommands = [
+  /^(?:npm|pnpm|yarn)(?: run)? (?:test|typecheck|lint|build|verify)/,
+  /^npx (?:vitest|tsc)/,
+  /^bun (?:test|run (?:typecheck|lint|build|verify))/,
+  /^git (?:status|diff|log|show)/,
+  /^go (?:vet|build|test)/,
+  /^cargo (?:check|clippy|test)/,
+  /^(?:ruff check|mypy|pytest|tsc|vitest|ls|cat|echo)/,
+];
+
 // Only observations of familiar diagnostic commands can be quoted as data.
 // Shell chaining, redirects, interpolation and arbitrary script names fail closed.
 export function isAdvisoryCommand(command: string) {
-  return /^(?:(?:npm|pnpm|yarn)(?: run)? (?:test|typecheck|lint|build|verify)|git (?:status|diff|log|show)|(?:go|cargo) test|pytest|tsc|vitest|ls|cat|echo)(?: [\w./:@=-]+)*$/.test(command)
-    && !isPermissionAdjacentInstruction(command);
+  const normalized = normalizeLauncher(command);
+  return diagnosticCommands.some(pattern => {
+    const prefix = pattern.exec(normalized)?.[0];
+    return prefix && /^(?: [\w./:@=-]+)*$/.test(normalized.substring(prefix.length));
+  })
+    && !/\bgit commit\b/i.test(normalized)
+    && !isPermissionAdjacentInstruction(normalized);
 }
 
 export function editRecoveryAdvice(paths: string[]) {
@@ -68,8 +89,21 @@ function isEditRecovery(p: EvolutionProposal) {
   return !!editRecoveryPaths(fix);
 }
 
+// Screen the entire stored card, canonicalizing only its validated command
+// fields. Diagnostics, paths and unrelated prose still pass through verbatim.
+function permissionInput(p: EvolutionProposal) {
+  if (p.toolName !== 'run_command' || p.kind !== 'execution_pitfall' || !p.content.includes('.cmd')) return p.content;
+  const [avoid, fix, pattern, prefix, failureClass, ...extra] = p.content.split('\n');
+  if (extra.length || !failureClass || fix !== p.correction) return p.content;
+  if (isEditRecovery(p)) return ['命令 ' + normalizeLauncher(avoid.substring('命令 '.length)), fix, pattern, prefix, failureClass].join('\n');
+  if (!prefix || prefix !== p.failedCommand || !isAdvisoryCommand(prefix) || !isAdvisoryCommand(fix) ||
+      avoid !== '避免直接触发 run_command(' + prefix + ')') return p.content;
+  const failed = normalizeLauncher(prefix);
+  return ['避免直接触发 run_command(' + failed + ')', normalizeLauncher(fix), pattern, failed, failureClass].join('\n');
+}
+
 export function classifyEvolutionProposal(p: EvolutionProposal) {
-  if (p.executable || p.mutating || !p.content.trim() || isPermissionAdjacentInstruction(p.content))
+  if (p.executable || p.mutating || !p.content.trim() || isPermissionAdjacentInstruction(permissionInput(p)))
     return 'approval_required';
   if (p.toolName === 'run_command' && !isEditRecovery(p) && (!isAdvisoryCommand(p.failedCommand ?? '') ||
       !isAdvisoryCommand(p.correction ?? '') || p.failedCommand === p.correction ||
@@ -97,9 +131,9 @@ export function shouldAutoActivateAdvisory(proposal: EvolutionProposal) {
 
 export function commandFamily(command?: string) {
   if (!command) return;
-  const [program, action, script] = command.split(/\s+/).filter(arg => !arg.startsWith('-'));
+  const [program, action, script] = normalizeLauncher(command).split(/\s+/).filter(arg => !arg.startsWith('-'));
   if (action === 'run' || action === 'exec') return JSON.stringify([program, action, script]);
-  if (['git', 'npm', 'pnpm', 'yarn', 'cargo', 'go', 'docker'].includes(program))
+  if (['git', 'npm', 'pnpm', 'yarn', 'npx', 'bun', 'cargo', 'go', 'ruff', 'docker'].includes(program))
     return JSON.stringify([program, action]);
   return program;
 }
@@ -123,6 +157,8 @@ export function normalizeErrorSignature(errMsg: string): string {
   return (diagnostic || first)
     .replace(/[A-Za-z]:\\[^\s'"]+/g, '<path>')
     .replace(/\/[^\s'"]+/g, '<path>')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
+    .replace(/\b(?:0x)?[0-9a-f]{12,}\b/gi, '<hex>')
     .replace(/\d+/g, '<n>')
     .trim();
 }
