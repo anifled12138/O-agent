@@ -135,6 +135,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           pluginId,
           effectClass: 'irreversible',
           description:
+            '前台非零退出时，已识别的命令错误提供 recoveryHint，长日志提供 diagnosticSummary（退出码、日志路径、首条错误和末尾行）。' +
             '在工作区执行命令。runInBackground 或 isDaemon 立即转后台，返回相同的 processId 和 taskId。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。未传 timeoutMs 时不会强杀长耗时或常驻进程：超过前台等待窗口（默认 120s，可用 waitMs 调整）时自动转入后台 manage_process 并返回 processId 与当前输出；显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
           inputSchema: {
             type: 'object',
@@ -158,8 +159,8 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           timeoutMs: readCfg().maxTimeoutMs,
         }),
         async (args, ctx) => {
-          const command = String(args.command ?? '').trim();
-          if (!command) throw new Error('command 不能为空');
+          const command = String(args.command ?? '');
+          if (!command.trim()) throw new Error('command 不能为空');
           const cfg = readCfg();
           const maximum = cfg.maxTimeoutMs ?? Infinity;
           const rawTimeout = args.timeoutMs ?? cfg.maxTimeoutMs;
@@ -173,29 +174,6 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           const cmd = await launch(ctx, command, !immediate, timeout);
           const { handle } = cmd;
           const execSpec = { backend: handle.sandboxBackend };
-          const result = (exitCode: number | null, stdout: string, stderr: string, captureError?: string, timedOut = false) => {
-            const stdoutBytes = Buffer.byteLength(stdout);
-            const stderrBytes = Buffer.byteLength(stderr);
-            const limit = Math.floor(inlineBudget(ctx) * 0.85);
-            const half = Math.floor(limit / 2);
-            const out = preview(stdout, limit - Math.min(stderr.length, half));
-            const err = preview(stderr, limit - Math.min(stdout.length, half));
-            const truncated = out !== stdout || err !== stderr || !!captureError;
-            const meta = {
-              command, sandboxBackend: execSpec.backend, platform: process.platform, exitCode,
-              stdoutBytes, stderrBytes, totalBytes: stdoutBytes + stderrBytes, captureError,
-              ...(timedOut && timeout !== undefined ? { timedOut, timeoutMs: timeout } : {}),
-            };
-            return {
-              output: { ...meta, truncated, stdout: out, stderr: err },
-              artifactOutput: truncated ? [
-                '# Metadata', JSON.stringify(meta, null, 2), '# STDOUT', stdout, '# STDERR', stderr,
-              ].join('\n') : undefined,
-              summary: (timedOut ? `命令超时 (${timeout}ms)` : exitCode === 0 ? '执行命令成功' : '命令退出码 ' + (exitCode ?? '未知')) +
-                ' [' + execSpec.backend + ']：' + command,
-            };
-          };
-
           const done = immediate ? undefined : timeout === undefined && handle.sessionId
             ? await waitForCommand(handle, rawWait ?? FOREGROUND_DEFAULT_WAIT_MS) : await handle.completion;
           if (!done) {
@@ -212,21 +190,51 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           }
           ctx.signal?.throwIfAborted();
           if (done.error) throw new Error(done.error + ' (' + handle.logRelPath + ')');
-          const streams = await cmd.foreground();
-          if (!streams) return {
-            output: { exitCode: done.exitCode, timedOut: done.timedOut, truncated: true, logPath: cmd.temporaryLog ?? handle.logRelPath },
-            summary: '完整日志保存在 ' + (cmd.temporaryLog ?? handle.logRelPath),
+          const { exitCode, timedOut } = done;
+          const captureError = timedOut ? 'Process timed out' : undefined;
+          const limit = Math.floor(inlineBudget(ctx) * 0.85);
+          const streams = await cmd.foreground(limit);
+          const recoveryHint = streams?.recoveryHint;
+          const diagnostics = {
+            ...(recoveryHint ? { recoveryHint } : {}),
+            ...(streams && 'diagnosticSummary' in streams ? { diagnosticSummary: streams.diagnosticSummary } : {}),
           };
-          return result(done.exitCode, streams.stdout, streams.stderr,
-            done.timedOut ? 'Process timed out' : undefined, done.timedOut);
+          const summary = (timedOut ? `命令超时 (${timeout}ms)` : exitCode === 0 ? '执行命令成功' : '命令退出码 ' + (exitCode ?? '未知')) +
+            ' [' + execSpec.backend + ']：' + command + (recoveryHint ? '\n' + recoveryHint : '');
+          if (!streams || !('stdout' in streams)) {
+            const logPath = cmd.temporaryLog ?? handle.logRelPath;
+            return {
+              output: { ...diagnostics, exitCode, timedOut, truncated: true, logPath },
+              summary: summary + '\n完整日志保存在 ' + logPath,
+            };
+          }
+          const { stdout, stderr } = streams;
+          const stdoutBytes = Buffer.byteLength(stdout);
+          const stderrBytes = Buffer.byteLength(stderr);
+          const half = Math.floor(limit / 2);
+          const out = preview(stdout, limit - Math.min(stderr.length, half));
+          const err = preview(stderr, limit - Math.min(stdout.length, half));
+          const truncated = out !== stdout || err !== stderr || !!captureError;
+          const meta = {
+            command, sandboxBackend: execSpec.backend, platform: process.platform, exitCode,
+            stdoutBytes, stderrBytes, totalBytes: stdoutBytes + stderrBytes, captureError,
+            ...(timedOut && timeout !== undefined ? { timedOut, timeoutMs: timeout } : {}),
+          };
+          return {
+            output: { ...diagnostics, ...meta, truncated, stdout: out, stderr: err },
+            artifactOutput: truncated ? [
+              '# Metadata', JSON.stringify(meta, null, 2), '# STDOUT', stdout, '# STDERR', stderr,
+            ].join('\n') : undefined,
+            summary,
+          };
         },
       );
 
       const start: CapabilityHandler = async (args, ctx) => {
         const waitMs = args.waitMs ?? DEFAULT_WAIT_MS;
         if (typeof waitMs !== 'number' || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) throw new Error('Invalid waitMs');
-        const command = String(args.command ?? '').trim();
-        if (!command) throw new Error('command 不能为空');
+        const command = String(args.command ?? '');
+        if (!command.trim()) throw new Error('command 不能为空');
         const cmd = await launch(ctx, command, false);
         const entry = await adopt(cmd, ctx, args.isDaemon === true);
         const owner = cmd.handle.sessionId;

@@ -232,6 +232,61 @@ it('streams foreground output and isolates process handles across sessions', asy
   }
 });
 
+it.runIf(process.platform === 'win32')('reports PowerShell parser failures without rewriting the command', async () => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const command = '  echo left && echo right  ';
+    const result = await lease.invoke('run_command', { command }, ctx);
+    const recoveryHint = 'PowerShell 5.1 涓嶆敮鎸?&&/||锛岃鏀圭敤 ; 骞舵鏌?$LASTEXITCODE';
+    expect(result.output).toMatchObject({ command, exitCode: 1, recoveryHint, stdout: '' });
+    expect(result.output.stderr).toContain('InvalidEndOfLine');
+    expect(result.summary).toContain(recoveryHint);
+    const rm = await lease.invoke('run_command', { command: 'rm -rf' }, ctx);
+    expect(rm.output.recoveryHint).toContain('Remove-Item -Recurse -Force');
+  } finally {
+    await cleanup();
+  }
+});
+
+it('surfaces a buried failure and retains every byte at the reported log path', async () => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const filler = 'progress\r\n'.repeat(6000);
+    const firstError = 'SyntaxError: missing bracket';
+    const tail = ['FAIL build', 'see compiler output', 'finished'];
+    const log = filler + firstError + '\r\n' + filler + tail.join('\r\n') + '\r\n';
+    await fs.writeFile(path.join(ctx.workspaceDir, 'fail.cjs'),
+      `process.stdout.write(${JSON.stringify(log)}); process.exitCode = 1;`);
+    const result = await lease.invoke('run_command', { command: 'node fail.cjs' }, ctx);
+    expect(result.output).toMatchObject({
+      truncated: true, exitCode: 1, diagnosticSummary: { exitCode: 1, firstError, tail },
+    });
+    expect(result.output.stdout).not.toContain(firstError);
+    expect(result.output).not.toHaveProperty('recoveryHint');
+    const { artifactPath } = result.output.diagnosticSummary as { artifactPath: string };
+    expect(artifactPath).toMatch(/^\.o-artifacts\/proc_[^/]+\.txt$/);
+    expect(await fs.readFile(path.join(ctx.workspaceDir, artifactPath), 'utf8')).toBe(log);
+    expect(result.artifactOutput).toContain(log);
+  } finally {
+    await cleanup();
+  }
+});
+
+it('only suggests checking PATH when the command actually fails', async () => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const success = await lease.invoke('run_command', { command: 'echo spawn missing ENOENT' }, ctx);
+    expect(success.output.exitCode).toBe(0);
+    expect(success.output).not.toHaveProperty('recoveryHint');
+    expect(success.output).not.toHaveProperty('diagnosticSummary');
+    const failure = await lease.invoke('run_command', { command: 'nonexistent_o_agent_test_executable' }, ctx);
+    expect(failure.output.recoveryHint).toContain('PATH');
+    expect(failure.summary).toContain('PATH');
+  } finally {
+    await cleanup();
+  }
+});
+
 it('streams a large command through plain text artifacts and finds late matches', async () => {
   const { ctx, lease, cleanup } = await fixture();
   try {

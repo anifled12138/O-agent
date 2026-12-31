@@ -14,6 +14,41 @@ export function normalizeExitCode(code: number | null, platform = process.platfo
     code >= 0x80000000 && code <= 0xffffffff ? code | 0 : code;
 }
 
+const replacements = new Map([
+  ['grep', 'Select-String'],
+  ['head', 'Select-Object -First'],
+  ['tail', 'Select-Object -Last'],
+  ['sed', 'ForEach-Object 配合 -replace'],
+  ['awk', 'ForEach-Object 配合 -split'],
+]);
+
+/** Match shell diagnostics, never infer a failure from command syntax alone. */
+export function commandRecoveryHint(command: string, diagnostic: string, platform = process.platform) {
+  const windows = platform === 'win32';
+  const removeRecursive = windows && /(?:^|[;|\n])\s*rm\s+-rf\b/i.test(command);
+  const removeHint = 'PowerShell 请用 Remove-Item -Recurse -Force 代替 rm -rf';
+  if (windows) {
+    const token = /(?:token|标记)\s*['"“‘](&&|\|\|)['"”’].*(?:not a valid statement separator|不是有效的语句分隔符)/i.exec(diagnostic);
+    if ((token && command.includes(token[1])) ||
+        (/&&|\|\|/.test(command) && /FullyQualifiedErrorId\s*:\s*InvalidEndOfLine\b/i.test(diagnostic)))
+      return 'PowerShell 5.1 涓嶆敮鎸?&&/||锛岃鏀圭敤 ; 骞舵鏌?$LASTEXITCODE';
+
+    if (removeRecursive &&
+        /NamedParameterNotFound,Microsoft\.PowerShell\.Commands\.RemoveItemCommand|Remove-Item\s*:.*(?:parameter|参数).*['"“‘]rf['"”’]/i.test(diagnostic))
+      return removeHint;
+  }
+  const missing = /(?:^|:\s+|The term\s+|无法将\s*)['"“‘]?([\w.-]+)['"”’]?\s*(?:is not recognized as (?:the name of a cmdlet|an internal or external command)|项?识别为\s*cmdlet|:\s*command not found\b)/im.exec(diagnostic);
+  if (windows && missing) {
+    const tool = missing[1].toLowerCase();
+    if (tool === 'rm' && removeRecursive) return removeHint;
+    const replacement = replacements.get(tool);
+    if (replacement) return `PowerShell 请用 ${replacement} 代替 ${tool}`;
+  }
+  // ENOENT from opening a data file says nothing about the toolchain.
+  if (missing || /\bCommandNotFoundException\b|\bspawn(?:Sync)?\s+[^\r\n]+\s+ENOENT\b|^(?:\/\S*\/)?(?:ba|da|z)?sh: (?:\d+: )?\S+: not found\s*$/im.test(diagnostic))
+    return '请检查所需工具链是否已安装，并确认可执行文件所在目录已加入 PATH';
+}
+
 /** One instance per pipe. A legacy Windows CLI can split a character across writes. */
 export function createCommandOutputDecoder(platform = process.platform) {
   let encoding: 'utf-8' | 'gb18030' = 'utf-8';

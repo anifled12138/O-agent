@@ -1,5 +1,36 @@
 import { expect, it } from 'vitest';
-import { createCommandOutputDecoder, decodeCommandOutput, normalizeExitCode } from '../src/windows-command.js';
+import { commandRecoveryHint, createCommandOutputDecoder, decodeCommandOutput, normalizeExitCode } from '../src/windows-command.js';
+
+it.each(['&&', '||'])('requires parser evidence for %s', operator => {
+  const command = 'echo first ' + operator + ' echo second';
+  const error = `The token '${operator}' is not a valid statement separator in this version.`;
+  expect(commandRecoveryHint(command, error, 'win32')).toBe('PowerShell 5.1 涓嶆敮鎸?&&/||锛岃鏀圭敤 ; 骞舵鏌?$LASTEXITCODE');
+  expect(commandRecoveryHint(command, error, 'linux')).toBeUndefined();
+  expect(commandRecoveryHint(command, 'ParserError: missing brace', 'win32')).toBeUndefined();
+});
+
+it.each([
+  ['grep', 'Select-String'], ['head', 'Select-Object -First'], ['tail', 'Select-Object -Last'],
+  ['sed', '-replace'], ['awk', '-split'],
+])('names a native replacement for missing %s', (tool, replacement) => {
+  const diagnostic = `${tool} : The term '${tool}' is not recognized as the name of a cmdlet`;
+  expect(commandRecoveryHint(tool, diagnostic, 'win32')).toContain(replacement);
+  expect(commandRecoveryHint(tool, 'no matching lines', 'win32')).toBeUndefined();
+});
+
+it('distinguishes missing commands from missing input files and unrelated parameter failures', () => {
+  expect(commandRecoveryHint('grep', 'grep : 无法将“grep”项识别为 cmdlet', 'win32')).toContain('Select-String');
+  expect(commandRecoveryHint('rm -rf x', "Remove-Item : A parameter cannot be found that matches parameter name 'rf'.", 'win32'))
+    .toContain('Remove-Item -Recurse -Force');
+  expect(commandRecoveryHint('rm -rf x', 'Remove-Item : Access denied', 'win32')).toBeUndefined();
+  expect(commandRecoveryHint('rm -rf x', "'rm' is not recognized as an internal or external command", 'win32'))
+    .toContain('Remove-Item -Recurse -Force');
+  expect(commandRecoveryHint('abc', 'config.json: not found', 'linux')).toBeUndefined();
+  expect(commandRecoveryHint('abc', '/bin/sh: 1: abc: not found', 'linux')).toContain('PATH');
+  expect(commandRecoveryHint('abc', 'bash: line 1: abc: command not found', 'linux')).toContain('PATH');
+  expect(commandRecoveryHint('abc', 'Error: spawn abc ENOENT', 'win32')).toContain('PATH');
+  expect(commandRecoveryHint('abc', 'ENOENT: no such file or directory, open input.txt', 'win32')).toBeUndefined();
+});
 
 const message = '找不到路径';
 const legacy = Buffer.from('d5d2b2bbb5bdc2b7beb6', 'hex');
