@@ -1,3 +1,4 @@
+import { auditCompactionContinuity, mergeCompactionAudit } from '../compaction-audit.js';
 import { newId, type ChatMessage } from '@harness/protocol';
 import { checkpointPrefix, defaultContextCompactor, recoveryBlock, resolveCompressAt } from '../context-manager.js';
 import { schemaTokens } from '../token-estimator.js';
@@ -31,6 +32,10 @@ export function createCompactionBridge(
       return { compacted: false, messages, beforeTokens, afterTokens: beforeTokens };
     }
     const limit = budgetTracker.budget.maxTotalTokens;
+    const snapshot = () => ({ ...taskState, artifactPaths: [
+      ...taskState.artifactPaths ?? [], ...journal?.artifacts.map(a => a.relPath) ?? [],
+    ] });
+    const before = structuredClone(snapshot());
     const result = await service.compact({
       ...options, messages, tools, observation, effort, estimateInput, modelClient: params.modelClient,
       contextWindow, compressAt: percent, force: !!options, localOnly: options?.localOnly ?? false,
@@ -52,7 +57,7 @@ export function createCompactionBridge(
         runId, sessionId: params.sessionId, workspaceDir: params.workspaceDir,
         stepIndex, branchId, estimatedTokens, contextWindow,
       }),
-      recovery: recoveryBlock(taskState), requireSavings: overflow, signal: params.signal,
+      taskState: structuredClone(before), recovery: recoveryBlock(before), requireSavings: overflow, signal: params.signal,
     });
     params.signal?.throwIfAborted();
     const payload = { runId, branchId, stepIndex, beforeTokens, method: result.method, error: result.error };
@@ -61,11 +66,16 @@ export function createCompactionBridge(
     });
     if (result.compacted) {
       // Host compactors may omit recovery, or a tool may commit during the summary fork.
-      const required = recoveryBlock(taskState);
-      if (required && !result.messages.some(m => m.role === 'user' && m.content.includes(required))) {
-        const index = result.messages[0]?.role === 'system' ? 1 : 0;
+      const stage = result.method === 'mask' ? 1 : result.method === 'model' ? 2 : 3;
+      const { suffix, audit } = auditCompactionContinuity(before, result.messages, snapshot(), stage);
+      result.audit = mergeCompactionAudit(result.audit, audit);
+      if (suffix) {
+        // Insert before a pending assistant batch so tool results remain adjacent.
+        const index = result.messages.findLastIndex(m => m.role !== 'tool');
+        const end = result.messages[index]?.toolCalls?.length ? index : result.messages.length;
         result.messages = result.messages.slice();
-        result.messages.splice(index, 0, { role: 'user', content: required });
+        result.messages.splice(end, 0, { role: 'user', content: suffix });
+        if (result.summary) result.summary += '\n' + suffix;
       }
       const id = checkpointPrefix + newId('anchor');
       const saved = result.messages.slice(result.messages[0]?.role === 'system' ? 1 : 0);
@@ -90,7 +100,7 @@ export function createCompactionBridge(
       params.kernel.events.append({
         taskId: params.sessionId,
         kind: result.method === 'mask' ? 'context.observation_masked' : 'context.compacted',
-        payload: { ...payload, anchor: id, afterTokens: result.afterTokens, maskedCount: result.maskedCount },
+        payload: { ...payload, audit: result.audit, anchor: id, afterTokens: result.afterTokens, maskedCount: result.maskedCount },
       });
     }
     if (result.compacted || beforeTokens >= trigger)

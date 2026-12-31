@@ -1,12 +1,41 @@
 import type { ChatMessage, TaskState } from '@harness/protocol';
 import type { ModelClient } from '@harness/provider';
 import {
+  auditCompactionContinuity, buildSessionHandoffDigest as digest, mergeCompactionAudit, type RuntimeTaskState,
   defaultContextCompactor, findSafeCompactionSplitIndex, hydrateTurnsToMessages, needsLocalCompaction, resolveCompressAt,
   type CompactionOptions, type ContextCompactorService,
 } from '@harness/runtime';
 import type { ChatSession, HarnessStore, StoredMessage } from './store.js';
 
 export { estimateTextTokens } from '@harness/runtime';
+
+function committedState(store: HarnessStore, session: ChatSession, supplied?: RuntimeTaskState) {
+  const run = store.runtime.getLatestRun(session.id);
+  const state: RuntimeTaskState | undefined = supplied ?? run?.taskState;
+  // The session artifact listing is a paged UI projection. Read the entire run in commit order.
+  const evidence = run ? store.getRawDb().prepare(
+    'SELECT rel_path FROM run_artifacts WHERE session_id=? AND run_id=? ORDER BY rowid'
+  ).all(session.id, run.id).map(row => String(row.rel_path)) : [];
+  const running = store.async.listRunningTasks(session.id)
+    .filter(task => (task.branchId ?? 'main') === (session.activeBranchId ?? 'main'));
+  if (!state && !running.length && !evidence.length && !session.planSteps.length) return;
+  return {
+    goal: run?.userPrompt ?? session.title, constraints: [], completedSteps: [], acceptanceCriteria: [],
+    openQuestions: [], failedApproaches: [], artifacts: [], updatedAt: session.updatedAt, ...state,
+    plan: state?.plan ?? session.planSteps.map(step => ({
+      ...step, status: step.status === 'invalidated' ? 'pending' as const : step.status,
+    })),
+    artifactPaths: [...state?.artifactPaths ?? [], ...evidence],
+    activeAsyncTaskIds: [...state?.activeAsyncTaskIds ?? [], ...running.map(task => task.id)],
+  };
+}
+
+export function buildSessionHandoffDigest(store: HarnessStore, sessionId: string) {
+  const session = store.getSession(sessionId);
+  if (!session) throw new Error('Unknown session');
+  const state = committedState(store, session);
+  return digest(state ?? { goal: store.runtime.getLatestRun(sessionId)?.userPrompt ?? session.title });
+}
 
 export function parseCompactionOptions(input: unknown): CompactionOptions {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('请提供 JSON 对象');
@@ -213,21 +242,27 @@ export async function compactSessionContext(params: CompactionOptions & {
   }
   const keepRecentCount = history.length - split;
   if (findSafeCompactionSplitIndex(history, keepRecentCount) !== split) return unchanged;
+  const before = structuredClone(committedState(store, session, params.taskState));
   const result = await service.compact({
     sessionId: session.id, workspaceDir: params.workspaceDir,
     messages: history, closedHistory: history.slice(history[0]?.role === 'system' ? 1 : 0, split),
     modelClient, contextWindow, compressAt: percent,
     force: true, keepRecentCount, priorSummary,
-    taskState: params.taskState, focus: params.focus, signal: params.signal,
+    taskState: structuredClone(before), focus: params.focus, signal: params.signal,
     localOnly: params.localOnly || needsLocalCompaction(config),
   });
   if (!result.compacted || result.method === 'mask') return unchanged;
-  const summary = result.summary?.trim();
-  if (!summary) throw new Error('压缩器未生成有效摘要');
+  const candidate = result.summary?.trim();
+  if (!candidate) throw new Error('压缩器未生成有效摘要');
   params.signal?.throwIfAborted();
+  // Only the summary and retained tail survive the SQLite cursor update.
+  const check = auditCompactionContinuity(before, [{ role: 'user', content: candidate }, ...history.slice(split)],
+    committedState(store, session), result.method === 'model' ? 2 : 3);
+  const summary = [candidate, check.suffix].filter(Boolean).join('\n');
+  const audit = mergeCompactionAudit(result.audit, check.audit);
   const saved = saveVerifiedSummary(store, session, summary, cutoff);
   const { estimatedTokens: afterTokens } = sessionContext(
     saved, messages, service, store, saved.activeBranchId, incoming,
   );
-  return { compacted: true as const, summary, compactedUpToMessageId: cutoff.id, beforeTokens, afterTokens, method: result.method };
+  return { compacted: true as const, summary, audit, compactedUpToMessageId: cutoff.id, beforeTokens, afterTokens, method: result.method };
 }

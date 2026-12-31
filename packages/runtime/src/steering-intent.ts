@@ -91,3 +91,6 @@ export function writeBlock(params: RunAgentParams, state: RuntimeTaskState, name
     state.constraints.find(text => classifySteeringIntent(text) === 'forbid_constraint');
   if (constraint) return new WriteForbidden(constraint, [...state.artifacts]);
 }
+
+// The thesis ablation loads context-manager with this existing module binding.
+export { auditCompactionContinuity } from './compaction-audit.js';

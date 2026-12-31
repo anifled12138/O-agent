@@ -103,7 +103,7 @@ export interface CompactionRequest extends CompactionOptions {
   force?: boolean;
   priorSummary?: string;
   taskState?: TaskState;
-  /** Pre-rendered by the live runtime so host decorators cannot append a second TaskState. */
+  /** Optional host recovery text. An exact rendering of taskState is deduplicated. */
   recovery?: string;
   /** Automatic overflow recovery must never publish a larger prompt. */
   requireSavings?: boolean;
@@ -120,6 +120,7 @@ export interface CompactionResult {
   method?: 'model' | 'local' | 'fallback' | 'mask';
   error?: string;
   maskedCount?: number;
+  audit?: import('./compaction-audit.js').CompactionAudit;
   summarizedClosedHistory?: boolean;
 }
 
