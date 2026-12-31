@@ -193,7 +193,61 @@ export const agentsApi = {
   },
 };
 
+export type MemorySlot = 'user' | 'project' | 'daily';
+
+interface MarkdownFile {
+  filePath: string;
+  content: string;
+  exists: boolean;
+  bytes: number;
+  updatedAt: string | null;
+}
+
+export type MemoryFile = MarkdownFile & { slot: MemorySlot };
+export type MemoryFiles = Record<MemorySlot, MemoryFile> & {
+  instructions: MarkdownFile[];
+  dates: string[];
+};
+
+function getMemoryFile(slot: MemorySlot, { workspaceDir, date }: { workspaceDir?: string; date?: string } = {}) {
+  const params = new URLSearchParams();
+  if (workspaceDir) params.set('workspaceDir', workspaceDir);
+  if (date) params.set('date', date);
+  return apiFetch<MemoryFile>(`/api/v2/memory/files/${slot}${params.size ? '?' + params : ''}`);
+}
+
 export const memoryApi = {
+  getMemoryFiles(workspaceDir?: string, date?: string) {
+    const params = new URLSearchParams();
+    if (workspaceDir) params.set('workspaceDir', workspaceDir);
+    if (date) params.set('date', date);
+    return apiFetch<MemoryFiles>(`/api/v2/memory/files${params.size ? '?' + params : ''}`);
+  },
+
+  getMemoryFile,
+
+  async saveMemoryFile(slot: MemorySlot, body: { content: string; workspaceDir?: string; date?: string }) {
+    const saved = await apiFetch<MemoryFile & { ok: boolean }>(`/api/v2/memory/files/${slot}`, {
+      method: 'PUT', body: JSON.stringify(body),
+    });
+    const file = await getMemoryFile(slot, body);
+    if (!saved.ok || file.slot !== slot || !file.exists || file.filePath !== saved.filePath || file.content !== body.content)
+      throw new Error('文件回读不一致，请核对磁盘内容后重试');
+    return file;
+  },
+
+  async flushMemory(body: { summary: string; keyFacts?: string[]; workspaceDir?: string; sessionId?: string }) {
+    const result = await apiFetch<{ ok: boolean; filePath: string; bytes: number; updatedAt: string }>('/api/v2/memory/flush', {
+      method: 'POST', body: JSON.stringify(body),
+    });
+    const date = result.filePath.split(/[\\/]/).pop()?.replace(/\.md$/, '');
+    const file = await getMemoryFile('daily', { date });
+    if (!result.ok || !file.exists || file.filePath !== result.filePath ||
+        file.bytes !== result.bytes || file.updatedAt !== result.updatedAt)
+      throw new Error('未能确认每日日志已更新');
+    return result;
+  },
+
   async listMemories(
     scopeOrOpts?:
       | MemoryScope

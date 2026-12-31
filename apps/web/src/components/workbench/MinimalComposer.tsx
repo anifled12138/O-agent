@@ -31,7 +31,8 @@ import {
   type SteeringMessageView,
   type WorkspaceFile,
 } from '../../api';
-import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
+import { memoryApi, type WorkspaceProjectContextView } from '../../services/workbenchApi';
+import { appendBullet } from '../memory/markdown';
 import type { CompactSavingsView } from '../../state/useActiveSession';
 import { ExtensionOutlet } from '../../extensions/ExtensionOutlet';
 import { useExtensionRegistry } from '../../extensions/useExtensionRegistry';
@@ -62,6 +63,7 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
   { id: 'tasks', command: '/tasks', label: '进程', description: '后台命令与子代理' },
   { id: 'insights', command: '/insights', label: '洞察', description: '契约、分支与沉淀' },
   { id: 'compact', command: '/compact', label: '压缩', description: '压缩早期上下文' },
+  { id: 'remember', command: '/remember', label: '记住', description: '记住偏好或项目约定，直接写入 USER.md' },
   { id: 'new', command: '/new', label: '新任务', description: '新建会话' },
   { id: 'onboarding', command: '/onboarding', label: '引导', description: '快速上手向导' },
 ];
@@ -211,6 +213,42 @@ export function MinimalComposer({
     };
   }, [compactOpen]);
   const compactCommand = input.trim().match(/^\/compact(?:\s+([\s\S]+))?$/i);
+  const rememberCommand = input.trim().match(/^\/remember(?:\s+([\s\S]+))?$/i);
+  const [remembering, setRemembering] = useState(false);
+  const [rememberError, setRememberError] = useState('');
+  const [remembered, setRemembered] = useState(false);
+
+  useEffect(() => {
+    if (!remembered) return;
+    // Match useWorkbenchUI's toast duration.
+    const timer = window.setTimeout(() => setRemembered(false), 3800);
+    return () => window.clearTimeout(timer);
+  }, [remembered]);
+
+  async function submitRemember() {
+    if (remembering) return;
+    const text = rememberCommand?.[1]?.trim();
+    if (!text) {
+      onInputChange('/remember ');
+      textareaRef.current?.focus();
+      return;
+    }
+    setRemembering(true);
+    setRememberError('');
+    setRemembered(false);
+    try {
+      const { user } = await memoryApi.getMemoryFiles();
+      const saved = await memoryApi.saveMemoryFile('user', { content: appendBullet(user.content, text) });
+      if (saved.filePath !== user.filePath) throw new Error('USER.md 路径发生变化，请核对文件');
+      if (textareaRef.current?.value === input) onInputChange('');
+      setRemembered(true);
+    } catch (err) {
+      setRememberError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRemembering(false);
+    }
+  }
+
   function submitCompact() {
     if (!streaming && !compacting) onInputChange('');
     onCompact(compactCommand?.[1]?.trim());
@@ -311,6 +349,11 @@ export function MinimalComposer({
   }
 
   function applySlash(cmd: SlashCommandItem & { extRun?: () => void | Promise<void> }) {
+    if (cmd.id === 'remember') {
+      onInputChange('/remember ');
+      textareaRef.current?.focus();
+      return;
+    }
     onInputChange('');
     if (cmd.extRun) {
       void cmd.extRun();
@@ -374,6 +417,11 @@ export function MinimalComposer({
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (rememberCommand && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void submitRemember();
+      return;
+    }
     if (compactCommand && e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       submitCompact();
@@ -675,6 +723,11 @@ export function MinimalComposer({
           </div>
         )}
 
+        {remembered && (
+          <div role="status" className="absolute bottom-full right-0 mb-2 rounded-xl bg-zinc-900 px-4 py-2 text-xs text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-900">
+            已写入 USER.md，下轮会话自动生效
+          </div>
+        )}
         {/* Composer Card */}
         <div
           data-oa-region="composer"
@@ -718,10 +771,19 @@ export function MinimalComposer({
             </div>
           )}
 
+          {rememberCommand && !rememberCommand[1] && (
+            <p className="px-1 pb-2 text-xs text-zinc-500">请输入要记住的内容，例如 /remember 以后默认用 pnpm</p>
+          )}
+          {rememberError && <p role="alert" className="px-1 pb-2 text-xs">{rememberError}</p>}
           <textarea
             ref={textareaRef}
             value={input}
-            onChange={(e) => onInputChange(e.target.value)}
+            readOnly={remembering}
+            onChange={(e) => {
+              setRememberError('');
+              setRemembered(false);
+              onInputChange(e.target.value);
+            }}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
             rows={2}
@@ -934,9 +996,15 @@ export function MinimalComposer({
                 </div>
               )}
 
+              {rememberCommand && (
+                <button type="button" disabled={remembering} onClick={() => void submitRemember()}
+                  className="rounded-lg bg-zinc-900 px-3 py-2 text-xs text-white dark:bg-zinc-100 dark:text-zinc-900 disabled:opacity-50">
+                  {remembering ? '正在验读…' : '记住'}
+                </button>
+              )}
               {streaming ? (
                 <>
-                  {input.trim() && !compactCommand && onSteer && (
+                  {input.trim() && !rememberCommand && !compactCommand && onSteer && (
                     <>
                       <button
                         type="button"
@@ -984,7 +1052,7 @@ export function MinimalComposer({
                     <Square className="w-3 h-3 fill-current rounded-[2px]" />
                   </button>
                 </>
-              ) : (
+              ) : !rememberCommand && (
                 <button
                   type="button"
                   onClick={compactCommand ? submitCompact : onSend}
