@@ -7,6 +7,28 @@ import { computeDigest, newId, type BackupExportSummary, type InboundTriggerView
 
 export { redact };
 
+export const promiseKinds = ['file_exists','file_contains','capability_active','extension_active'] as const;
+export interface GoalPromise {
+  id: string;
+  sessionId: string;
+  goalSummary: string;
+  checkKind: typeof promiseKinds[number];
+  checkTarget: string;
+  expectedValue: string | null;
+  runtimeVersion: string | null;
+  status: 'active' | 'healthy' | 'degraded' | 'cancelled';
+  lastCheckedAt: string | null;
+  lastResult: string | null;
+  undoHint: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+const promiseQuery = `SELECT id, session_id AS sessionId, goal_summary AS goalSummary,
+  check_kind AS checkKind, check_target AS checkTarget, expected_value AS expectedValue,
+  runtime_version AS runtimeVersion, status, last_checked_at AS lastCheckedAt,
+  last_result AS lastResult, undo_hint AS undoHint, created_at AS createdAt,
+  updated_at AS updatedAt FROM goal_promises`;
+
 export class OpsError extends Error {
   constructor(readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 422 | 502 | 503, message: string) {
     super(message);
@@ -68,6 +90,13 @@ export class OpsStore {
 
   constructor(public readonly db: DatabaseSync) {
     db.exec(`
+      CREATE TABLE IF NOT EXISTS goal_promises(
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, goal_summary TEXT NOT NULL,
+        check_kind TEXT NOT NULL CHECK(check_kind IN ('file_exists','file_contains','capability_active','extension_active')),
+        check_target TEXT NOT NULL, expected_value TEXT, runtime_version TEXT,
+        status TEXT NOT NULL CHECK(status IN ('active','healthy','degraded','cancelled')),
+        last_checked_at TEXT, last_result TEXT, undo_hint TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS goal_promises_session ON goal_promises(session_id,status);
       CREATE TABLE IF NOT EXISTS heartbeat_runs(
         id TEXT PRIMARY KEY, triggered_by TEXT NOT NULL, outcome TEXT NOT NULL,
         suppressed INTEGER NOT NULL, summary TEXT NOT NULL, error TEXT, tokens_used INTEGER NOT NULL,
@@ -143,6 +172,60 @@ export class OpsStore {
       WHERE outcome IN ('ok','ok_skipped','alert') ORDER BY rowid DESC`).get()?.created_at;
     return Number(this.db.prepare(`SELECT count(*) AS n FROM async_tasks
       WHERE status='failed' AND coalesce(ended_at,updated_at)>?`).get(since ?? '')!.n);
+  }
+
+  listPromises(sessionId?: string, ongoing = false, skipHealthyVersion?: string) {
+    return this.db.prepare(promiseQuery + ` WHERE (? IS NULL OR session_id=?)
+      AND (?=0 OR status!='cancelled')
+      AND (status!='healthy' OR ? IS NULL OR runtime_version IS NOT ?)
+      ORDER BY rowid`).all(sessionId ?? null, sessionId ?? null, Number(ongoing),
+        skipHealthyVersion ?? null, skipHealthyVersion ?? null) as unknown as GoalPromise[];
+  }
+
+  getPromise(id: string) {
+    return this.db.prepare(promiseQuery + ' WHERE id=?').get(id) as unknown as GoalPromise | undefined;
+  }
+
+  private readPromise(expected: GoalPromise) {
+    const row = this.getPromise(expected.id);
+    if (!row || !isDeepStrictEqual({ ...row }, expected)) throw new OpsError(409, 'Promise readback failed');
+    return row;
+  }
+
+  registerPromise(input: Pick<GoalPromise,'sessionId'|'goalSummary'|'checkKind'|'checkTarget'|'expectedValue'|'undoHint'>) {
+    return this.transaction(() => {
+      const id = newId('promise');
+      const now = new Date().toISOString();
+      this.db.prepare(`INSERT INTO goal_promises
+        (id,session_id,goal_summary,check_kind,check_target,expected_value,undo_hint,status,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,'active',?,?)`).run(id,input.sessionId,input.goalSummary,input.checkKind,
+          input.checkTarget,input.expectedValue,input.undoHint,now,now);
+      return this.readPromise({ ...input, id, status: 'active', createdAt: now, updatedAt: now,
+        lastCheckedAt: null, lastResult: null, runtimeVersion: null });
+    });
+  }
+
+  recordPromiseCheck(before: GoalPromise, status: 'healthy'|'degraded', lastResult: string, runtimeVersion: string) {
+    return this.transaction(() => {
+      const row = this.getPromise(before.id);
+      if (!row || row.status === 'cancelled' || !isDeepStrictEqual(row, before)) return;
+      if (row.status === status && row.lastResult === lastResult && row.runtimeVersion === runtimeVersion) return row;
+      const now = new Date().toISOString();
+      this.db.prepare(`UPDATE goal_promises SET status=?,last_result=?,runtime_version=?,last_checked_at=?,updated_at=?
+        WHERE id=? AND status!='cancelled'`).run(status,lastResult,runtimeVersion,now,now,row.id);
+      return this.readPromise({ ...row, status, lastResult, runtimeVersion, lastCheckedAt: now, updatedAt: now });
+    });
+  }
+
+  cancelPromise(id: string, sessionId?: string) {
+    return this.transaction(() => {
+      const row = this.getPromise(id);
+      if (!row || (sessionId !== undefined && row.sessionId !== sessionId)) throw new OpsError(404, 'Promise missing');
+      if (row.status === 'cancelled') return row;
+      const now = new Date().toISOString();
+      this.db.prepare("UPDATE goal_promises SET status='cancelled',updated_at=? WHERE id=?").run(now,id);
+      return this.readPromise({ ...row, status: 'cancelled', updatedAt: now });
+    });
   }
 
   transaction<T>(fn: () => T): T {
