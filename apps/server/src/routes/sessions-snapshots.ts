@@ -9,6 +9,14 @@ import {
 import type { ChatSession, StoredCheckpoint } from '../store.js';
 import type { ServerRouteContext } from './context.js';
 
+function isMessageRequest(body: unknown): body is { messageId?: unknown } {
+  return body !== null && typeof body === 'object' && !Array.isArray(body);
+}
+
+function validMessageId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 function checkpointManifest(ckpt: StoredCheckpoint): WorkspaceManifest | undefined {
   // Agent checkpoints store cas: references, while manifests contain bare SHA-256 digests.
   const files: Record<string, string> = Object.create(null);
@@ -114,7 +122,16 @@ export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): vo
     } catch (error) {
       return c.json({ error: String(error) }, 409);
     }
-    const { messageId } = (await c.req.json().catch(() => ({}))) as { messageId?: string };
+    const raw = await c.req.text();
+    let body: unknown;
+    try {
+      body = raw === '' ? {} : JSON.parse(raw);
+    } catch {
+      return c.json({ error: '无效的 messageId' }, 400);
+    }
+    if (!isMessageRequest(body) || (body.messageId !== undefined && !validMessageId(body.messageId)))
+      return c.json({ error: '无效的 messageId' }, 400);
+    const { messageId } = body;
     const allMsgs = ctx.store.listMessages(session.id);
     const cutIdx = messageId ? allMsgs.findIndex((m) => m.id === messageId) : allMsgs.length - 1;
     if (messageId && cutIdx < 0) return c.json({ error: '消息不存在' }, 404);
@@ -175,7 +192,10 @@ export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): vo
   // 6. Real Checkpoint Rewind (restores workspace files + branches chat cleanly)
   app.post('/api/v2/sessions/:id/rewind', async (c) => {
     const id = c.req.param('id');
-    const { messageId } = (await c.req.json()) as { messageId: string };
+    const body: unknown = await c.req.json().catch(() => null);
+    if (!isMessageRequest(body) || !validMessageId(body.messageId))
+      return c.json({ error: '请提供有效的 messageId' }, 400);
+    const { messageId } = body;
     try {
       return await ctx.runManager.withIdleSession(id, async () => {
         const session = ctx.store.getSession(id);
@@ -194,7 +214,8 @@ export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): vo
           targetMsg.checkpointId ??
           messages.slice(idx).find((m) => m.checkpointId)?.checkpointId;
 
-        let restoredFiles = false;
+        const previous = session.lastWorkspaceManifest;
+        let restored: WorkspaceManifest | undefined;
         if (ckptId) {
           const ckpt = ctx.store.getCheckpoint(ckptId);
           if (ckpt) {
@@ -205,7 +226,6 @@ export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): vo
                 ckpt.workspaceTreeHash,
                 session.lastWorkspaceManifest,
               );
-              restoredFiles = true;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               if (/conflict|postimage|Incomplete/i.test(msg)) {
@@ -213,21 +233,44 @@ export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): vo
               }
               return c.json({ error: msg }, 400);
             }
+            const postSnap = await captureWorkspaceSnapshot(session.workspaceDir);
+            if (postSnap.captureStatus !== 'complete' || postSnap.workspaceTreeHash !== ckpt.workspaceTreeHash)
+              return c.json({ error: '文件已恢复，但工作区快照不完整或与检查点不一致，未更新会话' }, 500);
+            restored = postSnap.manifest;
+            session.lastWorkspaceManifest = restored;
           }
         }
 
-        ctx.store.deleteMessagesFrom(session.id, messageId);
-        const remaining = ctx.store.listMessages(session.id);
-        if (
-          session.compactedUpToMessageId &&
-          !remaining.some((m) => m.id === session.compactedUpToMessageId)
-        ) {
-          session.compactedSummary = undefined;
-          session.compactedUpToMessageId = undefined;
+        let remaining;
+        try {
+          remaining = ctx.store.withSessionWrite(() => {
+            ctx.store.deleteMessagesFrom(id, messageId);
+            const kept = ctx.store.listMessages(id);
+            if (kept.length !== idx || kept.some((m, i) => m.id !== messages[i].id))
+              throw new Error('撤回后消息历史回读不一致');
+            if (session.compactedUpToMessageId && !kept.some(m => m.id === session.compactedUpToMessageId)) {
+              session.compactedSummary = undefined;
+              session.compactedUpToMessageId = undefined;
+            }
+            session.updatedAt = new Date().toISOString();
+            ctx.store.saveSession(session);
+            const saved = ctx.store.getSession(id);
+            if (!saved || saved.lastWorkspaceManifest?.workspaceTreeHash !== session.lastWorkspaceManifest?.workspaceTreeHash)
+              throw new Error('撤回后工作区基线回读不一致');
+            return kept;
+          });
+        } catch (error) {
+          // CAS refuses compensation if the workspace changed after restoration.
+          if (restored && previous) {
+            try {
+              await workspaceCAS().apply(session.workspaceDir, restored, previous);
+            } catch (rollbackError) {
+              return c.json({ error: `撤回失败：${error}，工作区回滚失败：${rollbackError}` }, 500);
+            }
+          }
+          return c.json({ error: String(error) }, 500);
         }
-        session.updatedAt = new Date().toISOString();
-        ctx.store.saveSession(session);
-        return c.json({ ok: true, restoredFiles, messages: remaining });
+        return c.json({ ok: true, restoredFiles: !!restored, messages: remaining });
       });
     } catch (error) {
       return c.json({ error: String(error) }, 409);
