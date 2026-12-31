@@ -312,6 +312,41 @@ export const heartbeatApi = {
   },
 };
 
+export interface GoalPromise {
+  id: string;
+  sessionId: string;
+  goalSummary: string;
+  checkKind: 'file_exists' | 'file_contains' | 'capability_active' | 'extension_active';
+  checkTarget: string;
+  expectedValue: string | null;
+  runtimeVersion: string | null;
+  status: 'active' | 'healthy' | 'degraded' | 'cancelled';
+  lastCheckedAt: string | null;
+  lastResult: string | null;
+  undoHint: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const promisesPath = '/api/v2/ops/promises';
+
+export const promisesApi = {
+  async list(status?: GoalPromise['status']) {
+    const { promises } = await apiFetch<{ promises: GoalPromise[] }>(promisesPath);
+    // The ledger route filters by session only.
+    return status ? promises.filter(row => row.status === status) : promises;
+  },
+
+  async cancel(id: string) {
+    await apiFetch<{ promise: GoalPromise }>(promisesPath + '/' + encodeURIComponent(id) + '/cancel', { method: 'POST' });
+    const rows = await promisesApi.list();
+    if (!rows.some(row => row.id === id && row.status === 'cancelled')) {
+      throw new Error('未能核实承诺已取消');
+    }
+    return rows;
+  },
+};
+
 export const opsApi = {
   getV5Diagnostics() {
     return fetchDomain(() => apiFetch<V5Diagnostics>('/api/v2/ops/v5-diagnostics'), null);
