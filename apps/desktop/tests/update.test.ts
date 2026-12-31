@@ -21,6 +21,7 @@ const {
   readActiveRuntimePointer,
   writeActiveRuntimePointer,
   clearOrRollbackRuntimePointer,
+  pruneOldRuntimeBundles,
   buildSilentWindowsReinstallArgs,
 } = createRequire(import.meta.url)('../update.cjs');
 
@@ -149,6 +150,51 @@ it('keeps the last usable runtime when a staged or active bundle disappears', as
     expect(readActiveRuntimePointer(dir)).toMatchObject(old);
     await clearOrRollbackRuntimePointer(dir, previous);
     expect(readActiveRuntimePointer(dir)).toBeNull();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('prunes stale bundles after the previous runtime was removed externally', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'o-agent-prune-'));
+  const root = path.join(dir, 'runtime-bundles');
+  const active = path.join(root, 'active');
+  const previous = path.join(root, 'previous');
+  const stale = path.join(root, 'stale');
+  try {
+    await mkdir(active, { recursive: true });
+    await mkdir(previous);
+    await mkdir(stale);
+    await rm(previous, { recursive: true });
+
+    await pruneOldRuntimeBundles(dir, [active, previous]);
+    expect((await stat(active)).isDirectory()).toBe(true);
+    await expect(stat(stale)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('keeps a bundle by Windows case variant or canonical alias and skips external links', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'o-agent-prune-'));
+  const root = path.join(dir, 'runtime-bundles');
+  const active = path.join(root, 'Active');
+  const stale = path.join(root, 'stale');
+  const outside = path.join(dir, 'outside');
+  const link = path.join(root, 'external');
+  try {
+    await mkdir(active, { recursive: true });
+    await mkdir(stale);
+    await mkdir(outside);
+    await writeFile(path.join(outside, 'marker'), 'untouched');
+    await symlink(outside, link, 'junction');
+    const alias = process.platform === 'win32' ? path.join(root, 'ACTIVE') : path.join(dir, 'alias');
+    if (process.platform !== 'win32') await symlink(active, alias, 'dir');
+
+    await pruneOldRuntimeBundles(dir, [alias]);
+    expect((await stat(active)).isDirectory()).toBe(true);
+    await expect(stat(stale)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(path.join(link, 'marker'), 'utf8')).toBe('untouched');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
