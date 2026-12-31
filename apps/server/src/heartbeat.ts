@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { workspaceCAS } from '@harness/dag';
 import { newId } from '@harness/protocol';
 import type { ModelClient } from '@harness/provider';
 import type { Microkernel } from '@harness/kernel';
@@ -276,21 +277,27 @@ export class HeartbeatEngine {
       stale && stale + ' 个运行中的任务已失去所属进程，请检查运行记录',
       failed && failed + ' 个后台任务失败，请查看任务日志',
     ].filter(Boolean).join('。');
-    let stats = '';
-    try {
-      if (config.autoConsolidateMemory) {
+    const maintenance: string[] = [];
+    if (config.autoConsolidateMemory) {
+      try {
         const dream = await runSleepTimeDream({ store: this.store, dataDir: this.options.dataDir,
           workspaceDir: config.workspaceDir });
-        stats = [
-          dream.prunedStaleMemories && '归档失效记忆 ' + dream.prunedStaleMemories,
-          dream.promotedBullets && '沉淀记忆 ' + dream.promotedBullets,
-          dream.crystallizedSkills.length && '生成技能 ' + dream.crystallizedSkills.length,
-          dream.reconciledArchived && '清理提案 ' + dream.reconciledArchived,
-        ].filter(Boolean).join('，');
+        if (dream.prunedStaleMemories) maintenance.push('归档失效记忆 ' + dream.prunedStaleMemories);
+        if (dream.promotedBullets) maintenance.push('沉淀记忆 ' + dream.promotedBullets);
+        if (dream.crystallizedSkills.length) maintenance.push('生成技能 ' + dream.crystallizedSkills.length);
+        if (dream.reconciledArchived) maintenance.push('清理提案 ' + dream.reconciledArchived);
+      } catch (error) {
+        run.error = '记忆整理失败 ' + describe(error);
       }
-    } catch (error) {
-      run.error = '记忆整理失败 ' + describe(error);
+      try {
+        // Give long-running snapshot writes an hour of grace before reclaiming crash leftovers.
+        const casPruned = await workspaceCAS().pruneOrphanTemps(3_600_000);
+        if (casPruned.removedCount > 0) maintenance.push('清理孤儿缓存 ' + casPruned.removedCount);
+      } catch (error) {
+        run.error = [run.error, '缓存清理失败 ' + describe(error)].filter(Boolean).join('\n');
+      }
     }
+    const stats = maintenance.join('，');
 
     const global = this.readChecklist();
     const workspace = this.workspacePath(config);
