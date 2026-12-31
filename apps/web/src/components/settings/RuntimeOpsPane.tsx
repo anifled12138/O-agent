@@ -484,7 +484,7 @@ function V5DiagnosticsCard({ data, busy, reconcile }: {
   busy: boolean;
   reconcile: () => Promise<void>;
 }) {
-  const { evolutionInboxPending: pending, immunityCards: cards, compactionCheckpoints: checkpoints,
+  const { storage, goalPromises, evolutionInboxPending: pending, immunityCards: cards, compactionCheckpoints: checkpoints,
     pluginBindings: plugins, recentHookErrors: errors, unavailableTables } = data;
   const available = (table: string) => !unavailableTables.includes(table);
   const runs = available('runs') ? data.activeRuns : undefined;
@@ -519,6 +519,16 @@ function V5DiagnosticsCard({ data, busy, reconcile }: {
         </div>
       )}
       <dl className="grid gap-3 px-4 py-3 sm:grid-cols-2">
+        <div>
+          <dt className="mb-1 text-zinc-500 dark:text-zinc-400">数据库与日志模式</dt>
+          <dd>{storage ? `${storage.journalMode.toUpperCase()} / ${storage.estimatedBytes.toLocaleString()} 字节` : '不可用'}</dd>
+        </div>
+        <div>
+          <dt className="mb-1 text-zinc-500 dark:text-zinc-400">持续承诺</dt>
+          <dd>{goalPromises && available('goal_promises')
+            ? `活跃 ${goalPromises.active} / 健康 ${goalPromises.healthy} / 降级 ${goalPromises.degraded}`
+            : '不可用'}</dd>
+        </div>
         <div>
           <dt className="mb-1 text-zinc-500 dark:text-zinc-400">免疫卡片</dt>
           <dd>{available('immunity_cards') ? `活跃 ${cards.active} / 候选 ${cards.candidate} / 已弃用 ${cards.deprecated}` : '不可用'}</dd>
