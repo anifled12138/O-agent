@@ -71,7 +71,7 @@ export async function discoverVerificationCommands(
 ): Promise<SuggestedVerificationCommand[]> {
   const matches = (pattern: RegExp) => !modifiedFiles || modifiedFiles.some(file => pattern.test(file));
   const node = matches(/\.(?:[cm]?[jt]sx?|vue|svelte|astro|html?|s?css|less)$|(?:^|[\\/])(?:package|tsconfig)\.json$/i);
-  const python = matches(/\.pyi?$|(?:^|[\\/])(?:pyproject\.toml|pytest\.ini)$/i);
+  const python = matches(/\.pyi?$|(?:^|[\\/])(?:pyproject\.toml|pytest\.ini|\.?mypy\.ini|\.?ruff\.toml)$/i);
   const rust = matches(/\.rs$|(?:^|[\\/])Cargo\.toml$/i);
   const go = matches(/\.go$|(?:^|[\\/])go\.mod$/i);
   if (!workspaceDir || !(node || python || rust || go)) return [];
@@ -98,20 +98,24 @@ export async function discoverVerificationCommands(
     }
   }
   if (python) {
-    if (await inspect(root, 'pytest.ini')) {
-      add('test', 'pytest', 'pytest.ini', 'Found pytest configuration');
-    } else {
-      const toml = await inspect(root, 'pyproject.toml', true);
-      if (toml && /^[ \t]*\[tool\.pytest(?:\.ini_options)?\][ \t]*(?:#.*)?$/m.test(toml)) {
-        add('test', 'pytest', 'pyproject.toml', 'Found pytest configuration');
-      }
-    }
+    const toml = await inspect(root, 'pyproject.toml', true);
+    const projectSource = (header: RegExp) => toml && header.test(toml) ? 'pyproject.toml' : undefined;
+    const mypy = await inspect(root, 'mypy.ini') ?? await inspect(root, '.mypy.ini')
+      ?? projectSource(/^[ \t]*\[tool\.mypy(?:\.[^\]\r\n]+)?\][ \t]*(?:#.*)?$/m);
+    const ruff = await inspect(root, 'ruff.toml') ?? await inspect(root, '.ruff.toml')
+      ?? projectSource(/^[ \t]*\[tool\.ruff(?:\.[^\]\r\n]+)?\][ \t]*(?:#.*)?$/m);
+    const pytest = await inspect(root, 'pytest.ini')
+      ?? projectSource(/^[ \t]*\[tool\.pytest(?:\.ini_options)?\][ \t]*(?:#.*)?$/m);
+    if (mypy) add('typecheck', 'mypy', mypy, 'Found mypy configuration');
+    if (ruff) add('lint', 'ruff check', ruff, 'Found Ruff configuration');
+    if (pytest) add('test', 'pytest', pytest, 'Found pytest configuration');
   }
   if (rust && await inspect(root, 'Cargo.toml')) {
     add('typecheck', 'cargo check', 'Cargo.toml', 'Check Rust sources');
     add('test', 'cargo test', 'Cargo.toml', 'Run Rust tests');
   }
   if (go && await inspect(root, 'go.mod')) {
+    add('lint', 'go vet ./...', 'go.mod', 'Run Go static analysis');
     add('test', 'go test ./...', 'go.mod', 'Test Go module packages');
   }
   const priority = { typecheck: 0, lint: 1, test: 2, build: 3 };
