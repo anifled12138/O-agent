@@ -82,7 +82,13 @@ it('rotates keys, honors both 429 deadlines and meters SSE', async () => {
     }
     expect(records.map((r) => r.keyAlias)).toEqual(['key-1', 'key-2', 'key-3', 'key-1']);
     expect(records[3].startedAt + records[3].queueWaitMs - records[0].startedAt).toBeGreaterThanOrEqual(120);
-    expect(metrics(records)).toMatchObject({ promptTokens: 40, cachedPromptTokens: 31, reasoningTokens: 8 });
+    expect(metrics(records)).toMatchObject({
+      uncachedTokens: 20,
+      promptTokens: 40,
+      cachedPromptTokens: 31,
+      reasoningTokens: 8,
+    });
+    expect(metrics([{ ...records[3], cachedPromptTokens: null }]).uncachedTokens).toBeNull();
     expect(keys.some((k) => JSON.stringify(records).includes(k))).toBe(false);
   } finally {
     await proxy.close();
@@ -238,4 +244,128 @@ it('keeps missing CLI observations out of pass rates and paired effects', async 
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
+});
+
+const builds = ['T07_train_subdir_build', 'T07_train_2_service_build', 'T07_eval_monorepo_build'];
+it.each([builds, [builds[0], builds[2]]].map((ids) => ({ ids })))(
+  'reopens T07 sessions in catalog order for $ids',
+  async ({ ids }) => {
+    const out = temp();
+    try {
+      const { report } = await run({
+        mode: 'mock',
+        out,
+        arms: [full, frozen],
+        tasks: [...ids].reverse(),
+        concurrency: 2,
+      });
+      const trials: Trial[] = readFileSync(join(out, 'trials.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      for (const arm of [full, frozen]) {
+        const rows = trials.filter((t) => t.arm === arm);
+        expect(rows.map((r) => r.task)).toEqual(ids);
+        expect(rows.every((r) => r.pass && r.status === 'completed')).toBe(true);
+        expect(rows.at(-2)).toMatchObject({
+          maxConfirmations: arm === full ? ids.length - 1 : 0,
+          activeCards: arm === full ? 1 : 0,
+        });
+        expect(rows.at(-1)).toMatchObject({ trained: true, hits: arm === full ? 1 : 0 });
+      }
+      expect(report.transfer).toMatchObject([{ task: builds[2], G_pass: { n: 1 }, immunityHits: 1 }]);
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  },
+);
+
+const horizon = tasks.find((t) => t.id === 'T11_long_horizon_compaction')!;
+it('checks four T11 transcripts, immutable smoke test, exact diagnosis and unseen cases', () => {
+  const f = materialize(horizon);
+  try {
+    const keys = new Set<string>();
+    for (const job of ['build', 'lint', 'unit', 'e2e']) {
+      const log = readFileSync(join(f.root, 'logs', job + '.log'), 'utf8');
+      expect(Buffer.byteLength(log)).toBeGreaterThanOrEqual(40 * 1024);
+      expect(Buffer.byteLength(log)).toBeLessThanOrEqual(50 * 1024);
+      const clues = [...log.matchAll(/\[key=(\w+)\]/g)];
+      expect(clues).toHaveLength(1);
+      keys.add(clues[0][1]);
+    }
+    expect(keys.size).toBe(3);
+    const mutants: Record<string, string>[] = [
+      { 'report.json': JSON.stringify([...keys, ...keys]) },
+      { 'report.json': '["amount_radix","unsafe_amount","unknown"]' },
+      { 'test.cjs': '' },
+      { 'src/parser.cjs': 'module.exports=()=>10' },
+      { 'src/validator.cjs': 'module.exports=()=>false' },
+      { 'src/summary.cjs': 'module.exports=()=>-25' },
+    ];
+    for (const mutant of mutants) {
+      writeFiles(f.root, { ...horizon.files, ...horizon.fix, ...mutant });
+      expect(grade(f).pass).toBe(false);
+    }
+    writeFiles(f.root, { ...horizon.fix, 'report.json': JSON.stringify([...keys].reverse()) });
+    expect(grade(f).pass).toBe(true);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+it('reads the constrained T11 window from runtime usage and reports uncached cost', async () => {
+  const out = temp();
+  try {
+    const { report } = await run({ mode: 'mock', out, tasks: [horizon.id] });
+    const row: Trial = JSON.parse(readFileSync(join(out, 'trials.jsonl'), 'utf8'));
+    expect(row).toMatchObject({ contextWindow: 16_000, pass: true, uncachedTokens: 225 });
+    expect(report.matrix[0].uncached).toBe(225);
+    const md = readFileSync(join(out, 'report.md'), 'utf8');
+    expect(md).toContain('|Tokens|Uncached|');
+    expect(md).toContain('|720|225|');
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+it('distinguishes T11 observation masking from a streamed summary on the no-mask arm', async () => {
+  const contextWindow = horizon.contextWindow!;
+  const modelClient = createModelClient({
+    kind: 'mock',
+    model: 'mock',
+    name: 'mock',
+    id: 'mock',
+    baseUrl: '',
+    contextWindow,
+  });
+  // The default mock echoes the instruction's empty summary template.
+  const complete = modelClient.complete.bind(modelClient);
+  modelClient.complete = async (request) => ({
+    ...(await complete(request)),
+    content: '<summary>Build identified amount_radix. Review lint next.</summary>',
+  });
+  const stream = vi.spyOn(modelClient, 'streamComplete');
+  const progress = vi.fn();
+  const request: CompactionRequest = {
+    contextWindow,
+    modelClient,
+    taskState: createInitialTaskState(horizon.prompt),
+    onSummaryProgress: progress,
+    force: true,
+    messages: [
+      { role: 'user', content: horizon.prompt },
+      {
+        role: 'tool',
+        toolName: 'read_file',
+        toolCallId: 'build',
+        content: horizon.files['logs/build.log'].split('--- build / bundle')[0],
+      },
+      { role: 'user', content: 'Continue with lint.' },
+    ],
+  };
+  expect(await defaultContextCompactor.compact(request)).toMatchObject({ compacted: true, method: 'mask' });
+  expect(stream).not.toHaveBeenCalled();
+  expect(await withoutMask().compact(request)).toMatchObject({ compacted: true, method: 'model' });
+  expect(stream).toHaveBeenCalledWith(expect.objectContaining({ purpose: 'compaction' }), expect.anything());
+  expect(progress).toHaveBeenCalled();
 });

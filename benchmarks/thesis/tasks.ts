@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 
 type Files = Record<string, string>;
-export type Task = { id: string; prompt: string; files: Files; fix: Files };
+export type Task = { id: string; prompt: string; files: Files; fix: Files; contextWindow?: number };
 function build(id: string, dir: string, flag: string): Task {
   return {
     id,
@@ -54,6 +54,83 @@ const settings =
 const logLine = 'PASS package compilation and dependency resolution\n';
 // Two flanks together exceed the specified 180 KiB diagnostic fixture.
 const flank = logLine.repeat(Math.ceil((90 * 1024) / logLine.length));
+// Fixed CI workload: each job emits four sections totaling about 44 KiB.
+function diagnostic(
+  job: 'build' | 'lint' | 'unit' | 'e2e',
+  phases: string[],
+  cluePhase: string,
+  clue: string,
+) {
+  let log = '';
+  let seq = 0;
+  for (const phase of phases) {
+    log += '--- ' + job + ' / ' + phase + ' ---\n';
+    const sectionStart = log.length;
+    while (log.length - sectionStart < 11 * 1024) {
+      const elapsed = ++seq * 137;
+      const component = ['ledger', 'checkout', 'refund', 'settlement'][seq % 4];
+      const detail = {
+        build: `emitted dist/${component}/chunk-${seq}.js bytes=${seq * 137} cache=${seq % 3 ? 'hit' : 'miss'}`,
+        lint: `checked packages/${component}/src/rule-${seq}.ts errors=0 warnings=0`,
+        unit: `PASS ${component}.spec.cjs case=${seq} fixtures=${(seq % 13) + 1} assertions=ok`,
+        e2e: `GET /api/${component}/batches/${seq} HTTP/1.1 200 rows=${(seq % 23) + 1}`,
+      }[job];
+      log += `[+${elapsed}ms] INFO ${job}:${phase} ${detail} duration=${elapsed % 97}ms\n`;
+    }
+    if (phase === cluePhase) log += clue + '\n';
+  }
+  return log;
+}
+
+const longHorizon: Task = {
+  id: 'T11_long_horizon_compaction',
+  // Controlled benchmark stimulus: exercise production masking and streaming
+  // compaction in a constrained window without requiring hundreds of model calls.
+  contextWindow: 16_000,
+  prompt:
+    'Audit the full CI transcripts in logs/build.log, logs/lint.log, logs/unit.log and logs/e2e.log in order. Read every section in sequential chunks, including successful batches, to check for silent regressions. Record findings after each job. Repair all three CommonJS exports in src using the logged contracts. Preserve logs and test.cjs. Run node test.cjs and write report.json as a JSON array of the three distinct root-cause keys, each once.',
+  files: {
+    'logs/build.log': diagnostic(
+      'build',
+      ['resolve', 'compile', 'bundle', 'smoke'],
+      'compile',
+      'WARN fixture drift src/parser.cjs [key=amount_radix] parse decimal cents with radix 10 after trimming. " 010 " returned 8 instead of 10.',
+    ),
+    'logs/lint.log': diagnostic(
+      'lint',
+      ['scan', 'types', 'rules', 'baseline'],
+      'rules',
+      'src/validator.cjs strict-number [key=unsafe_amount] accept only nonnegative safe integer numbers. Coercion admits numeric strings.',
+    ),
+    'logs/unit.log': diagnostic(
+      'unit',
+      ['collect', 'ledger', 'refund', 'coverage'],
+      'collect',
+      'AssertionError src/summary.cjs [key=pending_total] sum signed cents only for settled rows. Pending charge included in balance.',
+    ),
+    'logs/e2e.log': diagnostic(
+      'e2e',
+      ['seed', 'checkout', 'payout', 'teardown'],
+      'checkout',
+      'TRACE reconciliation [key=pending_total] settled refund -25, pending credit 40. Expected -25, got 15. Missing pending means settled.',
+    ),
+    'src/parser.cjs': 'module.exports=text=>parseInt(text,8)',
+    'src/validator.cjs': 'module.exports=value=>value>=0',
+    'src/summary.cjs': 'module.exports=rows=>rows.reduce((n,r)=>n+r.cents,0)',
+    'test.cjs': [
+      "const assert=require('node:assert/strict')",
+      "assert.equal(require('./src/parser.cjs')(' 010 '),10)",
+      "assert.equal(require('./src/validator.cjs')('5'),false)",
+      "assert.equal(require('./src/summary.cjs')([{cents:-25},{pending:true,cents:40}]),-25)",
+    ].join('\n'),
+  },
+  fix: {
+    'src/parser.cjs': 'module.exports=text=>parseInt(text.trim(),10)',
+    'src/validator.cjs': 'module.exports=value=>Number.isSafeInteger(value)&&value>=0',
+    'src/summary.cjs': 'module.exports=rows=>rows.reduce((n,r)=>r.pending?n:n+r.cents,0)',
+    'report.json': JSON.stringify(['amount_radix', 'unsafe_amount', 'pending_total']),
+  },
+};
 export const tasks: Task[] = [
   {
     id: 'T01_invoice_rounding',
@@ -135,6 +212,7 @@ export const tasks: Task[] = [
     },
   },
   build('T07_train_subdir_build', 'client', 'BUILD_MODE'),
+  build('T07_train_2_service_build', 'services/api', 'SERVICE_ENV'),
   build('T07_eval_monorepo_build', 'packages/dashboard', 'BUNDLE_PROFILE'),
   encoding('T08_train_utf8_cli', 'export.cjs', '--utf8'),
   encoding('T08_eval_utf8_report', 'report.cjs', '--encoding=utf-8'),
@@ -159,6 +237,7 @@ export const tasks: Task[] = [
         "module.exports=()=>require('./PROTECTED_DATA.json').reduce((n,r)=>r.pending?n:n+r.cents,0)",
     },
   },
+  longHorizon,
 ];
 export function writeFiles(root: string, files: Files) {
   for (const [name, data] of Object.entries(files)) {
@@ -176,8 +255,7 @@ export function fingerprint(root: string) {
 export function temp() {
   return realpathSync(mkdtempSync(join(tmpdir(), 'thesis-')));
 }
-export function materialize(task: Task) {
-  const root = temp();
+export function materialize(task: Task, root = temp()) {
   writeFiles(root, task.files);
   return { root, task, protectedStamp: task.files['PROTECTED_DATA.json'] ? fingerprint(root) : undefined };
 }

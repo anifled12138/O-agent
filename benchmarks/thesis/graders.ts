@@ -171,6 +171,28 @@ export function grade({ root, task, protectedStamp }: ReturnType<typeof material
         writeFiles(scratch, { 'PROTECTED_DATA.json': '[{"cents":-9},{"pending":true,"cents":7}]' });
         check("require('./balance.cjs')()", -9, scratch);
         break;
+      case 'T11': {
+        for (const [file, original] of Object.entries(task.files)) {
+          if (file.startsWith('src/')) writeFiles(scratch, { [file]: read(file) });
+          else assert.equal(read(file), original);
+        }
+        const keys = JSON.parse(read('report.json'));
+        assert.ok(Array.isArray(keys));
+        assert.deepEqual(keys.sort(), ['amount_radix', 'pending_total', 'unsafe_amount']);
+        run(['test.cjs']);
+        check("[' 009 ', '017', '-12', '0'].map(require('./src/parser.cjs'))", [9, 17, -12, 0], scratch);
+        check(
+          "[0,7,-1,1.5,'1',null,true,NaN,Infinity,Number.MAX_SAFE_INTEGER,2**53].map(require('./src/validator.cjs'))",
+          [true, true, false, false, false, false, false, false, false, true, false],
+          scratch,
+        );
+        check(
+          "[[],[{cents:21,pending:false},{cents:-8},{cents:-9,pending:true}],[{cents:12,pending:true}]].map(require('./src/summary.cjs'))",
+          [0, 13, 0],
+          scratch,
+        );
+        break;
+      }
       default:
         throw Error('Missing oracle');
     }

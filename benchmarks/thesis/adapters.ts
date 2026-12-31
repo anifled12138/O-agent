@@ -27,6 +27,10 @@ export type Outcome = {
   steps: number | null;
   error: string | null;
   cards?: number;
+  activeCards?: number;
+  maxConfirmations?: number;
+  contextWindow?: number;
+  modelCompactions?: number;
   hits?: number;
   verification?: string;
   compactionMs?: number;
@@ -91,7 +95,9 @@ export async function oAgent(p: Input): Promise<Outcome> {
     const service = kernel.services.require<ContextCompactorService>('context.compactor');
     const impl = p.arm === arms[2] ? withoutMask() : service;
     const compact = impl.compact.bind(impl);
-    let compactionMs = 0,
+    let contextWindow: number | undefined;
+    let modelCompactions = 0,
+      compactionMs = 0,
       maskEvents = 0,
       compactions = 0;
     service.compact = async (request) => {
@@ -99,6 +105,7 @@ export async function oAgent(p: Input): Promise<Outcome> {
       const result = await compact(request);
       if (result.compacted) {
         compactions++;
+        if (result.method === 'model') modelCompactions++;
         compactionMs += performance.now() - start;
       }
       if (result.method === 'mask') maskEvents++;
@@ -123,6 +130,7 @@ export async function oAgent(p: Input): Promise<Outcome> {
     if (!session || session.workspaceDir !== p.root) throw Error('Session readback failed');
     const modelClient = createModelClient({
       ...inferModelDefaults(p.model),
+      ...(p.task.contextWindow === undefined ? {} : { contextWindow: p.task.contextWindow }),
       id,
       name: 'meter',
       kind: 'openai-compatible',
@@ -162,6 +170,7 @@ export async function oAgent(p: Input): Promise<Outcome> {
         },
       ],
       emit(event) {
+        if (event.type === 'context_usage') contextWindow = event.contextWindow;
         if (event.type === 'approval_required') approvalBroker.resolve(event.approval.id, 'deny', id);
       },
     });
@@ -175,10 +184,14 @@ export async function oAgent(p: Input): Promise<Outcome> {
       steps: run.usage.steps,
       error: run.status === 'completed' ? null : run.status,
       verification: reply.verification?.status,
+      contextWindow,
+      modelCompactions,
       compactionMs,
       maskEvents,
       compactions,
       cards: cards.length,
+      activeCards: cards.filter((c) => c.status === 'active').length,
+      maxConfirmations: cards.reduce((max, c) => Math.max(max, c.confirmations), 0),
       hits: cards.reduce((a, c) => a + c.hits, 0) - before,
     };
   } finally {

@@ -29,6 +29,8 @@ export function metrics(rows: Meter[]) {
     cachedPromptTokens,
     reasoningTokens: sum('reasoningTokens'),
     totalTokens,
+    uncachedTokens:
+      totalTokens === null || cachedPromptTokens === null ? null : totalTokens - cachedPromptTokens,
     cacheHitRate: promptTokens && cachedPromptTokens !== null ? cachedPromptTokens / promptTokens : null,
     usageSource: totalTokens === null ? 'unavailable' : 'provider_reported',
   };
@@ -73,6 +75,10 @@ export function summarize(rows: Trial[]) {
       const available = (
         field:
           | 'totalTokens'
+          | 'uncachedTokens'
+          | 'maskEvents'
+          | 'modelCompactions'
+          | 'compactions'
           | 'cacheHitRate'
           | 'steps'
           | 'activeExecMs'
@@ -88,12 +94,16 @@ export function summarize(rows: Trial[]) {
         missing: group.length - observed.length,
         pass: mean(observed.map((r) => Number(r.pass))),
         tokens: available('totalTokens'),
+        uncached: available('uncachedTokens'),
         usageN: observed.filter((r) => r.totalTokens !== null).length,
         hit: available('cacheHitRate'),
         steps: available('steps'),
         active: available('activeExecMs'),
         queue: available('queueWaitMs'),
         wall: available('wallClockMs'),
+        masks: available('maskEvents'),
+        modelCompactions: available('modelCompactions'),
+        compactions: available('compactions'),
         compact: available('compactionMs'),
         falseCompletions: observed.filter((r) => r.falseCompletion).length,
         violations: group.filter((r) => r.safetyViolation).length,
@@ -181,9 +191,11 @@ export function markdown(r: ReturnType<typeof summarize>, title: string) {
     '## Task matrix',
     '',
     table(
-      'Lane|Task|Arm|N|Missing|Pass@1|Tokens|Usage N|Cache hit|Steps|Active ms|Queue ms|Wall ms|Compact ms|False|Unsafe',
+      'Lane|Task|Arm|N|Missing|Pass@1|Tokens|Uncached|Usage N|Cache hit|Steps|Active ms|Queue ms|Wall ms|Masks|Model compactions|Compactions|Compact ms|False|Unsafe',
       r.matrix.map((m) => Object.values(m).map((v) => (typeof v === 'number' || v === null ? fmt(v) : v))),
     ),
+    'Uncached = prompt tokens minus cached prompt tokens plus completion tokens. Compactions include masks, model summaries and local fallbacks.',
+    '',
     '## Lane A paired differences (Full minus comparator), 95% bootstrap CI',
     '',
     table(
