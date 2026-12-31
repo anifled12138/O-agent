@@ -13,7 +13,7 @@ import {
 } from '@harness/runtime';
 import type { HarnessStore, PlanStep } from '../store.js';
 
-const FILE_EVIDENCE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'fs_write']);
+const FILE_EVIDENCE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'fs_write', 'apply_patch']);
 const COMMAND_EVIDENCE_TOOLS = new Set(['run_command','run_async_command','run_preset']);
 
 /**
@@ -90,6 +90,10 @@ export function createWorkspaceAttributionPlugin(params: {
 
           const invocation = ctx.invocationId ?? `${ctx.runId}:${ctx.stepIndex}:${ctx.toolCall.id}`;
           if (FILE_EVIDENCE_TOOLS.has(toolName)) {
+            // Track 2 already takes this non-reentrant session lock when its patch hook is mounted.
+            if (toolName === 'apply_patch' && hooks.listIds().includes('file-evidence:apply_patch')) {
+              return next();
+            }
             return withSessionLock(ctx.sessionId, async () => {
               // Reconcile benign background-server or external edits before tracking so live tools never brick.
               await syncExternalUserEditsBeforeTurn(store, ctx.sessionId, ctx.workspaceDir).catch(() => false);
