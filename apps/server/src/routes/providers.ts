@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { newId } from '@harness/protocol';
 import {
   catalog,
@@ -16,6 +16,50 @@ import {
 import type { ServerRouteContext } from './context.js';
 import type { StoredProvider } from '../store.js';
 import { providerApiKey } from '../store-providers.js';
+
+type ProviderWrite = Partial<ProviderConfig> & {
+  models?: ModelOption[];
+  enabledModels?: string[];
+  availableModels?: string[];
+  isDefault?: boolean;
+};
+
+async function readJsonObject<T extends object>(c: Context): Promise<T | Response> {
+  const value = await c.req.json<unknown>().catch(() => null);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return c.json({ error: '需要 JSON 对象' }, 400);
+  }
+  return value as T;
+}
+
+const providerKinds: Record<ProviderConfig['kind'], true> = {
+  deepseek: true, openai: true, anthropic: true, ollama: true,
+  gemini: true, 'openai-compatible': true, mock: true,
+};
+
+function isProviderKind(value: unknown): value is ProviderConfig['kind'] {
+  return typeof value === 'string' && Object.hasOwn(providerKinds, value);
+}
+
+function validateProviderWrite(body: ProviderWrite, kind: ProviderConfig['kind'] | undefined) {
+  if (!isProviderKind(kind)) return '无效的供应商类型';
+  if (body.baseUrl !== undefined) {
+    const error = 'Base URL 必须是有效的 HTTP 或 HTTPS 地址';
+    if (typeof body.baseUrl !== 'string') return error;
+    try {
+      const url = new URL(body.baseUrl.trim());
+      // The in-process mock adapter uses mock:// URLs in existing server fixtures.
+      const mockEndpoint = kind === 'mock' && url.protocol === 'mock:' && url.hostname;
+      if (!mockEndpoint && url.protocol !== 'http:' && url.protocol !== 'https:') return error;
+    } catch {
+      return error;
+    }
+  }
+  if (body.contextWindow !== undefined &&
+      (!Number.isSafeInteger(body.contextWindow) || body.contextWindow < 1)) {
+    return 'contextWindow 必须是正安全整数';
+  }
+}
 
 function matchesEndpoint(provider: StoredProvider, kind: ProviderConfig['kind'], baseUrl: string) {
   return provider.kind === kind && provider.baseUrl.trim().replace(/\/+$/, '') === baseUrl.trim().replace(/\/+$/, '');
@@ -69,7 +113,8 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
   });
 
   app.put('/api/v2/models/order', async (c) => {
-    const body = (await c.req.json()) as { order: string[] };
+    const body = await readJsonObject<{ order?: unknown }>(c);
+    if (body instanceof Response) return body;
     if (!Array.isArray(body.order)) {
       return c.json({ error: 'order 必须是数组' }, 400);
     }
@@ -80,13 +125,17 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
 
   app.post('/api/v2/providers/fetch-models', async (c) => {
     try {
-      const body = (await c.req.json()) as {
+      const body = await readJsonObject<{
         providerId?: string;
         kind?: ProviderConfig['kind'];
         baseUrl?: string;
         apiKey?: string;
         persist?: boolean;
-      };
+      }>(c);
+      if (body instanceof Response) return body;
+      if (body.kind !== undefined && !isProviderKind(body.kind)) {
+        return c.json({ ok: false, error: '无效的供应商类型' }, 400);
+      }
       let kind = body.kind;
       let baseUrl = body.baseUrl;
       let apiKey = body.apiKey?.trim();
@@ -176,12 +225,10 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
   });
 
   app.post('/api/v2/providers', async (c) => {
-    const body = (await c.req.json()) as Partial<ProviderConfig> & {
-      models?: ModelOption[];
-      enabledModels?: string[];
-      availableModels?: string[];
-      isDefault?: boolean;
-    };
+    const body = await readJsonObject<ProviderWrite>(c);
+    if (body instanceof Response) return body;
+    const error = validateProviderWrite(body, body.kind);
+    if (error) return c.json({ error }, 400);
     const enabledFromList = body.models?.filter((m) => m.enabled).map((m) => m.id.trim()).filter(Boolean) ?? [];
     const enabledModels = Array.from(
       new Set(
@@ -223,17 +270,16 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
   });
 
   app.put('/api/v2/providers/:id', async (c) => {
+    const body = await readJsonObject<ProviderWrite & {
+      renamedModels?: Array<{ from: string; to: string }>;
+    }>(c);
+    if (body instanceof Response) return body;
     const id = c.req.param('id');
     const existing = ctx.store.getProvider(id);
     if (!existing) return c.json({ error: '供应商配置不存在' }, 404);
 
-    const body = (await c.req.json()) as Partial<ProviderConfig> & {
-      models?: ModelOption[];
-      enabledModels?: string[];
-      availableModels?: string[];
-      renamedModels?: Array<{ from: string; to: string }>;
-      isDefault?: boolean;
-    };
+    const error = validateProviderWrite(body, body.kind === undefined ? existing.kind : body.kind);
+    if (error) return c.json({ error }, 400);
 
     const nextModels = body.models && body.models.length > 0 ? body.models : undefined;
     const enabledModels = nextModels
@@ -276,16 +322,22 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
   });
 
   app.delete('/api/v2/providers/:id', (c) => {
-    ctx.store.deleteProvider(c.req.param('id'));
+    const id = c.req.param('id');
+    ctx.store.deleteProvider(id);
+    if (ctx.store.getProvider(id)) return c.json({ error: '删除供应商校验失败' }, 500);
     return c.json({ ok: true });
   });
 
   // probe sends a synthetic tool request, probeVision adds a PNG. Only apply writes verified findings.
   app.post('/api/v2/providers/test', async (c) => {
     try {
-      const body = (await c.req.json()) as Partial<ProviderConfig> & {
+      const body = await readJsonObject<Partial<ProviderConfig> & {
         providerId?: string; probe?: boolean; probeVision?: boolean; apply?: boolean;
-      };
+      }>(c);
+      if (body instanceof Response) return body;
+      if (body.kind !== undefined && !isProviderKind(body.kind)) {
+        return c.json({ ok: false, error: '无效的供应商类型' }, 400);
+      }
       const existing = body.providerId ? ctx.store.getProvider(body.providerId) : undefined;
       if (body.providerId && !existing) return c.json({ error: '供应商配置不存在' }, 404);
       let client;
