@@ -119,6 +119,17 @@ function message(kind: NotificationChannelView['kind'], config: Secrets, notice:
   return { url: endpoint(url!), headers, body };
 }
 
+function retryAfterMs(response: Response) {
+  if (response.status !== 429 && response.status !== 503) return undefined;
+  const value = response.headers.get('Retry-After')?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  // Round-trip IMF-fixdate to reject loose Date.parse inputs such as "-1" or "1.5".
+  const date = new Date(value);
+  if (Number.isFinite(date.getTime()) && date.toUTCString() === value)
+    return Math.max(0, date.getTime() - Date.now());
+}
+
 async function acknowledged(kind: NotificationChannelView['kind'], response: Response) {
   if (!response.ok || kind === 'webhook') {
     await response.body?.cancel();
@@ -135,7 +146,14 @@ async function acknowledged(kind: NotificationChannelView['kind'], response: Res
     if (size > 65536) { await reader.cancel(); return false; }
     chunks.push(value);
   }
-  const data = JSON.parse(Buffer.concat(chunks).toString());
+  let data;
+  try {
+    data = JSON.parse(Buffer.concat(chunks).toString());
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
+  if (!data || typeof data !== 'object') return false;
   if (kind === 'telegram') return data.ok === true;
   if (kind === 'feishu') return (data.code ?? data.StatusCode) === 0;
   return data.errcode === 0 || (data.errcode === undefined && (data.ok === true || data.code === 0));
@@ -216,20 +234,45 @@ export class Notifier {
     try {
       const config: Secrets = JSON.parse(this.vault.decrypt(encrypted));
       if (notice.approval) link = callbackBase(config) + '/ops/callback/' + this.issue(notice.approval);
+      // Keep the existing transport deadline and retry budget aligned with DeliveryQueue.
+      const transportMs = 8000;
+      // Limit cumulative inline waits to 30s so a throttled endpoint cannot stall the worker.
+      // Leave longer waits to DLQ replay instead of retrying before the requested time.
+      let remainingWaitMs = 30_000;
+      let retryMs: number | undefined;
       for (let i=0; i<3; i++) {
-        if (i) await delay(250 * 2 ** (i-1), undefined, { signal: this.stop.signal });
+        if (i) {
+          const waitMs = retryMs ?? 250 * 2 ** (i-1);
+          if (waitMs > remainingWaitMs) break;
+          const attempt = this.ops.deliveryContext.getStore();
+          if (attempt) {
+            // Reserve a full send deadline before the queue can reclaim this delivery.
+            const row = this.ops.db.prepare('SELECT lease_until FROM ops_delivery_dlq WHERE id=? AND lease=?')
+              .get(attempt.id, attempt.lease);
+            if (!row?.lease_until || Date.now() + waitMs + transportMs >= Number(row.lease_until)) break;
+          }
+          remainingWaitMs -= waitMs;
+          retryMs = undefined;
+          await delay(waitMs, undefined, { signal: this.stop.signal });
+        }
         const current = this.ops.get('channels', id);
         if (this.stop.signal.aborted || current?.encrypted !== encrypted || (!current.view.enabled && !notice.test) ||
             (notice.approval && !this.broker.get(notice.approval.id))) break;
         const { url, headers, body } = message(view.kind, config, { ...notice, summary }, link);
+        let permanent = false;
         try {
           const response = await this.send(url, { method: 'POST', headers, body, redirect: 'error',
-            signal: AbortSignal.any([this.stop.signal, AbortSignal.timeout(8000)]) });
+            signal: AbortSignal.any([this.stop.signal, AbortSignal.timeout(transportMs)]) });
+          const { status } = response;
+          permanent = status >= 400 && status < 500 && status !== 408 && status !== 429;
+          retryMs = retryAfterMs(response);
           if (await acknowledged(view.kind, response)) { sent = true; break; }
         } catch {
           // Never log raw transport errors, which can include the entire URL or token.
           if (this.stop.signal.aborted) break;
         }
+        // A failed body cancellation cannot make a permanent rejection retryable.
+        if (permanent) break;
       }
     } catch { sent = false; }
     const entry: NotificationLogEntry = {
