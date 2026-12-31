@@ -1,7 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { Readable, Transform, pipeline } from 'node:stream';
-import { createBrotliDecompress, createGunzip } from 'node:zlib';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 
 // Resolve and validate once per socket. Connect by literal address, retaining original TLS identity.
 export async function pinnedFetch(
@@ -25,7 +25,7 @@ export async function pinnedFetch(
   init.signal.throwIfAborted();
   const headers = new Headers(init.headers);
   headers.set('host', url.host);
-  headers.set('accept-encoding', 'gzip, br');
+  headers.set('accept-encoding', 'gzip, deflate, br');
   for (const key of ['transfer-encoding', 'connection', 'content-length', 'upgrade', 'proxy-authorization'])
     headers.delete(key);
   if (init.body) headers.set('content-length', String(Buffer.byteLength(init.body)));
@@ -60,9 +60,12 @@ export async function pinnedFetch(
         const out = new Headers();
         for (const [k, v] of Object.entries(res.headers)) if (v) out.set(k, String(v));
         let source: Readable = res;
-        const encoding = out.get('content-encoding')?.toLowerCase();
+        const encoding = out.get('content-encoding')?.trim().toLowerCase();
         if (!empty && encoding && encoding !== 'identity') {
-          const unzip = encoding === 'gzip' ? createGunzip() : encoding === 'br' ? createBrotliDecompress() : null;
+          const unzip = encoding === 'gzip' || encoding === 'x-gzip' ? createGunzip()
+            : encoding === 'deflate' ? createInflate()
+            : encoding === 'br' ? createBrotliDecompress()
+            : null;
           if (!unzip) {
             res.destroy();
             reject(new Error('Unsupported Content-Encoding: ' + encoding));
@@ -162,13 +165,22 @@ export function isPrivateIp(rawIp: string): boolean {
   return true;
 }
 
+function createWebDecoder(charset?: string) {
+  try {
+    return new TextDecoder(charset || 'utf-8');
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return new TextDecoder('utf-8');
+  }
+}
+
 export async function readWebText(res: Response) {
   if (!res.body) return '';
   const charset = /charset\s*=\s*["']?([^\s;"']+)/i.exec(res.headers.get('content-type') ?? '')?.[1];
   const reader = res.body.getReader();
   let total = 0, text = '';
   try {
-    const decoder = new TextDecoder(charset || 'utf-8');
+    const decoder = createWebDecoder(charset);
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -223,20 +235,32 @@ export async function assertPublicUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
-function htmlToReadableText(html: string): { title: string; text: string } {
+const namedEntities: Record<string, string> = {
+  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+};
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(nbsp|amp|lt|gt|quot|apos|#(\d+)|#x([0-9a-f]+));/gi,
+    (match, name: string, decimal?: string, hex?: string) => {
+      if (!name.startsWith('#')) return namedEntities[name.toLowerCase()];
+      const point = hex ? Number.parseInt(hex, 16) : Number(decimal);
+      // String.fromCodePoint accepts surrogates, but they are not Unicode scalar values.
+      if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return match;
+      return String.fromCodePoint(point);
+    });
+}
+
+export function htmlToReadableText(html: string): { title: string; text: string } {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
-  const cleaned = html
+  const title = decodeHtmlEntities(titleMatch?.[1] ?? '').replace(/\s+/g, ' ').trim();
+  const body = html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
     .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
     .replace(/<\/(p|div|li|h[1-6]|tr|br|section|article)>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
+    .replace(/<(?:br|hr)\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  const cleaned = decodeHtmlEntities(body)
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
