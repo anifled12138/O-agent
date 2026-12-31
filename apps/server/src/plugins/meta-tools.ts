@@ -10,9 +10,119 @@ import { dispatchRoutedSubagents } from '../subagent-routing.js';
 import type { RunAgentParams } from '@harness/runtime';
 import type { runRealAgentTurn, StreamEvent } from '../agent-runner.js';
 import { BOOTSTRAP_META_TOOL_NAMES, buildBootstrapMetaContracts, executeBootstrapMetaTool } from '../bootstrap-tools.js';
-import { BUNDLE_MANAGER_SERVICE, type BundleDraft, type PluginBundleManager } from '../plugin-bundle.js';
+import { BUNDLE_MANAGER_SERVICE, authorFiles, authorManifest, checkModule, diagnostic, invalid, slots, validated,
+  type BundleDraft, type PluginBundleManager } from '../plugin-bundle.js';
 import type { ChatSession, PlanStep, StoredCheckpoint, StoredMessage } from '../store.js';
 import type { AsyncTaskCoordinator } from './async-tasks.js';
+
+import type { ServerRouteContext } from '../routes/context.js';
+import type { RegisteredPluginSpec } from '../plugin-center.js';
+import { Script } from 'node:vm';
+import { checkPath, scanUi } from './ui-plugin-files.js';
+import { registerTrack8UiPlugins } from './extensions/track8-ui-plugins.js';
+import { installUiBundle } from './ui-plugin-install.js';
+
+// Run the original UI installer through its audit and locking stages. The read-only
+// view stops at the import boundary and has no access to any persistent mutator.
+async function previewUi(manager: PluginBundleManager, kernel: Microkernel, args: Record<string, unknown>, signal?: AbortSignal) {
+  const boundary = new Error('UI validation reached import');
+  const view = new Proxy(manager, {
+    get(target, key) {
+      if (key === 'pluginsRootDir') return target.pluginsRootDir;
+      if (key === 'getBundle') return target.getBundle.bind(target);
+      if (key === 'importBundle') return async () => { throw boundary; };
+      // The installer compensates a rejected first import. There is no write to undo here.
+      if (key === 'deleteBundle') return async () => undefined;
+      throw Error('Unsupported preflight operation ' + String(key));
+    },
+  });
+  try { await installUiBundle(view, kernel, args, true, signal); }
+  catch (error) { if (error === boundary) return; throw error; }
+  throw Error('Missing UI preflight boundary');
+}
+
+async function prepareUi(manager: PluginBundleManager, kernel: Microkernel, args: Record<string, unknown>, signal?: AbortSignal) {
+  const files = authorFiles(args.files);
+  if (args.manifest !== undefined && Object.hasOwn(files, 'plugin.json'))
+    invalid('manifest', 'Supply manifest or files[plugin.json], not both');
+  const manifest = { ...authorManifest(args.manifest ?? files['plugin.json']), apiVersion: 2 as const };
+  delete files['plugin.json'];
+  if (!manifest.uiPanels?.length) invalid('manifest.uiPanels', 'At least one panel is required', slots);
+  for (const [i, panel] of manifest.uiPanels.entries())
+    if (panel.entry && !Object.hasOwn(files, panel.entry))
+      invalid('manifest.uiPanels[' + i + '].entry', 'Missing file ' + panel.entry);
+  const input = { manifest, files };
+  const pkg = { ...input, format: 'o-agent-plugin-bundle/v2' as const, exportedAt: new Date().toISOString() };
+  for (const tool of manifest.tools ?? []) {
+    if (!Object.hasOwn(files, tool.entry)) invalid(tool.entry, 'Missing tool entry');
+    // Match the sandbox worker expression grammar without running the script.
+    try { new Script('"use strict";\n(' + files[tool.entry] + '\n)', { filename: tool.entry }); }
+    catch (e) { invalid(tool.entry, String(e)); }
+  }
+  // Attribute otherwise anonymous installer errors to the exact input file.
+  try { await previewUi(manager, kernel, input, signal); }
+  catch (error) {
+    signal?.throwIfAborted();
+    for (const [name, source] of Object.entries(files)) {
+      try {
+        checkPath(name);
+        if (name.startsWith('ui/')) scanUi(name, source);
+      } catch (cause) { invalid(name, String(cause)); }
+    }
+    throw error;
+  }
+  for (const [name, source] of Object.entries(files)) {
+    signal?.throwIfAborted();
+    if (name === manifest.client?.entry || (name.startsWith('ui/') && /\.m?js$/i.test(name)))
+      await checkModule(name, source);
+  }
+  const preview = manager.previewUpgrade(pkg);
+  if (!preview.compatible) invalid('manifest.engineVersion', String(preview.incompatibleReason));
+  return { input, result: validated(files, preview.requiresApproval ? ['Upgrade requires approval'] : []) };
+}
+
+// Decorate the existing Track 8 spec before PluginCenter.init, preserving its
+// lifecycle, permissions, update handler and installer across disable/re-enable.
+export function registerUiAuthoring(ctx: ServerRouteContext) {
+  const registerSpec = (spec: RegisteredPluginSpec) => ctx.pluginCenter.registerSpec({
+    ...spec,
+    factory() {
+      const plugin = spec.factory();
+      return { ...plugin, setup(kernel, scope) {
+        const register: Microkernel['registerScopedCapability'] = (owner, contract, handler) => {
+          if (contract.name !== 'create_ui_plugin_bundle') return kernel.registerScopedCapability(owner, contract, handler);
+          const schema = contract.inputSchema;
+          const fileSchema = schema.properties!.files;
+          const description = contract.description + ' 支持 Windows 相对路径。dryRun=true 仅校验并返回 normalizedFiles 和 warnings。slot: ' + slots.join(', ');
+          kernel.registerScopedCapability(owner, { ...contract, description, inputSchema: {
+            ...schema, required: ['files'], properties: { ...schema.properties,
+              files: { ...fileSchema, description: fileSchema.description + ' Windows separators and leading ./ are normalized.' },
+              manifest: { type: 'object', description: 'Required unless files contains plugin.json' },
+              dryRun: { type: 'boolean' } },
+          } }, async (args, call) => {
+            try {
+              const { input, result } = await prepareUi(ctx.pluginBundleManager, kernel, args, call.signal);
+              if (args.dryRun) return { output: result, summary: 'UI 插件预检通过，未写入' };
+              return handler(input, call);
+            } catch (error) {
+              call.signal?.throwIfAborted();
+              const output = diagnostic(error);
+              if (args.dryRun) return { output, summary: output.error.message };
+              throw new Error(JSON.stringify(output), { cause: error });
+            }
+          });
+        };
+        return plugin.setup(new Proxy(kernel, { get(target, key) {
+          if (key === 'registerScopedCapability') return register;
+          const value = Reflect.get(target, key);
+          return typeof value === 'function' ? value.bind(target) : value;
+        } }), scope);
+      } };
+    },
+  });
+  registerTrack8UiPlugins({ ...ctx, runtimeKind: ctx.config.runtimeKind,
+    pluginCenter: Object.assign(Object.create(ctx.pluginCenter), { registerSpec }) });
+}
 
 type TurnParams = Parameters<typeof runRealAgentTurn>[0];
 
