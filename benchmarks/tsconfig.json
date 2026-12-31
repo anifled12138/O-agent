@@ -1,4 +1,4 @@
 {
   "extends": "../tsconfig.typecheck.json",
-  "include": ["./*.ts"]
+  "include": ["./*.ts", "./thesis/**/*.ts"]
 }
