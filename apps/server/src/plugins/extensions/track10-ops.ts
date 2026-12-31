@@ -6,6 +6,7 @@ import { OpsError, redact, type DeliveryAttempt, type OpsStore } from '../../sto
 import type { TrackPluginExtensionContext } from './types.js';
 import { Notifier } from '../../ops/notifier.js';
 import type { TriggerService } from '../../ops/webhooks.js';
+import { aiSelfOps } from '../ai-self-ops.js';
 
 type Notice = Parameters<Notifier['notify']>[0];
 
@@ -145,6 +146,12 @@ export class DeliveryQueue {
 }
 
 export function registerTrack10OpsPlugins(ctx: TrackPluginExtensionContext): void {
+  ctx.pluginCenter.registerSpec({
+    id: 'core:ai-self-ops', name: '心跳与能力自修复', category: 'runtime', defaultEnabled: true,
+    description: '管理心跳清单，诊断自定义工具故障，验证补丁或回滚插件包。',
+    tools: ['manage_heartbeat', 'diagnose_capabilities', 'heal_capability'],
+    factory: () => aiSelfOps(ctx),
+  });
   ctx.pluginCenter.registerSpec({
     id: 'core:ops', name: '无人值守触发与通知', category: 'runtime', tools: [], defaultEnabled: true,
     description: '接收签名 Webhook、Telegram 和飞书验证事件，监听工作区文件，按渠道异步通知，最多尝试三次，退避 250/500 毫秒，失败后可手动重放。外部消息作为不可信数据入队。审批链接仅供查看，须在 15 分钟内提交一次允许或拒绝。',
