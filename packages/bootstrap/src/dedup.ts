@@ -13,10 +13,28 @@ type Existing = CapabilityCandidate & {
 
 function tokens(text: string) {
   const words = text.normalize('NFKC').replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase()
-    .match(/[\p{L}\p{N}]+/gu) ?? [];
+    .match(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}])+/gu) ?? [];
   return words.filter(word => !/^(a|an|the|to|for|of|and|with|tool|bootstrapped|l1|v\d+)$/.test(word))
-    .map(word => word.replace(/([a-z])ies$/, '$1y').replace(/([a-z])(?:ing|ed)$/, '$1')
-      .replace(/([a-rt-z])s$/, '$1'));
+    .flatMap(word => {
+      if (/^\p{Script=Han}/u.test(word)) {
+        const chars = Array.from(word);
+        if (chars.length === 1) return chars;
+        const bigrams = [];
+        for (let i = 1; i < chars.length; i++) bigrams.push(chars[i - 1] + chars[i]);
+        return bigrams;
+      }
+      return word.replace(/([a-z])ies$/, '$1y').replace(/([a-z])(?:ing|ed)$/, '$1')
+        .replace(/([a-rt-z])s$/, '$1');
+    });
+}
+
+function hostKey(host: string) {
+  const value = host.trim().toLowerCase();
+  const authority = value.replace(/^https?:\/\//, '').split(/[/?#]/)[0];
+  // Bare hosts may use either HTTP default. Explicit schemes have only one default.
+  const defaultPort = value.startsWith('https://') ? /:443$/
+    : value.startsWith('http://') ? /:80$/ : /:(?:80|443)$/;
+  return authority.replace(defaultPort, '').replace(/\.$/, '');
 }
 
 function features(c: CapabilityCandidate, hosts = c.allowedHosts ?? []) {
@@ -24,7 +42,7 @@ function features(c: CapabilityCandidate, hosts = c.allowedHosts ?? []) {
   const terms = new Set([...name, ...tokens(c.description ?? ''), ...(c.tags ?? []).flatMap(tokens)]);
   const all = new Set(terms);
   for (const host of hosts) {
-    const key = host.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0].replace(/\.$/, '');
+    const key = hostKey(host);
     if (key) all.add('host:' + key);
   }
   return { name, terms, all };
