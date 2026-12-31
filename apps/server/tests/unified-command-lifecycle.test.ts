@@ -6,7 +6,7 @@ import path from 'node:path';
 import { getDefaultHighWaterMark } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MockModelClient } from '@harness/provider';
-import { buildBwrapArgs, detectBwrapAvailable, killProcessTree, terminalIsolation } from '@harness/kernel';
+import { buildBwrapArgs, createTerminalExecutor, detectBwrapAvailable, killProcessTree, terminalIsolation } from '@harness/kernel';
 import { HarnessServerApp } from '../src/app.js';
 import { runVerificationGate } from '@harness/runtime';
 import { notificationBatch, taskNotification } from '../src/task-notification.js';
@@ -37,6 +37,42 @@ async function fixture() {
       workspaceDir, nodeId: 'local', toolCallId: 'command', signal })).output;
   return { app, id, workspaceDir, invoke, coordinator: app.asyncCoordinator, db: app.store.async };
 }
+
+it('uses temporary foreground capture only for a workspace file blocking the log directory', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'command-log-'));
+  cleanup.push(() => fs.rm(dir, { recursive: true, force: true }));
+  const workspaceDir = await fs.mkdtemp(path.join(dir, 'workspace-'));
+  const artifacts = path.join(workspaceDir, '.o-artifacts');
+  await fs.writeFile(artifacts, 'occupied');
+  const execute = createTerminalExecutor(() => ({ sandboxMode: 'host', networkIsolated: false, failClosed: false }));
+  const params = { id: 'proc_test', sessionId: 'test', workspaceDir, stdin: false,
+    command: 'node -e "process.stdout.write(\'captured\')"', logRelPath: '.o-artifacts/proc_test.txt' };
+  const foreground = () => execute({ ...params, previewChars: 'captured'.length });
+
+  // Force the POSIX failure on Windows too, leaving parent resolution untouched.
+  const target = path.join(await fs.realpath(workspaceDir), params.logRelPath);
+  const realpath = fs.realpath;
+  const blocked = Object.assign(new Error('not a directory'), { code: 'ENOTDIR' });
+  const spy = vi.spyOn(fs, 'realpath').mockImplementation(async (file, options) => {
+    if (file === target) throw blocked;
+    return realpath(file, options);
+  });
+  await expect(execute(params)).rejects.toBe(blocked);
+  const cmd = await foreground();
+  expect(await cmd.handle.completion).toMatchObject({ exitCode: 0 });
+  expect(cmd.preview.stdout).toBe('captured');
+  expect(await cmd.foreground()).toEqual({ stdout: 'captured', stderr: '' });
+  await expect(fs.stat(path.dirname(cmd.temporaryLog!))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await fs.readFile(artifacts, 'utf8')).toBe('occupied');
+
+  await fs.unlink(artifacts);
+  const outside = await fs.mkdtemp(path.join(dir, 'outside-'));
+  await fs.symlink(outside, artifacts, process.platform === 'win32' ? 'junction' : 'dir');
+  await expect(foreground()).rejects.toThrow(/符号链接越界/);
+  spy.mockRestore();
+  await expect(foreground()).rejects.toThrow(/符号链接越界/);
+  expect(await fs.readdir(outside)).toEqual([]);
+});
 
 // A working bwrap sandbox need not mount the runner's Node installation under /opt.
 const forever = process.platform === 'win32'
