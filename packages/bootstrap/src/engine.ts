@@ -19,7 +19,12 @@ import {
   type BrokerViolationEvent,
 } from '@harness/sandbox';
 
+import { parseVerifyContract, verifyCapabilityContract, verifyContractSchema, type CapabilityVerifyContract } from './verify.js';
+
+export type BootstrappedCapability = CapabilityContract & { verifyContract?: CapabilityVerifyContract };
+
 export interface ForgeFragmentInput {
+  verifyContract?: CapabilityVerifyContract;
   id?: string;
   name: string;
   description: string;
@@ -63,7 +68,7 @@ const DEFAULT_L1_PERMISSIONS: PermissionManifest = {
  *     -> L3 Release (Declarative PermissionManifest + Zero-Trust Resource Broker + 2PC Atomic Hot-Swap)
  */
 export class BootstrapEngine {
-  private readonly contracts = new Map<string, CapabilityContract>();
+  private readonly contracts = new Map<string, BootstrappedCapability>();
   private readonly evidenceByCap = new Map<string, EvidenceSample[]>();
   private readonly l1Scopes = new Map<string, Scope>();
   private readonly replayReports = new Map<string, ReplayVerificationReport[]>();
@@ -74,11 +79,11 @@ export class BootstrapEngine {
     private readonly secretStore: ReadonlyMap<string, string> = new Map(),
   ) {}
 
-  listContracts(): CapabilityContract[] {
+  listContracts(): BootstrappedCapability[] {
     return Array.from(this.contracts.values());
   }
 
-  getContract(idOrName: string): CapabilityContract | undefined {
+  getContract(idOrName: string): BootstrappedCapability | undefined {
     const direct = this.contracts.get(idOrName);
     if (direct) return direct;
     for (const c of this.contracts.values()) {
@@ -103,7 +108,7 @@ export class BootstrapEngine {
    * Stage 1: Forge & mount an L1 Ephemeral Pure-Function Fragment inside a disposable Scope.
    */
   async forgeL1Fragment(input: ForgeFragmentInput): Promise<{
-    contract: CapabilityContract;
+    contract: BootstrappedCapability;
     evidence: EvidenceSample[];
     scope: Scope;
   }> {
@@ -148,7 +153,9 @@ export class BootstrapEngine {
       });
     }
 
-    const contract: CapabilityContract = {
+    const verifyContract = input.verifyContract === undefined ? undefined : parseVerifyContract(input.verifyContract);
+    const contract: BootstrappedCapability = {
+      verifyContract,
       id,
       name: input.name,
       version: '0.1.0-l1',
@@ -167,6 +174,11 @@ export class BootstrapEngine {
       createdAt: now,
       updatedAt: now,
     };
+
+    if (verifyContract) {
+      const report = await verifyCapabilityContract({ ...contract, sourceCode: input.sourceCode }, verifyContract);
+      if (!report.ok) throw Error(report.status);
+    }
 
     // Dispose any prior L1 scope for the same ID before mounting new ephemeral scope
     const prevScope = this.l1Scopes.get(id);
@@ -335,7 +347,7 @@ export class BootstrapEngine {
     enableReplayGate?: boolean;
     taskId?: string;
   }): Promise<{
-    contract: CapabilityContract;
+    contract: BootstrappedCapability;
     replayReport: ReplayVerificationReport;
     hotSwap: HotSwapRecord;
   }> {
@@ -367,7 +379,7 @@ export class BootstrapEngine {
 
     const versionNum = Number(existing.version.split('.')[1] ?? 0) + 1;
     const now = new Date().toISOString();
-    const capsuleContract: CapabilityContract = {
+    const capsuleContract: BootstrappedCapability = {
       ...existing,
       version: `1.${versionNum}.0-l2`,
       tier: 'L2_CAPSULE',
@@ -384,6 +396,11 @@ export class BootstrapEngine {
       evidenceCount: evidence.length,
       updatedAt: now,
     };
+
+    if (capsuleContract.verifyContract) {
+      const report = await verifyCapabilityContract({ ...capsuleContract, sourceCode }, capsuleContract.verifyContract);
+      if (!report.ok) throw Error(report.status);
+    }
 
     const hotSwap = await this.kernel.hotSwapCapability({
       taskId: params.taskId,
@@ -427,7 +444,7 @@ export class BootstrapEngine {
    * Zero-Trust HostResourceBroker enforcement, explicit approval gate, and 2PC Atomic Hot-Swap.
    */
   async promoteToRelease(input: PromoteReleaseInput): Promise<{
-    contract: CapabilityContract;
+    contract: BootstrappedCapability;
     hotSwap: HotSwapRecord;
   }> {
     const existing = this.contracts.get(input.capabilityId);
@@ -448,7 +465,7 @@ export class BootstrapEngine {
 
     const version = input.version ?? `2.${Date.now().toString(36).slice(-3)}.0`;
     const now = new Date().toISOString();
-    const releaseContract: CapabilityContract = {
+    const releaseContract: BootstrappedCapability = {
       ...existing,
       version,
       tier: 'L3_RELEASE',
@@ -472,6 +489,11 @@ export class BootstrapEngine {
     if (!input.approved) {
       this.contracts.set(releaseContract.id, releaseContract);
       throw new Error(`L3 Release "${releaseContract.name}" requires explicit user permission approval`);
+    }
+
+    if (releaseContract.verifyContract) {
+      const report = await verifyCapabilityContract({ ...releaseContract, sourceCode }, releaseContract.verifyContract);
+      if (!report.ok) throw Error(report.status);
     }
 
     const hotSwap = await this.kernel.hotSwapCapability({
@@ -588,7 +610,7 @@ export class BootstrapEngine {
             digest: computeDigest({ id: 'meta.cap_forge_l1', v: '2.0.0' }),
             runtimeScope: 'portable',
             effectClass: 'idempotent',
-            description: 'Author, statically audit, test, and mount an L1 pure-function capability.',
+            description: 'Author, statically audit, test, and mount an L1 pure-function capability. Supply verifyContract with smoke and rejection cases and a permission ceiling.',
             tags: ['meta', 'bootstrap'],
             inputSchema: {
               type: 'object',
@@ -597,6 +619,7 @@ export class BootstrapEngine {
                 description: { type: 'string' },
                 sourceCode: { type: 'string' },
                 sampleInput: { type: 'object' },
+                verifyContract: verifyContractSchema,
               },
               required: ['name', 'description', 'sourceCode', 'sampleInput'],
             },
@@ -614,6 +637,7 @@ export class BootstrapEngine {
               sourceCode: String(args.sourceCode),
               inputSchema: { type: 'object' },
               outputSchema: { type: 'object' },
+              verifyContract: args.verifyContract as CapabilityVerifyContract | undefined,
               sampleInputs: [{ input: (args.sampleInput as Record<string, unknown>) ?? {} }],
               taskId: ctx.taskId,
             });
