@@ -56,7 +56,7 @@ export async function requestHop(url: URL, host: string, init: FetchOptions, sig
     headers.delete(key);
   }
   headers.set('host', url.host);
-  headers.set('accept-encoding', 'gzip, br');
+  headers.set('accept-encoding', 'gzip, deflate, br');
   if (init.body !== undefined) {
     if (typeof init.body !== 'string') throw new Error('Expected a string request body');
     headers.set('content-length', String(Buffer.byteLength(init.body)));

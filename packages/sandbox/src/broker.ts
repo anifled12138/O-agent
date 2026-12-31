@@ -1,5 +1,6 @@
 import { pipeline } from 'node:stream/promises';
-import { createBrotliDecompress, createGunzip } from 'node:zlib';
+import { MIMEType } from 'node:util';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { isPrivateIp, requestHop, type FetchOptions } from './https.js';
 import net from 'node:net';
 import { promises as fs } from 'node:fs';
@@ -19,6 +20,19 @@ export { isPrivateIp };
 
 // WHATWG Fetch HTTP-redirect fetch step 4 bounds even chains of unique URLs.
 const maxRedirects = 20;
+
+function responseDecoder(contentType?: string) {
+  if (contentType) {
+    try {
+      const charset = new MIMEType(contentType).params.get('charset');
+      if (charset) return new TextDecoder(charset);
+    } catch (error) {
+      // Malformed media types and unsupported charset labels use the UTF-8 default.
+      if (!(error instanceof TypeError || error instanceof RangeError)) throw error;
+    }
+  }
+  return new TextDecoder('utf-8');
+}
 
 /**
  * Zero-Trust Host Resource Broker.
@@ -75,25 +89,33 @@ export class HostResourceBroker {
       this.deny(resource, relPath, `Capability has no ${resource} grants in manifest`);
     }
     if (relPath.includes('\0')) this.deny(resource, relPath, 'Null bytes are not permitted in paths');
-    const workspaceAbs = await fs.realpath(path.resolve(this.workspaceRoot));
     // The kernel resolves existing links and checks the nearest ancestor for new files.
+    let workspaceAbs: string;
     let realCandidate: string;
     try {
+      workspaceAbs = await fs.realpath(path.resolve(this.workspaceRoot));
       realCandidate = await safeResolveReal(workspaceAbs, relPath);
     } catch {
       // Native filesystem errors can include absolute host paths.
       this.deny(resource, relPath, 'Path could not be resolved safely within the workspace');
     }
 
-    const permitted = allowedRoots.some((allowed) => {
-      const allowedAbs = path.resolve(workspaceAbs, allowed);
-      const relative = path.relative(allowedAbs, realCandidate);
-      return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
-    });
-    if (!permitted) {
-      this.deny(resource, relPath, `Path "${relPath}" is outside granted manifest prefixes`);
+    for (const allowed of allowedRoots) {
+      if (typeof allowed !== 'string' || !allowed || allowed.includes('\0')) continue;
+      let allowedReal: string;
+      try {
+        allowedReal = await safeResolveReal(workspaceAbs, allowed);
+      } catch {
+        // An unresolvable or escaping prefix grants no access.
+        continue;
+      }
+      // Native path.relative compares paths case-insensitively on Windows.
+      const relative = path.relative(allowedReal, realCandidate);
+      if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
+        return realCandidate;
+      }
     }
-    return realCandidate;
+    this.deny(resource, relPath, `Path "${relPath}" is outside granted manifest prefixes`);
   }
 
   async readFile(relPath: string): Promise<string> {
@@ -166,7 +188,7 @@ export class HostResourceBroker {
           continue;
         }
 
-        const decoder = new TextDecoder();
+        const decoder = responseDecoder(res.headers['content-type']);
         let body = '';
         let totalBytes = 0;
         const consume = async (chunks: AsyncIterable<Buffer>) => {
@@ -179,12 +201,13 @@ export class HostResourceBroker {
             body += decoder.decode(chunk, { stream: true });
           }
         };
-        const encoding = res.headers['content-encoding']?.toLowerCase();
+        const encoding = res.headers['content-encoding']?.trim().toLowerCase();
         if (method === 'HEAD' || [204, 205, 304].includes(status)) res.destroy();
         else if (!encoding || encoding === 'identity') await pipeline(res, consume, { signal });
-        else if (encoding === 'gzip' || encoding === 'br') {
-          await pipeline(res, encoding === 'gzip' ? createGunzip() : createBrotliDecompress(), consume, { signal });
-        } else {
+        else if (encoding === 'gzip' || encoding === 'x-gzip') await pipeline(res, createGunzip(), consume, { signal });
+        else if (encoding === 'deflate') await pipeline(res, createInflate(), consume, { signal });
+        else if (encoding === 'br') await pipeline(res, createBrotliDecompress(), consume, { signal });
+        else {
           res.destroy();
           this.deny('http.fetch', url.href, 'Unsupported Content-Encoding');
         }
