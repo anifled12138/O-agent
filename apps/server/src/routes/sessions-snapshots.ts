@@ -2,11 +2,108 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import type { Hono } from 'hono';
 import { newId } from '@harness/protocol';
-import { captureWorkspaceSnapshot, restoreWorkspaceSnapshot } from '@harness/dag';
-import type { ChatSession } from '../store.js';
+import {
+  captureWorkspaceSnapshot, manifestHash, restoreWorkspaceSnapshot, rollbackSelectedPaths,
+  workspaceCAS, type WorkspaceManifest,
+} from '@harness/dag';
+import type { ChatSession, StoredCheckpoint } from '../store.js';
 import type { ServerRouteContext } from './context.js';
 
+function checkpointManifest(ckpt: StoredCheckpoint): WorkspaceManifest | undefined {
+  // Agent checkpoints store cas: references, while manifests contain bare SHA-256 digests.
+  const files: Record<string, string> = Object.create(null);
+  for (const [name, ref] of Object.entries(ckpt.snapshot)) {
+    if (!name || typeof ref !== 'string') return;
+    const digest = ref.replace(/^cas:/, '');
+    if (!/^[a-f0-9]{64}$/.test(digest)) return;
+    files[name] = digest;
+  }
+  if (manifestHash(files) !== ckpt.workspaceTreeHash) return;
+  return { files, captureStatus: 'complete', skipped: [], workspaceTreeHash: ckpt.workspaceTreeHash };
+}
+
 export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): void {
+  app.get('/api/v2/sessions/:id/checkpoints/:checkpointId/files', async (c) => {
+    const session = ctx.store.getSession(c.req.param('id'));
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    const ckpt = ctx.store.getCheckpoint(c.req.param('checkpointId'));
+    if (!ckpt || ckpt.sessionId !== session.id) return c.json({ error: '检查点不存在' }, 404);
+    if (session.executionNodeId !== ctx.config.runtimeId) return c.json({ error: '仅支持本地工作区' }, 409);
+    const target = checkpointManifest(ckpt);
+    if (!target) return c.json({ error: '检查点不完整或已损坏' }, 409);
+
+    // Resolve first because CAS capture would otherwise create a missing workspace.
+    const root = await fs.realpath(session.workspaceDir);
+    const current = await workspaceCAS().capture(root, true);
+    if (current.captureStatus !== 'complete') return c.json({ error: '工作区快照不完整' }, 409);
+    const names = Object.keys(target.files);
+    const changes = [];
+    for (const path of [...new Set([...names, ...Object.keys(current.files)])].sort()) {
+      if (target.files[path] === current.files[path]) continue;
+      const kind = !target.files[path] ? 'added_since_checkpoint'
+        : !current.files[path] ? 'deleted_since_checkpoint' : 'modified';
+      changes.push({ path, kind });
+    }
+    return c.json({
+      ok: true, checkpointId: ckpt.id, createdAt: ckpt.createdAt,
+      workspaceTreeHash: ckpt.workspaceTreeHash, snapshotFileCount: names.length, changes,
+    });
+  });
+
+  app.post('/api/v2/sessions/:id/checkpoints/:checkpointId/rollback-paths', async (c) => {
+    const id = c.req.param('id');
+    const body = await c.req.json<{ paths?: unknown; force?: unknown }>().catch(() => null);
+    const paths = body?.paths;
+    if (!Array.isArray(paths) || !paths.length || !paths.every(p => typeof p === 'string' && p.trim()) ||
+        (body?.force !== undefined && typeof body.force !== 'boolean')) {
+      return c.json({ error: '请提供非空文件路径列表和可选的布尔值 force' }, 400);
+    }
+    try {
+      return await ctx.runManager.withIdleSession(id, async () => {
+        const session = ctx.store.getSession(id);
+        if (!session) return c.json({ error: '会话不存在' }, 404);
+        if (session.executionNodeId !== ctx.config.runtimeId) return c.json({ error: '仅支持本地工作区' }, 409);
+        ctx.store.runtime.assertReconciled(id);
+        ctx.store.workspace.assertNoRewrite(id);
+        if (session.activeBranchId || ctx.store.runtime.getActiveLease(id))
+          return c.json({ error: '会话正在运行或处于分支隔离状态' }, 409);
+        const ckpt = ctx.store.getCheckpoint(c.req.param('checkpointId'));
+        if (!ckpt || ckpt.sessionId !== session.id) return c.json({ error: '检查点不存在' }, 404);
+        const target = checkpointManifest(ckpt);
+        if (!target) return c.json({ error: '检查点不完整或已损坏' }, 409);
+        const targetSnapshotId = await workspaceCAS().put(Buffer.from(JSON.stringify(target)));
+        let result;
+        try {
+          result = await rollbackSelectedPaths({
+            root: session.workspaceDir, targetSnapshotId, includePaths: paths,
+            baseline: session.lastWorkspaceManifest, preserveUntouched: true, force: body?.force === true,
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (/越界|symlink|Path changed|Expected regular file|Ambiguous Windows selection|Snapshot path case mismatch|Unobserved snapshot path|ENOTDIR|ELOOP/i.test(message))
+            return c.json({ error: message }, 400);
+          throw error;
+        }
+        if (!result.ok && result.status === 'conflict')
+          return c.json({ ...result, error: '所选文件存在外部修改冲突，已拒绝覆盖以保护用户改动' }, 409);
+
+        const postSnap = await captureWorkspaceSnapshot(session.workspaceDir);
+        if (postSnap.captureStatus !== 'complete')
+          return c.json({ ok: false, error: '所选文件已回滚，但工作区快照不完整，未更新基线' }, 500);
+        session.lastWorkspaceManifest = postSnap.manifest;
+        session.updatedAt = new Date().toISOString();
+        ctx.store.withSessionWrite(() => {
+          ctx.store.saveSession(session);
+          if (ctx.store.getSession(id)?.lastWorkspaceManifest?.workspaceTreeHash !== postSnap.manifest.workspaceTreeHash)
+            throw new Error('所选文件已回滚，但工作区基线回读不一致');
+        });
+        return c.json({ checkpointId: ckpt.id, ...result });
+      });
+    } catch (error) {
+      return c.json({ ok: false, error: String(error) }, 409);
+    }
+  });
+
   // Non-destructive Session Fork (tree-structured conversation + workspace branching)
   app.post('/api/v2/sessions/:id/fork', async (c) => {
     const session = ctx.store.getSession(c.req.param('id'));
