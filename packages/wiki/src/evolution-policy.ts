@@ -114,3 +114,23 @@ export function normalizeErrorSignature(errMsg: string): string {
     .replace(/\d+/g, '<n>')
     .trim();
 }
+
+export interface ImmunityEvidence {
+  injectedCount: number;
+  helpedCount: number;
+  counterexampleCount: number;
+  lastCounterexample?: {
+    reason: 'same_signature' | 'mismatch';
+    runId: string;
+    toolName: string;
+    expected: string;
+    observed: string;
+    recordedAt: string;
+  };
+}
+
+export function shouldSuspendImmunity({ counterexampleCount, helpedCount }: ImmunityEvidence) {
+  // Two confirmed post-injection counterexamples establish recurrence. Only suspend
+  // when they outnumber verified fixes, so one transient failure or a tie cannot demote.
+  return counterexampleCount >= 2 && counterexampleCount > helpedCount;
+}

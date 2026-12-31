@@ -4,7 +4,7 @@ import type { KernelPlugin } from '@harness/kernel';
 import { withKnowledge, type RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
 import type { ImmunityCard } from '../store-evolution.js';
-import { commandFamily, editRecoveryAdvice, editRecoveryPaths, normalizeErrorSignature, redactMemory } from '@harness/wiki';
+import { shouldSuspendImmunity, type ImmunityEvidence, commandFamily, editRecoveryAdvice, editRecoveryPaths, normalizeErrorSignature, redactMemory } from '@harness/wiki';
 import { pitfallId } from '../store-memory.js';
 
 export { computeWorkspaceHash } from './project-identity.js';
@@ -18,6 +18,7 @@ function commandOf(toolName: string, args: Record<string, unknown>) {
 }
 
 interface ToolOutput {
+  ok?: boolean;
   backgrounded?: boolean;
   status?: string;
   exitCode?: number;
@@ -51,6 +52,19 @@ interface PendingFailureTrace {
 
 type Hint = { card: ImmunityCard; input: string; counted?: boolean };
 
+// Each delivered hint has at most one outcome. Restore/edit starts a fresh
+// evaluation period while retaining the prior evidence for inspection.
+export function immunityEvidence(store: HarnessStore, cardId: string): ImmunityEvidence {
+  const db = store.memory.db;
+  const counts = db.prepare(`SELECT count(*) AS injectedCount, count(*) FILTER (WHERE helped=1) AS helpedCount,
+    count(evidence) AS counterexampleCount FROM immunity_deliveries WHERE card_id=? AND current=1`).get(cardId)!;
+  const last = db.prepare(`SELECT evidence FROM immunity_deliveries WHERE card_id=? AND current=1
+    AND evidence IS NOT NULL ORDER BY resolved_at DESC, rowid DESC LIMIT 1`).get(cardId);
+  return { injectedCount: Number(counts.injectedCount), helpedCount: Number(counts.helpedCount),
+    counterexampleCount: Number(counts.counterexampleCount),
+    lastCounterexample: last && JSON.parse(String(last.evidence)) };
+}
+
 export function createFailureImmunityPlugin(params: {
   store: HarnessStore;
   hooks: RuntimeHookRegistry;
@@ -58,12 +72,45 @@ export function createFailureImmunityPlugin(params: {
   const { store, hooks } = params;
   const { memory, evolution } = store;
   evolution.bindMemory(memory);
+  const db = memory.db;
+  db.exec(`CREATE TABLE IF NOT EXISTS immunity_deliveries(
+      id TEXT PRIMARY KEY, card_id TEXT NOT NULL, run_id TEXT NOT NULL,
+      current INTEGER NOT NULL DEFAULT 1, helped INTEGER, evidence TEXT, resolved_at TEXT,
+      UNIQUE(card_id,run_id));
+    CREATE TRIGGER IF NOT EXISTS immunity_delivery_delete AFTER DELETE ON immunity_cards BEGIN
+      DELETE FROM immunity_deliveries WHERE card_id=old.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS immunity_delivery_reset AFTER UPDATE ON immunity_cards
+    WHEN (old.status='deprecated' AND new.status='active') OR old.recommended_fix<>new.recommended_fix
+      OR old.avoid_action<>new.avoid_action BEGIN
+      UPDATE immunity_deliveries SET current=0 WHERE card_id=old.id;
+    END;`);
   const recoveredByRun = new Map<string, ImmunityCard[]>();
   const recentFailures = new Map<string, PendingFailureTrace[]>();
   const recentEditsByRun = new Map<string, { workspaceHash: string; path: string }[]>();
   const queued = new Map<string, Map<string, Hint>>();
-  type DeliveredHint = Hint & { editOffset: number };
+  type DeliveredHint = Hint & { editOffset: number; deliveryId: string };
   const delivered = new Map<string, Map<string, DeliveredHint>>();
+
+  function resolveHint(card: ImmunityCard, deliveryId: string, evidence?: ImmunityEvidence['lastCounterexample']) {
+    memory.transaction(() => {
+      const result = db.prepare(`UPDATE immunity_deliveries SET helped=?, evidence=?, resolved_at=?
+        WHERE id=? AND current=1 AND helped IS NULL RETURNING evidence, helped`)
+        .get(Number(!evidence), evidence ? JSON.stringify(evidence) : null, new Date().toISOString(), deliveryId);
+      if (!result) return; // User restored or edited the card after delivery.
+      if (result.helped !== Number(!evidence) || result.evidence !== (evidence ? JSON.stringify(evidence) : null))
+        throw Error('Immunity outcome readback failed');
+      if (!evidence) return memory.recordVerifiedSuccess([pitfallId(card.id)]);
+      const counts = immunityEvidence(store, card.id);
+      if (!shouldSuspendImmunity(counts)) return;
+      evolution.suspend(card);
+      const reason = JSON.stringify({ ...counts, lastCounterexample: evidence });
+      const decision = db.prepare(`UPDATE evolution_decisions SET reason=?
+        WHERE target_id=? AND target_kind='immunity_card' AND action='suspended' AND reversible=1
+        RETURNING reason`).get(reason, card.id);
+      if (decision?.reason !== reason) throw Error('Suspension evidence readback failed');
+    });
+  }
 
   function pathsSince(runId: string, workspaceHash: string, offset: number) {
     const edits = recentEditsByRun.get(runId) ?? [];
@@ -117,7 +164,13 @@ export function createFailureImmunityPlugin(params: {
         beforeModelRequest: ({ runId, messages }) => {
           const hints = queued.get(runId);
           if (!hints) return;
-          const valid = [...hints.values()].filter(hint => current(hint));
+          const valid = memory.transaction(() => [...hints.values()].flatMap(hint => {
+            if (!current(hint)) return [];
+            const deliveryId = newId('hint');
+            const row = db.prepare(`INSERT INTO immunity_deliveries(id,card_id,run_id) VALUES(?,?,?)
+              ON CONFLICT(card_id,run_id) DO NOTHING RETURNING id`).get(deliveryId, hint.card.id, runId);
+            return row ? [{ ...hint, deliveryId }] : [];
+          }));
           queued.delete(runId);
           if (!valid.length) return;
           const lines = valid.map(({ card }) =>
@@ -138,24 +191,33 @@ export function createFailureImmunityPlugin(params: {
           const input = command ?? redactMemory(toolName + '(' + JSON.stringify(toolCall.arguments) + ')');
           const output = ctx.output as ToolOutput | undefined;
           if (ctx.ok && (output?.backgrounded || output?.status === 'running')) return;
-          const effectiveOk = ctx.ok && output?.status !== 'failed' &&
+          const effectiveOk = ctx.ok && output?.ok !== false && output?.status !== 'failed' &&
             !(typeof output?.exitCode === 'number' && output.exitCode !== 0);
           const errorSignature = effectiveOk ? '' : diagnosticSignature(ctx.error, output);
           const now = new Date().toISOString();
 
           const sent = delivered.get(runId);
           for (const [id, hint] of sent ?? []) {
-            if (hint.card.toolName !== toolName || hint.card.workspaceHash !== workspaceHash) continue;
+            if (hint.card.workspaceHash !== workspaceHash) continue;
+            const sameTool = hint.card.toolName === toolName;
+            // A different tool is attributable only when it attempts this exact command.
+            if (!sameTool && !(command && (command === hint.input || command === hint.card.recommendedFix))) continue;
             const card = current(hint);
             if (!card) { sent?.delete(id); continue; }
             const advisedPaths = !card.commandPrefix && input === hint.input
               ? editRecoveryPaths(card.recommendedFix) : undefined;
             const changed = advisedPaths && pathsSince(runId, workspaceHash, hint.editOffset);
             const followed = input === card.recommendedFix || (changed && advisedPaths?.every(path => changed.has(path)));
-            const repeated = input === hint.input || (!command && !!card.errorPattern && errorSignature === card.errorPattern);
-            if (!followed && !repeated) continue;
-            if (!effectiveOk) evolution.suspend(card);
-            else if (followed) memory.recordVerifiedSuccess([pitfallId(id)]);
+            const signatureMatch = !!card.errorPattern &&
+              errorSignature.toLowerCase().includes(card.errorPattern.toLowerCase());
+            const sameFamily = !card.commandPrefix || commandFamily(command) === commandFamily(card.commandPrefix);
+            if (!followed && input !== hint.input && !(signatureMatch && sameFamily)) continue;
+            if (!effectiveOk) resolveHint(card, hint.deliveryId, {
+              reason: sameTool && signatureMatch ? 'same_signature' : 'mismatch',
+              runId, toolName, expected: redactMemory(card.errorPattern),
+              observed: errorSignature || ctx.failureClass || 'execution_error', recordedAt: now,
+            });
+            else if (followed && sameTool) resolveHint(card, hint.deliveryId);
             sent?.delete(id);
           }
 
