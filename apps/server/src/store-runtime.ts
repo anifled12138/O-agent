@@ -147,6 +147,10 @@ export class RuntimeStore implements RuntimePersistencePort {
     this.ensureColumn('turns', 'step_id', 'TEXT');
     this.ensureColumn('turns', 'branch_id', 'TEXT');
     this.ensureColumn('turns', 'superseded_by', 'TEXT');
+    // SQLite implicitly appends rowid to secondary indexes. A reverse range scan
+    // supplies rowid DESC within a session (implicit rowid cannot be named in DDL).
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_turns_visible_checkpoint ON turns(session_id)
+      WHERE role = 'guidance' AND superseded_by IS NULL AND id GLOB 'context_checkpoint_*'`);
     this.ensureColumn('tool_invocations', 'step_id', 'TEXT');
     this.ensureColumn('tool_invocations', 'branch_id', 'TEXT');
     this.ensureColumn('runs', 'generation_json', 'TEXT');
@@ -246,6 +250,33 @@ export class RuntimeStore implements RuntimePersistencePort {
         turn.finishReason ?? null,
         turn.createdAt,
       );
+  }
+
+  getTurnById(sessionId: string, turnId: string): TurnRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM turns WHERE session_id = ? AND id = ?').get(sessionId, turnId);
+    return row ? this.mapTurn(row) : undefined;
+  }
+
+  readContextWindow(sessionId: string, options: { visibleBoundaryRowid?: number; branchId?: string | null } = {}) {
+    const boundary = options.visibleBoundaryRowid ?? 1; // SQLite assigns positive rowids starting at one.
+    const branch = options.branchId ?? 'main';
+    const rows = this.db.prepare(`
+      WITH latest_checkpoint AS (
+        SELECT rowid AS pos FROM turns INDEXED BY idx_turns_visible_checkpoint
+        WHERE session_id = ? AND role = 'guidance' AND superseded_by IS NULL
+          AND id GLOB 'context_checkpoint_*' AND rowid >= ? AND (branch_id IS NULL OR branch_id = ?)
+        ORDER BY rowid DESC LIMIT 1
+      )
+      SELECT rowid AS pos, * FROM turns INDEXED BY idx_turns_session_rowid
+      WHERE session_id = ? AND rowid >= COALESCE((SELECT pos FROM latest_checkpoint), ?)
+        AND superseded_by IS NULL AND (branch_id IS NULL OR branch_id = ?)
+      ORDER BY rowid
+    `).all(sessionId, boundary, branch, sessionId, boundary, branch);
+    const first = rows[0];
+    const checkpointRowid = first?.role === 'guidance' && String(first.id).startsWith('context_checkpoint_')
+      ? Number(first.pos) : null;
+    return { turns: rows.map(row => this.mapTurn(row)), checkpointRowid,
+      coveredUpToRowid: checkpointRowid ?? boundary - 1 };
   }
 
   hasHiddenTurns(sessionId: string): boolean {

@@ -232,6 +232,7 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
         }
         return compactSessionContext({
           ...options, store: ctx.store, service, session, messages: ctx.store.listMessages(id),
+          workspaceDir: session.executionNodeId === ctx.config.runtimeId ? session.workspaceDir : undefined,
           modelClient, taskState: ctx.store.runtime.getLatestRun(id)?.taskState, signal: c.req.raw.signal,
         });
       });

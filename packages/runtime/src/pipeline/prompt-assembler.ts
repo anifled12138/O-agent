@@ -91,7 +91,8 @@ export function startConversation({ params, runRecord: { id: runId }, branchId, 
   if (params.priorMessages) {
     baseHistory = params.priorMessages;
   } else if (params.persistence) {
-    const priorTurns = params.persistence.listTurnsBySession(params.sessionId, -1);
+    const priorTurns = params.persistence.readContextWindow?.(params.sessionId, { branchId }).turns
+      ?? params.persistence.listTurnsBySession(params.sessionId, -1);
     baseHistory = hydrateTurnsToMessages(priorTurns);
   }
 

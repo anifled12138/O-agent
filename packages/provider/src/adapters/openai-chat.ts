@@ -1,7 +1,7 @@
 import type { CapabilityContract, ChatMessage, ModelUsage } from '@harness/protocol';
 import { parseJsonArgs } from './tool-arguments.js';
 import { applyGeneration } from '../policy.js';
-import { fetchWithRetry, ProviderHttpError } from './retry-policy.js';
+import { transportAttempts, fetchWithRetry, ProviderHttpError } from './retry-policy.js';
 import { errorDetail, events } from './sse.js';
 import type { CompletionRequest, CompletionResponse, ProviderConfig, StreamCallbacks } from './types.js';
 
@@ -143,7 +143,7 @@ function detectRejectedOptionalField(err: ProviderHttpError, payload: Record<str
   return null;
 }
 
-export async function sendOpenAI(config: ProviderConfig, url: string, body: Record<string, unknown>, signal?: AbortSignal) {
+export async function sendOpenAI(config: ProviderConfig, url: string, body: Record<string, unknown>, signal?: AbortSignal, purpose?: CompletionRequest['purpose']) {
   const endpointKey = `${url}::${config.model}`;
   const payload: Record<string, unknown> = { ...body };
   const knownUnsupported = unsupportedFieldsByEndpoint.get(endpointKey);
@@ -163,7 +163,7 @@ export async function sendOpenAI(config: ProviderConfig, url: string, body: Reco
           ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
         },
         body: JSON.stringify(payload),
-      }, signal);
+      }, signal, transportAttempts(purpose));
     } catch (err) {
       if (!(err instanceof ProviderHttpError)) throw err;
       const rejected = detectRejectedOptionalField(err, payload);
@@ -197,8 +197,8 @@ export async function completeChat(
     tools: normalizeOpenAITools(request.tools),
     ...(callbacks && { stream: true, stream_options: { include_usage: true } }),
   };
-  applyGeneration(body, config, request.maxTokens, request.effort);
-  const res = await sendOpenAI(config, url, body, request.signal);
+  applyGeneration(body, config, request.maxTokens, request.effort, request.purpose);
+  const res = await sendOpenAI(config, url, body, request.signal, request.purpose);
   let content = '', reasoning = '', model = config.model;
   let finish = '';
   let usage = openAIUsage();

@@ -29,40 +29,32 @@ export function systemPromptFor(session: ChatSession, store?: HarnessStore): Ses
   };
 }
 
-// Resolve the first retained user turn by ID. SQL counts only visible rows so
-// the store hydrates the suffix without loading compacted tool results into memory.
-export function retainedTurns(store: HarnessStore, session: ChatSession, active: StoredMessage[]) {
+function retainedWindow(store: HarnessStore, session: ChatSession, active: StoredMessage[], branchId = session.activeBranchId) {
   const cursor = session.compactedUpToMessageId;
-  const runtime = store.runtime;
-  if (!cursor) return runtime.listTurnsBySession(session.id, -1); // SQLite LIMIT -1 means no limit.
-  if (!active.length) return [];
+  const read = (visibleBoundaryRowid?: number) =>
+    store.runtime.readContextWindow(session.id, { visibleBoundaryRowid, branchId });
+  if (!cursor) return read();
+  const empty = { turns: [], checkpointRowid: null, coveredUpToRowid: 0 };
+  if (!active.length) return empty;
+  // Assistant message IDs differ from audit IDs. Start at the next user, even
+  // for legacy cursors that left the summarized assistant reply in active.
   const db = store.getRawDb();
-  // Prefer the first active user message (which owns the turn ID in `turns`).
-  // If a legacy cursor landed on a user message leaving its assistant reply as active[0],
-  // do NOT drag that already-compacted run's tool turns back into the active window.
-  const firstUser = active.find(m => m.role === 'user');
-  const first = firstUser
-    ? db.prepare('SELECT rowid AS pos FROM turns WHERE session_id=? AND id=?').get(session.id, firstUser.id)
-    : undefined;
-  const boundary = first?.pos ?? (!firstUser ? undefined : db.prepare(
-    'SELECT rowid+1 AS pos FROM turns WHERE session_id=? AND id=?',
-  ).get(session.id, cursor)?.pos);
-  if (boundary !== undefined) {
-    const count = db.prepare('SELECT COUNT(*) AS n FROM turns WHERE session_id=? AND rowid>=? AND superseded_by IS NULL')
-      .get(session.id, boundary);
-    return runtime.listTurnsBySession(session.id, Number(count!.n));
-  }
-  // If only an assistant message remains after a user-message cursor, its run was already summarized.
-  if (!firstUser && active[0].role === 'assistant') {
-    const cursorIsUserTurn = db.prepare(
-      'SELECT 1 FROM turns WHERE session_id=? AND id=? AND role=?',
-    ).get(session.id, cursor, 'user');
-    if (cursorIsUserTurn) return [];
-  }
-  // Imported sessions may have messages without matching audit turns.
-  const anchorTime = (firstUser ?? active[0]).createdAt;
-  return runtime.listTurnsBySession(session.id, -1).filter(t => t.createdAt >= anchorTime);
+  const user = active.find(m => m.role === 'user');
+  const lookup = db.prepare('SELECT rowid AS pos FROM turns WHERE session_id=? AND id=?');
+  const first = user && lookup.get(session.id, user.id);
+  if (first) return read(Number(first.pos));
+  const previous = lookup.get(session.id, cursor);
+  if (previous) return user ? read(Number(previous.pos) + 1) : empty;
+  // Imported messages can lack audit IDs. Resolve their time boundary before loading any payload.
+  const anchor = db.prepare('SELECT MIN(rowid) AS pos FROM turns WHERE session_id=? AND created_at>=?')
+    .get(session.id, (user ?? active[0]).createdAt);
+  return anchor?.pos == null ? empty : read(Number(anchor.pos));
 }
+
+export function retainedTurns(store: HarnessStore, session: ChatSession, active: StoredMessage[]) {
+  return retainedWindow(store, session, active).turns;
+}
+
 function project(messages: StoredMessage[]): ChatMessage[] {
   return messages.map(m => ({
     role: m.role,
@@ -77,23 +69,64 @@ export function estimateSessionContextTokens(
   messages: StoredMessage[],
   service: ContextCompactorService = defaultContextCompactor,
   store?: HarnessStore,
+  branchId = session.activeBranchId,
 ) {
   const start = session.compactedUpToMessageId
     ? messages.findIndex(m => m.id === session.compactedUpToMessageId) + 1 : 0;
   const activeMessages = messages.slice(start);
-  const turns = store ? retainedTurns(store, session, activeMessages) : [];
-  const prompt = turns.length ? hydrateTurnsToMessages(turns) : project(activeMessages);
-  if (turns.length) {
+  const window = store && retainedWindow(store, session, activeMessages, branchId);
+  const turns = window?.turns ?? [];
+  const prompt = hydrateTurnsToMessages(turns);
+  if (window && store && (turns.length || store.runtime.hasHiddenTurns(session.id) || branchId)) {
     const ids = new Set(turns.map(t => t.id));
-    for (const m of activeMessages) {
-      if (m.role === 'user' && !ids.has(m.id)) prompt.push(...project([m]));
+    const missing = activeMessages.filter(m => m.role === 'user' && !ids.has(m.id));
+    if (missing.length) {
+      // Batch ID lookups without fetching old payloads or assuming a SQLite parameter limit.
+      // Exclude both summarized users and those invisible on this branch. Keep the incoming request.
+      const excluded = store.getRawDb().prepare(`
+        SELECT t.id FROM json_each(?) AS candidate CROSS JOIN turns t ON t.id = candidate.value
+        WHERE t.session_id = ? AND (t.rowid <= ? OR t.superseded_by IS NOT NULL
+          OR (t.branch_id IS NOT NULL AND t.branch_id <> ?))
+      `).all(JSON.stringify(missing.map(m => m.id)), session.id, window.coveredUpToRowid, branchId ?? 'main');
+      const covered = new Set(excluded.map(row => row.id));
+      for (const m of missing) {
+        if (!covered.has(m.id)) prompt.push(...project([m]));
+      }
     }
+  } else {
+    for (const message of project(activeMessages)) prompt.push(message);
   }
   prompt.unshift({ role: 'system', content: systemPromptFor(session, store).text });
   if (session.compactedSummary && !prompt.some(m => m.content.includes(session.compactedSummary!))) {
     prompt.push({ role: 'user', content: session.compactedSummary });
   }
   return { estimatedTokens: service.estimate(prompt), activeMessages, turns };
+}
+
+function assertEligible(store: HarnessStore, session: ChatSession) {
+  const current = store.getSession(session.id);
+  if (!current || current.activeBranchId || store.runtime.hasHiddenTurns(session.id)
+    || current.compactedUpToMessageId !== session.compactedUpToMessageId
+    || current.compactedSummary !== session.compactedSummary) {
+    throw new Error('会话历史已变更或处于分支隔离状态，无法压缩');
+  }
+  return current;
+}
+
+export function saveVerifiedSummary(store: HarnessStore, session: ChatSession, summary: string, cutoff: StoredMessage) {
+  const saved = store.withSessionWrite(() => {
+    const current = assertEligible(store, session);
+    store.saveCompaction(current.id, summary, cutoff.id);
+    const verified = store.getSession(session.id);
+    if (verified?.compactedSummary !== summary || verified.compactedUpToMessageId !== cutoff.id) {
+      throw new Error('压缩摘要或边界回读不一致');
+    }
+    return verified;
+  });
+  session.compactedSummary = saved.compactedSummary;
+  session.compactedUpToMessageId = saved.compactedUpToMessageId;
+  session.updatedAt = saved.updatedAt;
+  return saved;
 }
 
 export async function compactSessionContext(params: CompactionOptions & {
@@ -103,6 +136,8 @@ export async function compactSessionContext(params: CompactionOptions & {
   messages: StoredMessage[];
   modelClient: ModelClient;
   taskState?: TaskState;
+  /** Only a host that owns the workspace can write fallback artifacts. */
+  workspaceDir?: string;
   signal?: AbortSignal;
   /** For automatic pre-turn checks, count the incoming request but never summarize it. */
   incoming?: StoredMessage;
@@ -131,17 +166,9 @@ export async function compactSessionContext(params: CompactionOptions & {
   }
   const cutoff = activeMessages[activeMessages.length - keep - 1];
   if (!cutoff) return unchanged;
-  const assertEligible = () => {
-    const current = store.getSession(session.id);
-    if (!current || current.activeBranchId || store.runtime.hasHiddenTurns(session.id)
-      || current.compactedUpToMessageId !== session.compactedUpToMessageId
-      || current.compactedSummary !== session.compactedSummary) {
-      throw new Error('会话历史已变更或处于分支隔离状态，无法压缩');
-    }
-    return current;
-  };
-  assertEligible();
+  assertEligible(store, session);
   const result = await service.compact({
+    sessionId: session.id, workspaceDir: params.workspaceDir,
     messages: project(activeMessages), modelClient, contextWindow, compressAt: percent,
     force: true, keepRecentCount: keep, priorSummary: session.compactedSummary,
     taskState: params.taskState, focus: params.focus, signal: params.signal,
@@ -151,18 +178,7 @@ export async function compactSessionContext(params: CompactionOptions & {
   const summary = result.summary?.trim();
   if (!summary) throw new Error('压缩器未生成有效摘要');
   params.signal?.throwIfAborted();
-  const saved = store.withSessionWrite(() => {
-    const current = assertEligible();
-    store.saveCompaction(current.id, summary, cutoff.id);
-    const verified = store.getSession(session.id);
-    if (verified?.compactedSummary !== summary || verified.compactedUpToMessageId !== cutoff.id) {
-      throw new Error('压缩摘要或边界回读不一致');
-    }
-    return verified;
-  });
-  session.compactedSummary = saved.compactedSummary;
-  session.compactedUpToMessageId = saved.compactedUpToMessageId;
-  session.updatedAt = saved.updatedAt;
+  const saved = saveVerifiedSummary(store, session, summary, cutoff);
   const { estimatedTokens: afterTokens } = estimateSessionContextTokens(
     saved, incoming ? [...messages, incoming] : messages, service, store,
   );

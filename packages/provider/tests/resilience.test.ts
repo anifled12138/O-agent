@@ -1,3 +1,5 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+import { applyGeneration } from '../src/policy.js';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,6 +7,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { fetchProviderModels, HttpModelClient, LEGACY_DEV_MASTER_SECRET, loadOrCreateMasterSecret, ProviderHttpError, SecretVault } from '../src/index.js';
 import { fetchWithRetry, retryDelayMs, transient } from '../src/adapters/retry-policy.js';
 import { nativeCompletion } from '../src/native.js';
+
+vi.mock('node:timers/promises', { spy: true });
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -129,4 +133,58 @@ it('fails closed on unreadable or damaged keys and never overwrites existing dat
     mkdirSync(key);
     expect(() => loadOrCreateMasterSecret(dir)).toThrow(/master key/);
   } finally { cleanup(); }
+});
+
+it.each([
+  ['retry in 30s', 30000], ['try again in 45 seconds', 45000],
+  ['{"error":{"retry_after_ms":123}}', 123], ['{"error":{"retry_after":"1.5"}}', 1500],
+  ['{"retry_after":2}', 2000], ['{"retry_after":-1}', undefined],
+  ['retry in -1s', undefined], ['{"retry_after":"NaN"}', undefined],
+] as const)('reads provider delay from %s', async (body, delay) => {
+  expect((await ProviderHttpError.fromResponse(new Response(body, { status: 429 }))).retryAfterMs).toBe(delay);
+});
+
+const busy = () => Response.json({ error: { code: 'rate_limit_exceeded',
+  message: 'Inference rate limit reached for this user; retry after 60 seconds' } }, { status: 429 });
+
+it('waits for the full body-only deadline before sending again', async () => {
+  const send = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(busy()).mockResolvedValueOnce(new Response('ready'));
+  vi.mocked(sleep).mockClear().mockImplementationOnce(async delay => {
+    expect(delay).toBe(60000);
+    expect(send).toHaveBeenCalledOnce();
+  });
+  expect(await (await fetchWithRetry(config.baseUrl, {})).text()).toBe('ready');
+  expect(sleep).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it('cancels the body-only retry wait without another fetch', async () => {
+  const controller = new AbortController();
+  const send = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(busy());
+  const pending = fetchWithRetry(config.baseUrl, {}, controller.signal);
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort(new Error('stop waiting'));
+  await expect(pending).rejects.toThrow('stop waiting');
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it('uses verified effort tiers for fast purposes and preserves configured agent effort', () => {
+  for (const [model, minimum] of [['gpt-5.1', 'none'], ['gpt-5', 'minimal'], ['o3', 'low']]) {
+    for (const purpose of [undefined, 'agent', 'compaction', 'distillation'] as const) {
+      const body: Record<string, unknown> = {};
+      applyGeneration(body, { ...config, kind: 'openai', model, effort: 'high' }, undefined, 'high', purpose);
+      expect(body.reasoning_effort).toBe(!purpose || purpose === 'agent' ? 'high' : minimum);
+    }
+  }
+  const body = {};
+  applyGeneration(body, { ...config, kind: 'openai-compatible', model: 'unknown', effort: 'high' },
+    undefined, 'high', 'compaction');
+  expect(body).not.toHaveProperty('reasoning_effort');
+});
+
+it('allows immediate local compaction fallback on a rate limit', async () => {
+  const send = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(busy());
+  await expect(new HttpModelClient(config).streamComplete({ ...input, purpose: 'compaction' }, {}))
+    .rejects.toMatchObject({ status: 429, retryAfterMs: 60000 });
+  expect(send).toHaveBeenCalledOnce();
 });

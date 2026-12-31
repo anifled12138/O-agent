@@ -115,7 +115,7 @@ export async function nativeCompletion(config: ProviderConfig, request: Completi
       encodeURIComponent(config.model.replace(/^models\//, '')) + method
     : base.replace(/\/(v1|api|api\/chat)$/, '') + '/api/chat';
   const body = gemini ? geminiBody(config, request) : ollamaBody(config, request, !!callbacks);
-  applyGeneration(body, config, request.maxTokens, request.effort);
+  applyGeneration(body, config, request.maxTokens, request.effort, request.purpose);
   const headers = new Headers({ 'Content-Type': 'application/json' });
   if (config.apiKey) headers.set(gemini ? 'x-goog-api-key' : 'Authorization', (gemini ? '' : 'Bearer ') + config.apiKey);
   const response = await send(url, { method: 'POST', headers, body: JSON.stringify(body) }, request.signal);

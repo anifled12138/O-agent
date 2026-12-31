@@ -1,4 +1,4 @@
-import type { ModelOption, ProviderConfig, ProviderKind } from './client.js';
+import type { CompletionPurpose, ModelOption, ProviderConfig, ProviderKind } from './client.js';
 
 export interface ModelLimits {
   native?: number;
@@ -161,7 +161,7 @@ function legacyThinkingBudget(config: ProviderConfig, effort: string, capacity: 
   return Math.max(minimum, Math.floor(usable * tier / 3));
 }
 
-export function applyGeneration(body: Record<string, unknown>, config: ProviderConfig, requested?: number, selected?: string) {
+export function applyGeneration(body: Record<string, unknown>, config: ProviderConfig, requested?: number, selected?: string, purpose?: CompletionPurpose) {
   const max = config.kind === 'anthropic'
     ? positive(requested) ?? positive(config.maxTokens) ?? Infinity
     : Math.min(positive(requested) ?? Infinity, positive(config.maxTokens) ?? Infinity);
@@ -176,7 +176,10 @@ export function applyGeneration(body: Record<string, unknown>, config: ProviderC
   if (modern) delete body.temperature;
   const known = catalog(config.kind, config.model);
   const limits = { ...known, ...config.limits };
-  const effort = config.effort === 'auto' ? resolveAutoEffort(limits, selected) : config.effort;
+  const fast = purpose === 'compaction' || purpose === 'distillation';
+  const effort = fast
+    ? ['off', 'none', 'minimal', 'low'].find(level => allowsEffort(limits, level))
+    : config.effort === 'auto' ? resolveAutoEffort(limits, selected) : config.effort;
   if (!effort || !allowsEffort(limits, effort)) return;
   const mode = limits.thinkingMode;
   const capacity = Math.min(max, positive(body.max_tokens) ?? Infinity, positive(limits.output) ?? Infinity);

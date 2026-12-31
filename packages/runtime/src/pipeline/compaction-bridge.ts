@@ -34,6 +34,7 @@ export function createCompactionBridge(
     const result = await service.compact({
       ...options, messages, tools, observation, effort, estimateInput, modelClient: params.modelClient,
       contextWindow, compressAt: percent, force: !!options, localOnly: options?.localOnly ?? false,
+      closedHistory: options && !overflow && messages.at(-1)?.toolCalls?.length ? params.priorMessages : undefined,
       promptCacheKey: cacheKey(params.sessionId, anchor),
       remainingTokens: limit === undefined ? undefined : limit - budgetTracker.usage.totalTokens,
       onUsage: usage => budgetTracker.recordModelRequest(usage),
@@ -67,7 +68,11 @@ export function createCompactionBridge(
           id, runId, sessionId: params.sessionId, stepIndex, stepId: ctx.getActiveStepId(), branchId,
           role: 'guidance', content, createdAt: new Date().toISOString(),
         });
-        if (!params.persistence.listTurnsByRun(runId).some(t => t.id === id && t.content === content))
+        const verified = params.persistence.getTurnById
+          ? params.persistence.getTurnById(params.sessionId, id)
+          : params.persistence.listTurnsByRun(runId).find(t => t.id === id);
+        if (verified?.runId !== runId || verified.sessionId !== params.sessionId || verified.id !== id ||
+            verified.content !== content || verified.role !== 'guidance')
           throw new Error('Compaction checkpoint readback failed');
       }
       conversation.anchor = id;
