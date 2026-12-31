@@ -99,7 +99,11 @@ export class SteeringQueue {
     if (this.inbox) throw new Error('Inbox does not support interrupt');
     const priority = (this.listUserPending(sessionId)[0]?.priority ?? 0) + 1;
     const item = input.existingSteerId !== undefined
-      ? this.update(sessionId, input.existingSteerId, { mode: 'follow_up', expectedRevision: input.expectedRevision })
+      ? this.update(sessionId, input.existingSteerId, {
+          mode: 'follow_up',
+          expectedRevision: input.expectedRevision,
+          ...(input.content !== undefined ? { content: input.content } : {}),
+        })
       : this.enqueue({ sessionId, mode: 'follow_up', content: input.content ?? '' });
     item.priority = priority;
     return item;
