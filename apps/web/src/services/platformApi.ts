@@ -231,6 +231,8 @@ export interface SaveInboundTriggerInput {
 }
 
 export interface V5Diagnostics {
+  storage?: { journalMode: string; pageSizeBytes: number; pageCount: number; estimatedBytes: number; walActive: boolean };
+  goalPromises?: { active: number; healthy: number; degraded: number };
   activeRuns?: { total: number; staleCount: number; staleRunIds: string[] };
   evolutionInboxPending: number;
   immunityCards: { active: number; candidate: number; deprecated: number };

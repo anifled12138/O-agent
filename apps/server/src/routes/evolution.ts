@@ -1,4 +1,8 @@
 import type { Hono } from 'hono';
+import { evaluateCandidateExperience } from '@harness/eval';
+import { applyCounterfactualVerdict } from '@harness/wiki';
+import type { ImmunityCard } from '../store-evolution.js';
+import { pitfallId } from '../store-memory.js';
 import { newId } from '@harness/protocol';
 import type { ExperienceNote } from '../store.js';
 import { computeWorkspaceHash, resolveProjectIdentity } from '../plugins/project-identity.js';
@@ -222,6 +226,51 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
     });
   });
 
+  function setCardStatus(card: ImmunityCard, status: ImmunityCard['status']) {
+    card.status = status;
+    if (status === 'active') {
+      card.confidence = Math.max(card.confidence, 0.8);
+      card.expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    }
+  }
+
+  app.post('/api/v2/immunity/:id/counterfactual', async c => {
+    const body: unknown = await c.req.json().catch(() => null);
+    return ctx.store.memory.transaction(() => {
+      const card = evolution.getImmunityCard(c.req.param('id'));
+      if (!card) return c.json({ error: '免疫卡片不存在' }, 404);
+      if (ctx.store.memory.item(card.id)?.status === 'pending') {
+        return c.json({ error: '请在演化收件箱审核或编辑候选' }, 409);
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body) ||
+          !('pairs' in body) || !Array.isArray(body.pairs)) {
+        return c.json({ error: '请提供包含 pairs 数组的 JSON 对象' }, 400);
+      }
+      let report;
+      try {
+        report = evaluateCandidateExperience(card.id, body.pairs);
+      } catch {
+        return c.json({ error: '反事实评估数据无效或包含敏感信息' }, 400);
+      }
+      // Deprecated cards require explicit restoration, like archived wiki memories.
+      const status = applyCounterfactualVerdict(
+        card.status === 'deprecated' ? 'archived' : card.status, report.decision);
+      setCardStatus(card, status === 'archived' ? 'deprecated' : status);
+      card.updatedAt = new Date().toISOString();
+      // Flush pending index changes before the SQLite upsert can enqueue the same ID again.
+      const memoryId = pitfallId(card.id);
+      ctx.store.memory.get(memoryId);
+      evolution.saveImmunityCard(card);
+      const saved = evolution.getImmunityCard(card.id);
+      if (ctx.store.memory.get(memoryId)?.status !== status ||
+          saved?.status !== card.status || saved.confidence !== card.confidence ||
+          saved.expiresAt !== card.expiresAt || saved.updatedAt !== card.updatedAt) {
+        throw new Error('反事实评估后免疫卡片回读不一致');
+      }
+      return c.json({ ok: true, report, card: saved });
+    });
+  });
+
   app.patch('/api/v2/immunity/:id', async (c) => {
     const body = (await c.req.json()) as {
       status?: 'candidate' | 'active' | 'deprecated';
@@ -234,11 +283,7 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
       return c.json({ error: '请在演化收件箱审核或编辑候选' }, 409);
     }
     if (body.status && ['candidate', 'active', 'deprecated'].includes(body.status)) {
-      card.status = body.status;
-      if (body.status === 'active') {
-        card.confidence = Math.max(card.confidence, 0.8);
-        card.expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
-      }
+      setCardStatus(card, body.status);
     }
     if (body.recommendedFix !== undefined) card.recommendedFix = body.recommendedFix.trim();
     if (body.avoidAction !== undefined) card.avoidAction = body.avoidAction.trim();
