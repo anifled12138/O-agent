@@ -5,7 +5,7 @@ const value = { type: 'string' } as const;
 const options = {
   json: toggle, jsonl: toggle, 'allow-all': toggle, verify: toggle, approve: toggle, help: toggle,
   'check-only': toggle, standalone: toggle, enable: toggle, disable: toggle, 'dev-on': toggle, 'dev-off': toggle,
-  trust: toggle, untrust: toggle,
+  trust: toggle, untrust: toggle, reconcile: toggle,
   'data-dir': value, url: value, token: value, session: value, resume: value, prompt: value, workspace: value,
   provider: value, model: value, effort: value, limit: value, scope: value, suite: value, in: value, out: value,
   body: value, mode: value, focus: value, name: value, description: value, version: value,
@@ -18,6 +18,7 @@ export type Args = ReturnType<typeof parseCli>;
 export function parseCli(argv: string[]) {
   const { positionals, values: flags } = parseArgs({ args: argv, allowPositionals: true, options });
   const command = positionals.shift() ?? 'help';
+  if (flags.reconcile && command !== 'doctor') throw Error('--reconcile requires doctor');
   for (const [key, value] of Object.entries(flags)) {
     if (typeof value === 'string' && !value.trim() && key !== 'prompt') throw Error('--' + key + ' is empty');
   }

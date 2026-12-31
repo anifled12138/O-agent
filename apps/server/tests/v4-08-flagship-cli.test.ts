@@ -106,6 +106,8 @@ async function mockModel(firstTool?: 'list_files' | 'run_command') {
 }
 
 it('diagnoses a fresh DB and detects an altered event chain and broken SQLite file', async () => {
+  expect(JSON.parse(await cli(['doctor', '--json'], '', 1))).toMatchObject({ dbExists: false, ok: false });
+  database(() => {});
   expect(JSON.parse(await cli(['doctor', '--json']))).toMatchObject({
     dbExists: true, dbOk: true, eventChainValid: true, ok: true, providerCount: 0,
   });
@@ -113,7 +115,7 @@ it('diagnoses a fresh DB and detects an altered event chain and broken SQLite fi
     new EventStore('test', store.createEventJournal()).append({ taskId: 't', kind: 'task.created', payload: {} });
     store.getRawDb().exec("UPDATE events SET digest='bad'");
   });
-  expect(JSON.parse(await cli(['doctor', '--json'], '', 1))).toMatchObject({
+  expect(JSON.parse(await cli(['doctor', '--reconcile', '--json'], '', 1))).toMatchObject({
     dbOk: true, eventChainValid: false, ok: false,
   });
   await writeFile(join(dir, 'harness.db'), 'invalid sqlite file');
