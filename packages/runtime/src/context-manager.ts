@@ -138,6 +138,7 @@ export function hydrateTurnsToMessages(turns: TurnRecord[], users?: Map<string, 
         toolCallId: t.toolCallId,
         toolName: t.toolName,
         content: t.content,
+        reasoning: t.reasoning, attachments: t.attachments, providerMetadata: t.providerMetadata,
       });
       continue;
     }
@@ -149,31 +150,31 @@ export function hydrateTurnsToMessages(turns: TurnRecord[], users?: Map<string, 
     });
   }
 
-  // Ensure every assistant toolCall has a following tool message, and drop orphan tool messages
-  const toolResultIds = new Set(
-    raw.filter((m) => m.role === 'tool' && m.toolCallId).map((m) => m.toolCallId!),
-  );
-  const validCallIds = new Set<string>();
+  // Only the contiguous tool block immediately after an assistant can answer its calls.
   const cleaned: ChatMessage[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const msg = raw[i];
+    if (msg.role === 'tool') continue;
+    if (msg.role !== 'assistant' || !msg.toolCalls?.length) {
+      cleaned.push(msg);
+      continue;
+    }
 
-  for (const msg of raw) {
-    if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
-      const matchedCalls = msg.toolCalls.filter((tc) => toolResultIds.has(tc.id));
-      for (const tc of matchedCalls) validCallIds.add(tc.id);
-      if (matchedCalls.length > 0) {
-        cleaned.push({ ...msg, toolCalls: matchedCalls });
-      } else if (msg.content.trim()) {
-        cleaned.push({ role: 'assistant', content: msg.content, reasoning: msg.reasoning });
-      }
-      continue;
+    const pending = new Set(msg.toolCalls.map(call => call.id));
+    const results: ChatMessage[] = [];
+    while (raw[i + 1]?.role === 'tool') {
+      const result = raw[++i];
+      // Consume each ID once, keeping the first result in recorded order.
+      if (result.toolCallId && pending.delete(result.toolCallId)) results.push(result);
     }
-    if (msg.role === 'tool') {
-      if (msg.toolCallId && validCallIds.has(msg.toolCallId)) {
-        cleaned.push(msg);
-      }
-      continue;
+    if (results.length) {
+      const matchedCalls = msg.toolCalls.filter(call => !pending.has(call.id));
+      cleaned.push({ ...msg, toolCalls: matchedCalls });
+      for (const result of results) cleaned.push(result);
+    } else if (msg.content.trim()) {
+      const { toolCalls, ...textOnly } = msg;
+      cleaned.push(textOnly);
     }
-    cleaned.push(msg);
   }
   if (anchor) anchors.set(cleaned, anchor);
   return cleaned;
