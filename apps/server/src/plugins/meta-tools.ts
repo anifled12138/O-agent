@@ -1,3 +1,6 @@
+import type { PluginOperationInput } from '@harness/protocol';
+import type { PluginLifecycleCoordinator } from '../plugin-registry/index.js';
+
 import { makeCoreContract, type CapabilityExecutionContext, type CapabilityExecutionResult,
   type KernelPlugin, type Microkernel, type Scope } from '@harness/kernel';
 import { newId, type CapabilityContract, type ChatMessage, type ModelUsage } from '@harness/protocol';
@@ -517,12 +520,20 @@ function managePluginContract() {
   return makeCoreContract({
     pluginId: 'core:bootstrap', id: 'bootstrap.manage_plugin', name: 'manage_plugin',
     exposure: 'deferred', effectClass: 'compensatable', tags: ['bootstrap', 'meta', 'run-bound'],
-    description: '列出、检查、创建、更新、回滚或启停版本化插件。单脚本提供 name 和 sourceCode，多文件提供完整 manifest 和 files，更新也可只提供 files 补丁。'
+    description: 'Manage system plugins, bundles and client extensions. Read generation before mutations. '
+      + 'Fork copies editable files without host privileges. Override selects a verified bundle. '
+      + 'Deprecate disables, uninstall retains history. No approval or trust grants. '
+      + '列出、检查、创建、更新、回滚或启停版本化插件。单脚本提供 name 和 sourceCode，多文件提供完整 manifest 和 files，更新也可只提供 files 补丁。'
       + '每个工具都要通过 AST 审计和 sampleInput 沙箱试跑，L3 试跑只使用临时目录，无网络和密钥。改写 L2 脚本默认按 L1 执行。升级新增权限需审批，pending_approval 表示尚未生效。',
     inputSchema: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['list', 'inspect', 'create', 'update', 'rollback', 'toggle'] },
+        action: { type: 'string', enum: ['list', 'inspect', 'create', 'update', 'rollback', 'toggle',
+          'health', 'history', 'diff', 'enable', 'disable', 'reload', 'fork', 'override', 'restore_system', 'deprecate', 'uninstall'] },
+        expectedGeneration: { type: 'integer' }, targetVersion: { type: 'string' },
+        fromVersion: { type: 'string' }, toVersion: { type: 'string' },
+        overrideBundleId: { type: 'string' }, forkName: { type: 'string' },
+        sourceFiles: { type: 'object', description: 'UTF-8 source files keyed by relative path' },
         pluginId: { type: 'string', description: '目标插件 ID，单脚本默认 ext.tool.<name>' },
         id: { type: 'string', description: 'pluginId 的别名' },
         version: { type: 'string', description: 'SemVer，创建默认 1.0.0，更新默认递增补丁号，回滚必填历史版本' },
@@ -540,31 +551,43 @@ function managePluginContract() {
   });
 }
 
-async function managePlugin(manager: PluginBundleManager, args: BundleDraft & { action?: string; enabled?: boolean },
+async function managePlugin(manager: PluginBundleManager, registry: PluginLifecycleCoordinator,
+  args: BundleDraft & Partial<Omit<PluginOperationInput, 'action'>> & {
+    action?: string; enabled?: boolean; fromVersion?: string; toVersion?: string;
+  },
   signal?: AbortSignal) {
   const id = args.pluginId ?? args.id ?? '';
+  if (['list', 'inspect', 'health', 'history', 'diff'].includes(args.action ?? '')) await registry.refresh();
   switch (args.action) {
+    case 'health': return { health: registry.require(id).health };
+    case 'history': return { revisions: registry.history(id) };
+    case 'diff': return registry.diff(id, args.fromVersion ?? '', args.toVersion ?? '');
     case 'list':
-      return { bundles: manager.listBundles().map(({ id, name, version, tools, enabled, lifecycleState }) =>
+      return { items: registry.list(), bundles: manager.listBundles().map(({ id, name, version, tools, enabled, lifecycleState }) =>
         ({ id, name, version, tools, enabled, lifecycleState })) };
     case 'inspect': {
       const bundle = manager.getBundle(id);
-      if (!bundle) throw new Error('插件包不存在');
-      return { bundle, summary: manager.lifecycle(id) };
+      return { plugin: registry.require(id), ...(bundle ? { bundle, summary: registry.summary(id) } : {}) };
     }
     case 'create':
     case 'update': {
+      const manifest = args.bundle?.manifest ?? args.manifest;
+      if (args.action === 'create' && (args.tier === 'L3_RELEASE' ||
+          manifest?.tools?.some(t => t.tier === 'L3_RELEASE') || manifest?.uiPanels?.some(p => p.permissions.length)))
+        throw Error('Initial privileged grants require user installation');
       const result = await manager.publishDraft(args.action, args, signal);
       if (result.status !== 'active') return { ok: false, ...result };
       return { ok: true, pluginId: result.bundle.id, version: result.bundle.version, ...result };
     }
-    case 'rollback':
-      if (!args.version) throw new Error('请指定要回滚的版本');
-      return { ok: true, ...await manager.rollback(id, args.version) };
-    case 'toggle':
-      if (typeof args.enabled !== 'boolean') throw new Error('请指定启用状态 enabled');
-      return { ok: true, bundle: await manager.toggleBundle(id, args.enabled) };
-    default: throw new Error('未知的插件操作');
+    default: {
+      if (args.action === 'toggle' && typeof args.enabled !== 'boolean') throw Error('toggle requires enabled');
+      const action = args.action === 'toggle' ? args.enabled ? 'enable' : 'disable' : args.action;
+      const result = await registry.executeOperation(id, { action: action as PluginOperationInput['action'],
+        expectedGeneration: args.expectedGeneration, targetVersion: args.targetVersion ?? args.version,
+        overrideBundleId: args.overrideBundleId, forkName: args.forkName, sourceFiles: args.sourceFiles });
+      const bundle = manager.getBundle(result.plugin.id);
+      return { ok: true, ...result, ...(bundle ? { bundle, summary: registry.summary(bundle.id) } : {}) };
+    }
   }
 }
 
@@ -579,10 +602,11 @@ export const bootstrapPlugin = (): KernelPlugin => ({
       if (ctx.runId || ctx.source) {
         const run = runContexts(kernel).require(ctx);
         if (run.excluded.has('manage_plugin')) throw new Error('当前运行未启用 manage_plugin');
-        if ((run.branchId || run.session.activeBranchId) && args.action !== 'list' && args.action !== 'inspect')
+        if ((run.branchId || run.session.activeBranchId) && !['list', 'inspect', 'health', 'history', 'diff'].includes(String(args.action)))
           throw new Error('探索分支禁止修改全局插件');
       }
-      const output = await managePlugin(manager, args, ctx.signal);
+      const registry = kernel.services.require<PluginLifecycleCoordinator>('plugins.lifecycle');
+      const output = await managePlugin(manager, registry, args, ctx.signal);
       return { output, summary: '插件管理 ' + args.action + ('status' in output ? ' ' + output.status : '') };
     });
   },

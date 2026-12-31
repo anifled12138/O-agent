@@ -1,3 +1,5 @@
+import type { ClientExtensionListResponse, PluginLifecycle, PluginOrigin } from '@harness/protocol';
+import { RegistryError, type PluginLifecycleCoordinator } from '../plugin-registry/index.js';
 import { Hono } from 'hono';
 import type { ServerRouteContext } from './context.js';
 
@@ -60,4 +62,46 @@ export function registerPluginLifecycleRoutes(app: Hono, ctx: ServerRouteContext
     return c.json({ ok: true });
   });
   app.route('/api/v2/plugin-bundles', routes);
+
+  const registry = ctx.kernel.services.require<PluginLifecycleCoordinator>('plugins.lifecycle');
+  // The client service owns trust, renderer reports and serialized updates. Keep calls in process.
+  const clients = async (path = '', enabled?: boolean) => {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (ctx.config.authToken) headers.set('Authorization', 'Bearer ' + ctx.config.authToken);
+    const response = await app.request('/api/v2/client-extensions' + path, { headers,
+      method: enabled === undefined ? 'GET' : 'PUT',
+      body: enabled === undefined ? undefined : JSON.stringify({ enabled }) });
+    if (!response.ok) throw new RegistryError('Client extension request failed: ' + await response.text());
+    return response;
+  };
+  registry.attachClients({
+    list: async () => ((await (await clients()).json()) as ClientExtensionListResponse).extensions,
+    update: async (id, enabled) => { await clients('/' + encodeURIComponent(id) + '/dev', enabled); },
+  });
+  // Route registration must finish before the first in-process request starts.
+  queueMicrotask(() => registry.refresh().catch(error => console.error('Client catalog initialization failed', error)));
+  const api = new Hono();
+  api.onError((err, c) => err instanceof RegistryError
+    ? c.json({ error: err.message, operationId: err.operationId }, err.status)
+    : c.json({ error: err.message }, 400));
+  api.use('/plugin-registry/*', async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    if (c.req.method === 'GET') await registry.refresh();
+    await next();
+  });
+  api.get('/plugin-registry', c => c.json({ items: registry.list({
+    origin: c.req.query('origin') as PluginOrigin, lifecycle: c.req.query('lifecycle') as PluginLifecycle,
+    query: c.req.query('q'),
+  }) }));
+  api.get('/plugin-registry/:id', c => c.json({ plugin: registry.require(c.req.param('id')) }));
+  api.get('/plugin-registry/:id/history', c => c.json({ revisions: registry.history(c.req.param('id')) }));
+  api.get('/plugin-registry/:id/diff', async c => c.json(await registry.diff(c.req.param('id'),
+    c.req.query('from') ?? '', c.req.query('to') ?? '')));
+  api.post('/plugin-registry/:id/operations', async c =>
+    c.json(await registry.executeOperation(c.req.param('id'), await c.req.json())));
+  api.get('/plugin-operations/:operationId', c => {
+    const operation = registry.operation(c.req.param('operationId'));
+    return operation ? c.json({ operation }) : c.json({ error: 'Operation not found' }, 404);
+  });
+  app.route('/api/v2', api);
 }

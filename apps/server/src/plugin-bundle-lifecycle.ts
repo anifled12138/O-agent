@@ -30,6 +30,15 @@ export class BundleLifecycle {
     private readonly notifyChange: (event: PluginBundleChangeEvent) => void,
     drainTimeoutMs?: number,
   ) {
+    // Uninstall retires the selected record but preserves its immutable archive and user data.
+    kernel.provideService(kernel.rootScope, 'plugins.retireBundle', <T>(id: string, version: string, commit: () => T) => {
+      if (this.kernel.getPluginState(id) !== 'unmounted' || this.getEnabledOverrides()[id] !== false ||
+          this.bundles.get(id)?.manifest.version !== version) throw Error('Bundle changed during uninstall');
+      const result = commit();
+      this.bundles.delete(id);
+      this.notifyChange({ kind: 'deleted', pluginId: id });
+      return result;
+    });
     this.archive = new BundleArchive(pluginsRootDir, store.plugins);
     this.runtime = new BundleRuntime(kernel, store, this.bundles, vault, drainTimeoutMs);
   }
@@ -42,6 +51,7 @@ export class BundleLifecycle {
     const cur = this.getEnabledOverrides();
     cur[id] = enabled;
     this.store.setSetting('plugin_bundle_overrides', cur);
+    this.dao.syncSelection(id, enabled);
     if (this.getEnabledOverrides()[id] !== enabled) throw new Error('启用状态保存失败');
   }
 
@@ -190,7 +200,7 @@ export class BundleLifecycle {
     let dependents: string[] = [];
     try {
       if (prior) dependents = await this.runtime.unmount(id);
-      const enabled = original?.enabled ?? true;
+      const enabled = original?.enabled ?? this.getEnabledOverrides()[id] ?? true;
       if (enabled) await this.runtime.mountRecord(rec);
       if (dependents.some(dep => this.kernel.getPluginState(dep) !== 'mounted'))
         throw new Error('下游依赖恢复失败');
@@ -236,22 +246,18 @@ export class BundleLifecycle {
     const row = await this.archive.save(files, manifest);
     if (!preview.compatible) {
       if (!row.isActive) this.dao.atomic(() => this.dao.mark(id, version, 'incompatible', preview.incompatibleReason));
-      await this.archive.trim(id);
       return { status: 'incompatible' as const, preview };
     }
     if (preview.requiresApproval && approveEscalation !== true) {
       this.dao.atomic(() => this.dao.mark(id, version, 'pending_approval'));
-      await this.archive.trim(id);
       return { status: 'pending_approval' as const, preview };
     }
     let bundle: LoadedPluginBundleView;
     try { bundle = await this.switchTo(row); }
     catch (err) {
       if (row.status === 'quarantined') this.dao.mark(id, version, 'quarantined', String(err));
-      await this.archive.trim(id);
       throw err;
     }
-    await this.archive.trim(id);
     return { status: 'active' as const, bundle, summary: this.lifecycle(id) };
   }
 
@@ -280,6 +286,8 @@ export class BundleLifecycle {
 
   async deleteBundle(id: string): Promise<void> {
     if (!this.dao.versions(id).length) return;
+    if (this.dao.bindings().some(b => b.overrideBundleId === id))
+      throw Error('Restore the system implementation before deleting its override');
     const rec = this.bundles.get(id);
     const state = this.kernel.getPluginState(id);
     const dir = this.archive.root(id);
@@ -297,6 +305,8 @@ export class BundleLifecycle {
         delete overrides[id];
         this.store.setSetting('plugin_bundle_overrides', overrides);
         this.dao.removeBundle(id);
+        this.dao.db.prepare('DELETE FROM plugin_bindings WHERE plugin_id=?').run(id);
+        if (this.dao.bindings().some(b => b.id === id)) throw Error('Binding removal failed');
       });
     } catch (err) {
       if (renamed) await fs.rename(moved, dir);

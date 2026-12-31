@@ -8,4 +8,5 @@ export * from './eval.js';
 export * from './ui-plugins.js';
 export * from './client-extensions.js';
 export * from './plugin-lifecycle.js';
+export * from './plugin-registry.js';
 export * from './ops.js';
