@@ -113,27 +113,46 @@ function getRuntimeBundlesRoot(userDataDir) {
   return path.join(userDataDir, RUNTIME_BUNDLES_DIR);
 }
 
-function readActiveRuntimePointer(userDataDir) {
+function readPointerMetadata(userDataDir) {
   try {
-    const pointerPath = getActiveRuntimePointerPath(userDataDir);
-    if (!fsSync.existsSync(pointerPath)) return null;
-    const raw = JSON.parse(fsSync.readFileSync(pointerPath, 'utf8'));
-    if (!raw || typeof raw.runtimeDir !== 'string' || !raw.runtimeDir.trim()) return null;
-    const serverEntry = path.join(raw.runtimeDir, 'apps', 'server', 'dist', 'index.js');
-    const webIndex = path.join(raw.runtimeDir, 'apps', 'web', 'dist', 'index.html');
-    if (!fsSync.existsSync(serverEntry) || !fsSync.existsSync(webIndex)) return null;
-    return raw;
-  } catch {
-    return null;
+    return JSON.parse(fsSync.readFileSync(getActiveRuntimePointerPath(userDataDir), 'utf8'));
+  } catch (err) {
+    if (err.code === 'ENOENT' || err instanceof SyntaxError) return null;
+    throw err;
   }
 }
 
+function hasRuntimeFiles(dir) {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir) || dir.includes('\0')) return false;
+  try {
+    return ['apps/server/dist/index.js', 'apps/web/dist/index.html'].every(file =>
+      fsSync.statSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile());
+  } catch (err) {
+    if (err.code === 'ENOTDIR') return false;
+    throw err;
+  }
+}
+
+function previousRuntime(raw) {
+  if (!hasRuntimeFiles(raw?.previousRuntimeDir)) return null;
+  return {
+    version: typeof raw.previousVersion === 'string' && raw.previousVersion.trim() ? raw.previousVersion : 'bundled',
+    runtimeDir: raw.previousRuntimeDir,
+    rolledBackFrom: raw.version,
+  };
+}
+
+function readActiveRuntimePointer(userDataDir) {
+  const raw = readPointerMetadata(userDataDir);
+  if (!hasRuntimeFiles(raw?.runtimeDir)) return previousRuntime(raw);
+  return raw;
+}
+
 async function writeActiveRuntimePointer(userDataDir, payload) {
+  if (!hasRuntimeFiles(payload.runtimeDir)) throw Error('热更新包缺少必需的服务端或前端产物');
   await fs.mkdir(userDataDir, { recursive: true });
   const pointerPath = getActiveRuntimePointerPath(userDataDir);
-  const tmpPath = `${pointerPath}.${process.pid}.tmp`;
-  await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
-  await fs.rename(tmpPath, pointerPath);
+  await writeUpdateJson(pointerPath, payload);
   const verified = readActiveRuntimePointer(userDataDir);
   if (!verified || verified.runtimeDir !== payload.runtimeDir) {
     throw Error('热更新指针回读校验失败');
@@ -141,24 +160,16 @@ async function writeActiveRuntimePointer(userDataDir, payload) {
   return verified;
 }
 
-async function clearOrRollbackRuntimePointer(userDataDir) {
+async function clearOrRollbackRuntimePointer(userDataDir, failedDir) {
   const pointerPath = getActiveRuntimePointerPath(userDataDir);
   try {
-    if (!fsSync.existsSync(pointerPath)) return null;
-    const current = JSON.parse(fsSync.readFileSync(pointerPath, 'utf8'));
-    if (
-      current?.previousRuntimeDir &&
-      fsSync.existsSync(path.join(current.previousRuntimeDir, 'apps', 'server', 'dist', 'index.js')) &&
-      fsSync.existsSync(path.join(current.previousRuntimeDir, 'apps', 'web', 'dist', 'index.html'))
-    ) {
-      const rolled = {
-        version: current.previousVersion || 'bundled',
-        runtimeDir: current.previousRuntimeDir,
-        rolledBackFrom: current.version,
-        updatedAt: new Date().toISOString(),
-      };
-      await writeActiveRuntimePointer(userDataDir, rolled);
-      return rolled;
+    const current = readPointerMetadata(userDataDir);
+    // Another push may have replaced the failed bundle while health checks ran.
+    if (failedDir && current?.runtimeDir !== failedDir && hasRuntimeFiles(current?.runtimeDir)) return current;
+    const previous = previousRuntime(current);
+    // Startup may already have tried the fallback after the active files disappeared.
+    if (previous && previous.runtimeDir !== (failedDir ?? current.runtimeDir)) {
+      return await writeActiveRuntimePointer(userDataDir, { ...previous, updatedAt: new Date().toISOString() });
     }
     await fs.rm(pointerPath, { force: true });
     return null;
@@ -173,9 +184,7 @@ async function extractArchive(archivePath, targetDir) {
   await fs.mkdir(targetDir, { recursive: true });
   const tarCmd = process.platform === 'win32' ? 'tar.exe' : 'tar';
   await execFileAsync(tarCmd, ['-xf', archivePath, '-C', targetDir], { windowsHide: true });
-  const serverEntry = path.join(targetDir, 'apps', 'server', 'dist', 'index.js');
-  const webIndex = path.join(targetDir, 'apps', 'web', 'dist', 'index.html');
-  if (!fsSync.existsSync(serverEntry) || !fsSync.existsSync(webIndex)) {
+  if (!hasRuntimeFiles(targetDir)) {
     await fs.rm(targetDir, { recursive: true, force: true }).catch(err => console.warn('[O-Agent] 更新清理失败', err));
     throw Error('热更新包缺少必需的服务端或前端产物');
   }
@@ -392,7 +401,8 @@ async function checkForUpdate({
   const userDataDir = app.getPath('userData');
   const shellVersion = app.getVersion();
   const currentVersion = getActiveRuntimeVersion?.() || shellVersion;
-  const pending = !checkOnly && deferredHotStaged && newer(deferredHotStaged.version, currentVersion)
+  const available = deferredHotStaged && hasRuntimeFiles(deferredHotStaged.runtimeDir);
+  const pending = !checkOnly && available && newer(deferredHotStaged.version, isValidSemver(currentVersion) ? currentVersion : shellVersion)
     && await idle() ? deferredHotStaged : null;
   const { manifest, notModified } = pending
     ? { manifest: pending, notModified: false }
@@ -410,7 +420,7 @@ async function checkForUpdate({
 
   // Tier 1: Minor/Patch zero-click hot runtime update
   if (plan.kind === 'hot-runtime') {
-    const reusable = deferredHotStaged?.version === plan.version && deferredHotStaged.sha256 === plan.sha256;
+    const reusable = available && deferredHotStaged.version === plan.version && deferredHotStaged.sha256 === plan.sha256;
     const staged = reusable ? deferredHotStaged : await stageHotRuntimeUpdate({
       userDataDir,
       tempDir: app.getPath('temp'),
