@@ -1,5 +1,17 @@
 import { stripVTControlCharacters } from 'node:util';
+import type { CounterfactualDecision } from '@harness/eval';
+import type { MemoryLifecycleStatus } from '@harness/protocol';
 import { redactMemory } from './memory-input.js';
+
+/** Recommendation for learned cards only. Manual overrides take precedence at the caller.
+ * Archiving retains the card for explicit user restoration, never automatic reactivation. */
+export function applyCounterfactualVerdict(
+  currentStatus: MemoryLifecycleStatus,
+  decision: CounterfactualDecision,
+): MemoryLifecycleStatus {
+  if (currentStatus === 'archived' || decision === 'suspend_misapplied') return 'archived';
+  return decision === 'approve_inject' ? 'active' : 'candidate';
+}
 
 export interface EvolutionProposal {
   kind: string;

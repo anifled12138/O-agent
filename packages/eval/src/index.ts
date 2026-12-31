@@ -1,3 +1,4 @@
+export * from './counterfactual-experience.js';
 export * from './engine.js';
 export * from './golden.js';
 export { listReports, saveReport } from './reports.js';
