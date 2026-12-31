@@ -2,7 +2,7 @@ import { applySteering } from '../steering-intent.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { newId, sha256Hex, type CapabilityContract, type ChatMessage, type KnowledgeUse, type SteeringMessage, type TurnRecord } from '@harness/protocol';
 import type { TurnLease } from '@harness/kernel';
-import { hydrateTurnsToMessages, restoredAnchor, estimateChatMessagesTokens } from '../context-manager.js';
+import { recoveryBlock, hydrateTurnsToMessages, restoredAnchor, estimateChatMessagesTokens } from '../context-manager.js';
 import { schemaTokens } from '../token-estimator.js';
 export { schemaTokens } from '../token-estimator.js';
 import { TokenCalibration, requestBudget } from '../request-budget.js';
@@ -116,6 +116,8 @@ export function startConversation({ params, runRecord: { id: runId }, branchId, 
     params.onInboxAccepted?.();
   } else params.persistence?.appendTurn(userTurn);
 
+  const current = params.userMessage ?? { role: 'user' as const, content: params.userPrompt };
+  const recovery = params.initialTaskState?.resumeSummary ? recoveryBlock(params.initialTaskState) : '';
   return {
     completedTools: new Set(),
     effortPrompt: params.userPrompt,
@@ -124,7 +126,8 @@ export function startConversation({ params, runRecord: { id: runId }, branchId, 
     messages: [
       withKnowledge({ role: 'system', content: params.systemPrompt }, params.knowledge ?? []),
       ...baseHistory,
-      params.userMessage ?? { role: 'user', content: params.userPrompt },
+      current,
+      ...(recovery && !current.content.includes(recovery) ? [{ role: 'user' as const, content: recovery }] : []),
     ],
   };
 }

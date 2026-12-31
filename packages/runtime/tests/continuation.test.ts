@@ -474,3 +474,105 @@ it('never publishes DAG completion when the final durable write fails', async ()
   }))).rejects.toThrow('write failed');
   expect(params.kernel.events.getTaskEvents('s').slice(-2).map(e => e.kind)).toEqual(['dag.failed', 'task.failed']);
 });
+
+function unfinished(title = 'Edit report') {
+  return { ...createInitialTaskState('prepare report'), plan: [{ id: 's2', title, status: 'pending' as const }] };
+}
+
+it('stops after two ignored suffixes without claiming completion or changing the prefix', async () => {
+  const prompts: ChatMessage[][] = [];
+  params.modelClient = new MockModelClient(req => {
+    prompts.push(structuredClone(req.messages));
+    return reply('Work remains');
+  });
+  const result = await runAgentRuntime({ ...params, initialTaskState: unfinished(),
+    verifiers: [{ id: 'required', kind: 'custom', name: 'required',
+      run: async () => ({ passed: false, summary: 'still missing' }) }] });
+  expect(result.run.status).toBe('interrupted');
+  expect(prompts).toHaveLength(3);
+  expect(prompts[1]).toEqual([...prompts[0], expect.objectContaining({ role: 'assistant' }),
+    expect.objectContaining({ role: 'user', content: expect.stringContaining('Edit report') })]);
+  expect(turns.filter(t => t.role === 'guidance')).toHaveLength(2);
+  expect(result.verification?.status).not.toBe('passed');
+});
+
+it.each([
+  ['Which account should I use?', undefined],
+  ['请先登录后再试。', undefined],
+  ['Missing API key.', undefined],
+  ['Permission denied.', undefined],
+  ['Work remains.', '只读'],
+])('respects a safe boundary for %s', async (content, forbidWriteConstraint) => {
+  params.modelClient = new MockModelClient(() => reply(content));
+  const result = await runAgentRuntime({ ...params, initialTaskState: { ...unfinished(), forbidWriteConstraint } });
+  expect(result.run.status).toBe('interrupted');
+  expect(turns.some(t => t.role === 'guidance')).toBe(false);
+});
+
+it('does not nudge on explicit stop or abort', async () => {
+  params.modelClient = new MockModelClient(() => reply('Paused'));
+  const initialTaskState = unfinished();
+  expect((await runAgentRuntime({ ...params, initialTaskState, userPrompt: 'stop' })).run.status).toBe('interrupted');
+  expect((await runAgentRuntime({ ...params, initialTaskState, signal: AbortSignal.abort() })).run.status).toBe('cancelled');
+  expect(turns.some(t => t.role === 'guidance')).toBe(false);
+});
+
+it('resets after tool activity, ignores rejected updates and still requires verification after done', async () => {
+  const done = { name: 'update_plan', arguments: { steps: [{ id: 's2', status: 'done' }] } };
+  params.modelClient = new MockModelClient((_, i) => i === 2 || i === 5
+    ? reply('', 'tool_calls', [{ ...done, id: String(i) }]) : reply('status'));
+  let calls = 0;
+  params.toolExecutor = async () => ({ output: { ok: ++calls === 2 } });
+  let checks = 0;
+  const result = await runAgentRuntime({ ...params, initialTaskState: unfinished(),
+    verifiers: [{ id: 'proof', kind: 'custom', name: 'proof',
+      run: async () => ({ passed: ++checks === 2, summary: 'verify' }) }] });
+  expect(result.run.status).toBe('completed');
+  expect(turns.filter(t => t.role === 'guidance')).toHaveLength(4);
+  expect(checks).toBe(2);
+  expect(result.verification?.status).toBe('passed');
+});
+
+it('checkpoints a live question, then replaces the checkpoint on budget exhaustion', async () => {
+  const initialTaskState = unfinished('Review results');
+  params.modelClient = new MockModelClient(() => reply('', 'tool_calls', [{ ...call, name: 'ask_user' }]));
+  let waiting: RunRecord | undefined;
+  params.toolExecutor = async (_, ctx) => {
+    waiting = params.persistence.getRun(ctx.runId);
+    return { output: 'answer' };
+  };
+  const result = await runAgentRuntime({ ...params, initialTaskState, budget: { maxSteps: 1 } });
+  expect(waiting).toMatchObject({ status: 'waiting_user', taskState: { resumeSummary: { remainingSteps: initialTaskState.plan } } });
+  expect(params.persistence.getRun(result.run.id)).toMatchObject({ status: 'budget_exhausted',
+    taskState: { resumeSummary: { remainingSteps: initialTaskState.plan } } });
+});
+
+it('rechecks unverified edits after a budget stop and keeps spilled evidence across a second stop', async () => {
+  const details = 'diagnostic\n'.repeat(5000);
+  params.modelClient = new MockModelClient(() => reply('', 'tool_calls', [call]));
+  params.modelClient.config.contextWindow = 4000;
+  params.toolExecutor = async () => ({ output: details, mutatedPath: 'report.txt' });
+  const first = await runAgentRuntime({ ...params, budget: { maxSteps: 1 } });
+  const path = first.artifacts[0].relPath;
+  expect(first.run.taskState).toMatchObject({ resumeSummary: {
+    unverifiedModifiedFiles: ['report.txt'], verifiedModifiedFiles: [], artifactPaths: ['report.txt', path],
+  } });
+  params.modelClient = new MockModelClient(() => reply('Ready'));
+  const second = await runAgentRuntime({ ...params, initialTaskState: first.run.taskState, priorMessages: [],
+    budget: { maxSteps: 1 } });
+  expect(second.verification?.status).toBe('failed');
+  expect(second.run).toMatchObject({ status: 'budget_exhausted', taskState: { resumeSummary: {
+    unverifiedModifiedFiles: ['report.txt'], artifactPaths: expect.arrayContaining([path]),
+  } } });
+});
+
+it('surfaces a dropped resume checkpoint instead of silently acknowledging suspension', async () => {
+  const save = params.persistence.saveRun;
+  params.persistence.saveRun = run => {
+    const copy = structuredClone(run);
+    if (copy.taskState) Reflect.deleteProperty(copy.taskState, 'resumeSummary');
+    save(copy);
+  };
+  await expect(runAgentRuntime({ ...params, initialTaskState: unfinished(), userPrompt: 'stop' }))
+    .rejects.toThrow('Resume checkpoint persistence failed');
+});

@@ -1,7 +1,25 @@
 import type { SteeringMessage, TaskState } from '@harness/protocol';
 import type { RunAgentParams } from './pipeline/types.js';
 
+export interface RuntimePlanStep {
+  id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed';
+  goal?: string;
+}
+
 export interface RuntimeTaskState extends TaskState {
+  plan?: RuntimePlanStep[];
+  verifiedModifiedFiles?: string[];
+  artifactPaths?: string[];
+  resumeSummary?: {
+    remainingSteps: RuntimePlanStep[];
+    constraints: string[];
+    forbidWriteConstraint?: string;
+    verifiedModifiedFiles: string[];
+    unverifiedModifiedFiles: string[];
+    artifactPaths: string[];
+  };
   forbidWriteConstraint?: string;
   activeAsyncTaskIds?: string[];
   activeBackgroundTaskIds?: string[];

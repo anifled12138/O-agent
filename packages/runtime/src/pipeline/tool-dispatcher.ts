@@ -1,3 +1,4 @@
+import { recordPlan } from './plan-continuation.js';
 import {
   computeDigest, newId, type CapabilityContract, type EffectClass, type KnowledgeUse, type RuntimeFailureClass,
   type ToolCallRequest, type ToolInvocationRecord,
@@ -175,6 +176,9 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
       const execRes = await executeWithHooks(ctx, batch, invocation, { ...tc, arguments: effectiveArgs },
         cap, maxInlineChars, () => { dispatched = true; });
 
+      if (tc.name === 'update_plan' || tc.name === 'session.update_plan') {
+        recordPlan(taskState, effectiveArgs.steps, execRes.output);
+      }
       if (deferred && tc.name === 'tool_search') {
         const names = (execRes.output as { activated?: unknown } | null)?.activated;
         if (Array.isArray(names)) activate(names);
@@ -262,6 +266,8 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
         if (typeof digest === 'string') expectedDigests.set(mutatedPath, digest);
         else expectedDigests.delete(mutatedPath);
         if (!mutatedPaths.includes(mutatedPath)) mutatedPaths.push(mutatedPath);
+        if (taskState.verifiedModifiedFiles)
+          taskState.verifiedModifiedFiles = taskState.verifiedModifiedFiles.filter(path => path !== mutatedPath);
         const unverified = taskState.unverifiedModifiedFiles ??= [];
         if (!unverified.includes(mutatedPath)) unverified.push(mutatedPath);
         if (!taskState.artifacts.includes(mutatedPath)) taskState.artifacts.push(mutatedPath);

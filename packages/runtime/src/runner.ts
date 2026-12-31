@@ -1,4 +1,5 @@
 import { newId, sha256Hex, type ModelUsage, type RunRecord, type RunStatus } from '@harness/protocol';
+import { checkpoint, planDecision, remaining, stopRequest } from './pipeline/plan-continuation.js';
 import { isInquiry } from './steering-intent.js';
 import { createInitialTaskState } from './context-manager.js';
 import { RuntimeHookRegistry } from './hooks.js';
@@ -60,7 +61,12 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   const taskState = createInitialTaskState(params.userPrompt, params.initialTaskState);
   const journal = new ToolJournal();
   const { invocations, artifacts } = journal;
+  if (params.initialTaskState?.resumeSummary) {
+    for (const path of taskState.unverifiedModifiedFiles ?? []) journal.mutatedPaths.push(path);
+    journal.hasMutations = journal.mutatedPaths.length > 0;
+  }
   const textSegments: string[] = [];
+  let planNudges = 0;
   let continuing = false;
   const fragments = new Set<string>();
   const thinkingFragments = new Set<string>();
@@ -83,6 +89,19 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
     updatedAt: now,
   };
 
+  const persistState = (withCheckpoint: boolean) => {
+    if (withCheckpoint) {
+      taskState.resumeSummary = checkpoint(taskState, artifacts);
+      taskState.updatedAt = runRecord.updatedAt;
+    } else delete taskState.resumeSummary;
+    params.persistence?.saveRun(runRecord);
+    if (params.persistence && taskState.resumeSummary) {
+      const saved = params.persistence.getRun(runId)?.taskState as typeof taskState | undefined;
+      if (JSON.stringify(saved?.resumeSummary) !== JSON.stringify(taskState.resumeSummary))
+        throw new Error('Resume checkpoint persistence failed');
+    }
+  };
+
   const transitionTo = (next: RunStatus, reason?: string) => {
     if (stop.signal.reason instanceof LeaseLost) {
       next = 'interrupted';
@@ -93,7 +112,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
     runRecord.status = sm.current;
     runRecord.stopReason = sm.isTerminal ? reason : undefined;
     runRecord.updatedAt = new Date().toISOString();
-    params.persistence?.saveRun(runRecord);
+    persistState(next === 'interrupted' || next === 'budget_exhausted' || next === 'waiting_user');
     params.kernel.events.append({
       taskId: params.sessionId, kind: 'run.status_changed',
       payload: { runId, branchId, stepIndex, from, to: next },
@@ -127,6 +146,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
       }
       injectSteering(ctx, stepIndex, conversation);
 
+      if (remaining(taskState).length && stopRequest.test(conversation.effortPrompt.trim())) {
+        transitionTo('interrupted', '用户要求停止');
+        break;
+      }
       stepIndex++;
       const gate = await verification.beforeStep(stepIndex);
       if (params.signal?.aborted) {
@@ -171,6 +194,18 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           transitionTo('budget_exhausted', '已超出任务 Token 预算，停止后续操作');
           break;
         }
+        const appendContinuation = (content: string, reason: string) => {
+          if (response.content) conversation.messages.push({
+            role: 'assistant', content: response.content, reasoning: response.reasoning,
+          });
+          conversation.messages.push({ role: 'user', content });
+          params.persistence?.appendTurn({
+            id: newId('turn'), runId, sessionId: params.sessionId, stepIndex, stepId: currentStepId,
+            branchId, role: 'guidance', content, createdAt: new Date().toISOString(),
+          });
+          params.kernel.events.append({ taskId: params.sessionId, kind: 'turn.continuation',
+            payload: { runId, branchId, stepIndex, reason } });
+        };
         const thinkingDigest = !brokenCall && response.finishReason === 'length' && !text.trim() && reasoning.trim()
           ? sha256Hex(reasoning.trim())
           : undefined;
@@ -195,16 +230,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             : thinkingOnlyLength
               ? '上一步思考过程达到单次输出上限，未能产出正文或工具调用。请精简推理过程，直接给出下一步工具调用或最终回复。'
               : '请从中断处直接继续，不要重复已输出内容';
-          if (response.content) conversation.messages.push({
-            role: 'assistant', content: response.content, reasoning: response.reasoning,
-          });
-          conversation.messages.push({ role: 'user', content });
-          params.persistence?.appendTurn({
-            id: newId('turn'), runId, sessionId: params.sessionId, stepIndex, stepId: currentStepId,
-            branchId, role: 'guidance', content, createdAt: new Date().toISOString(),
-          });
-          params.kernel.events.append({ taskId: params.sessionId, kind: 'turn.continuation',
-            payload: { runId, branchId, stepIndex, reason: brokenCall ? 'incomplete_tools' : thinkingOnlyLength ? 'thinking_length' : 'length' } });
+          appendContinuation(content, brokenCall ? 'incomplete_tools' : thinkingOnlyLength ? 'thinking_length' : 'length');
           budgetTracker.recordStep({ allToolsFailed: false, madeProgress: !brokenCall && !thinkingOnlyLength });
           continue;
         }
@@ -216,6 +242,20 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         if (!response.toolCalls.length) {
           const pending = params.steeringQueue?.listPending(params.sessionId).filter(item => item.mode === 'steer');
           if (pending?.length && pending.every(isInquiry)) injectSteering(ctx, stepIndex, conversation);
+          const steering = pending?.some(item => !isInquiry(item));
+          if (steering) planNudges = 0;
+          const decision = !steering && !externalWorker && response.finishReason === 'stop'
+            ? planDecision(taskState, answer ?? '', planNudges) : undefined;
+          if (decision?.interrupt) {
+            transitionTo('interrupted', decision.interrupt);
+            break;
+          }
+          if (decision?.guidance) {
+            planNudges++;
+            appendContinuation(decision.guidance, 'unfinished_plan');
+            budgetTracker.recordStep({ allToolsFailed: false, madeProgress: false });
+            continue;
+          }
           await verification.verify(stepIndex, currentStepId, conversation.messages, response, answer);
           continue;
         }
@@ -227,12 +267,19 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
           toolCalls: response.toolCalls,
         });
 
+        // All accepted plan changes pass through tool dispatch.
+        planNudges = 0;
         const batch = await dispatchTools(step, journal, {
           lease, selection, knowledge: prompt.knowledge, response, turnId: assistantTurn.id,
           completedTools: conversation.completedTools, tokenRatio: conversation.calibration.ratio,
         });
         await reviewBatch(step, journal, conversation.messages, assistantTurn.id, batchHooks, batch);
         injectSteering(ctx, stepIndex, conversation);
+        // Crash recovery can mark a running row interrupted without re-entering this loop.
+        if (params.persistence && taskState.plan?.length) {
+          runRecord.updatedAt = new Date().toISOString();
+          persistState(true);
+        }
       } finally {
         try {
           await lease.release();
