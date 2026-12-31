@@ -14,7 +14,8 @@ import type {
   CrystallizationForm,
   CrystallizationRoiBreakdown,
 } from '../store-evolution.js';
-import { computeWorkspaceHash } from './failure-immunity.js';
+import { computeWorkspaceHash, resolveProjectIdentity } from './project-identity.js';
+import { redactMemory } from '@harness/wiki';
 import type { AsyncTaskCoordinator } from './async-tasks.js';
 
 export interface WorkspacePresetScript {
@@ -35,8 +36,7 @@ function slugify(input: string): string {
     input
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_+|_+$/g, '')
-      .slice(0, 36) || `preset_${Date.now().toString(36)}`
+      .replace(/^_+|_+$/g, '') || `preset_${Date.now().toString(36)}`
   );
 }
 
@@ -100,16 +100,17 @@ export async function saveWorkspacePreset(
  * Only patterns with positive net utility (U(t) > 0) are proposed for crystallization,
  * preventing low-value tool proliferation and schema bloat.
  */
+type TokenSample = { total: number; length: number };
 export function computeCrystallizationRoi(params: {
   form: CrystallizationForm;
   occurrences: number;
   stepCount: number;
-  baseline?: number[];
-  preset?: number[];
+  baseline?: number[] | TokenSample;
+  preset?: number[] | TokenSample;
 }): CrystallizationRoiBreakdown {
   const expectedReuses = Math.max(params.occurrences, 3) * 2;
-  const calibrated = (prior: number, samples: number[] = []) =>
-    Math.round((prior + samples.reduce((total,n) => total + n, 0)) / (samples.length + 1));
+  const calibrated = (prior: number, samples: number[] | TokenSample = []) =>
+    Math.round((prior + (Array.isArray(samples) ? samples.reduce((total,n) => total + n, 0) : samples.total)) / (samples.length + 1));
   const baselineTokensPerUse = calibrated(
     params.form === 'preset_script'
       ? 1400
@@ -159,7 +160,7 @@ export class TraceCrystallizerManager {
   constructor(
     private readonly store: HarnessStore,
     private readonly asyncCoordinator: AsyncTaskCoordinator,
-  ) {}
+  ) { store.evolution.bindMemory(store.memory); }
 
   async listPresets(workspaceDir: string): Promise<WorkspacePresetScript[]> {
     return loadWorkspacePresets(workspaceDir);
@@ -217,7 +218,7 @@ export class TraceCrystallizerManager {
         if (c.status !== 'proposed' || c.roi.netUtilityTokens <= 0) continue;
         // The frozen wire union has no skill kind. Discriminate by payload.recommendedForm.
         const content = c.sampleCommand ?? c.toolSequence.map((tool, i) => `${i + 1}. 调用 ${tool} 并核验结果。`).join('\n');
-        this.store.memory.propose({
+        if (!this.store.memory.item(c.id)) this.store.memory.propose({
           id: c.id, kind: c.recommendedForm === 'skill' ? 'wiki_note' : 'preset_script',
           ...source, workspaceHash: c.workspaceHash, title: c.title,
           summary: `已成功执行 ${c.occurrences} 次，预计净省 ${c.roi.netUtilityTokens} tokens`,
@@ -225,6 +226,7 @@ export class TraceCrystallizerManager {
             cwd: c.sampleCwd, toolSequence: c.toolSequence, roi: c.roi },
           confidence: Math.min(0.95, 0.5 + c.occurrences * 0.1), estimatedTokenSavings: c.roi.netUtilityTokens,
         });
+        this.store.evolution.activateWorkflow(c, workspaceDir, resolveProjectIdentity(workspaceDir).projectId);
       }
     });
     const saved = this.store.evolution.listCrystallizationCandidates({ workspaceHash: computeWorkspaceHash(workspaceDir) });
@@ -234,21 +236,66 @@ export class TraceCrystallizerManager {
   private async collectCandidates(workspaceDir: string, minOccurrences: number) {
     const wsHash = computeWorkspaceHash(workspaceDir);
     const presets = await loadWorkspacePresets(workspaceDir);
-    const invocations = this.store.memory.successfulTraces(workspaceDir);
+    return this.store.memory.transaction(() => this.mineCandidates(workspaceDir, wsHash, presets, minOccurrences));
+  }
+
+  private mineCandidates(workspaceDir: string, wsHash: string, presets: WorkspacePresetScript[], minOccurrences: number) {
     const commandKey = (command: string, cwd?: string) => JSON.stringify([command, cwd || '.']);
     const existingPresets = new Set(presets.map(p => commandKey(p.command, p.cwd)));
-    const samples = (tool: string, field: string, value: string, cwd?: string) => invocations.flatMap(inv => {
-      if (inv.toolName !== tool || !inv.modelTokensShare) return [];
-      try {
-        const args = JSON.parse(inv.argsJson);
-        if (field === 'command' && (args.cwd || '.') !== (cwd || '.')) return [];
-        return args[field] === value ? [inv.modelTokensShare] : [];
-      } catch { return []; } // Historical invocation arguments may be truncated.
+    const facts = this.store.evolution.mine(workspaceDir, calls => {
+      const patterns = new Map<string, { count: number; tokens: number; samples: number }>();
+      const sequence: string[] = [];
+      for (const call of calls) {
+        if (sequence.at(-1) !== call.tool) sequence.push(call.tool);
+        if (!['run_command', 'run_async_command', 'run_preset'].includes(call.tool)) continue;
+        let args;
+        try { args = JSON.parse(call.args); }
+        catch { continue; } // Legacy truncated arguments cannot establish a command identity.
+        const preset = call.tool === 'run_preset';
+        const value = preset ? args?.name : args?.command;
+        if (typeof value !== 'string' || !value.trim() || (args.cwd != null && typeof args.cwd !== 'string')) continue;
+        const key = JSON.stringify(preset ? ['preset', value] : ['cmd', value, args.cwd || '.']);
+        if (redactMemory(key) !== key || key.includes('[redacted]')) continue;
+        const fact = patterns.get(key) ?? { count: 0, tokens: 0, samples: 0 };
+        fact.count++;
+        if (call.share && call.tool !== 'run_async_command') {
+          fact.tokens += call.share;
+          fact.samples++;
+        }
+        patterns.set(key, fact);
+      }
+      // Count each full workflow and each transition once per run.
+      if (sequence.length > 1) patterns.set(JSON.stringify(['seq', ...sequence]), { count: 1, tokens: 0, samples: 0 });
+      for (const [i, tool] of sequence.entries()) {
+        if (i) patterns.set(JSON.stringify(['seq', sequence[i - 1], tool]), { count: 1, tokens: 0, samples: 0 });
+      }
+      return patterns;
     });
+    const cmdCounts = new Map<string, { count: number; command: string; cwd?: string }>();
+    const seqCounts = new Map<string, { count: number; seq: string[] }>();
+    const observations = new Map<string, TokenSample>();
+    for (const row of facts) {
+      const [kind, ...values] = JSON.parse(String(row.pattern)) as string[];
+      const count = Number(row.occurrences);
+      observations.set(String(row.pattern), { total: Number(row.tokens), length: Number(row.samples) });
+      if (kind === 'seq') seqCounts.set(values.join(' -> '), { count, seq: values });
+      if (kind !== 'cmd') continue;
+      const [command, cwd] = values;
+      const key = commandKey(command, cwd);
+      if (!TRIVIAL_COMMANDS.has(command.trim().toLowerCase()) && !existingPresets.has(key))
+        cmdCounts.set(key, { count, command, cwd: cwd === '.' ? undefined : cwd });
+    }
+    const samples = (...key: string[]) => observations.get(JSON.stringify(key)) ?? { total: 0, length: 0 };
     const existingCandidates = new Map(
       this.store.evolution.listCrystallizationCandidates({ workspaceHash: wsHash }).map((c) => [c.fingerprint, c]),
     );
 
+    // Preserve existing unique keys and dismissals from the legacy 16-hex SQLite format.
+    const patternId = (kind: string, key: string) => {
+      const hash = sha256Hex(key);
+      const legacy = kind + ':' + hash.slice(0, 16);
+      return existingCandidates.has(legacy) ? legacy : kind + ':' + hash;
+    };
     const now = new Date().toISOString();
     const discovered: CrystallizationCandidate[] = [];
 
@@ -256,47 +303,29 @@ export class TraceCrystallizerManager {
       if (prev.status !== 'materialized' || !prev.sampleCommand) continue;
       const name = prev.materializedTarget?.split('#').at(-1);
       if (!name || !presets.some(p => p.name === name && p.command === prev.sampleCommand && (p.cwd || '.') === (prev.sampleCwd || '.'))) continue;
-      const preset = samples('run_preset', 'name', name);
-      const baseline = samples('run_command', 'command', prev.sampleCommand, prev.sampleCwd);
+      const preset = samples('preset', name);
+      const baseline = samples('cmd', prev.sampleCommand, prev.sampleCwd || '.');
       if (!preset.length || !baseline.length) continue;
-      prev.roi = computeCrystallizationRoi({ form: 'preset_script', stepCount: 1, occurrences: prev.occurrences, baseline, preset });
+      const roi = computeCrystallizationRoi({ form: 'preset_script', stepCount: 1, occurrences: prev.occurrences, baseline, preset });
+      if (JSON.stringify(roi) === JSON.stringify(prev.roi)) continue;
+      prev.roi = roi;
       prev.updatedAt = now;
       this.store.evolution.saveCrystallizationCandidate(prev);
-    }
-
-    // 1. Detect repeated non-trivial shell commands -> recommend `preset_script`
-    const cmdCounts = new Map<string, { count: number; command: string; cwd?: string }>();
-    for (const inv of invocations) {
-      if (inv.toolName !== 'run_command' && inv.toolName !== 'run_async_command') continue;
-      let cmd = '';
-      let cwd: string | undefined;
-      try {
-        const parsed = JSON.parse(inv.argsJson) as { command?: string; cwd?: string };
-        cmd = String(parsed.command ?? '');
-        cwd = parsed.cwd;
-      } catch {
-        continue;
-      }
-      if (!cmd || cmd.trim().length < 4 || (cwd !== undefined && typeof cwd !== 'string')) continue;
-      const norm = commandKey(cmd, cwd);
-      if (TRIVIAL_COMMANDS.has(cmd.trim().toLowerCase()) || existingPresets.has(norm)) continue;
-      const entry = cmdCounts.get(norm) ?? { count: 0, command: cmd, cwd };
-      entry.count += 1;
-      cmdCounts.set(norm, entry);
+      if (JSON.stringify(this.store.evolution.getCrystallizationCandidate(prev.id)?.roi) !== JSON.stringify(roi))
+        throw new Error('Preset ROI readback failed');
     }
 
     for (const [key, info] of cmdCounts.entries()) {
       const normCmd = info.command;
       if (info.count < minOccurrences) continue;
-      const fp = `cmd:${sha256Hex(key).slice(0, 16)}`;
-      const knownId = this.store.memory.candidateId(wsHash, fp);
-      const prev = knownId ? this.store.evolution.getCrystallizationCandidate(knownId) : undefined;
+      const fp = patternId('cmd', key);
+      const prev = existingCandidates.get(fp);
       if (prev && prev.status !== 'proposed') continue;
 
       const roi = computeCrystallizationRoi({
         form: 'preset_script',
         occurrences: info.count,
-        baseline: samples('run_command', 'command', normCmd, info.cwd),
+        baseline: samples('cmd', normCmd, info.cwd || '.'),
         stepCount: 1,
       });
       if (roi.netUtilityTokens <= 0) continue;
@@ -305,7 +334,7 @@ export class TraceCrystallizerManager {
         id: prev?.id ?? newId('crys'),
         workspaceHash: wsHash,
         fingerprint: fp,
-        title: `预设脚本：${normCmd.slice(0, 42)}`,
+        title: `预设脚本：${normCmd}`,
         recommendedForm: 'preset_script',
         occurrences: info.count,
         sampleCommand: normCmd,
@@ -317,40 +346,17 @@ export class TraceCrystallizerManager {
         createdAt: prev?.createdAt ?? now,
         updatedAt: now,
       };
-      this.store.evolution.saveCrystallizationCandidate(candidate);
-      discovered.push(candidate);
-    }
-
-    // 2. Detect recurring multi-tool workflows (2-3 step distinct tool sequences across runs) -> recommend `skill`
-    const runsMap = new Map<string, string[]>();
-    for (const inv of invocations) {
-      const list = runsMap.get(inv.runId) ?? [];
-      if (list[list.length - 1] !== inv.toolName) {
-        list.push(inv.toolName);
-      }
-      runsMap.set(inv.runId, list);
-    }
-    const seqCounts = new Map<string, { count: number; seq: string[] }>();
-    for (const seq of runsMap.values()) {
-      if (seq.length < 2) continue;
-      const seenInRun = new Set<string>();
-      for (let i = 0; i <= seq.length - 2; i++) {
-        const sub = seq.slice(i, Math.min(seq.length, i + 3));
-        if (new Set(sub).size < 2) continue;
-        const key = sub.join(' -> ');
-        if (seenInRun.has(key)) continue;
-        seenInRun.add(key);
-        const entry = seqCounts.get(key) ?? { count: 0, seq: sub };
-        entry.count += 1;
-        seqCounts.set(key, entry);
-      }
+      if (!prev || prev.occurrences !== candidate.occurrences || JSON.stringify(prev.roi) !== JSON.stringify(roi))
+        this.store.evolution.saveCrystallizationCandidate(candidate);
+      const saved = this.store.evolution.getCrystallizationCandidate(candidate.id);
+      if (saved?.occurrences !== candidate.occurrences || JSON.stringify(saved.roi) !== JSON.stringify(roi)) throw new Error('Candidate readback failed');
+      discovered.push(saved);
     }
 
     for (const [key, info] of seqCounts.entries()) {
       if (info.count < minOccurrences) continue;
-      const fp = `seq:${sha256Hex(key).slice(0, 16)}`;
-      const knownId = this.store.memory.candidateId(wsHash, fp);
-      const prev = knownId ? this.store.evolution.getCrystallizationCandidate(knownId) : undefined;
+      const fp = patternId('seq', key);
+      const prev = existingCandidates.get(fp);
       if (prev && prev.status !== 'proposed') continue;
 
       const roi = computeCrystallizationRoi({
@@ -374,8 +380,11 @@ export class TraceCrystallizerManager {
         createdAt: prev?.createdAt ?? now,
         updatedAt: now,
       };
-      this.store.evolution.saveCrystallizationCandidate(candidate);
-      discovered.push(candidate);
+      if (!prev || prev.occurrences !== candidate.occurrences || JSON.stringify(prev.roi) !== JSON.stringify(roi))
+        this.store.evolution.saveCrystallizationCandidate(candidate);
+      const saved = this.store.evolution.getCrystallizationCandidate(candidate.id);
+      if (saved?.occurrences !== candidate.occurrences || JSON.stringify(saved.roi) !== JSON.stringify(roi)) throw new Error('Candidate readback failed');
+      discovered.push(saved);
     }
 
     return discovered;
@@ -402,8 +411,8 @@ export class TraceCrystallizerManager {
     const memory = this.store.memory;
     const item = memory.item(candidateId);
     const preset = candidate.recommendedForm === 'preset_script';
-    const name = slugify(customName || candidate.sampleCommand?.split(/\s+/).slice(0, 3).join('_') || candidate.toolSequence.join('_'));
-    const rel = preset ? PRESETS_REL_PATH : item ? `.oagent/skills/${name}/SKILL.md` : `.o-agent/skills/${name}.md`;
+    const name = slugify(customName || candidate.sampleCommand || candidate.toolSequence.join('_'));
+    const rel = preset ? PRESETS_REL_PATH : `.oagent/skills/${name}/SKILL.md`;
     const abs = await safeResolveReal(workspaceDir, rel);
     await fs.mkdir(path.dirname(abs), { recursive: true });
     const targetPath = preset ? `${rel}#${name}` : rel;
@@ -441,7 +450,7 @@ export class TraceCrystallizerManager {
         this.store.evolution.saveCrystallizationCandidate(candidate);
         const verified = this.store.evolution.getCrystallizationCandidate(candidateId);
         if (verified?.materializedTarget !== targetPath) throw new Error('候选未转正');
-        if (item) memory.resolve({ ...item, title, payload: { ...item.payload, content, targetPath } }, 'accepted');
+        if (item?.status === 'pending') memory.resolve({ ...item, title, payload: { ...item.payload, content, targetPath } }, 'accepted');
         return { candidate: verified, targetPath };
       });
     } catch (error) {
@@ -463,7 +472,7 @@ export class TraceCrystallizerManager {
       candidate.updatedAt = new Date().toISOString();
       this.store.evolution.saveCrystallizationCandidate(candidate);
       const item = this.store.memory.item(candidateId);
-      if (item) this.store.memory.resolve(item, 'dismissed');
+      if (item?.status === 'pending') this.store.memory.resolve(item, 'dismissed');
       const saved = this.store.evolution.getCrystallizationCandidate(candidateId);
       if (saved?.status !== 'dismissed') throw new Error('忽略失败');
       return saved;
