@@ -3,6 +3,7 @@ import type { EvolutionInboxDecision, MemoryCardKind, MemoryLifecycleStatus, Mem
 import { MemoryInputError } from '@harness/wiki';
 import { computeWorkspaceHash, resolveProjectIdentity } from '../plugins/project-identity.js';
 import { pitfallId } from '../store-memory.js';
+import { runSleepTimeDream, undoDreamDecision } from '../memory-dream.js';
 import type { ServerRouteContext } from './context.js';
 import { appendDailyMemory, listMemoryFiles, memorySlot, readMemoryFile, validateWorkspaceDir, writeMemoryFile } from '../memory-files.js';
 
@@ -168,6 +169,18 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
 
   routes.post('/memory/consolidate', async c => {
     return c.json(memory.consolidate(context(await body(c))));
+  });
+  routes.post('/memory/dream', async c => {
+    const input = await body(c);
+    const loc = fileLocation(input);
+    if (!loc.workspaceDir) throw new InputError('需要工作区');
+    context(input);
+    return c.json(await runSleepTimeDream({ store, ...loc }));
+  });
+  routes.post('/memory/dream/:id/undo', async c => {
+    const { workspaceDir } = fileLocation(await body(c));
+    if (!workspaceDir) throw new InputError('需要工作区');
+    return c.json(await undoDreamDecision(store, workspaceDir, c.req.param('id')));
   });
   routes.post('/memory/git-drift', async c => {
     const input = await body(c);

@@ -6,6 +6,7 @@ import type { ModelClient } from '@harness/provider';
 import type { HarnessStore } from './store.js';
 import { OpsError, redact, type HeartbeatRun } from './store-ops.js';
 import { collectV5Diagnostics } from './ops/v5-diagnostics.js';
+import { runSleepTimeDream } from './memory-dream.js';
 
 export interface HeartbeatConfig {
   enabled: boolean;
@@ -218,9 +219,18 @@ export class HeartbeatEngine {
       stale && stale + ' 个运行中的任务已失去所属进程，请检查运行记录',
       failed && failed + ' 个后台任务失败，请查看任务日志',
     ].filter(Boolean).join('。');
+    let stats = '';
     try {
-      if (config.autoConsolidateMemory && !this.store.memory.getPrivacySettings().autoLearnPaused)
-        this.store.memory.consolidate();
+      if (config.autoConsolidateMemory) {
+        const dream = await runSleepTimeDream({ store: this.store, dataDir: this.options.dataDir,
+          workspaceDir: config.workspaceDir });
+        stats = [
+          dream.prunedStaleMemories && '归档失效记忆 ' + dream.prunedStaleMemories,
+          dream.promotedBullets && '沉淀记忆 ' + dream.promotedBullets,
+          dream.crystallizedSkills.length && '生成技能 ' + dream.crystallizedSkills.length,
+          dream.reconciledArchived && '清理提案 ' + dream.reconciledArchived,
+        ].filter(Boolean).join('，');
+      }
     } catch (error) {
       run.error = '记忆整理失败 ' + describe(error);
     }
@@ -232,7 +242,7 @@ export class HeartbeatEngine {
       if (diagnostics.unavailableTables.length) throw new Error(diagnostics.warnings.join('\n'));
       if (!run.error) {
         run.outcome = 'ok_skipped';
-        run.summary = '清单无待检查项且系统运行正常';
+        run.summary = ['清单无待检查项且系统运行正常', stats].filter(Boolean).join('。');
       }
       return;
     }
@@ -247,7 +257,7 @@ export class HeartbeatEngine {
       if (!signals) throw new Error('未配置模型，无法检查清单');
       run.outcome = 'alert';
       run.suppressed = false;
-      run.summary = signals;
+      run.summary = [signals, stats].filter(Boolean).join('。');
       return;
     }
 
@@ -269,6 +279,6 @@ export class HeartbeatEngine {
     const ok = /^HEARTBEAT_OK\b[^\r\n]*$/.test(reply);
     run.outcome = ok ? (run.error ? 'error' : 'ok') : 'alert';
     run.suppressed = ok && (config.suppressOk || Boolean(run.error));
-    run.summary = ok ? 'HEARTBEAT_OK' : redact(reply);
+    run.summary = [ok ? 'HEARTBEAT_OK' : redact(reply), stats].filter(Boolean).join('。');
   }
 }
