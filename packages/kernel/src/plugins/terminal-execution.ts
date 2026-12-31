@@ -1,10 +1,11 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, promises as fs, createWriteStream } from 'node:fs';
+import { existsSync, promises as fs, createReadStream, createWriteStream } from 'node:fs';
+import { createInterface } from 'node:readline';
 import path from 'node:path';
 import os from 'node:os';
 import { finished } from 'node:stream/promises';
-import { buildWindowsShellCommand, createCommandOutputDecoder, normalizeExitCode } from '../windows-command.js';
+import { buildWindowsShellCommand, commandRecoveryHint, createCommandOutputDecoder, normalizeExitCode } from '../windows-command.js';
 import { constants } from 'node:buffer';
 import { scheduleDeadline } from '../deadline.js';
 import { killProcessTree } from '../process-tree.js';
@@ -268,6 +269,40 @@ interface Launch {
 }
 export type TerminalExecutor = ReturnType<typeof createTerminalExecutor>;
 
+function failureDiagnostics(command: string, exitCode: number, artifactPath: string, room: number) {
+  // Three nonempty footer lines keep cause, location and final status readable together.
+  // Share the existing inline metadata allowance with one additional first-error line.
+  const footerLines = 3;
+  const width = Math.max(1, Math.floor(room / (footerLines + 1)));
+  const tail: string[] = [];
+  let firstError: string | undefined;
+  let recoveryHint: string | undefined;
+  function excerpt(line: string, index: number) {
+    if (line.length <= width) return line;
+    const start = Math.max(0, Math.min(index, line.length - width));
+    return (start ? '…' : '') + line.slice(start, start + width).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '') +
+      (start + width < line.length ? '…' : '');
+  }
+  return {
+    add(line: string) {
+      if (!line.trim()) return;
+      recoveryHint ??= commandRecoveryHint(command, line);
+      if (!firstError) {
+        const index = line.search(/\b(?:\w*error|fail(?:ed|ure)?|\w*exception)\b/i);
+        if (index >= 0) firstError = excerpt(line, index);
+      }
+      if (tail.length === footerLines) tail.shift();
+      tail.push(excerpt(line, line.length));
+    },
+    result() {
+      return {
+        ...(recoveryHint ? { recoveryHint } : {}),
+        diagnosticSummary: { exitCode, artifactPath, firstError, tail },
+      };
+    },
+  };
+}
+
 export function createTerminalExecutor(readCfg: () => TerminalSandboxConfig) {
   return async (params: Launch) => {
     const { command, logRelPath, signal } = params;
@@ -416,11 +451,22 @@ export function createTerminalExecutor(readCfg: () => TerminalSandboxConfig) {
     return {
       handle, release, temporaryLog,
       get preview() { return preview; },
-      async foreground() {
-        // A JS artifact string cannot exceed V8's physical string limit.
-        if (bytes + JSON.stringify(command).length >= constants.MAX_STRING_LENGTH) return;
+      async foreground(previewLimit?: number) {
         const capture = temporaryLog ?? await safeResolveReal(root, logRelPath);
         if (capture !== log) throw new Error('Command log path changed');
+        const code = settled?.exitCode;
+        const diagnostics = code && !settled?.timedOut && previewLimit !== undefined
+          ? failureDiagnostics(command, code, temporaryLog ?? logRelPath, (params.previewChars ?? previewLimit) - previewLimit)
+          : undefined;
+        // A JS artifact string cannot exceed V8's physical string limit.
+        if (bytes + JSON.stringify(command).length >= constants.MAX_STRING_LENGTH) {
+          if (!diagnostics) return;
+          const input = createReadStream(capture, { encoding: 'utf8' });
+          const lines = createInterface({ input, crlfDelay: Infinity });
+          for await (const line of lines) diagnostics.add(line);
+          if (input.bytesRead !== bytes) throw new Error('Command log changed during capture');
+          return diagnostics.result();
+        }
         const data = await fs.readFile(capture);
         if (data.length !== bytes) throw new Error('Command log changed during capture');
         const parts = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
@@ -429,13 +475,23 @@ export function createTerminalExecutor(readCfg: () => TerminalSandboxConfig) {
           parts[run.stream].push(data.subarray(start, run.end));
           start = run.end;
         }
+        const stdout = Buffer.concat(parts.stdout).toString();
+        const stderr = Buffer.concat(parts.stderr).toString();
+        // Retain the verified interleaved log for failed previews. The runtime
+        // assigns its separate, stream-labelled artifact path only after dispatch.
+        if (diagnostics && previewLimit !== undefined && stdout.length + stderr.length > previewLimit) {
+          for (const [line] of data.toString().matchAll(/[^\r\n]+/g)) diagnostics.add(line);
+          return { stdout, stderr, ...diagnostics.result() };
+        }
         await fs.unlink(capture);
         if (created) {
           try { await fs.rmdir(created); } catch (error) {
             if (!['ENOTEMPTY', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
           }
         }
-        return { stdout: Buffer.concat(parts.stdout).toString(), stderr: Buffer.concat(parts.stderr).toString() };
+        const recoveryHint = code && !settled?.timedOut
+          ? commandRecoveryHint(command, stderr) ?? commandRecoveryHint(command, stdout) : undefined;
+        return { stdout, stderr, ...(recoveryHint ? { recoveryHint } : {}) };
       },
     };
   };
