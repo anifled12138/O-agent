@@ -10,6 +10,7 @@ import { scheduleDeadline } from '../deadline.js';
 import { killProcessTree } from '../process-tree.js';
 import { safeResolveReal } from './shared.js';
 
+// Login profiles can replace the inherited PATH, including CI toolchain directories.
 const posixShell = () => existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
 
 export type TerminalSandboxMode = 'auto' | 'bwrap' | 'host';
@@ -34,18 +35,27 @@ export function buildSanitizedEnv(sourceEnv: NodeJS.ProcessEnv = process.env): R
   return clean;
 }
 
-let cachedBwrapAvailable: boolean | null = null;
+const bwrapProbes = new Map<string, boolean>();
 
-export function detectBwrapAvailable(forceRefresh = false): boolean {
+export function detectBwrapAvailable(forceRefresh = false, networkIsolated = false): boolean {
   if (process.platform !== 'linux') return false;
-  if (!forceRefresh && cachedBwrapAvailable !== null) return cachedBwrapAvailable;
+  const key = JSON.stringify([process.env.PATH, process.env.HARNESS_BWRAP_EMPTY_PROC === '1', networkIsolated]);
+  if (forceRefresh) bwrapProbes.clear();
+  const cached = bwrapProbes.get(key);
+  if (cached !== undefined) return cached;
+  // AppArmor can allow --version while denying namespace setup. Exercise the
+  // actual mounts and namespaces without exposing a writable host workspace.
+  const args = bwrapRuntimeArgs(networkIsolated);
   try {
-    execFileSync('bwrap', ['--version'], { stdio: 'ignore' });
-    cachedBwrapAvailable = true;
+    execFileSync('bwrap', [...args, '--chdir', '/', '--', '/bin/true'], {
+      env: buildSanitizedEnv(), stdio: 'ignore',
+    });
   } catch {
-    cachedBwrapAvailable = false;
+    bwrapProbes.set(key, false);
+    return false;
   }
-  return cachedBwrapAvailable;
+  bwrapProbes.set(key, true);
+  return true;
 }
 
 /**
@@ -56,7 +66,7 @@ export function detectBwrapAvailable(forceRefresh = false): boolean {
  * - Isolated PID namespace + automatic child cleanup (--die-with-parent)
  * - Optional full network isolation (--unshare-net)
  */
-export function buildBwrapArgs(command: string, workspaceDir: string, networkIsolated: boolean, cwd = workspaceDir): string[] {
+function bwrapRuntimeArgs(networkIsolated: boolean): string[] {
   const args: string[] = [
     '--die-with-parent',
     '--unshare-pid',
@@ -93,13 +103,15 @@ export function buildBwrapArgs(command: string, workspaceDir: string, networkIso
   if (networkIsolated) {
     args.push('--unshare-net');
   }
-  args.push('--bind', workspaceDir, workspaceDir, '--chdir', cwd, '--', posixShell(), '-lc', command);
   return args;
 }
 
+export function buildBwrapArgs(command: string, workspaceDir: string, networkIsolated: boolean, cwd = workspaceDir): string[] {
+  return [...bwrapRuntimeArgs(networkIsolated), '--bind', workspaceDir, workspaceDir, '--chdir', cwd, '--', posixShell(), '-c', command];
+}
+
 export function terminalIsolation(cfg: TerminalSandboxConfig) {
-  const available = detectBwrapAvailable();
-  const isolated = cfg.sandboxMode !== 'host' && available;
+  const isolated = cfg.sandboxMode !== 'host' && detectBwrapAvailable(false, cfg.networkIsolated);
   const blocked = !isolated && (cfg.sandboxMode === 'bwrap' || cfg.networkIsolated || cfg.failClosed);
   return {
     platform: process.platform,
@@ -113,7 +125,7 @@ function resolveTerminalExecution(
   workspaceDir: string,
   cfg: TerminalSandboxConfig, cwd: string,
 ): { file: string; args: string[]; backend: 'bwrap' | 'host' } {
-  const bwrapOk = detectBwrapAvailable();
+  const bwrapOk = cfg.sandboxMode !== 'host' && detectBwrapAvailable(false, cfg.networkIsolated);
   if (cfg.sandboxMode === 'bwrap') {
     if (!bwrapOk) {
       throw new Error(
@@ -151,7 +163,7 @@ function resolveTerminalExecution(
   }
   return {
     file: posixShell(),
-    args: ['-lc', command],
+    args: ['-c', command],
     backend: 'host',
   };
 }

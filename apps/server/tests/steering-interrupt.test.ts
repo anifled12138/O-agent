@@ -132,7 +132,15 @@ it.each([false, true])('interrupts streaming after durable enqueue, promotion=%s
   expect(aborted).toBe(true);
   expect(events).toContainEqual(expect.objectContaining({ type: 'run_status', runId: target }));
   expect(events.at(-1)).toMatchObject({ type: 'done', runStatus: 'cancelled' });
-  await vi.waitFor(() => expect(server.runManager.isRunning(id)).toBe(false));
+  // Each completed run can synchronously dispatch the next queued turn.
+  while (server.runManager.isRunning(id)) {
+    const current = server.runManager.subscribe(id, () => {});
+    try {
+      await current.promise;
+    } finally {
+      current.unsubscribe();
+    }
+  }
   expect(prompts).toEqual(['initial', 'urgent', 'ordinary']);
   expect((await detail()).messages.filter(m => m.role === 'user')).toMatchObject([
     { content: 'initial' }, { id: data.item.id, content: 'urgent' }, { content: 'ordinary' },

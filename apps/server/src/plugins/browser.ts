@@ -374,7 +374,7 @@ export class BrowserSessions {
     return {passed:true,summary:'页面地址匹配，已核验 '+expected.length+' 项页面文字'};
   }
 
-  async live(id: string, tabId: number, signal: AbortSignal) {
+  async live(id: string, tabId: number, signal: AbortSignal): Promise<Response> {
     const view = this.views.get(id);
     if (!view || view.tabs.get(tabId) !== view.page) throw new Error('活动标签已变化');
     const page = view.page;

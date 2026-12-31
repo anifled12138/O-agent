@@ -1,7 +1,7 @@
 import type { Page } from 'playwright-core';
 
 // One CDP screencast per view. A slow reader only needs the latest frame.
-export async function livePreview(page: Page, active: () => boolean, signal: AbortSignal, release: () => void) {
+export async function livePreview(page: Page, active: () => boolean, signal: AbortSignal, release: () => void): Promise<Response> {
   const session = await page.context().newCDPSession(page);
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   let latest: string | undefined;

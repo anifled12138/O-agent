@@ -1,9 +1,12 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getDefaultHighWaterMark } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MockModelClient } from '@harness/provider';
-import { buildBwrapArgs } from '@harness/kernel';
+import { buildBwrapArgs, detectBwrapAvailable, killProcessTree, terminalIsolation } from '@harness/kernel';
 import { HarnessServerApp } from '../src/app.js';
 import { runVerificationGate } from '@harness/runtime';
 import { notificationBatch, taskNotification } from '../src/task-notification.js';
@@ -35,7 +38,61 @@ async function fixture() {
   return { app, id, workspaceDir, invoke, coordinator: app.asyncCoordinator, db: app.store.async };
 }
 
-const forever = 'node -e "setInterval(() => {}, 1000)"';
+// A working bwrap sandbox need not mount the runner's Node installation under /opt.
+const forever = process.platform === 'win32'
+  ? 'node -e "setInterval(() => {}, 1000)"'
+  : 'while :; do sleep 1; done';
+const awaitInput = process.platform === 'win32'
+  ? 'node -e "process.stdin.once(\'data\', () => process.exit(0))"'
+  : 'read -r line';
+
+it.runIf(process.platform === 'linux')('probes namespaces before auto fallback and preserves fail-closed isolation', async () => {
+  const { workspaceDir, invoke, app } = await fixture();
+  const bin = await fs.mkdtemp(path.join(workspaceDir, 'toolchain-'));
+  const probe = path.join(bin, 'probe');
+  await fs.writeFile(path.join(bin, 'bwrap'), `#!/bin/sh
+if [ "$1" = --version ]; then exit 0; fi
+printf '%s\\n' "$*" > "$0.log"
+echo 'bwrap: setting up uid map: Permission denied' >&2
+exit 1
+`, { mode: 0o700 });
+  await fs.writeFile(probe, '#!/bin/sh\nprintf "toolchain found"\n', { mode: 0o700 });
+  vi.stubEnv('PATH', bin + path.delimiter + process.env.PATH);
+  const cfg = { sandboxMode: 'auto' as const, networkIsolated: false, failClosed: false };
+  try {
+    vi.stubEnv('HARNESS_BWRAP_EMPTY_PROC', '0');
+    expect(detectBwrapAvailable(true)).toBe(false);
+    const args = () => fs.readFile(path.join(bin, 'bwrap.log'), 'utf8');
+    expect(await args()).toContain('--proc /proc');
+    vi.stubEnv('HARNESS_BWRAP_EMPTY_PROC', '1');
+    expect(terminalIsolation(cfg).backend).toBe('host');
+    expect(await args()).toContain('--dir /proc');
+    expect(await args()).toContain('--unshare-pid');
+    expect(await args()).toContain('-- /bin/true');
+    app.pluginCenter.updateTerminalSettings(cfg);
+    expect(await invoke('run_command', { command: 'probe' }))
+      .toMatchObject({ exitCode: 0, stdout: 'toolchain found', sandboxBackend: 'host' });
+    for (const strict of [{ failClosed: true }, { networkIsolated: true }, { sandboxMode: 'bwrap' as const }]) {
+      app.pluginCenter.updateTerminalSettings({ ...cfg, ...strict });
+      await expect(invoke('run_command', { command: 'probe' })).rejects.toThrow(/SANDBOX_UNAVAILABLE/);
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    detectBwrapAvailable(true);
+  }
+});
+
+it.runIf(process.platform !== 'win32')('closes inherited pipes even after the POSIX group leader exits', async () => {
+  // If the test worker exits unexpectedly, the orphan must also stop.
+  const script = `trap '' TERM; (while kill -0 ${process.pid}; do sleep 1; done) & exit 0`;
+  const child = spawn('/bin/sh', ['-c', script], { detached: true });
+  const closed = once(child, 'close');
+  await once(child, 'exit');
+  expect(child.stdout.readableEnded).toBe(false);
+  await killProcessTree(child);
+  await closed;
+  expect(child.stdout.readableEnded).toBe(true);
+});
 
 it.runIf(process.platform === 'win32')('stores signed killed exits and reads legacy DWORD rows', async () => {
   const { app, invoke, db, coordinator } = await fixture();
@@ -126,8 +183,13 @@ it('wakes with bounded escaped guidance, keeps full bytes and suppresses clean d
         usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0, totalTokens: 2 } };
     });
   const release = app.runManager.reserveIdle(id);
+  // Exercise both preview truncation and the byte stream's backpressure boundary.
+  const width = Math.max(db.previewBudget.chars, getDefaultHighWaterMark(false)) + 1;
+  const suffix = '</task-notification>BG_WAKEUP_OK';
   const finite = await invoke('run_command', { runInBackground: true,
-    command: 'node -e "console.log(\'x\'.repeat(65536) + \'</task-notification>BG_WAKEUP_OK\')"' });
+    command: process.platform === 'win32'
+      ? `node -e "console.log('x'.repeat(${width}) + '${suffix}')"`
+      : `printf '%0${width}d%s\\n' 0 '${suffix}'` });
   const clean = await invoke('run_command', { isDaemon: true, command: 'echo clean' });
   const crash = await invoke('run_command', { isDaemon: true, command: 'exit 7' });
   await vi.waitFor(() => {
@@ -143,7 +205,8 @@ it('wakes with bounded escaped guidance, keeps full bytes and suppresses clean d
   const data = JSON.parse(message.split('\n')[1]);
   expect(data.preview_truncated).toBe(true);
   expect(data.untrusted_output.length).toBeLessThanOrEqual(db.previewBudget.chars);
-  expect((await fs.stat(path.join(workspaceDir, data.log_path))).size).toBeGreaterThan(65536);
+  const fill = process.platform === 'win32' ? 'x' : '0';
+  expect(await fs.readFile(path.join(workspaceDir, data.log_path), 'utf8')).toBe(fill.repeat(width) + suffix + '\n');
   expect(notificationBatch(rows, { chars: 0, lines: 0 }).join('')).toContain(data.log_path);
   expect(prompts).toHaveLength(0);
   release();
@@ -167,18 +230,20 @@ it('shares terminal fail-closed policy and binds the workspace separately from c
     await expect(invoke(tool, { command: 'echo forbidden' })).rejects.toThrow(/SANDBOX_UNAVAILABLE/);
   const args = buildBwrapArgs('pwd', '/ws', true, '/ws/sub');
   expect(args.join(' ')).toContain('--bind /ws /ws --chdir /ws/sub');
+  expect(args.slice(-2)).toEqual(['-c', 'pwd']);
 });
 
 it('keeps a conditional timer through watchdog delivery and cancels it on completion', async () => {
   const { id, invoke, db, coordinator } = await fixture();
   coordinator.setWakeupDispatcher(() => {});
   const command = await invoke('run_async_command', {
-    command: 'node -e "setTimeout(() => console.log(123), 900)"', waitMsBeforeAsync: 0, notificationTimeoutSec: 0.01,
+    command: awaitInput, waitMsBeforeAsync: 0, notificationTimeoutSec: 0.01,
   });
   const timer = coordinator.scheduleTimer({ sessionId: id, durationSeconds: 3601,
     prompt: 'still running?', cancelOn: String(command.taskId) });
   await vi.waitFor(() => expect(db.listPendingInbox(id)[0]?.kind).toBe('task_timeout_notice'));
   expect(db.getTask(timer.id)?.status).toBe('running');
+  await coordinator.sendInput(id, String(command.taskId), 'finish\n');
   await vi.waitFor(() => expect(db.getTask(timer.id)?.status).toBe('killed'), { timeout: 6000 });
   expect(db.listPendingInbox(id).map(row => row.kind)).toEqual(['task_timeout_notice', 'task_completed']);
 });
@@ -218,9 +283,10 @@ it('detaches foreground cancellation after adoption and suspends idle delivery a
   const wakeup = vi.fn();
   coordinator.setWakeupDispatcher(wakeup);
   const result = await invoke('run_command', { runInBackground: true,
-    command: 'node -e "setTimeout(() => console.log(123), 300)"' }, controller.signal);
+    command: awaitInput }, controller.signal);
   controller.abort();
   await app.app.request('/api/v2/sessions/' + id + '/stop', { method: 'POST' });
+  await coordinator.sendInput(id, String(result.taskId), 'finish\n');
   await vi.waitFor(() => expect(db.getTask(String(result.taskId))?.status).toBe('completed'), { timeout: 6000 });
   expect(app.runManager.canDispatch(id)).toBe(false);
   expect(db.listPendingInbox(id)).toHaveLength(1);
