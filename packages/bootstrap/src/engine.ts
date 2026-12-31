@@ -116,6 +116,9 @@ export class BootstrapEngine {
     scope: Scope;
     metadata: ReturnType<typeof capabilityGuidance>;
   }> {
+    if (!input.name?.trim()) throw new Error('L1 fragment name must not be blank');
+    if (!input.sourceCode?.trim()) throw new Error('L1 fragment sourceCode must not be blank');
+
     const audit = auditCapabilitySource(input.sourceCode, 'L1_FRAGMENT');
     if (!audit.passed) {
       throw new Error(
@@ -375,6 +378,14 @@ export class BootstrapEngine {
       );
     }
 
+    // Both replay and the mounted capsule execute in the L1 pure fragment runner.
+    const audit = auditCapabilitySource(sourceCode, 'L1_FRAGMENT');
+    if (!audit.passed) {
+      throw new Error(
+        `L2 security audit failed: ${audit.issues.map((i) => `${i.rule}: ${i.message}`).join('; ')}`,
+      );
+    }
+
     const replayReport = await this.verifyReplayEquivalence({
       capabilityId: existing.id,
       candidateSourceCode: sourceCode,
@@ -388,7 +399,8 @@ export class BootstrapEngine {
       );
     }
 
-    const versionNum = Number(existing.version.split('.')[1] ?? 0) + 1;
+    const minor = Number(existing.version.split('.')[1]);
+    const versionNum = (Number.isSafeInteger(minor) && minor >= 0 ? minor : 0) + 1;
     const now = new Date().toISOString();
     const capsuleContract: BootstrappedCapability = {
       ...existing,
