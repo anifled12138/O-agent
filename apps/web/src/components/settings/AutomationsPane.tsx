@@ -1,4 +1,5 @@
 import { LoadStatus } from '../LoadStatus';
+import { HeartbeatPanel } from './HeartbeatPanel';
 import { getDomain, type DomainResult } from '../../services/httpClient';
 import { useEffect, useState } from 'react';
 import {
@@ -28,6 +29,15 @@ export function AutomationsPane({
   onOpenSession: (sessionId: string) => void;
   onToast: (msg: string, err?: boolean) => void;
 }) {
+  return (
+    <div className="space-y-5">
+      <HeartbeatPanel onToast={onToast} />
+      <CronSchedules onOpenSession={onOpenSession} onToast={onToast} />
+    </div>
+  );
+}
+
+function CronSchedules({ onOpenSession, onToast }: Parameters<typeof AutomationsPane>[0]) {
   const [result, setResult] = useState<DomainResult<{ jobs: ScheduledJob[] } | null>>();
   const jobs = result?.data?.jobs ?? [];
   const [creating, setCreating] = useState(false);
