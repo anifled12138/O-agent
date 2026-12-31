@@ -1,17 +1,18 @@
 import type { ClientExtensionListResponse, ClientExtensionReport } from '@harness/protocol';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { getRequestListener } from '@hono/node-server';
-import { chromium } from 'playwright-core';
+import { chromium, type Page } from 'playwright-core';
 import { expect, it } from 'vitest';
 import { HarnessServerApp } from '../../server/src/app.js';
 import { localPackage, snapshot } from '../../server/src/plugin-bundle-archive.js';
 import { wallpaper } from '../../server/src/plugins/builtin-wallpaper-extension.js';
 
-it.runIf(process.env.HARNESS_BROWSER_UI === '1')('detects an invisible wallpaper after upgrade and verifies recovery in chat', async () => {
+const browserTest = it.runIf(process.env.HARNESS_BROWSER_UI === '1');
+async function inWorkbench(run: (page: Page, origin: string, dir: string, server: HarnessServerApp) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), 'oa-repair-'));
   const server = new HarnessServerApp({ dataDir: dir, runtimeId: 'wp', runtimeName: 'WP', runtimeKind: 'local',
     masterSecret: 'test-master-secret-long-enough-0000', webDistDir: resolve('apps/web/dist') });
@@ -25,7 +26,6 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('detects an invisible wallpaper
     if (!addr || typeof addr === 'string') throw Error('Missing port');
     const origin = 'http://127.0.0.1:' + addr.port;
     const api = origin + '/api/v2/';
-    const wp = api + 'client-extensions/oa.wallpaper';
     const page = await browser.newPage();
     page.setDefaultTimeout(9000);
     const provider = process.env.HARNESS_WP_LOCAL_MODEL;
@@ -33,6 +33,70 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('detects an invisible wallpaper
     if (!baseUrl.startsWith('http://127.0.0.1:')) throw Error('Use a loopback test provider');
     expect((await page.request.post(api + 'providers', { data: { id: 'demo', kind: 'openai', name: 'demo',
       baseUrl, apiKey: 'fake', model: 'demo', models: [{ id: 'demo', enabled: true }] } })).ok()).toBe(true);
+    await run(page, origin, dir, server);
+  } finally {
+    await browser.close();
+    listener.close();
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+browserTest('checks an AI-created topbar extension through reload, failure and publication', () =>
+  inWorkbench(async (page, origin) => {
+    const base = origin + '/api/v2/client-extensions';
+    const id = 'example.build-status';
+    const url = base + '/' + id;
+    const maintenance = { region: 'topbar-actions', className: 'example-build', requireText: true, repair: 'visibility' };
+    const data = { id, name: 'Build status', maintenance, entryCode: `
+      export function activate(ctx) {
+        const label = document.createElement('span');
+        label.className = 'example-build';
+        label.textContent = 'Build ready';
+        ctx.mount('topbar-actions', label, {position:'after'});
+      }`, styleCss: '.example-build { display:block }' };
+    const result = await page.request.post(base + '/scaffold', { data });
+    expect(result.ok(), await result.text()).toBe(true);
+    const { devDir } = await result.json();
+    const css = join(devDir, 'client/style.css');
+    const status = async () => {
+      const list: ClientExtensionListResponse = await (await page.request.get(base)).json();
+      const ext = list.extensions.find(e => e.id === id)!;
+      return ext.reports.filter(r => r.attemptedRevision === ext.revision && r.source === ext.activeSource).at(-1);
+    };
+    const publish = () => page.request.post(url + '/publish-dev');
+    await page.goto(origin);
+    const label = page.getByText('Build ready', { exact: true });
+    await label.waitFor();
+    await expect.poll(status).toMatchObject({ phase: 'active' });
+    const broken = '.example-build { display:none; color:rgb(31, 151, 32) }';
+    await writeFile(css, broken);
+    await expect.poll(status, { timeout: 23000 }).toMatchObject({ phase: 'active',
+      repair: (process.env.HARNESS_WP_LOCAL_MODEL ? 'model:' : 'local:') + 'display' });
+    expect(await label.isVisible()).toBe(true);
+    expect(await label.evaluate(el => getComputedStyle(el).color)).toBe('rgb(31, 151, 32)');
+    expect(await readFile(css, 'utf8')).toBe(broken);
+    expect((await publish()).status()).toBe(400);
+    await page.reload();
+    await expect.poll(status).toMatchObject({ repair: 'cached:display' });
+    await writeFile(css, '.example-build { display:none } .example-build { opacity:0 }');
+    await expect.poll(status, { timeout: 23000 }).toMatchObject({ phase: 'degraded',
+      lastError: { message: expect.stringContaining('撤销') } });
+    expect(await label.evaluate(el => getComputedStyle(el).display)).toBe('none');
+    await writeFile(css, '.example-build { display:block; color:green }');
+    await expect.poll(status).toMatchObject({ phase: 'active' });
+    expect((await status())?.repair).toBeUndefined();
+    const out = await publish();
+    expect(out.ok(), await out.text()).toBe(true);
+    expect((await out.json()).extension).toMatchObject({ trusted: false, client: { maintenance } });
+    await label.waitFor({ state: 'detached' });
+  }), 90000);
+
+browserTest('detects an invisible wallpaper after upgrade and verifies recovery in chat', () =>
+  inWorkbench(async (page, origin, dir, server) => {
+    const api = origin + '/api/v2/';
+    const wp = api + 'client-extensions/oa.wallpaper';
+    const provider = process.env.HARNESS_WP_LOCAL_MODEL;
     const file = join(dir, 'wallpaper.png');
     await writeFile(file, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
     expect((await page.request.put(api + 'settings/appearance', { data: { wallpaperEnabled: true, wallpaperPath: file } })).ok()).toBe(true);
@@ -104,10 +168,4 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('detects an invisible wallpaper
     expect((await stored(clean))?.repair).toBeUndefined();
     await image.waitFor();
     await verifyPixels();
-  } finally {
-    await browser.close();
-    listener.close();
-    await server.shutdown();
-    await rm(dir, { recursive: true, force: true });
-  }
-}, 120000);
+  }), 120000);

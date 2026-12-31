@@ -67,6 +67,13 @@ function validateBundleManifest(manifest: PluginBundleManifest) {
   if (manifest?.id?.toLowerCase() === '.dev') throw new Error('Reserved plugin directory');
   if (manifest?.client !== undefined) {
     const c = manifest.client;
+    const m = c?.maintenance;
+    const token = (v: unknown) => typeof v === 'string' && /^[a-zA-Z_][\w-]*$/.test(v);
+    if (m !== undefined && (!m || !token(m.region) || !token(m.className) ||
+        (m.requireText !== undefined && typeof m.requireText !== 'boolean') ||
+        !['observe', 'visibility'].includes(m.repair) ||
+        Object.keys(m).some(k => !['region', 'className', 'requireText', 'repair'].includes(k))))
+      throw new Error('Invalid client maintenance contract');
     const valid = (p: string) => typeof p === 'string' && relativeFile(p) === p && p !== 'plugin.json';
     if (c?.execution !== 'trusted-main' || !valid(c.entry) ||
         (c.style !== undefined && !valid(c.style)) ||

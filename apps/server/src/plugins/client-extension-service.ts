@@ -11,7 +11,7 @@ import type { RouteRegistrar, ServerRouteContext } from '../routes/context.js';
 import { digest, directory, prepare, relativeFile, snapshot, type Files, localPackage } from '../plugin-bundle-archive.js';
 import { wallpaper, clientManifest } from './builtin-wallpaper-extension.js';
 import { rendererEvidence } from './client-extension-evidence.js';
-import { wallpaperPlanner } from './wallpaper-repair.js';
+import { extensionPlanner } from './extension-repair.js';
 
 const key = 'client_extensions_state';
 const base = '/api/v2/client-extensions';
@@ -42,7 +42,8 @@ function capture(raw: Files, id: string) {
     files.set(name, bytes);
     if (name !== 'plugin.json') (css(name) ? styles : modules)[name] = bytes;
   }
-  const moduleRevision = short(digest(modules));
+  const moduleRevision = short(client.maintenance
+    ? sha256Hex(digest(modules) + ':' + canonicalJSON(client)) : digest(modules));
   const styleRevision = Object.keys(styles).length ? short(digest(styles)) : 'none';
   const revision = short(sha256Hex(moduleRevision + ':' + styleRevision));
   return { files, manifest, info: { client, moduleRevision, styleRevision, revision } };
@@ -310,6 +311,9 @@ class Extensions {
         body[k] !== undefined && typeof body[k] !== 'string')) throw Error('Invalid scaffold');
       if (this.manager.getBundle(id) || id === builtin) throw Error('Use fork-dev for an existing extension');
       const manifest = clientManifest(id, body.name, String(body.description ?? ''));
+      // prepare() validates the same manifest on scaffold, reload and import.
+      if (body.maintenance !== undefined)
+        manifest.client!.maintenance = body.maintenance as ClientExtensionView['client']['maintenance'];
       files = { 'plugin.json': JSON.stringify(manifest, null, 2),
         'client/entry.mjs': String(body.entryCode ?? 'export async function activate(ctx) { ctx.host.toast(ctx.extensionId); }'),
         'client/style.css': String(body.styleCss ?? '') };
@@ -355,6 +359,13 @@ class Extensions {
   async publish(id: string, body: Record<string, unknown>) {
     const raw = await this.devFiles(id);
     const { manifest, info } = capture(raw, id);
+    if (manifest.client?.maintenance) {
+      const view = this.active.get(id)?.view;
+      const evidence = view && rendererEvidence(view);
+      if (view?.activeSource !== 'dev' || view.revision !== info.revision || evidence?.state !== 'mounted' ||
+          evidence.reports.some(r => r.repair || r.phase !== 'active' || r.appliedRevision !== info.revision))
+        throw Error('发布前请修正开发副本源码并通过当前版本的浏览器验收，不能发布依赖临时修复的版本');
+    }
     const prior = this.manager.getBundle(id);
     const versions = this.ctx.store.plugins.versions(id);
     if (body.version !== undefined && !nonempty(body.version)) throw Error('Invalid version');
@@ -463,7 +474,8 @@ class Extensions {
     const pair = JSON.stringify([clientId, bootId]);
     const prev = reports.get(pair);
     if (prev && generation < prev.generation) return c.json({ error: 'Stale generation' }, 409);
-    const repair = id === builtin && phase === 'active' && typeof b.repair === 'string' &&
+    const repair = (id === builtin || active.view.client.maintenance?.repair === 'visibility') &&
+      phase === 'active' && typeof b.repair === 'string' &&
       /^(model|local|cached):(display|visibility|opacity)$/.test(b.repair) ? b.repair : undefined;
     reports.set(pair, { clientId, bootId, generation, source, phase, attemptedRevision, appliedRevision, repair,
       lastError: lastError as ClientExtensionStoredReport['lastError'], online: true, reportedAt: new Date().toISOString() });
@@ -475,18 +487,19 @@ class Extensions {
 
 export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
   const service = new Extensions(ctx);
-  const plan = wallpaperPlanner(ctx);
-  app.post(base + '/oa.wallpaper/repair', async c => {
+  const plan = extensionPlanner(ctx);
+  app.post(base + '/:id/repair', async c => {
     const body = await input(c).catch(() => null);
-    if (!body) return c.json({ error: 'Expected wallpaper evidence' }, 400);
-    const view = service.list().extensions.find(v => v.id === builtin);
+    if (!body) return c.json({ error: 'Expected extension evidence' }, 400);
+    const view = service.list().extensions.find(v => v.id === c.req.param('id'));
     if (!view?.trusted || !view.enabled || view.error || view.revision !== body.revision ||
-        view.activeSource !== body.source || !view.reports.some(r => r.clientId === body.clientId &&
+        (view.client.maintenance ? view.client.maintenance.repair !== 'visibility' : view.id !== builtin) ||
+        view.activeSource !== body.source || !rendererEvidence(view).reports.some(r => r.clientId === body.clientId &&
           r.bootId === body.bootId && r.phase === 'degraded' && r.generation === body.generation &&
           r.attemptedRevision === view.revision && r.source === view.activeSource))
-      return c.json({ error: 'Missing current wallpaper failure' }, 409);
+      return c.json({ error: 'Missing current extension failure' }, 409);
     // Do not block the extension service queue while the model is running.
-    return c.json({ property: await plan(view.revision, body) });
+    return c.json({ property: await plan(view.id, view.revision, body) });
   });
   app.get(base, c => service.run(() => c.json(service.list())));
   app.get(base + '/events', c => service.run(() => service.events(c.req.raw.signal)));
@@ -537,6 +550,16 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
           name: { type: 'string', description: 'scaffold 时使用的显示名称' },
           description: { type: 'string', description: 'scaffold 时使用的简短说明' },
           entryCode: { type: 'string', description: 'scaffold 时可选的 client/entry.mjs 初始源码' },
+          maintenance: {
+            type: 'object', additionalProperties: false, required: ['region', 'className', 'repair'],
+            description: 'scaffold 创建常驻 UI 时填写。激活和热更新后验收唯一可见节点。条件显示面板请勿声明。发布前须修正源码并通过无临时修复的验收。',
+            properties: {
+              region: { type: 'string', description: 'ctx.mount 使用的区域' },
+              className: { type: 'string', description: '插件独有的 CSS 类名，不带点' },
+              requireText: { type: 'boolean', description: '节点须有非空文字' },
+              repair: { type: 'string', enum: ['observe', 'visibility'], description: '仅诊断或允许临时移除单条隐藏样式' },
+            },
+          },
           styleCss: { type: 'string', description: 'scaffold 时可选的 client/style.css 初始样式' },
           version: { type: 'string', description: 'publish_dev 时可选的 SemVer 版本号' },
           enabled: { type: 'boolean', description: 'set_dev 时启停扩展' },
@@ -577,7 +600,8 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
         }
         if (action === 'set_dev') {
           if (!id) throw new Error('set_dev 操作需要提供扩展 id');
-          const out = await service.update(id, args);
+          const { action: _action, id: _id, ...patch } = args;
+          const out = await service.update(id, patch);
           return { output: { ...out }, summary: `已更新扩展 ${id} 状态` };
         }
         if (action === 'publish_dev') {

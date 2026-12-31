@@ -1,4 +1,4 @@
-import { checkWallpaper } from './wallpaper-check';
+import { checkExtension } from './maintenance';
 import type {
   ClientExtensionErrorInfo,
   ClientExtensionEvent,
@@ -533,12 +533,13 @@ class OpenUiExtensionRuntime {
       });
     };
     try {
-      if (ext.id === 'oa.wallpaper') this.registry.setStatus({
+      const verify = !!ext.client.maintenance || ext.id === 'oa.wallpaper';
+      if (verify) this.registry.setStatus({
         id: ext.id, view: ext, phase: 'activating', desiredRevision: ext.revision,
       });
       const link = this.activeRecords.get(ext.id)?.styleLinkEl ?? null;
-      const repair = ext.id === 'oa.wallpaper'
-        ? await checkWallpaper(link, { ...identity, revision: ext.revision }, current, report)
+      const repair = verify
+        ? await checkExtension(ext, link, { ...identity, revision: ext.revision }, current, report)
         : undefined;
       await report(undefined, repair);
     } catch (err) {
