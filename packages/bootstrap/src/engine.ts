@@ -19,6 +19,7 @@ import {
   type BrokerViolationEvent,
 } from '@harness/sandbox';
 
+import { capabilityGuidance } from './dedup.js';
 import { parseVerifyContract, verifyCapabilityContract, verifyContractSchema, type CapabilityVerifyContract } from './verify.js';
 
 export type BootstrappedCapability = CapabilityContract & { verifyContract?: CapabilityVerifyContract };
@@ -29,6 +30,8 @@ export interface ForgeFragmentInput {
   name: string;
   description: string;
   tags?: string[];
+  /** Comparison only. L1 never receives network access. */
+  allowedHosts?: string[];
   sourceCode: string;
   inputSchema: JsonSchema;
   outputSchema: JsonSchema;
@@ -111,6 +114,7 @@ export class BootstrapEngine {
     contract: BootstrappedCapability;
     evidence: EvidenceSample[];
     scope: Scope;
+    metadata: ReturnType<typeof capabilityGuidance>;
   }> {
     const audit = auditCapabilitySource(input.sourceCode, 'L1_FRAGMENT');
     if (!audit.passed) {
@@ -180,7 +184,13 @@ export class BootstrapEngine {
       if (!report.ok) throw Error(report.status);
     }
 
-    // Dispose any prior L1 scope for the same ID before mounting new ephemeral scope
+    const active = this.kernel.listActiveCapabilities();
+    const metadata = capabilityGuidance({
+      ...input, allowedHosts: input.allowedHosts ?? verifyContract?.permissionsScope.allowedHosts,
+    }, active);
+    // Forging creates a distinct registration. Never retire a mounted tool on a collision.
+    if (active.some(c => c.id === id || c.name === contract.name))
+      throw new Error('Duplicate capability: choose a distinct ID and name or explicitly upgrade the existing tool');
     const prevScope = this.l1Scopes.get(id);
     if (prevScope) {
       await prevScope.dispose();
@@ -220,6 +230,7 @@ export class BootstrapEngine {
       kind: 'capability.forged',
       payload: {
         capabilityId: id,
+        ...metadata,
         name: contract.name,
         tier: contract.tier,
         digest: contract.digest,
@@ -227,7 +238,7 @@ export class BootstrapEngine {
       },
     });
 
-    return { contract, evidence: collected, scope: fragScope };
+    return { contract, evidence: collected, scope: fragScope, metadata };
   }
 
   /** Dispose an L1 fragment cleanly, automatically unwinding its registration from the microkernel. */
@@ -610,13 +621,15 @@ export class BootstrapEngine {
             digest: computeDigest({ id: 'meta.cap_forge_l1', v: '2.0.0' }),
             runtimeScope: 'portable',
             effectClass: 'idempotent',
-            description: 'Author, statically audit, test, and mount an L1 pure-function capability. Supply verifyContract with smoke and rejection cases and a permission ceiling.',
+            description: 'Author, statically audit, test, and mount an L1 pure-function capability. Returns similarCapabilities and an advisory upgrade-first recommendation. Supply verifyContract with smoke and rejection cases and a permission ceiling.',
             tags: ['meta', 'bootstrap'],
             inputSchema: {
               type: 'object',
               properties: {
                 name: { type: 'string' },
                 description: { type: 'string' },
+                tags: { type: 'array', items: { type: 'string' } },
+                allowedHosts: { type: 'array', items: { type: 'string' }, description: 'Comparison only, grants no access.' },
                 sourceCode: { type: 'string' },
                 sampleInput: { type: 'object' },
                 verifyContract: verifyContractSchema,
@@ -631,7 +644,9 @@ export class BootstrapEngine {
             updatedAt: now,
           },
           async (args, ctx) => {
-            const { contract } = await engine.forgeL1Fragment({
+            const { contract, metadata } = await engine.forgeL1Fragment({
+              tags: args.tags as string[] | undefined,
+              allowedHosts: args.allowedHosts as string[] | undefined,
               name: String(args.name),
               description: String(args.description),
               sourceCode: String(args.sourceCode),
@@ -643,6 +658,7 @@ export class BootstrapEngine {
             });
             return {
               output: {
+                ...metadata,
                 capabilityId: contract.id,
                 name: contract.name,
                 digest: contract.digest,
