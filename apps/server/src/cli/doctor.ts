@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { workspaceCAS } from '@harness/dag';
 import { chromiumPath, probeBwrap } from '@harness/eval';
 import { HarnessStore } from '../store.js';
 import { collectV5Diagnostics } from '../ops/v5-diagnostics.js';
@@ -29,8 +30,13 @@ function reconcile(file: string) {
   }
 }
 
-export async function doctor(dataDir: string, args: Args) {
+type DoctorArgs = Args & { flags: { 'prune-cas-temps'?: boolean; 'min-age-ms'?: string } };
+
+export async function doctor(dataDir: string, args: DoctorArgs) {
   const file = path.join(dataDir, 'harness.db');
+  const cas = workspaceCAS();
+  let casStats: Awaited<ReturnType<typeof cas.stats>> | undefined;
+  let casPruned: Awaited<ReturnType<typeof cas.pruneOrphanTemps>> | undefined;
   let reconciled: (ReturnType<typeof reconcile> & { afterPending: number }) | undefined;
   let dbOk = false;
   let chain: ReturnType<EventsStore['verifyEventChain']> | undefined;
@@ -58,7 +64,20 @@ export async function doctor(dataDir: string, args: Args) {
     }
   }
   try {
+    casStats = await cas.stats();
+    const age = args.flags['min-age-ms'];
+    const minAgeMs = age === undefined ? undefined : Number(age);
+    if (age !== undefined && !args.flags['prune-cas-temps'])
+      throw Error('--min-age-ms requires --prune-cas-temps');
+    if (minAgeMs !== undefined && (!age?.trim() || !Number.isFinite(minAgeMs) || minAgeMs < 0))
+      throw Error('--min-age-ms must be a finite non-negative number');
     inspect();
+    if (args.flags['prune-cas-temps'] === true) {
+      casStats = undefined;
+      const pruned = await cas.pruneOrphanTemps(minAgeMs);
+      casStats = await cas.stats();
+      casPruned = pruned;
+    }
     if (args.flags.reconcile) {
       const result = reconcile(file);
       const after = inspect();
@@ -76,6 +95,13 @@ export async function doctor(dataDir: string, args: Args) {
   const bwrapAvailable = await probeBwrap().catch(() => false);
   const ok = dbOk && eventChainValid && error === undefined && (!args.flags.reconcile || !!reconciled);
   const summary: string[] = [];
+  if (casStats && (casStats.objectCount || casStats.orphanTempCount)) {
+    const { objectCount, totalBytes, orphanTempCount, orphanTempBytes } = casStats;
+    summary.push(`CAS store: ${objectCount} object${objectCount === 1 ? '' : 's'} (${formatStorageSize(totalBytes)}), ` +
+      `${orphanTempCount} orphan temp${orphanTempCount === 1 ? '' : 's'} (${formatStorageSize(orphanTempBytes)})`);
+  }
+  if (casPruned)
+    summary.push(`Pruned CAS orphan temps: ${casPruned.removedCount} removed (${casPruned.freedBytes} bytes freed)`);
   if (reconciled) {
     const { beforePending, afterPending, archivedCount, autoActivatedCount, pendingHumanApprovalCount } = reconciled;
     summary.push(`Inbox pending: ${beforePending} before, ${afterPending} after. Archived: ${archivedCount}, auto-activated: ${autoActivatedCount}, awaiting human approval: ${pendingHumanApprovalCount}`);
@@ -98,7 +124,7 @@ export async function doctor(dataDir: string, args: Args) {
   }
   display(args, {
     ok, nodeVersion: process.version, dbExists: existsSync(file), initialized: false, reconciled,
-    dbOk, eventChainValid, chain, providerCount, chromiumAvailable, bwrapAvailable, error, v5,
+    dbOk, eventChainValid, chain, providerCount, chromiumAvailable, bwrapAvailable, error, v5, casStats, casPruned,
   }, [
     'Node.js ' + process.version,
     (dbOk ? '[ok]' : '[failed]') + ' SQLite integrity ' + file,
