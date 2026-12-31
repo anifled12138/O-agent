@@ -5,7 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { MockModelClient } from '@harness/provider';
 import { buildBwrapArgs } from '@harness/kernel';
 import { HarnessServerApp } from '../src/app.js';
-import { notificationBatch } from '../src/task-notification.js';
+import { runVerificationGate } from '@harness/runtime';
+import { notificationBatch, taskNotification } from '../src/task-notification.js';
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -35,6 +36,42 @@ async function fixture() {
 }
 
 const forever = 'node -e "setInterval(() => {}, 1000)"';
+
+it.runIf(process.platform === 'win32')('stores signed killed exits and reads legacy DWORD rows', async () => {
+  const { app, invoke, db, coordinator } = await fixture();
+  // taskkill can return 1 on some hosts. Replay the affected DWORD only after the real child closes.
+  const adopt = coordinator.adoptCommand.bind(coordinator);
+  vi.spyOn(coordinator, 'adoptCommand').mockImplementationOnce((handle, options) => adopt({
+    ...handle, get settled() { return handle.settled; },
+    completion: handle.completion.then(result => ({ ...result, exitCode: 0xffffffff })),
+  }, options));
+  const { taskId } = await invoke('run_command', { command: forever, runInBackground: true });
+  await invoke('manage_task', { action: 'kill', taskId });
+  const sql = app.store.getRawDb();
+  expect(sql.prepare('SELECT exit_code FROM async_tasks WHERE id=?').get(String(taskId))).toMatchObject({ exit_code: -1 });
+  sql.prepare('UPDATE async_tasks SET exit_code=? WHERE id=?').run(0xffffffff, String(taskId));
+  const task = db.getTask(String(taskId))!;
+  expect(task).toMatchObject({ status: 'killed', exitCode: -1 });
+  const message = taskNotification({ ...task, exitCode: 0xffffffff }, 'task_failed', '');
+  expect(JSON.parse(message.split('\n')[1])).toMatchObject({ status: 'killed', exit_code: -1 });
+  expect(await invoke('manage_process', { action: 'read', processId: taskId })).toMatchObject({ exitCode: -1 });
+});
+
+it.runIf(process.platform === 'win32')('writes readable Windows terminal and verification logs', async () => {
+  const { workspaceDir, id, invoke } = await fixture();
+  const command = "Write-Output '中文输出'; $bytes = [byte[]](213,210,178,187,181,189,194,183,190,182); " +
+    '[Console]::OpenStandardError().Write($bytes,0,$bytes.Length); exit -1';
+  const result = await invoke('run_command', { command });
+  expect(result).toMatchObject({ exitCode: -1, stdout: expect.stringContaining('中文输出'), stderr: '找不到路径' });
+  let log = '';
+  const report = await runVerificationGate({ runId: id, sessionId: id, attempt: 1, workspaceDir,
+    hasMutations: false, mutatedPaths: [], specs: [{ kind: 'command', id, name: 'encoding', command }],
+    onArtifact: artifact => { log = artifact.relPath; } });
+  expect(report.checks[0].summary).toContain('exit=-1');
+  const text = await fs.readFile(path.join(workspaceDir, log), 'utf8');
+  expect(text).toContain('中文输出');
+  expect(text).toContain('找不到路径');
+});
 
 it('adopts concurrent promotions, exposes both IDs and verifies tree exit through either tool', async () => {
   const { app, id, coordinator, invoke, db } = await fixture();

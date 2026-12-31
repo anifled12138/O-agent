@@ -1,3 +1,4 @@
+export * from './windows-command.js';
 export * from './process-tree.js';
 export * from './deadline.js';
 export * from './event-store.js';

@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import {
-  safeResolveReal, scheduleDeadline, readCommandTail, waitForCommand,
+  normalizeExitCode, safeResolveReal, scheduleDeadline, readCommandTail, waitForCommand,
   type AsyncCommandAdoptionPort, type BackgroundCommandHandle, type BackgroundCommandSnapshot,
   type KernelPlugin, type TerminalExecutor,
 } from '@harness/kernel';
@@ -371,7 +371,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
       const status = h.killReason ? 'killed' : result.exitCode === 0 && !error && !result.timedOut ? 'completed' : 'failed';
       this.finish(h, status, tail?.output || error || '', h.killReason ?? error ?? (result.timedOut ? 'Timeout' : undefined),
         !options.foreground && (status === 'failed' || (status === 'completed' && !record.isDaemon)),
-        tail?.truncated, result.exitCode ?? undefined);
+        tail?.truncated, normalizeExitCode(result.exitCode) ?? undefined);
     });
     void h.finalized.catch(error => console.error('Command finalization failed', id, error));
     if (watch && !record.isDaemon && !options.foreground) {

@@ -1,7 +1,7 @@
 import { sha256Hex } from '@harness/protocol';
-import { createReadStream, promises as fs } from 'node:fs';
+import { createReadStream, createWriteStream, promises as fs } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { buildSanitizedEnv, safeResolveReal } from '@harness/kernel';
+import { buildSanitizedEnv, buildWindowsShellCommand, createCommandOutputDecoder, normalizeExitCode, safeResolveReal } from '@harness/kernel';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { dirname, isAbsolute, resolve } from 'node:path';
@@ -247,11 +247,10 @@ async function verifyCommand(input: VerificationInput, command: string, timeoutM
   let timer: NodeJS.Timeout | undefined;
   try {
     input.signal?.throwIfAborted();
-    const child = spawn(windows ? 'powershell.exe' : '/bin/sh',
-      windows ? ['-NoProfile', '-NonInteractive', '-Command',
-        '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' + command] : ['-c', command],
+    const shell = windows ? buildWindowsShellCommand(command) : { file: '/bin/sh', args: ['-c', command] };
+    const child = spawn(shell.file, shell.args,
       { cwd: input.workspaceDir, windowsHide: true, env: buildSanitizedEnv(), detached: !windows,
-        stdio: ['ignore', log.fd, log.fd] });
+        stdio: windows ? ['ignore', 'pipe', 'pipe'] : ['ignore', log.fd, log.fd] });
     let terminating: Promise<void> | undefined;
     const terminate = () => {
       if (!child.pid || child.exitCode !== null || child.signalCode) return;
@@ -278,7 +277,34 @@ async function verifyCommand(input: VerificationInput, command: string, timeoutM
         };
         schedule();
       }
-      [exit] = await once(child, 'close');
+      const closed = once(child, 'close');
+      if (windows) {
+        const writer = createWriteStream(abs, { fd: log.fd, autoClose: false });
+        let failure: Error | undefined;
+        const fail = (error: Error) => { failure ??= error; terminate(); };
+        writer.on('error', fail);
+        for (const pipe of [child.stdout!, child.stderr!]) {
+          const decoder = createCommandOutputDecoder();
+          pipe.on('error', fail);
+          writer.once('error', () => pipe.resume());
+          pipe.on('data', (chunk: Buffer) => {
+            if (!failure && !writer.write(decoder.write(chunk))) {
+              pipe.pause();
+              writer.once('drain', () => pipe.resume());
+            }
+          });
+          pipe.once('end', () => { if (!failure) writer.write(decoder.end()); });
+        }
+        try {
+          [exit] = await closed;
+        } finally {
+          await new Promise<void>(resolve => writer.end(resolve));
+        }
+        if (failure) throw failure;
+      } else {
+        [exit] = await closed;
+      }
+      exit = normalizeExitCode(exit);
       await terminating;
       await log.sync();
     } finally {
