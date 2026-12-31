@@ -99,20 +99,25 @@ it.each([true,false])('distinguishes background acceptance from unknown command 
   } finally { await kernel.shutdown(); }
 });
 
-it('verifies legitimate absolute file paths outside workspaceDir while rejecting relative traversal', async () => {
+it('accepts absolute workspace paths and rejects external absolute and relative paths', async () => {
   const wsDir = await mkdtemp(path.join(os.tmpdir(), 'oagent-vg-ws-'));
   const extDir = await mkdtemp(path.join(os.tmpdir(), 'oagent-vg-ext-'));
   try {
     const outsideFile = path.join(extDir, 'entry.mjs');
     await writeFile(outsideFile, 'export function activate() {}\n', 'utf8');
 
-    const okReport = await runVerificationGate({
+    const outsideReport = await runVerificationGate({
       runId: 'run-abs-ok',
       sessionId: 'sess-abs-ok',
       attempt: 1,
       workspaceDir: wsDir,
       mutatedPaths: [outsideFile],
       hasMutations: true,
+    });
+    expect(outsideReport.status).toBe('failed');
+    const okReport = await runVerificationGate({
+      runId: 'inside', sessionId: 'inside', attempt: 1, workspaceDir: extDir,
+      mutatedPaths: [outsideFile], hasMutations: true,
     });
     expect(okReport.status).toBe('passed');
     expect(okReport.checks[0]?.passed).toBe(true);

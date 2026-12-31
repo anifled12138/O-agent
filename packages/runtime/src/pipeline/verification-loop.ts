@@ -1,7 +1,7 @@
 import { estimateTextTokens, spillToolOutputIfNeeded, toolInlineChars } from '../context-manager.js';
 import { computeDigest, newId, type RunArtifactRecord, type ChatMessage, type VerificationReport } from '@harness/protocol';
 import type { CompletionResponse } from '@harness/provider';
-import { runVerificationGate } from '../failure-verifier.js';
+import { runVerificationGate, type RuntimeVerificationReport } from '../failure-verifier.js';
 import type { RunAgentParams, RunContext, ToolJournal } from './types.js';
 
 export function verificationFailureDigest(report: VerificationReport) {
@@ -28,7 +28,7 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
   const { params, runRecord, branchId, getActiveStepId, budgetTracker, transitionTo, taskState, monitor } = ctx;
   const runId = runRecord.id;
   const { mutatedPaths, executedCommands, expectedDigests, commandFailures } = journal;
-  let lastVerification: VerificationReport | undefined;
+  let lastVerification: RuntimeVerificationReport | undefined;
   let verificationAttempt = 0;
   let failedVerifications = 0;
   let previousFailure: string | undefined;
@@ -88,8 +88,10 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
       signal: params.signal,
     });
     if (report.status === 'passed' && taskState.unverifiedModifiedFiles) {
-      taskState.verifiedModifiedFiles = [...new Set([...taskState.verifiedModifiedFiles ?? [], ...mutatedPaths])];
-      taskState.unverifiedModifiedFiles = taskState.unverifiedModifiedFiles.filter(path => !mutatedPaths.includes(path));
+      const pending = new Set(report.deliveryEvidence?.unverifiedFiles);
+      const verified = new Set(mutatedPaths.filter(path => !pending.has(path)));
+      taskState.verifiedModifiedFiles = [...new Set([...taskState.verifiedModifiedFiles ?? [], ...verified])];
+      taskState.unverifiedModifiedFiles = taskState.unverifiedModifiedFiles.filter(path => !verified.has(path));
     }
     lastVerification = report;
     params.persistence?.saveVerification(report);

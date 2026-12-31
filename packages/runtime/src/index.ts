@@ -3,6 +3,8 @@ export * from './steering.js';
 export * from './steering-intent.js';
 export * from './hooks.js';
 export * from './failure-verifier.js';
+export { runConsumerAcceptanceChecks, type ConsumerAcceptanceInput, type DeliveryAssertion,
+  type DeliveryEvidence } from './consumer-verifier.js';
 export * from './context-manager.js';
 export * from './compaction-audit.js';
 export * from './ports.js';
