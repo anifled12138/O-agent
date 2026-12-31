@@ -70,6 +70,7 @@ async function mockModel(firstTool?: 'list_files' | 'run_command') {
     for await (const chunk of req.setEncoding('utf8')) raw += chunk;
     const body: RequestBody = JSON.parse(raw);
     requests.push(body);
+    const isCompaction = !body.stream || Boolean(body.messages.at(-1)?.content?.includes('<summary>'));
     if (!body.stream) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ choices: [{ message: { content: 'durable summary' }, finish_reason: 'stop' }] }));
@@ -78,7 +79,9 @@ async function mockModel(firstTool?: 'list_files' | 'run_command') {
     function send(delta: object, finish_reason: string | null) {
       res.write('data: ' + JSON.stringify({ choices: [{ delta, finish_reason }] }) + '\n\n');
     }
-    if (firstTool && requests.length === 1) {
+    if (isCompaction) {
+      send({ content: '<summary>durable summary</summary>' }, 'stop');
+    } else if (firstTool && requests.length === 1) {
       const input = firstTool === 'list_files' ? { path: '.' } : { command: 'node --version' };
       send({ tool_calls: [{ index: 0, id: 'call_1', type: 'function',
         function: { name: firstTool, arguments: JSON.stringify(input) } }] }, 'tool_calls');
