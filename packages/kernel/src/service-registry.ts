@@ -24,9 +24,6 @@ export class ServiceRegistry {
     const key = name.trim();
     if (!key) throw new Error('Service name cannot be empty');
     const entry = { instance, scope };
-    this.services.set(key, entry);
-    this.notify({ kind: 'provided', name: key });
-
     scope.effect(`revoke-service:${key}`, () => {
       const current = this.services.get(key);
       if (current === entry) {
@@ -34,6 +31,8 @@ export class ServiceRegistry {
         this.notify({ kind: 'revoked', name: key });
       }
     });
+    this.services.set(key, entry);
+    this.notify({ kind: 'provided', name: key });
   }
 
   get<T>(name: string): T | undefined {
@@ -66,11 +65,11 @@ export class ServiceRegistry {
   }
 
   subscribe(scope: Scope, listener: ServiceListener): () => void {
-    this.listeners.add(listener);
     const unsub = () => {
       this.listeners.delete(listener);
     };
     scope.effect('unsubscribe-service-registry', unsub);
+    this.listeners.add(listener);
     return unsub;
   }
 
