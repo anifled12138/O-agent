@@ -29,12 +29,17 @@ export interface RuntimeTaskState extends TaskState {
 
 // Keep legacy misdecoded inbox text recognizable without rewriting the user's message.
 const statusPatterns = [
-  /^(?:请|先|告诉我|请问|现在|目前|当前|一下|说下|汇报一下|看下|项目|任务|的|\s)*(?:做到哪(?:里)?了|进度(?:怎么样|如何)?|进展(?:怎么样|如何)?|到哪一步了)$/,
-  /^(?:please\s+)?(?:what(?:['’]s| is) the status|where are we(?: at)?|status update|how(?:['’]s| is) it going)$/i,
+  /^(?:请|先|告诉我|请问|现在|目前|当前|一下|说下|汇报一下|看下|项目|任务|的|\s)*(?:做到哪(?:里|一步|步)?了|进度(?:怎么样|如何)?|进展(?:怎么样|如何)?|到哪一步了|现在怎么样了|跑完没)$/,
+  /^(?:please\s+)?(?:what(?:['’]s| is) the (?:status|progress)|where are we(?: at)?|status update|any updates?|how(?:['’]s| is) it (?:going|progressing))$/i,
   /^(?:鍏堝憡璇夋垜鍋氬埌鍝簡|鐜板湪鍋氬埌鍝簡|杩涘害鎬庝箞鏍|鐩墠杩涘睍)$/,
 ];
 const forbidPatterns = [
-  /(?:别|不要|禁止|停止|不许|不再)\s*(?:再|继续)?\s*(?:修改|改动?|编辑|写入?|删除)\s*(?:任何|所有|我的|项目)?\s*(?:文件|代码)|只读(?:模式)?$/,
+  /(?:别|不要|禁止|停止|不许|不再)\s*(?:再|继续)?\s*(?:修改|改动?|编辑|写入?|删除)\s*(?:任何|所有|我的|项目)?\s*(?:文件|代码)(?!的\s*bug)|只读(?:模式)?$/i,
+  // Match short prohibitions as directives, not fragments of a bug description.
+  /(?:^|[，,。！？?!；;]\s*)请?(?:先|暂时)?只(?:排查|分析|看)\s*[，,]?\s*(?:不|别|不要)(?:修改|改动?|编辑)(?:文件|代码)?了?(?=$|[，,。！？?!；;])/,
+  /(?:^|[，,。！？?!；;]\s*)请?(?:先|暂时)?(?:别|不要)(?:修改|改动?|动|编辑|写入?)(?:文件|代码|样式)?了?(?=$|[，,。！？?!；;])/,
+  /^(?:please\s+)?(?:stay\s+)?read[- ]only(?:\s+only)?$/i,
+  /(?:^|[,;.!?]\s*)(?:please\s+)?(?:(?:do not|don['’]t)\s+(?:touch anything|make (?:any )?changes|edit)|no edits|stop making changes)(?=$|[,;.!?])/i,
   /\b(?:stop\s+(?:editing|modifying|writing|changing)|(?:do not|don['’]t|never)\s+(?:edit|modify|write|change|delete))\s+(?:to\s+)?(?:any\s+|the\s+)?(?:files?|code)\b|\bread[- ]only from now on\b/i,
   /鍒啀鏀规枃浠|涓嶈鍐嶄慨鏀规枃浠|鍋滄鏀逛唬鐮|涓嶈鏀逛换浣曟枃浠/,
 ];
