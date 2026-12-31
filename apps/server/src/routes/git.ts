@@ -22,11 +22,13 @@ export function registerGitRoutes(app: Hono, ctx: ServerRouteContext) {
             (!ctx.config.authToken || !ctx.isValidAuthToken(c.req.header('authorization')?.replace(/^Bearer\s+/i,''))))
           return c.json({error:'不允许跨来源修改工作区'},403);
       }
-      if (method==='post' && !c.req.header('content-type')?.includes('application/json'))
+      if (method==='post' && !c.req.header('content-type')?.toLowerCase().includes('application/json'))
         return c.json({error:'请使用 JSON 请求'},415);
       try {
-        const body = method==='post' ? await c.req.json<Body>() : c.req.query();
-        const result = await execute(session.workspaceDir,body,c);
+        const body = method==='post' ? await c.req.json<unknown>() : c.req.query();
+        if (!body || typeof body !== 'object' || Array.isArray(body))
+          return c.json({error:'需要 JSON 对象'},400);
+        const result = await execute(session.workspaceDir,body as Body,c);
         c.header('Cache-Control','no-store');
         return c.json(result as object);
       } catch (e) {
@@ -64,10 +66,19 @@ export function registerGitRoutes(app: Hono, ctx: ServerRouteContext) {
   endpoint('delete','worktrees/:treeId',async(root,b,c)=>pool().remove(await tree(root,c),b.force==='true'));
 
   const service = ()=>ctx.kernel.getService<LanguageService>('lsp')!;
+  function coordinate(value:unknown) {
+    const n = typeof value === 'string' ? Number(value) : value;
+    // LanguageService accepts one-based positions and converts them to LSP offsets.
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1) throw Error('行列从 1 开始');
+    return n;
+  }
   for (const method of ['get','post'] as const) {
     endpoint(method,'lsp/diagnostics',(root,b,c)=>service().inspect(root,b.path?[String(b.path)]:b.paths as string[]|undefined,c.req.raw.signal));
     for (const kind of ['definition','references'] as const) {
-      endpoint(method,'lsp/'+kind,(root,b,c)=>service().query(root,b.path as string,kind,Number(b.line),Number(b.column),c.req.raw.signal));
+      endpoint(method,'lsp/'+kind,(root,b,c)=>{
+        if (typeof b.path !== 'string' || !b.path.trim()) throw Error('需要非空文件路径');
+        return service().query(root,b.path,kind,coordinate(b.line),coordinate(b.column),c.req.raw.signal);
+      });
     }
   }
   endpoint('get','lsp/repo-map',root=>repoMap(root));
