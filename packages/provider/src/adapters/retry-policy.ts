@@ -1,3 +1,4 @@
+import { requestSecrets, safeDetail } from './error-detail.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { CompletionPurpose } from './types.js';
 
@@ -9,10 +10,29 @@ export function transportAttempts(purpose?: CompletionPurpose) {
 function retryAfterMs(header: string | null, now = Date.now()) {
   const value = header?.trim();
   if (!value) return undefined;
-  // Date.parse also accepts malformed delta-seconds such as "-1" as calendar dates.
-  const delay = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000
-    : /[a-z]/i.test(value) ? Date.parse(value) - now : NaN;
-  return Number.isFinite(delay) ? Math.max(0, delay) : undefined;
+  if (/^\d+$/.test(value)) {
+    const ms = Number(value) * 1000;
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+
+  // RFC 9110 sections 5.6.7 and 10.2.3. Normalize obsolete wire formats
+  // to IMF-fixdate, then round-trip to reject Date.parse calendar rollovers.
+  let canonical = value;
+  const old = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d\d:\d\d:\d\d) GMT$/.exec(value);
+  const ascii = /^(\w{3}) (\w{3}) ([ \d]\d) (\d\d:\d\d:\d\d) (\d{4})$/.exec(value);
+  if (old) {
+    // Two-digit RFC 850 years more than 50 years ahead refer to the previous century.
+    const cutoff = new Date(now);
+    cutoff.setUTCFullYear(cutoff.getUTCFullYear() + 50);
+    let year = Math.floor(cutoff.getUTCFullYear() / 100) * 100 + Number(old[4]);
+    const format = () => old[1].slice(0, 3) + ', ' + old[2] + ' ' + old[3] + ' ' + year + ' ' + old[5] + ' GMT';
+    if (Date.parse(format()) > cutoff.getTime()) year -= 100;
+    canonical = format();
+  } else if (ascii) {
+    canonical = ascii[1] + ', ' + ascii[3].replace(' ', '0') + ' ' + ascii[2] + ' ' + ascii[5] + ' ' + ascii[4] + ' GMT';
+  }
+  const date = new Date(canonical);
+  return date.getTime() > now && date.toUTCString() === canonical ? date.getTime() - now : undefined;
 }
 
 function bodyRetryAfterMs(body: string) {
@@ -70,20 +90,23 @@ export class ProviderHttpError extends Error {
   readonly isRateLimit: boolean;
   readonly retryExhausted: boolean;
 
-  constructor(readonly status: number, readonly body: string, readonly retryAfterMs?: number, attempts = 1, retryExhausted = false) {
+  constructor(readonly status: number, readonly body: string, readonly retryAfterMs?: number, attempts = 1,
+    retryExhausted = false, secrets: string[] = []) {
     const tries = attempts > 1 ? ` after ${attempts} attempts` : '';
+    const raw = body;
+    body = safeDetail(raw, secrets);
     super(`Provider HTTP ${status}${tries}: ${body}`);
     this.name = 'ProviderHttpError';
     this.code = errorCode(body);
-    this.isRateLimit = status === 429 || /rate[_ -]?limit(?:ed|[_ -](?:error|exceeded|reached))|RESOURCE_EXHAUSTED/i.test(body);
-    this.isContextOverflow = status === 413 || (!this.isRateLimit && contextOverflow(body));
+    this.isRateLimit = status === 429 || /rate[_ -]?limit(?:ed|[_ -](?:error|exceeded|reached))|RESOURCE_EXHAUSTED/i.test(raw);
+    this.isContextOverflow = status === 413 || (!this.isRateLimit && contextOverflow(raw));
     this.retryExhausted = retryExhausted;
   }
 
-  static async fromResponse(response: Response, attempts = 1, retryExhausted = false) {
+  static async fromResponse(response: Response, attempts = 1, retryExhausted = false, secrets: string[] = []) {
     const delay = retryAfterMs(response.headers.get('retry-after'));
     const body = await response.text();
-    return new ProviderHttpError(response.status, body, delay ?? bodyRetryAfterMs(body), attempts, retryExhausted);
+    return new ProviderHttpError(response.status, body, delay ?? bodyRetryAfterMs(body), attempts, retryExhausted, secrets);
   }
 }
 
@@ -98,6 +121,8 @@ export function transient(error: unknown) {
   const seen = new Set<object>();
   while (error && typeof error === 'object' && !seen.has(error)) {
     seen.add(error);
+    if (error instanceof TypeError && error.message === 'fetch failed' && !error.cause) return true;
+    if ('retryable' in error && error.retryable === true) return true;
     if ('code' in error && networkCodes.has(String(error.code))) return true;
     error = 'cause' in error ? error.cause : undefined;
   }
@@ -109,12 +134,13 @@ export function transient(error: unknown) {
 export const DEFAULT_MAX_RETRY_ATTEMPTS = 5;
 const MAX_BACKOFF_MS = 60_000;
 
-function backoff(attempt: number) {
-  return Math.min(MAX_BACKOFF_MS, 5_000 * 2 ** attempt) + Math.floor(Math.random() * 500);
+function backoff(attempt: number, floor = 0) {
+  const jittered = Math.min(MAX_BACKOFF_MS, 5_000 * 2 ** attempt) + Math.floor(Math.random() * 500);
+  return Math.max(floor, jittered);
 }
 
 export function retryDelayMs(attempt: number, header: string | null, now = Date.now()) {
-  return retryAfterMs(header, now) ?? backoff(attempt);
+  return backoff(attempt, retryAfterMs(header, now));
 }
 
 async function waitForRetry(delay: number, signal: AbortSignal) {
@@ -134,7 +160,7 @@ async function waitForRetry(delay: number, signal: AbortSignal) {
 }
 
 /** Retry only before handing a response body to a consumer. A partial stream is never replayed.
- * The caller owns cancellation and any optional attempt or header deadline.
+ * Callers can lower the five-attempt production ceiling and cancel any wait.
  */
 export async function fetchWithRetry(
   url: string,
@@ -143,6 +169,8 @@ export async function fetchWithRetry(
   maxAttempts = DEFAULT_MAX_RETRY_ATTEMPTS,
   timeoutMs?: number,
 ): Promise<Response> {
+  maxAttempts = Math.min(maxAttempts, DEFAULT_MAX_RETRY_ATTEMPTS);
+  const secrets = requestSecrets(init.headers);
   const signal = AbortSignal.any([...(init.signal ? [init.signal] : []), ...(outerSignal ? [outerSignal] : [])]);
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     signal.throwIfAborted();
@@ -154,10 +182,13 @@ export async function fetchWithRetry(
       response = await fetch(url, { ...init, signal: timeout ? AbortSignal.any([signal, timeout.signal]) : signal });
     } catch (error) {
       signal.throwIfAborted();
-      if (!timeout?.signal.aborted && !transient(error)) throw error;
+      const raw = error instanceof Error ? error.message : String(error);
+      const detail = safeDetail(raw, secrets);
+      if (!timeout?.signal.aborted && !transient(error)) {
+        throw detail === raw ? error : new Error('Provider request failed: ' + detail);
+      }
       if (attempt === maxAttempts) {
-        const detail = error instanceof Error ? error.message : String(error);
-        const exhausted = new Error(`Provider request failed after ${attempt} attempts: ${detail}`, { cause: error });
+        const exhausted = new Error(`Provider network error after ${attempt} attempts: ${detail}`);
         if (maxAttempts > 1) Object.assign(exhausted, { retryExhausted: true });
         throw exhausted;
       }
@@ -167,11 +198,11 @@ export async function fetchWithRetry(
 
     if (response?.ok) return response;
     const isFinalAttempt = attempt === maxAttempts;
-    const failure = response && await ProviderHttpError.fromResponse(response, attempt, isFinalAttempt && maxAttempts > 1);
+    const failure = response && await ProviderHttpError.fromResponse(response, attempt, isFinalAttempt && maxAttempts > 1, secrets);
     if (failure && (failure.isContextOverflow || !retryable.has(failure.status) || isFinalAttempt)) {
       throw failure;
     }
-    await waitForRetry(failure?.retryAfterMs ?? backoff(attempt - 1), signal);
+    await waitForRetry(backoff(attempt - 1, failure?.retryAfterMs), signal);
   }
   throw new RangeError('maxAttempts must be positive');
 }

@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { createServer, type IncomingHttpHeaders, type ServerResponse } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CapabilityContract } from '@harness/protocol';
 import {
   HttpModelClient, fetchProviderModels, probeCapabilities,
@@ -9,6 +9,8 @@ import {
 } from '../src/index.js';
 import { postCompletion } from '../src/adapters/optional-fields.js';
 import { fetchWithRetry, retryDelayMs } from '../src/adapters/retry-policy.js';
+
+vi.mock('node:timers/promises', { spy: true });
 
 interface RequestLog {
   path: string;
@@ -20,6 +22,7 @@ interface RequestLog {
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
+  vi.mocked(sleep).mockReset();
   await Promise.all(cleanup.splice(0).map(close => close()));
 });
 
@@ -485,6 +488,7 @@ describe('Anthropic Messages', () => {
   });
 
   it('recovers from 529 overloaded before any deltas', async () => {
+    vi.mocked(sleep).mockResolvedValue(undefined);
     const { client, requests } = await serve((res, _, count) => count === 1
       ? json(res, { error: 'overloaded' }, 529, '0') : json(res, answer));
     expect((await client(config).complete(input)).content).toBe('ok');
@@ -506,6 +510,7 @@ describe('Anthropic Messages', () => {
 
 describe('HTTP retry policy', () => {
   it('retries beyond three attempts unless the caller sets a budget', async () => {
+    vi.mocked(sleep).mockResolvedValue(undefined);
     const { client, requests } = await serve((res, _, count) => count <= 3 ? json(res, {}, 503, '0') : json(res, chat));
     expect((await client().complete(input)).content).toBe('ok');
     expect(requests).toHaveLength(4);
@@ -544,6 +549,7 @@ describe('HTTP retry policy', () => {
   }, 25_000);
 
   it.each([408, 500, 502, 504])('retries HTTP %i', async status => {
+    vi.mocked(sleep).mockResolvedValue(undefined);
     const { client, requests } = await serve((res, _, count) => count === 1
       ? json(res, {}, status, '0') : json(res, chat));
     expect((await client().complete(input)).content).toBe('ok');
@@ -557,6 +563,7 @@ describe('HTTP retry policy', () => {
   });
 
   it('retries a socket reset before headers', async () => {
+    vi.mocked(sleep).mockResolvedValue(undefined);
     const { client, requests } = await serve((res, _, count) => {
       if (count === 1) res.destroy();
       else json(res, chat);
@@ -583,6 +590,7 @@ describe('HTTP retry policy', () => {
   });
 
   it('reports the last status, attempt count and upstream detail on exhaustion', async () => {
+    vi.mocked(sleep).mockResolvedValue(undefined);
     const { baseUrl, requests } = await serve((res, _, count) => json(res, { message: 'busy-' + count }, 503, '0'));
     await expect(fetchWithRetry(baseUrl, {}, undefined, 3)).rejects.toThrow(/503.*3 attempts.*busy-3/);
     expect(requests).toHaveLength(3);
