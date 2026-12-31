@@ -223,29 +223,8 @@ export class BundleArchive {
     }
   }
 
-  async trim(id: string) {
-    const rows = this.dao.versions(id);
-    const obsolete = [
-      ...rows.filter(v => v.status === 'archived').slice(5),
-      ...rows.filter(v => v.status === 'incompatible' || v.status === 'quarantined').slice(5),
-    ];
-    for (const row of obsolete) {
-      const base = await this.versionsDir(id);
-      const dir = path.join(base, relativeFile(row.version));
-      try { await directory(dir); }
-      catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-        this.dao.forgetVersion(id, row.version);
-        continue;
-      }
-      const tomb = await fs.mkdtemp(path.join(base, '.prune-'));
-      const moved = path.join(tomb, 'version');
-      await fs.rename(dir, moved);
-      try { this.dao.forgetVersion(id, row.version); }
-      catch (err) { await fs.rename(moved, dir); throw err; }
-      await fs.rm(tomb, { recursive: true });
-    }
-  }
+  // Compatibility hook for PluginBundleManager. Only explicit deletion purges revisions.
+  async trim(_id: string): Promise<void> {}
 
   // Preserve every file of a flat installation, including unknown assets.
   async migrateDirectory(dir: string, manifest: PluginBundleManifest, hash: string, select: () => void) {

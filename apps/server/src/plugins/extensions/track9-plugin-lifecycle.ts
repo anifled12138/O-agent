@@ -1,20 +1,18 @@
 import type { PluginPermissionDiff, PluginSettingFieldSchema, PluginUiPermission } from '@harness/protocol';
 import type { PluginBundleManifest, PluginBundleToolSpec } from '../../plugin-bundle.js';
 import { DEFAULT_L1_PERMS, DEFAULT_L3_PERMS } from '../../tool-manager.js';
+import { PluginLifecycleCoordinator } from '../../plugin-registry/index.js';
 import type { TrackPluginExtensionContext } from './types.js';
 
 export function registerTrack9PluginLifecycle(ctx: TrackPluginExtensionContext): void {
   const manager = ctx.pluginBundleManager;
   if (!manager) return;
-  ctx.kernel.provideService(ctx.kernel.rootScope, 'plugins.lifecycle', {
-    summary: (id: string) => manager.lifecycle(id),
-    settings: (id: string) => manager.getSettings(id),
-  });
+  ctx.kernel.provideService(ctx.kernel.rootScope, 'plugins.lifecycle', new PluginLifecycleCoordinator(ctx, manager));
 }
 
 // Strict SemVer 2.0.0. Build identifiers do not participate in ordering.
 function parse(version: string) {
-  const m = typeof version === 'string' && version.length <= 200 &&
+  const m = typeof version === 'string' &&
     /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version);
   if (!m || m[4]?.split('.').some(part => /^0\d+$/.test(part))) throw new Error('无效的 SemVer 版本');
   return { core: m.slice(1, 4).map(BigInt), pre: m[4]?.split('.') ?? [] };

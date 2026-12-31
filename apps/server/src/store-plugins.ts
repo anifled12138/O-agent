@@ -1,7 +1,13 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import type { PluginOperationView, PluginRegistryItemView } from '@harness/protocol';
 import type { DatabaseSync } from 'node:sqlite';
 import type { PluginKvItem, PluginVersionRecord, PluginVersionStatus, PluginPublicSettingsView } from '@harness/protocol';
 
 import type { PluginBundleManifest } from './plugin-bundle.js';
+
+export type Binding = Pick<PluginRegistryItemView, 'id' | 'origin' | 'desiredState' | 'desiredVersion' |
+  'overrideBundleId' | 'generation'> & { deprecated: boolean; updatedAt: string };
 
 export interface BundleVersion extends PluginVersionRecord {
   manifest: PluginBundleManifest;
@@ -24,6 +30,22 @@ const MAX_KV_VALUE_BYTES = 512 * 1024;
 export class PluginsStore {
   constructor(public readonly db: DatabaseSync) {
     db.exec(`
+      CREATE TABLE IF NOT EXISTS plugin_bindings (
+        plugin_id TEXT PRIMARY KEY, origin TEXT NOT NULL, desired_state TEXT NOT NULL,
+        selected_version TEXT, override_bundle_id TEXT, generation INTEGER NOT NULL DEFAULT 1,
+        deprecated INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_plugin_override ON plugin_bindings(override_bundle_id);
+      CREATE TABLE IF NOT EXISTS plugin_operations (
+        id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL,
+        expected_generation INTEGER, resulting_generation INTEGER, detail_json TEXT, error TEXT,
+        created_at TEXT NOT NULL, completed_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS plugin_health_events (
+        id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL, level TEXT NOT NULL,
+        message TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_plugin_health ON plugin_health_events(plugin_id, level);
       CREATE TABLE IF NOT EXISTS plugin_bundle_versions (
         plugin_id TEXT NOT NULL,
         version TEXT NOT NULL,
@@ -72,6 +94,89 @@ export class PluginsStore {
       this.db.exec('ROLLBACK TO plugin_change; RELEASE plugin_change');
       throw err;
     }
+  }
+
+  // Legacy manager calls commit immediately. The coordinator commits all affected
+  // bindings together after runtime verification, including compensating toggles.
+  readonly coordinated = new AsyncLocalStorage<boolean>();
+
+  syncSelection(id: string, enabled: boolean) {
+    if (this.coordinated.getStore()) return;
+    const version = this.versions(id).find(v => v.isActive)?.version;
+    if (!version) throw Error('Missing selected plugin version');
+    const bindings = this.bindings();
+    if (!bindings.some(b => b.id === id)) {
+      this.saveBinding({ id, origin: 'custom', desiredState: enabled ? 'enabled' : 'disabled',
+        desiredVersion: version, generation: 1, deprecated: false, updatedAt: new Date().toISOString() });
+    }
+    for (const b of bindings) {
+      if (b.id !== id && b.overrideBundleId !== id) continue;
+      if (b.overrideBundleId === id && (b.desiredState === 'enabled') !== enabled)
+        throw Error('Toggle this override through the system plugin');
+      const desiredState = enabled ? 'enabled' : 'disabled';
+      if (version === b.desiredVersion && desiredState === b.desiredState) continue;
+      this.saveBinding({ ...b, desiredVersion: version, desiredState, deprecated: !enabled && b.deprecated,
+        generation: b.generation + 1, updatedAt: new Date().toISOString() });
+    }
+  }
+
+  bindings(): Binding[] {
+    return this.db.prepare('SELECT * FROM plugin_bindings').all().map(r => ({
+      id: String(r.plugin_id), origin: r.origin as Binding['origin'], desiredState: r.desired_state as Binding['desiredState'],
+      desiredVersion: r.selected_version as string || undefined, overrideBundleId: r.override_bundle_id as string || undefined,
+      generation: Number(r.generation), deprecated: !!r.deprecated, updatedAt: String(r.updated_at),
+    }));
+  }
+
+  saveBinding(b: Binding) {
+    this.db.prepare(`INSERT INTO plugin_bindings
+      (plugin_id,origin,desired_state,selected_version,override_bundle_id,generation,deprecated,updated_at)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(plugin_id) DO UPDATE SET
+      origin=excluded.origin, desired_state=excluded.desired_state, selected_version=excluded.selected_version,
+      override_bundle_id=excluded.override_bundle_id, generation=excluded.generation,
+      deprecated=excluded.deprecated, updated_at=excluded.updated_at`)
+      .run(b.id, b.origin, b.desiredState, b.desiredVersion ?? null, b.overrideBundleId ?? null,
+        b.generation, Number(b.deprecated), b.updatedAt);
+    const row = this.bindings().find(r => r.id === b.id);
+    if (!row || (Object.keys(row) as (keyof Binding)[]).some(k => row[k] !== b[k]))
+      throw Error('Plugin binding verification failed');
+  }
+
+  operation(id: string): PluginOperationView | undefined {
+    const r = this.db.prepare('SELECT * FROM plugin_operations WHERE id=?').get(id);
+    if (!r) return;
+    return { id, pluginId: String(r.plugin_id), action: String(r.action), status: r.status as PluginOperationView['status'],
+      expectedGeneration: r.expected_generation == null ? undefined : Number(r.expected_generation),
+      resultingGeneration: r.resulting_generation == null ? undefined : Number(r.resulting_generation),
+      error: r.error as string || undefined, createdAt: String(r.created_at), completedAt: r.completed_at as string || undefined };
+  }
+
+  recordOperation(o: PluginOperationView, detail?: object) {
+    this.db.prepare(`INSERT INTO plugin_operations
+      (id,plugin_id,action,status,expected_generation,resulting_generation,detail_json,error,created_at,completed_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,
+      resulting_generation=excluded.resulting_generation,error=excluded.error,completed_at=excluded.completed_at,
+      detail_json=COALESCE(excluded.detail_json,plugin_operations.detail_json)`)
+      .run(o.id, o.pluginId, o.action, o.status, o.expectedGeneration ?? null, o.resultingGeneration ?? null,
+        detail ? JSON.stringify(detail) : null, o.error ?? null, o.createdAt, o.completedAt ?? null);
+    const saved = this.operation(o.id);
+    if (!saved || (Object.keys(saved) as (keyof PluginOperationView)[]).some(k => o[k] !== saved[k]))
+      throw Error('Plugin operation verification failed');
+    return saved;
+  }
+
+  recordError(id: string, error: string) {
+    const key = randomUUID();
+    this.db.prepare('INSERT INTO plugin_health_events VALUES (?,?,?,?,?)')
+      .run(key, id, 'error', error, new Date().toISOString());
+    if (this.db.prepare('SELECT message FROM plugin_health_events WHERE id=?').get(key)?.message !== error)
+      throw Error('Plugin error verification failed');
+  }
+
+  errors(id: string) {
+    const row = this.db.prepare(`SELECT COUNT(*) AS total, MAX(created_at) AS updated
+      FROM plugin_health_events WHERE plugin_id=? AND level='error'`).get(id)!;
+    return { count: Number(row.total), updated: row.updated as string | undefined };
   }
 
   pluginIds(): string[] {
