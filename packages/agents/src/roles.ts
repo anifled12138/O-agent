@@ -1,8 +1,10 @@
 import type { SubagentRoleProfile } from '@harness/protocol';
+import { routeSubagent, type RoutedArgs, type RoutingProfile, type SubagentRouting } from './routing.js';
 
 import { catalog, type ModelOption, type ProviderKind } from '@harness/provider';
 
-export interface Role extends Omit<SubagentRoleProfile, 'maxSteps' | 'timeoutMs'> {
+export interface Role extends Omit<SubagentRoleProfile, 'maxSteps' | 'timeoutMs'>, RoutingProfile {
+  routing?: SubagentRouting;
   maxSteps?: number;
   maxTokens?: number;
   timeoutMs?: number;
@@ -44,8 +46,9 @@ export function validateRole(input: Partial<Role>, id: string, previous?: Role):
   };
   const optional = (s: unknown) => s == null ? null : field(s) || null;
   if (!/^[a-zA-Z0-9_-]+$/.test(id) || !field(r.name)) throw new Error('角色 ID 或名称无效');
-  for (const flag of [r.requireTests, r.requireDiff])
+  for (const flag of [r.requireTests, r.requireDiff, r.writable])
     if (flag !== undefined && typeof flag !== 'boolean') throw new Error('角色验证标志无效');
+  if (r.capabilities !== undefined && !Array.isArray(r.capabilities)) throw new Error('Invalid role capabilities');
   const mode = r.mode ?? 'read_only';
   if (mode !== 'read_only' && mode !== 'writable_worktree') throw new Error('无效子代理模式');
   const base = mode === 'read_only' ? presets[0] : presets[1];
@@ -58,8 +61,10 @@ export function validateRole(input: Partial<Role>, id: string, previous?: Role):
     description: field(r.description ?? ''),
     systemPrompt: field(r.systemPrompt ?? base.systemPrompt),
     allowedTools: !tools.length || tools.includes('*') ? ['*'] : [...new Set(tools)],
-    providerId: optional(r.providerId),
-    modelId: optional(r.modelId), defaultEffort: optional(r.defaultEffort),
+    writable: r.writable, capabilities: r.capabilities?.map(field),
+    providerId: optional(input.explicitProviderId === undefined ? r.providerId : input.explicitProviderId),
+    modelId: optional(input.explicitModel === undefined ? r.modelId : input.explicitModel),
+    defaultEffort: optional(r.defaultEffort),
     requireDiff: r.requireDiff, requireTests: r.requireTests,
     maxSteps: allowance('maxSteps', r.maxSteps),
     maxTokens: allowance('maxTokens', r.maxTokens),
@@ -84,13 +89,22 @@ export function resolveRole(roles: Role[], args: Record<string, unknown>) {
   };
 }
 
-export function prepareBatch(roles: Role[], args: Record<string, unknown>) {
+export function prepareBatch(roles: Role[], args: RoutedArgs) {
   const batch = args.tasks ?? [args];
   if (!Array.isArray(batch) || !batch.length) throw new Error('需要非空任务列表');
   return batch.map(entry => {
     const prompt = entry?.task ?? entry?.prompt;
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('任务描述无效');
-    const role = resolveRole(roles, { ...args, ...entry });
+    const role: Role = resolveRole(roles, { ...args, ...entry });
+    const routing = args[routeSubagent]?.(role);
+    if (routing) {
+      role.routing = routing;
+      // The dispatcher constructs pinned clients through the trusted host in both modes.
+      if (routing.selectedTier !== 'primary' || role.defaultEffort) {
+        role.providerId = routing.providerId;
+        role.modelId = routing.model;
+      }
+    }
     for (const key of ['maxSteps', 'timeoutMs', 'maxTokens'] as const)
       role[key] = allowance(key, args[key], role[key]);
     return { role, prompt };
@@ -102,7 +116,7 @@ type Candidate = Pick<ModelOption, 'id'> & Partial<ModelOption>;
 // Legacy callers supply only IDs. Use the canonical provider catalog for those
 // and leave the parent binding alone when no capabilities are known.
 export function routeModel(role: Role, enabled: (string | Candidate)[], provider?: ProviderKind) {
-  if (role.providerId || role.modelId || !role.builtIn) return role.modelId;
+  if (role.routing || role.providerId || role.modelId || !role.builtIn) return role.modelId;
   const kinds: ProviderKind[] = provider ? [provider] : ['openai', 'anthropic', 'deepseek', 'gemini'];
   const candidates = enabled.flatMap(entry => {
     const model: Candidate = typeof entry === 'string' ? { id: entry } : entry;

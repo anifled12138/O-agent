@@ -6,6 +6,7 @@ import { makeCoreContract, type CapabilityExecutionContext, type CapabilityExecu
 import { newId, type CapabilityContract, type ChatMessage, type ModelUsage } from '@harness/protocol';
 import { captureWorkspaceSnapshot } from '@harness/dag';
 import type { ModelClient } from '@harness/provider';
+import { dispatchRoutedSubagents } from '../subagent-routing.js';
 import type { RunAgentParams } from '@harness/runtime';
 import type { runRealAgentTurn, StreamEvent } from '../agent-runner.js';
 import { BOOTSTRAP_META_TOOL_NAMES, buildBootstrapMetaContracts, executeBootstrapMetaTool } from '../bootstrap-tools.js';
@@ -151,7 +152,7 @@ function buildSpawnSubagentContract(): CapabilityContract {
     id: 'core.spawn_subagent',
     name: 'spawn_subagent',
     effectClass: 'read_only',
-    description: '提供 task 或 tasks 执行子任务，按角色和会话权限使用工具。可写角色从 HEAD 派生独立工作树，不自动合并。异步结果由收件箱通知。',
+    description: '提供 task 或 tasks 执行子任务，按角色和会话权限使用工具。角色绑定优先，只读调研自动选择可用快速模型，实现和验证默认沿用主模型。可写角色从 HEAD 派生独立工作树，不自动合并。返回路由、简要结论和产物路径，异步结果由收件箱通知。',
     tags: ['core', 'runtime', 'subagent'],
     inputSchema: { type: 'object', properties: {
       ...fields, async: { type: 'boolean' },
@@ -381,7 +382,7 @@ const spawnSubagent: RunHandler = async (run, args) => {
   const { session, kernel, modelClient, remoteToolExecutor, signal, subagentExtraUsage } = run;
   const effectiveBranchId = run.branchId ?? session.activeBranchId ?? undefined;
   const customRunner = kernel.services.require<CustomSubagentDispatcher>('agents.runner');
-  const customRes = await customRunner({
+  const customRes = await dispatchRoutedSubagents(run.store, customRunner, {
     emit: run.emit,
     session,
     args,
