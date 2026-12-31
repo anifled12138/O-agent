@@ -4,23 +4,98 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
+  Database,
   Download,
   KeyRound,
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import type { BackupExportSummary, VaultRotateResult } from '@harness/api-contracts';
-import { opsApi } from '../../services/platformApi';
+import { opsApi, type CasStorageStats } from '../../services/platformApi';
 
 function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function BackupMigrationPane({
-  onToast,
-}: {
+function formatBytes(bytes: number): string {
+  const kb = 1024; // Binary storage units, consistent with backup sizes.
+  if (bytes < kb) return `${bytes} B`;
+  if (bytes < kb * kb) return `${(bytes / kb).toFixed(2)} KB`;
+  return formatMb(bytes);
+}
+
+type PaneProps = {
   onToast: (msg: string, err?: boolean) => void;
-}) {
+};
+
+function CasMaintenance({ onToast }: PaneProps) {
+  const [state, setState] = useState<DomainState>();
+  const [stats, setStats] = useState<CasStorageStats>();
+  const [pruning, setPruning] = useState(false);
+
+  const loadStats = useCallback(async () => {
+    const result = await opsApi.getCasStats();
+    setState(result);
+    if (result.data) setStats(result.data);
+  }, []);
+
+  useEffect(() => {
+    void loadStats();
+  }, [loadStats]);
+
+  async function prune() {
+    setPruning(true);
+    try {
+      // Preserve recent writes for the CAS backend's one-minute grace period.
+      const result = await opsApi.pruneCasTemps(60_000);
+      setStats(result.stats);
+      onToast(result.removedCount
+        ? `已清理 ${result.removedCount} 个孤儿临时文件，释放 ${formatBytes(result.freedBytes)}`
+        : '暂无超过 60 秒的过期临时文件可清理');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      await loadStats();
+      setPruning(false);
+    }
+  }
+
+  return (
+    <section aria-label="快照缓存与临时文件 (CAS)" className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-4 text-zinc-900 dark:text-zinc-100">
+      <h2 className="flex items-center gap-2 text-sm font-semibold">
+        <Database className="size-4 text-zinc-500" />
+        快照缓存与临时文件 (CAS)
+      </h2>
+      {state?.source !== 'live' && (
+        <div className="[&_[role=alert]]:bg-zinc-100 [&_[role=alert]]:text-zinc-800 dark:[&_[role=alert]]:bg-zinc-900 dark:[&_[role=alert]]:text-zinc-200">
+          <LoadStatus label="快照缓存统计" state={state} retry={loadStats} />
+        </div>
+      )}
+      {stats && (
+        <>
+          <dl className="flex flex-wrap gap-x-10 gap-y-3 tabular-nums font-medium [&_dt]:font-normal [&_dt]:text-zinc-600 dark:[&_dt]:text-zinc-400 [&_dt]:mb-1">
+            <div><dt>对象数量</dt><dd>{stats.objectCount}</dd></div>
+            <div><dt>缓存体积</dt><dd>{formatBytes(stats.totalBytes)}</dd></div>
+            <div><dt>孤儿临时文件</dt><dd>{stats.orphanTempCount} 个（{formatBytes(stats.orphanTempBytes)}）</dd></div>
+          </dl>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-zinc-600 dark:text-zinc-400">仅清理超过 60 秒的临时文件，保留所有快照对象。</p>
+            <button
+              type="button"
+              disabled={pruning || state?.source !== 'live' || stats.orphanTempCount === 0}
+              onClick={prune}
+              className="rounded-xl border border-zinc-300 dark:border-zinc-700 px-3.5 py-2 font-medium enabled:hover:bg-zinc-100 dark:enabled:hover:bg-zinc-800 disabled:opacity-40"
+            >
+              {pruning ? '清理中...' : '清理孤儿临时文件'}
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+export function BackupMigrationPane({ onToast }: PaneProps) {
   const [loadState, setLoadState] = useState<DomainState>();
   const [backups, setBackups] = useState<BackupExportSummary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -94,13 +169,9 @@ export function BackupMigrationPane({
     }
   }
 
-  if (loadState?.source !== 'live') {
-    return <LoadStatus label="备份列表" state={loadState} retry={loadBackups} />;
-  }
-
-  return (
-    <div className="space-y-6 text-xs">
-      {/* Section 1: Online Consistent Backup & Migration */}
+  const backupSection = loadState?.source !== 'live'
+    ? <LoadStatus label="备份列表" state={loadState} retry={loadBackups} />
+    : (
       <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="space-y-1">
@@ -149,7 +220,7 @@ export function BackupMigrationPane({
                   <div className="flex items-center gap-2">
                     <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">{b.backupId}</span>
                     {b.verified && (
-                      <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium">
+                      <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-zinc-500/12 text-zinc-700 dark:text-zinc-300 font-medium">
                         <CheckCircle2 className="w-3 h-3" />
                         已校验
                       </span>
@@ -167,7 +238,7 @@ export function BackupMigrationPane({
                   onClick={() => void handleVerifyBackup(b.backupId)}
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 font-medium disabled:opacity-40"
                 >
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                  <ShieldCheck className="w-3.5 h-3.5 text-zinc-500" />
                   {verifyingId === b.backupId ? '验签中...' : '重新验签'}
                 </button>
               </div>
@@ -176,7 +247,13 @@ export function BackupMigrationPane({
         </div>
       </section>
 
-      {/* Section 2: Atomic Master Secret Rotation */}
+    );
+
+  return (
+    <div className="space-y-6 text-xs">
+      {backupSection}
+      <CasMaintenance onToast={onToast} />
+
       <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3.5">
         <div className="flex items-start gap-2.5">
           <KeyRound className="w-5 h-5 text-zinc-500 shrink-0 mt-0.5" />
@@ -191,7 +268,7 @@ export function BackupMigrationPane({
         </div>
 
         {lastRotate && (
-          <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/60 dark:bg-emerald-950/25 p-3 text-emerald-800 dark:text-emerald-200">
+          <div className="rounded-xl border border-zinc-200 dark:border-zinc-800/70 bg-zinc-50/60 dark:bg-zinc-950/25 p-3 text-zinc-800 dark:text-zinc-200">
             已完成原子轮换：重加密 <strong>{lastRotate.rotatedCount}</strong> 条密文，跳过{' '}
             <strong>{lastRotate.skippedCount}</strong> 条（已使用新主密钥）| 校验时间{' '}
             {new Date(lastRotate.verifiedAt).toLocaleString()}
