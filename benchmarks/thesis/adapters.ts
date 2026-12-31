@@ -73,6 +73,21 @@ export async function oAgent(p: Input): Promise<Outcome> {
     const eager = p.arm === arms[1];
     if (kernel.listActiveCapabilities().some((c) => c.name === 'tool_search') === eager)
       throw Error('Tool exposure mismatch');
+    if (eager) {
+      const acquireLease = kernel.acquireLease.bind(kernel);
+      kernel.acquireLease = (...args) => {
+        const lease = acquireLease(...args);
+        return new Proxy(lease, {
+          get(target, prop) {
+            if (prop === 'listContracts') {
+              return () => target.listContracts().map((cap) => ({ ...cap, exposure: 'core' as const }));
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      };
+    }
     const service = kernel.services.require<ContextCompactorService>('context.compactor');
     const impl = p.arm === arms[2] ? withoutMask() : service;
     const compact = impl.compact.bind(impl);
