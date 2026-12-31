@@ -16,7 +16,7 @@ export function recordPlan(state: RuntimeTaskState, input: unknown, output: unkn
     const prev = plan.get(step.id);
     const title = step.title ?? prev?.title;
     const status = step.status ?? prev?.status ?? 'pending';
-    if (typeof title !== 'string' || !['pending', 'in_progress', 'done', 'failed'].includes(status)) return;
+    if (typeof title !== 'string' || !title.trim() || !['pending', 'in_progress', 'done', 'failed'].includes(status)) return;
     next.set(step.id, { id: step.id, title, status, goal: step.goal || prev?.goal });
   }
   if (result?.stepCount !== undefined && result.stepCount !== next.size) return;
@@ -49,7 +49,7 @@ const userBoundaries = [
   /\b(?:api[ _-]?key|credentials?|token|environment variable|environment|network)\b.*\b(?:missing|required|not set|unavailable|offline)\b/i,
   /(?:请|需要|等待)(?:您|你|用户)?(?:先)?(?:提供|确认|授权|登录|选择|回复|批准|上传|操作)|无法继续|缺少(?:权限|凭据|密钥|环境变量)|权限不足|环境不可用/,
 ];
-const readOnly = /^(?:read|review|inspect|check|analy[sz]e|summari[sz]e|explain|compare|list|audit|verify)\b|^(?:阅读|查看|检查|分析|总结|对比|审查|验证)/i;
+const readOnly = /^(?:read|review|inspect|check|analy[sz]e|summari[sz]e|explain|compare|list|audit|verify|search|find|grep|diagnose|investigate|trace|measure|profile|evaluate|survey|explore)\b|^(?:阅读|查看|检查|分析|总结|对比|审查|验证|搜索|查找|排查|调研|统计|评估|定位|追踪|梳理|核实)/i;
 const write = /\b(?:write|edit|modify|delete|create|fix|implement|patch|update|save|commit|deploy)\b|修改|写入|删除|创建|修复|实现|保存|提交|部署/i;
 
 export function planDecision(state: RuntimeTaskState, answer: string, nudges: number) {
