@@ -1,5 +1,7 @@
 # O-Agent V2 工程任务实验协议 / Engineering evaluation protocol
 
+[真实模型实验结果](LIVE_BENCHMARK_RESULTS.md) | [LaTeX 统计表](TABLES.tex)
+
 ## 研究问题 / Research questions
 
 |问题|预注册比较 / Contrast|主要指标 / Endpoints|
@@ -13,7 +15,7 @@ Report correctness alongside cost. A confidence interval spanning zero does not 
 
 ## 分组与证据 / Lanes and evidence
 
-**A 同模型 / Controlled.** Use the same model ID, endpoint, prompts, initial files and external grader. Point THESIS_BASE_URL at the approved gateway https://api.prod.adaptionlabs.ai/api/v1 via the process environment. Use three distinct credentials in THESIS_API_KEYS, comma-separated, injected by the operator's secret manager. Never put values on the command line. Run deepseek-v4.1-flash-1017 first, qwen4-35b-a3b for replication and glm-5.3-flash for sensitivity. Keep each model in a separate directory. Harness-native prompts, sampling policies, permissions and cache namespaces can still differ.
+**A 同模型 / Controlled.** Use the same model ID, endpoint, prompts, initial files and external grader. Point THESIS_BASE_URL at the approved gateway via the process environment. Use three distinct credentials in THESIS_API_KEYS, comma-separated, injected by the operator's secret manager. Never put values on the command line. Run deepseek-v4.1-flash-1017 first, qwen4-35b-a3b for replication and glm-5.3-flash for sensitivity. Keep each model in a separate directory. Harness-native prompts, sampling policies, permissions and cache namespaces can still differ.
 
 **B 原生产品 / Native.** Only an explicit `--include-lane-b --arms claude-code` enables Claude Code. The runner uses the local authenticated product and `claude -p <task> --output-format json --dangerously-skip-permissions`. It does not forward thesis credentials. Use a disposable, isolated machine with no unrelated user data. The dangerous permission flag bypasses confirmation. Temp directories isolate trial data but do not sandbox arbitrary commands or generated code. Never pool native results with Lane A. Native model identity and tokens are outside the proxy and are not inferred.
 

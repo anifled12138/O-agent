@@ -1,0 +1,52 @@
+% 10 runs, 193 live graded trials. Models: deepseek-v4.1-flash-1017 / qwen4-35b-a3b / glm-5.3-flash. Zero secrets.
+% Requires booktabs and graphicx.
+\begin{table}[t]
+\centering
+\caption{Cross-Model Arm Summary. Means over available trials, except counts N and Unsafe.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\toprule
+Arm & N & Pass@1 & Tokens & Uncached & Hit \% & Steps & Active (s) & Masks & Model comp. & Compact (ms) & Unsafe \\
+\midrule
+o-agent-full & 58 & 0.7241 & 30729.2364 & 18715.8545 & 24.5672 & 5.3448 & 53.9598 & 0.3966 & 0.12 & 1901.9706 & 0 \\
+o-agent-ablation-eager-tools & 42 & 0.8333 & 73442.0488 & 15564.1951 & 82.2788 & 5.119 & 80.3604 & 0 & 0.8889 & 3968.436 & 0 \\
+o-agent-ablation-no-compaction-mask & 42 & 0.8571 & 48681 & 31369 & 32.5732 & 6.0952 & 53.2994 & 0 & 2 & 10657.6667 & 0 \\
+o-agent-ablation-no-evolution & 51 & 0.8431 & 26035.6275 & 17389.3529 & 24.7607 & 4.8235 & 33.2416 & 0.2353 & 0.0476 & 51.4856 & 0 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Paired Ablation Effects (Full $-$ Comparator), 95\% bootstrap CI. Savings are relative to comparator tokens.}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Comparator & Measure & Pairs & Estimate & Lower & Upper \\
+\midrule
+o-agent-ablation-eager-tools & Pass@1 & 42 & -0.0714 & -0.1905 & 0.0476 \\
+ & Tokens & 40 & -43683.375 & -53302.35 & -34291.775 \\
+ & Token Savings \% & 40 & 64.9938 & 51.599 & 74.2193 \\
+ & Uncached Tokens & 40 & 2185.425 & -2386.05 & 8505.9 \\
+ & Steps & 42 & -0.2143 & -0.8571 & 0.5952 \\
+ & Active ms & 42 & -17079.9286 & -31443.7619 & -4863.9762 \\
+ & Compact ms & 42 & -3396.9611 & -9987.5236 & 0 \\
+o-agent-ablation-no-compaction-mask & Pass@1 & 42 & -0.1667 & -0.2857 & -0.0714 \\
+ & Tokens & 38 & -16884 & -35257.7632 & -1222.6842 \\
+ & Token Savings \% & 38 & 8.4702 & -6.0416 & 20.8696 \\
+ & Uncached Tokens & 38 & -12835.1579 & -28039.7105 & -246.7895 \\
+ & Steps & 42 & -0.4524 & -1.5952 & 0.7857 \\
+ & Active ms & 42 & -11771.0714 & -39591.5952 & 7554.5952 \\
+ & Compact ms & 42 & -8838.6105 & -28055.393 & 2490.4494 \\
+o-agent-ablation-no-evolution & Pass@1 & 51 & -0.098 & -0.2549 & 0.0588 \\
+ & Tokens & 50 & -224.94 & -18352.44 & 14454.38 \\
+ & Token Savings \% & 50 & -109.1652 & -317.9497 & 3.5758 \\
+ & Uncached Tokens & 50 & -1279.66 & -13407.74 & 8777.16 \\
+ & Steps & 51 & -0.1961 & -1.8627 & 1.3137 \\
+ & Active ms & 51 & -427.4118 & -5525.1373 & 4747.3922 \\
+ & Compact ms & 51 & 419.1408 & -142.9388 & 1400.3611 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
