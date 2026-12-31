@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { KernelPlugin } from '../microkernel.js';
-import { BinaryFileError, inlineBudget, previewRows, scanText, walkWorkspace, makeCoreContract, safeResolveReal } from './shared.js';
+import { BinaryFileError, inlineBudget, previewRows, scanText, statWithHints, walkWorkspace, makeCoreContract, safeResolveReal } from './shared.js';
 
 async function resolveSearchPath(workspaceDir: string, targetPath: string, allowOutside?: boolean): Promise<string> {
   if (allowOutside) {
@@ -119,7 +119,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           exposure: 'core',
           pluginId,
           effectClass: 'read_only',
-          description: '逐行搜 UTF-8，默认字面量忽略大小写。可指定 .o-artifacts。返回命中片段和读取错误，超长另存完整行。',
+          description: '逐行搜 UTF-8，默认字面量忽略大小写。可指定 .o-artifacts。返回命中片段和读取错误，超长另存完整行。文件不存在时提示相近的同目录文件名。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -153,7 +153,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
 
           const wsRoot = await resolveSearchPath(ctx.workspaceDir, '.', ctx.allowOutsideWorkspace);
           const target = await resolveSearchPath(ctx.workspaceDir, relStart, ctx.allowOutsideWorkspace);
-          const st = await fs.stat(target);
+          const st = await statWithHints(ctx.workspaceDir, target);
           const displayRoot = ctx.allowOutsideWorkspace && path.isAbsolute(relStart)
             ? (st.isDirectory() ? target : path.dirname(target)) : wsRoot;
           const { readErrors, display, record } = diagnostics(displayRoot);

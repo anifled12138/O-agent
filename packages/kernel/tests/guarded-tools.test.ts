@@ -54,6 +54,79 @@ async function fixture() {
     },
   };
 }
+it.each(['unlink', 'rename'])('recreates a tracked script after external %s and tracks its new bytes', async operation => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const file = path.join(ctx.workspaceDir, 'foo.ps1');
+    const write = (content: string) => lease.invoke('write_file', { path: 'foo.ps1', content }, ctx);
+    await write('original');
+    if (operation === 'rename') await fs.rename(file, file + '.bak');
+    else await fs.unlink(file);
+    const script = "\uFEFFWrite-Host '你好'\r\n";
+    const result = await write(script);
+    expect(result.compensation).toMatchObject({ previousDigest: null, previousContentBase64: null });
+    expect(await fs.readFile(file)).toEqual(Buffer.from(script));
+    if (operation === 'rename') expect(await fs.readFile(file + '.bak', 'utf8')).toBe('original');
+    await fs.writeFile(file, 'external');
+    await expect(write('overwrite')).rejects.toThrow(`expected size=${Buffer.byteLength(script)}`);
+    expect(await fs.readFile(file, 'utf8')).toBe('external');
+  } finally { await cleanup(); }
+});
+
+it.each(['content', 'mtime'])('protects external %s changes until a fresh read', async change => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const file = path.join(ctx.workspaceDir, 'bar.ts');
+    const write = (content: string) => lease.invoke('write_file', { path: 'bar.ts', content }, ctx);
+    await write('old');
+    const expected = await fs.stat(file);
+    if (change === 'content') await fs.writeFile(file, 'external edit');
+    else await fs.utimes(file, new Date(0), new Date(0));
+    const live = await fs.stat(file);
+    await expect(write('overwrite')).rejects.toThrow(
+      `File conflict: bar.ts live size=${live.size} mtimeMs=${live.mtimeMs}, ` +
+      `expected size=${expected.size} mtimeMs=${expected.mtimeMs}. Re-read with read_file first.`);
+    expect(await fs.readFile(file)).toEqual(Buffer.from(change === 'content' ? 'external edit' : 'old'));
+    expect((await fs.stat(file)).mtimeMs).toBe(live.mtimeMs);
+    await lease.invoke('read_file', { path: 'bar.ts' }, ctx);
+    await write('confirmed');
+    expect(await fs.readFile(file, 'utf8')).toBe('confirmed');
+  } finally { await cleanup(); }
+});
+
+it.each(['read_file', 'edit_file', 'grep_search'])('%s suggests only nearby workspace siblings', async tool => {
+  const { ctx, lease, cleanup } = await fixture();
+  try {
+    const dir = path.join(ctx.workspaceDir, 'src');
+    await fs.mkdir(dir);
+    for (const name of ['Config.ts', 'confg.js', 'confg.tsx', 'confg.tx', 'confg.tt', 'unrelated.ts']) {
+      await fs.writeFile(path.join(dir, name), '');
+    }
+    await fs.writeFile(path.join(ctx.workspaceDir, 'confg.ts'), '');
+    const lookup = (path: string, allowOutsideWorkspace = false) => lease.invoke(tool, {
+      path, ...(tool === 'edit_file' ? { target: 'a', replacement: 'b' } : tool === 'grep_search' ? { query: 'a' } : {}),
+    }, { ...ctx, allowOutsideWorkspace });
+    const miss = lookup('src/confg.ts');
+    await expect(miss).rejects.toMatchObject({ code: 'ENOENT' });
+    const message = await miss.catch((error: Error) => error.message);
+    expect(message).toContain('\nDid you mean');
+    expect(message).toContain('"Config.ts"');
+    expect(message).toContain('"confg.js"');
+    expect(message).not.toContain('unrelated.ts');
+    expect(String(message).match(/"[^"]+"/g)).toHaveLength(5);
+    await expect(lookup('missing/confg.ts')).rejects.toMatchObject({
+      code: 'ENOENT', message: expect.not.stringContaining('Did you mean'),
+    });
+    const outside = await tmp();
+    await fs.writeFile(path.join(outside, 'secret.ts'), '');
+    await fs.symlink(outside, path.join(dir, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+    await expect(lookup('src/link/secre.ts')).rejects.toThrow(/越界/);
+    await expect(lookup('src/link/secre.ts', true)).rejects.toMatchObject({
+      code: 'ENOENT', message: expect.not.stringContaining('secret.ts'),
+    });
+  } finally { await cleanup(); }
+});
+
 it.each([true, false])('keeps workspace aliases relative (allowOutsideWorkspace=%s)', async (allowOutsideWorkspace) => {
   const { ctx, lease, cleanup } = await fixture();
   try {

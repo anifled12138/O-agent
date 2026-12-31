@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '@harness/protocol';
 import type { KernelPlugin, CapabilityExecutionContext } from '../microkernel.js';
-import { checkText, inlineBudget, previewRows, replaceWorkspaceFile, scanText, walkWorkspace } from './shared.js';
+import { checkText, inlineBudget, previewRows, replaceWorkspaceFile, scanText, statWithHints, walkWorkspace } from './shared.js';
 import { computeStructuredDiff, makeCoreContract, safeResolveReal } from './shared.js';
 
 // Preserve the documented standalone pagination defaults. Explicit line ranges
@@ -83,19 +83,24 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
     id: pluginId,
     name: '工作区文件读写',
     setup(kernel, scope) {
-      const versions = new Map<string, { digest: string; mtimeMs: number }>();
+      type FileVersion = { digest: string; mtimeMs: number; size: number };
+      const versions = new Map<string, FileVersion>();
       const versionKey = (ctx: CapabilityExecutionContext, file: string) =>
         JSON.stringify([ctx.sessionId ?? ctx.taskId, file]);
       // Session-scoped keys, global LRU. Charge actual key and digest characters
       // against one tool context so inactive sessions cannot accumulate forever.
       let cost = 0;
-      function remember(key: string, version: { digest: string; mtimeMs: number }, ctx: CapabilityExecutionContext) {
-        if (!versions.delete(key)) cost += key.length + version.digest.length;
+      function forget(key: string) {
+        const previous = versions.get(key);
+        if (previous && versions.delete(key)) cost -= key.length + previous.digest.length;
+      }
+      function remember(key: string, version: FileVersion, ctx: CapabilityExecutionContext) {
+        forget(key);
+        cost += key.length + version.digest.length;
         versions.set(key, version);
-        for (const [old, item] of versions) {
+        for (const old of versions.keys()) {
           if (cost <= inlineBudget(ctx) || old === key) break;
-          versions.delete(old);
-          cost -= old.length + item.digest.length;
+          forget(old);
         }
       }
       scope.effect('forget-versions', () => versions.clear());
@@ -157,7 +162,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           exposure: 'core',
           pluginId,
           effectClass: 'read_only',
-          description: '分页读 UTF-8，跳过开头 BOM，行列从 1 起，含末行。默认 800 行，用 nextStartLine/nextStartColumn 续读。',
+          description: '分页读 UTF-8，跳过开头 BOM，行列从 1 起，含末行。默认 800 行，用 nextStartLine/nextStartColumn 续读。文件不存在时提示相近的同目录文件名。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -172,7 +177,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         async (args, ctx) => {
           const rel = String(args.path ?? '');
           const target = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
-          const st = await fs.stat(target);
+          const st = await statWithHints(ctx.workspaceDir, target);
           if (!st.isFile()) throw new Error(`"${rel}" 不是常规文件`);
           const start = Number(args.startLine ?? 1);
           const column = Number(args.startColumn ?? 1);
@@ -203,7 +208,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           }, ctx.signal);
           if (start > scan.totalLines) throw new Error('Invalid read range: startLine past EOF');
           const truncated = nextStartColumn !== undefined || end < scan.totalLines;
-          remember(versionKey(ctx, target), { digest: scan.digest, mtimeMs: st.mtimeMs }, ctx);
+          remember(versionKey(ctx, target), { digest: scan.digest, size: st.size, mtimeMs: st.mtimeMs }, ctx);
           return {
             output: {
               path: rel, ...scan, mtimeMs: st.mtimeMs, startLine: start, endLine: end, truncated,
@@ -223,25 +228,33 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         let prevBase64: string | null = null;
         let prevDigest: string | null = null;
         let prevStr = '';
+        const key = versionKey(ctx, target);
+        let liveMtimeMs: number | undefined;
         try {
-          if (!(await fs.stat(target)).isFile()) throw new Error('Expected regular file');
+          const live = await fs.stat(target);
+          if (!live.isFile()) throw new Error('Expected regular file');
           const existing = await fs.readFile(target);
           checkText(existing);
-          prevBase64 = existing.toString('base64');
           prevDigest = `sha256:${sha256Hex(existing)}`;
+          const observed = versions.get(key);
+          if (observed && (observed.digest !== prevDigest || observed.mtimeMs !== live.mtimeMs)) {
+            throw new Error(`File conflict: ${rel} live size=${live.size} mtimeMs=${live.mtimeMs}, ` +
+              `expected size=${observed.size} mtimeMs=${observed.mtimeMs}. Re-read with read_file first.`);
+          }
+          liveMtimeMs = live.mtimeMs;
+          prevBase64 = existing.toString('base64');
           prevStr = existing.toString('utf8');
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+          forget(key);
         }
         checkText(content);
         await fs.mkdir(path.dirname(target), { recursive: true });
-        const key = versionKey(ctx, target);
-        const observed = versions.get(key);
-        if (observed && observed.digest !== prevDigest) throw new Error('File conflict: re-read ' + rel);
-        await replaceWorkspaceFile(target, Buffer.from(content), prevDigest?.slice(7), observed?.mtimeMs);
+        await replaceWorkspaceFile(target, Buffer.from(content), prevDigest?.slice(7), liveMtimeMs);
         if (!(await fs.readFile(target)).equals(Buffer.from(content))) throw new Error('Write verification failed');
         remember(key, {
           digest: 'sha256:' + sha256Hex(content),
+          size: Buffer.byteLength(content),
           mtimeMs: (await fs.stat(target)).mtimeMs,
         }, ctx);
         ctx.onAccess?.('write', rel);
@@ -271,7 +284,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           exposure: 'core',
           pluginId,
           effectClass: 'compensatable',
-          description: '创建或覆盖文件，保留撤回快照和 Diff。',
+          description: '创建或覆盖文件，保留撤回快照和 Diff。路径已删除可重建，现有文件版本冲突时先重读。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -293,7 +306,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
             exposure: 'deferred',
             pluginId,
             effectClass: 'compensatable',
-            description: 'Write UTF-8 content to a workspace file with automatic rollback snapshot.',
+            description: 'Write UTF-8 content to a workspace file with automatic rollback snapshot. Recreates missing files. Re-read on conflict.',
             inputSchema: {
               type: 'object',
               properties: { path: { type: 'string' }, content: { type: 'string' } },
@@ -313,7 +326,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           exposure: 'core',
           pluginId,
           effectClass: 'compensatable',
-          description: '替换唯一匹配的 UTF-8 片段。精确优先，仅允许唯一 LF/CRLF 等价匹配。保留 BOM 和主换行符，失败提示候选行。可指定版本，冲突时按提示行号重读。',
+          description: '替换唯一匹配的 UTF-8 片段。精确优先，仅允许唯一 LF/CRLF 等价匹配。保留 BOM 和主换行符，失败提示候选行。可指定版本，冲突时重读文件。文件不存在时提示相近的同目录文件名。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -334,7 +347,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
             throw new Error('target 不能为空字符串');
           }
           const fullPath = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
-          const st = await fs.stat(fullPath);
+          const st = await statWithHints(ctx.workspaceDir, fullPath);
           const existingBuf = await fs.readFile(fullPath);
           checkText(existingBuf);
           checkText(replacement);
@@ -355,6 +368,7 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
           if (!(await fs.readFile(fullPath)).equals(bytes)) throw new Error('File conflict: re-read ' + rel);
           remember(key, {
             digest: 'sha256:' + sha256Hex(updated),
+            size: bytes.length,
             mtimeMs: (await fs.stat(fullPath)).mtimeMs,
           }, ctx);
           ctx.onAccess?.('write', rel);
