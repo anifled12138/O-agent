@@ -111,6 +111,7 @@ export function createStdioMcpClient(command: string, args: string[], env: Recor
     const force = setTimeout(() => {
       if (running()) child.kill('SIGKILL');
     }, 2000);
+    force.unref?.();
     try { await closed; } finally { clearTimeout(force); }
   });
   for (const stream of [child, child.stdin, child.stdout, child.stderr]) stream.on('error', rpc.fail);
@@ -119,6 +120,7 @@ export function createStdioMcpClient(command: string, args: string[], env: Recor
   child.stderr.resume();
   let buffer = '';
   child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    if (rpc.controller.signal.aborted) return;
     buffer += chunk;
     let end: number;
     while ((end = buffer.indexOf('\n')) >= 0) {
@@ -138,18 +140,20 @@ export function createStdioMcpClient(command: string, args: string[], env: Recor
 
 // Unlike POST responses, an idle GET stream can run indefinitely. Bound each
 // event, including partial lines, and preserve the legacy endpoint event.
-async function* eventsFrom(res: Response) {
+async function* eventsFrom(res: Response, signal: AbortSignal) {
   if (!res.body) throw new Error('Missing MCP stream');
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   try {
     for (;;) {
+      signal.throwIfAborted();
       const { done, value } = await reader.read();
-      if (done) throw new Error('MCP event stream closed');
-      buffer += decoder.decode(value, { stream: true });
+      signal.throwIfAborted();
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       let split: RegExpExecArray | null;
       while ((split = /\r?\n\r?\n/.exec(buffer))) {
+        signal.throwIfAborted();
         if (split.index > limit) throw new Error('MCP event too large');
         const lines = buffer.slice(0, split.index).split(/\r?\n/);
         buffer = buffer.slice(split.index + split[0].length);
@@ -158,10 +162,11 @@ async function* eventsFrom(res: Response) {
         if (data) yield { event, data };
       }
       if (buffer.length > limit) throw new Error('MCP event too large');
+      if (done) throw new Error('MCP event stream closed');
     }
   } finally {
-    await reader.cancel();
-    reader.releaseLock();
+    try { await reader.cancel(); }
+    finally { reader.releaseLock(); }
   }
 }
 
@@ -173,7 +178,8 @@ export function createHttpMcpClient(url: string, local: boolean, headersForReque
   let watchTools = false;
   let target: URL | undefined;
   let stream: Promise<void> | undefined;
-  const rpc = new Rpc(events, post, async () => { await stream; });
+  // The listener reports transport loss through rpc.fail before disposal.
+  const rpc = new Rpc(events, post, async () => { await stream?.catch(() => undefined); });
   const { signal } = rpc.controller;
 
   async function headers(post: boolean) {
@@ -193,14 +199,22 @@ export function createHttpMcpClient(url: string, local: boolean, headersForReque
       if (legacy) throw new Error('Expected an MCP event stream');
       return; // Streamable HTTP servers may support POST only.
     }
-    for await (const { event, data } of eventsFrom(res)) {
+    for await (const { event, data } of eventsFrom(res, signal)) {
       if (legacy && event === 'endpoint') {
         const next = new URL(data, base);
         if (target || next.origin !== base.origin || next.username || next.password || next.hash)
           throw new Error('Invalid MCP event endpoint');
         target = next;
         ready?.();
-      } else if (!event || event === 'message') rpc.receive(JSON.parse(data));
+      } else if (!event || event === 'message') {
+        let message: Message;
+        try { message = JSON.parse(data); }
+        catch (error) {
+          if (error instanceof SyntaxError) continue; // Non-JSON keepalive on the unsolicited stream.
+          throw error;
+        }
+        rpc.receive(message);
+      }
     }
   }
 
