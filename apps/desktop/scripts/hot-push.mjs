@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import updater from '../update.cjs';
 
 const desktopDir = path.resolve(import.meta.dirname, '..');
 const repoRoot = path.resolve(desktopDir, '../..');
@@ -44,7 +45,7 @@ function resolveTransitiveRuntimeDeps() {
     if (seen.has(dep)) continue;
     seen.add(dep);
     const pkgFile = path.join(repoRoot, 'node_modules', dep, 'package.json');
-    if (!existsSync(pkgFile)) continue;
+    if (!existsSync(pkgFile)) throw Error('Missing dependency ' + dep);
     const pkg = JSON.parse(readFileSync(pkgFile, 'utf8'));
     for (const sub of Object.keys(pkg.dependencies || {})) {
       if (!seen.has(sub)) queue.push(sub);
@@ -89,24 +90,15 @@ for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
 for (const dep of resolveTransitiveRuntimeDeps()) {
   const src = path.join(repoRoot, 'node_modules', dep);
   const dst = path.join(targetDir, 'node_modules', dep);
-  if (existsSync(src)) {
-    mkdirSync(path.dirname(dst), { recursive: true });
-    cpSync(src, dst, { recursive: true });
-  }
+  mkdirSync(path.dirname(dst), { recursive: true });
+  // Keep local bundles usable after a worktree junction or its target disappears.
+  cpSync(src, dst, { recursive: true, dereference: true });
 }
 
 writeFileSync(path.join(targetDir, 'BUILD-INFO'), `source_commit=${commit}\n`);
 
 // Atomically flip active-runtime.json keeping previous pointer for automatic rollback
-const pointerPath = path.join(userDataDir, 'active-runtime.json');
-let prev = null;
-if (existsSync(pointerPath)) {
-  try {
-    prev = JSON.parse(readFileSync(pointerPath, 'utf8'));
-  } catch {
-    prev = null;
-  }
-}
+const prev = updater.readActiveRuntimePointer(userDataDir);
 const pointerPayload = {
   version: versionTag,
   runtimeDir: targetDir,
@@ -115,13 +107,14 @@ const pointerPayload = {
   previousRuntimeDir: prev?.runtimeDir || null,
   updatedAt: new Date().toISOString(),
 };
-const tmpPointer = `${pointerPath}.${process.pid}.tmp`;
-writeFileSync(tmpPointer, JSON.stringify(pointerPayload, null, 2), 'utf8');
-renameSync(tmpPointer, pointerPath);
+await updater.writeActiveRuntimePointer(userDataDir, pointerPayload);
 
 // Signal running Desktop Electron main process to hot-swap immediately
 const triggerPath = path.join(userDataDir, 'hot-reload-trigger.json');
-writeFileSync(triggerPath, JSON.stringify({ version: versionTag, runtimeDir: targetDir, at: Date.now() }), 'utf8');
+// The watcher may consume the trigger immediately after rename.
+const tmpTrigger = `${triggerPath}.${process.pid}.tmp`;
+writeFileSync(tmpTrigger, JSON.stringify({ version: versionTag, runtimeDir: targetDir, at: Date.now() }), 'utf8');
+renameSync(tmpTrigger, triggerPath);
 
 console.log(`[hot-push] Staged ${versionTag} -> ${targetDir}`);
-console.log('[hot-push] Triggered live O-Agent Desktop hot-reload (takes ~1.5s, zero reinstall).');
+console.log('[hot-push] Requested desktop hot-reload. Activation has not been verified.');

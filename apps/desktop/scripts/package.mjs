@@ -90,7 +90,8 @@ for (const dep of runtimeDeps) {
   const dst = path.join(runtimeNodeModules, dep);
   if (existsSync(src) && !existsSync(dst)) {
     mkdirSync(path.dirname(dst), { recursive: true });
-    cpSync(src, dst, { recursive: true });
+    // Worktrees may use Windows junctions. The extracted ZIP must stand alone.
+    cpSync(src, dst, { recursive: true, dereference: true });
     console.log('[package] Synced extra runtime dep:', dep);
   }
 }

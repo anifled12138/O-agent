@@ -104,6 +104,56 @@ it('classifies minor updates as hot-runtime and incompatible shell updates as ma
   });
 });
 
+it('clears malformed rollback metadata and falls back to the packaged runtime', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'o-agent-pointer-'));
+  const file = path.join(dir, 'active-runtime.json');
+  try {
+    for (const body of ['{', 'null', '{"previousRuntimeDir":42}', '{"previousRuntimeDir":"relative"}']) {
+      await writeFile(file, body);
+      expect(readActiveRuntimePointer(dir)).toBeNull();
+      expect(await clearOrRollbackRuntimePointer(dir)).toBeNull();
+      await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('keeps the last usable runtime when a staged or active bundle disappears', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'o-agent-fallback-'));
+  const previous = path.join(dir, 'previous');
+  const current = path.join(dir, 'current');
+  try {
+    for (const file of ['apps/server/dist/index.js', 'apps/web/dist/index.html']) {
+      await mkdir(path.dirname(path.join(previous, file)), { recursive: true });
+      await writeFile(path.join(previous, file), 'previous');
+    }
+    const old = { version: '2.0.1', runtimeDir: previous };
+    const next = { version: '2.0.2', runtimeDir: current, previousRuntimeDir: previous, previousVersion: old.version };
+    await writeActiveRuntimePointer(dir, old);
+    await expect(writeActiveRuntimePointer(dir, next)).rejects.toThrow(/缺少/);
+    expect(readActiveRuntimePointer(dir)).toEqual(old);
+    await clearOrRollbackRuntimePointer(dir, current);
+    expect(readActiveRuntimePointer(dir)).toEqual(old);
+
+    const applyHotRuntime = vi.fn();
+    await expect(checkForUpdate({
+      app: { getVersion: () => '2.0.0', getPath: () => dir },
+      getActiveRuntimeVersion: () => old.version,
+      deferredHotStaged: next, idle: async () => true, applyHotRuntime,
+      fetchImpl: async () => Response.json({ version: old.version }),
+    })).resolves.toMatchObject({ updated: false });
+    expect(applyHotRuntime).not.toHaveBeenCalled();
+
+    await writeUpdateJson(path.join(dir, 'active-runtime.json'), next);
+    expect(readActiveRuntimePointer(dir)).toMatchObject(old);
+    await clearOrRollbackRuntimePointer(dir, previous);
+    expect(readActiveRuntimePointer(dir)).toBeNull();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('stages, verifies, activates, and rolls back a hot runtime bundle cleanly', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'o-agent-hot-test-'));
   const userDataDir = path.join(root, 'userData');

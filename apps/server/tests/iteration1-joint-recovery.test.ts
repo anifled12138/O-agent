@@ -10,6 +10,28 @@ import { reconstructContextForRecovery } from '../src/plugins/workspace-attribut
 
 const cleanups: Array<() => Promise<void>> = [];
 
+it('keeps recovery prompts and repository sources free of middle dots', async () => {
+  const root = path.resolve(import.meta.dirname, '../../..');
+  const matches: string[] = [];
+  async function scan(dir: string, extensions: RegExp) {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory() && !['node_modules', 'dist'].includes(entry.name)) {
+        await scan(file, extensions);
+      } else if (entry.isFile() && extensions.test(entry.name) && (await fs.readFile(file, 'utf8')).includes('\u00b7')) {
+        matches.push(path.relative(root, file));
+      }
+    }
+  }
+  await Promise.all([
+    scan(path.join(root, 'packages'), /\.ts$/),
+    scan(path.join(root, 'apps/server/src'), /\.ts$/),
+    scan(path.join(root, 'apps/web/src'), /\.tsx?$/),
+    scan(path.join(root, 'apps/desktop'), /\.(?:[cm]?js|ts)$/),
+  ]);
+  expect(matches).toEqual([]);
+});
+
 afterEach(async () => {
   while (cleanups.length > 0) {
     await cleanups.pop()!();
@@ -325,8 +347,8 @@ describe('Iteration 1: Pluggable Workspace Attribution & Selective Joint Recover
       // Joint Invariant 3: Prefix A preserved + Sibling B cognitive anchor injected!
       expect(joinedRewritePrompt).toContain('base.ts');
       expect(joinedRewritePrompt).toContain('src/login.ts');
-      expect(joinedRewritePrompt).toContain('已保留独立步骤成果');
-      expect(joinedRewritePrompt).toContain('失败反约束');
+      expect(joinedRewritePrompt).toContain('选择性恢复 / 已保留独立步骤成果');
+      expect(joinedRewritePrompt).toContain('失败反约束 / 已剪除失败分支');
 
       // Joint Invariant 4: Measurable Token Savings + Immutable SQLite Audit Preserved!
       expect(recEvent.report.prunedTurns).toBeGreaterThan(0);

@@ -160,34 +160,46 @@ function showDesktopNotice(title, body) {
 }
 
 async function hotReloadRuntime(stagedMeta) {
-  if (hotReloadInFlight || isQuitting) return false;
+  if (!app.isPackaged || hotReloadInFlight || isQuitting || supervisor.phase !== 'online') return false;
+  const userDataDir = app.getPath('userData');
+  const pointer = readActiveRuntimePointer(userDataDir);
+  if (!pointer || pointer.runtimeDir !== stagedMeta?.runtimeDir || pointer.version !== stagedMeta.version) return false;
   hotReloadInFlight = true;
-  try {
-    console.log('[O-Agent Desktop] Hot-reloading runtime:', stagedMeta?.version || 'latest');
-    await stopManagedBackend();
+
+  async function startAndRefresh() {
+    if (isQuitting) throw Error('桌面端正在退出');
+    startupError = '';
     backendChild = startManagedBackend(backendPort);
-    const healthy = await waitForHealth(backendPort, 15000);
-    if (!healthy || !backendChild) {
-      console.error('[O-Agent Desktop] New hot runtime failed health check, rolling back...');
-      await stopManagedBackend();
-      const rolled = await clearOrRollbackRuntimePointer(app.getPath('userData'));
-      backendChild = startManagedBackend(backendPort);
-      const recovered = await waitForHealth(backendPort, 15000);
-      if (!recovered) throw Error('热更新回滚后服务仍未就绪');
-      writeDesktopEndpoint(backendPort);
-      showDesktopNotice(
-        'O-Agent 热更新已自动回滚',
-        `新版本启动异常，已自动恢复至 ${rolled?.version || app.getVersion()}`,
-      );
-      return false;
-    }
-    writeDesktopEndpoint(backendPort);
-    const localOrigin = `http://127.0.0.1:${backendPort}`;
+    if (!(await waitForHealth(backendPort)) || !backendChild) throw Error(startupError || '热更新服务未就绪');
     if (mainWindow && !mainWindow.isDestroyed()) {
-      await mainWindow.loadURL(localOrigin);
+      await mainWindow.loadURL(`http://127.0.0.1:${backendPort}`);
+    }
+    if (!backendChild || isQuitting) throw Error(startupError || '本地服务在工作台加载时退出');
+    writeDesktopEndpoint(backendPort);
+  }
+
+  try {
+    await stopManagedBackend();
+    await startAndRefresh();
+    if (activeRuntimeVersion !== pointer.version || readActiveRuntimePointer(userDataDir)?.runtimeDir !== pointer.runtimeDir) {
+      throw Error('热更新指针已变更');
     }
     console.log('[O-Agent Desktop] Hot runtime active:', activeRuntimeVersion);
     return true;
+  } catch (error) {
+    if (isQuitting) return false;
+    console.error('[O-Agent Desktop] Hot runtime failed, recovering:', error);
+    await stopManagedBackend();
+    try {
+      await clearOrRollbackRuntimePointer(userDataDir, pointer.runtimeDir);
+      await startAndRefresh();
+      showDesktopNotice('O-Agent 热更新已自动回滚', `新版本启动异常，已自动恢复至 ${activeRuntimeVersion}`);
+      return false;
+    } catch (recoveryError) {
+      await stopManagedBackend();
+      if (!isQuitting) supervisor.crashed(recoveryError);
+      throw recoveryError;
+    }
   } finally {
     hotReloadInFlight = false;
   }
@@ -373,8 +385,8 @@ async function backendHealth(port) {
   return res.json();
 }
 
-function startManagedBackend(port) {
-  const { cwd, serverEntry, webDistDir } = resolveRuntimePaths();
+function startManagedBackend(port, runtime = resolveRuntimePaths()) {
+  const { cwd, serverEntry, webDistDir } = runtime;
   if (!fs.existsSync(serverEntry)) {
     throw new Error(`找不到本地服务入口：${serverEntry}\n请先运行 npm run build`);
   }
@@ -422,6 +434,8 @@ function startManagedBackend(port) {
     if (backendChild !== child) return;
     backendChild = null;
     removeDesktopEndpoint();
+    // The swap owns recovery and reuses the window's auth hook on the same port.
+    if (hotReloadInFlight) return;
     session.defaultSession.webRequest.onBeforeSendHeaders(null);
     if (isQuitting) return;
     startupError ||= '本地服务意外退出 / ' + (signal ?? code);
@@ -784,14 +798,15 @@ async function launch() {
     backendPort = await pickAvailablePort(backendPort);
     if (isQuitting) return;
     startupError = '';
-    backendChild = startManagedBackend(backendPort);
+    const runtime = resolveRuntimePaths();
+    backendChild = startManagedBackend(backendPort, runtime);
     if (!(await waitForHealth(backendPort)) || !backendChild) {
-      // If a hot runtime bundle failed on boot, automatically roll back to previous/bundled runtime!
-      const pointer = app.isPackaged ? readActiveRuntimePointer(app.getPath('userData')) : null;
-      if (pointer) {
-        console.error('[O-Agent Desktop] Active hot runtime failed startup, rolling back:', pointer.version);
+      // Only roll back the bundle actually launched, even if another push arrived during startup.
+      if (runtime.isHotBundle && !isQuitting) {
+        console.error('[O-Agent Desktop] Active hot runtime failed startup, rolling back:', runtime.runtimeVersion);
         await stopManagedBackend();
-        await clearOrRollbackRuntimePointer(app.getPath('userData'));
+        await clearOrRollbackRuntimePointer(app.getPath('userData'), runtime.cwd);
+        if (isQuitting) return;
         backendChild = startManagedBackend(backendPort);
         if (!(await waitForHealth(backendPort)) || !backendChild) {
           throw Error(startupError || '回滚内置运行时后服务仍未就绪，请检查本地数据库和事件链。');

@@ -324,12 +324,12 @@ export function reconstructContextForRecovery(params: {
   const anchorBlocks: string[] = [];
   if (preservedAnchors.length > 0) {
     anchorBlocks.push(
-      `[选择性恢复 · 已保留独立步骤成果（硬盘文件完好，禁止重复执行或破坏）]\n${preservedAnchors.join('\n')}`,
+      `[选择性恢复 / 已保留独立步骤成果（硬盘文件完好，禁止重复执行或破坏）]\n${preservedAnchors.join('\n')}`,
     );
   }
   if (antiConstraintParts.length > 0) {
     anchorBlocks.push(
-      `[失败反约束 · 已剪除失败分支 [${params.invalidatedStepIds.join(', ')}] 的脏上下文]\n${antiConstraintParts.join('\n')}`,
+      `[失败反约束 / 已剪除失败分支 [${params.invalidatedStepIds.join(', ')}] 的脏上下文]\n${antiConstraintParts.join('\n')}`,
     );
   }
   if (anchorBlocks.length > 0) {
