@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { MessageHistory } from './MessageHistory';
 import { ConversationRail } from './ConversationRail';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
@@ -17,10 +18,17 @@ import type {
 } from '../../api';
 import type { CompactSavingsView, PendingEffect } from '../../state/useActiveSession';
 import type { WorkspaceProjectContextView } from '../../services/workbenchApi';
-import { ChatMessageCard, type MessagePluginHostContext } from '../ChatMessageCard';
+import { ChatMessageCard, hasWriteGuard, type MessagePluginHostContext } from '../ChatMessageCard';
 import { ApprovalCard } from '../ApprovalCard';
 import { AskUserCard } from '../AskUserCard';
 import { MinimalComposer } from './MinimalComposer';
+
+// Import only the pure classifier. The runtime's type graph depends on server packages
+// whose declarations aren't built yet when CI typechecks the browser workspace.
+const [classifySteeringIntent] = Object.values(import.meta.glob<(content: string) => string>(
+  '../../../../../packages/runtime/src/steering-intent.ts',
+  { eager: true, import: 'classifySteeringIntent' },
+));
 
 const STARTER_PROMPTS = [
   {
@@ -36,6 +44,19 @@ const STARTER_PROMPTS = [
     prompt: '编写一个分析 CSV 异常值与均值的工具并挂载测试',
   },
 ];
+
+function hasSteeringGuard(pending: SteeringMessageView[], messages: ChatMessageItem[]) {
+  const forbidsWrite = (item: SteeringMessageView | ChatMessageItem) =>
+    hasWriteGuard(item) || classifySteeringIntent(item.content) === 'forbid_constraint';
+  if (pending.some(item => item.mode === 'steer' && item.source !== 'async' && forbidsWrite(item))) return true;
+  // Consumed steering keeps its inbox ID. Stop at the original prompt or the preceding turn.
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role !== 'user' || !message.id.startsWith('steer_')) break;
+    if (forbidsWrite(message)) return true;
+  }
+  return false;
+}
 
 export function ChatStage({
   showWelcome,
@@ -354,7 +375,13 @@ export function ChatStage({
                 onSaveNote={onSaveNote}
               />
               {streamingMsg && (
-                <ChatMessageCard message={streamingMsg} isStreaming pluginCtx={pluginCtx} onArtifactAction={onArtifactAction} />
+                <ChatMessageCard
+                  message={streamingMsg}
+                  isStreaming={streaming}
+                  steeringGuard={streaming && hasSteeringGuard(pendingSteering, messages)}
+                  pluginCtx={pluginCtx}
+                  onArtifactAction={onArtifactAction}
+                />
               )}
               {pendingApprovals.map((appr) => (
                 <ApprovalCard

@@ -292,11 +292,61 @@ function extractCommandOutput(name: string, output: unknown): CommandOutputSumma
   };
 }
 
+function fields(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? value as Record<string, unknown> : {};
+}
+
+export function hasWriteGuard(value: unknown): boolean {
+  const data = fields(value);
+  return data.forbidWriteConstraint === true ||
+    (typeof data.forbidWriteConstraint === 'string' && !!data.forbidWriteConstraint.trim()) ||
+    data.intent === 'forbid_constraint' || data.reason === 'forbid_constraint' ||
+    (typeof data.error === 'string' && data.error.startsWith('用户已禁止写入：'));
+}
+
+function blockedWrite(tool: ToolCallTrace) {
+  return hasWriteGuard(tool) || hasWriteGuard(tool.output) ||
+    hasWriteGuard(fields(tool).metadata) || hasWriteGuard(fields(tool.output).metadata);
+}
+
+function routingLabels(tool: ToolCallTrace): string[] {
+  if (tool.name !== 'spawn_subagent') return [];
+  const output = fields(tool.output);
+  const trace = fields(tool);
+  const tasks = Array.isArray(output.tasks) ? output.tasks : [output];
+  return tasks.flatMap(task => {
+    const result = fields(task);
+    const sources = [result, fields(result.metadata), trace, fields(trace.metadata)];
+    const routing = fields(sources.find(source => source.routing)?.routing);
+    const reason = routing.routingReason ?? sources.find(source => source.routingReason)?.routingReason;
+    const fast = reason === 'fast_tier_auto';
+    const model = routing.selectedModel ?? routing.model ?? sources.find(source => source.selectedModel)?.selectedModel;
+    const name = typeof model === 'string' ? model.trim() : '';
+    if (!fast && !name) return [];
+    return [(fast ? '快速模型' : '子代理模型') + (name ? ' ' + name : '')];
+  });
+}
+
+function TracePill({ label }: { label: string }) {
+  return (
+    <span title={label} className="max-w-full truncate rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] font-normal text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+      {label}
+    </span>
+  );
+}
+
+function RoutingPill({ labels }: { labels: string[] }) {
+  const unique = [...new Set(labels)];
+  return unique.length ? <TracePill label={unique.join('、')} /> : null;
+}
+
 /**
  * Level 2 -> Level 3 individual tool/command step row.
  * Always collapsed by default so command outputs never flood the conversation stream.
  */
 function ToolStepRow({ tool }: { tool: ToolCallTrace }) {
+  const blocked = blockedWrite(tool);
+  const labels = routingLabels(tool);
   const diff = extractDiff(tool.output);
   const cmdOut = extractCommandOutput(tool.name, tool.output);
   const liveStream = tool.status === 'running' ? tool.streamOutput ?? '' : '';
@@ -320,17 +370,23 @@ function ToolStepRow({ tool }: { tool: ToolCallTrace }) {
             : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100/75 dark:hover:bg-zinc-800/55'
         }`}
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className={`flex items-center gap-x-2 gap-y-1 min-w-0 ${blocked || labels.length ? 'flex-wrap' : ''}`}>
           {tool.status === 'running' ? (
             <Loader2 className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 animate-spin shrink-0" />
+          ) : blocked ? (
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
           ) : tool.status === 'error' ? (
             <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+          ) : labels.length ? (
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
           ) : (
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600/90 dark:text-emerald-400/90 shrink-0" />
           )}
           <span className="truncate font-normal text-zinc-700 dark:text-zinc-200">
-            {tool.summary || toolFriendlyLabel(tool.name)}
+            {blocked ? toolFriendlyLabel(tool.name) : tool.summary || toolFriendlyLabel(tool.name)}
           </span>
+          <RoutingPill labels={labels} />
+          {blocked && <TracePill label="已拦截写入" />}
           {liveStream.length > 0 && (
             <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-zinc-200/80 dark:bg-zinc-700/80 text-zinc-600 dark:text-zinc-300 shrink-0">
               输出中
@@ -445,17 +501,22 @@ function ToolStepRow({ tool }: { tool: ToolCallTrace }) {
  */
 function ToolExecutionGroup({
   toolCalls,
+  writeGuard,
   pluginCtx,
   onArtifactAction,
 }: {
   toolCalls: ToolCallTrace[];
+  writeGuard?: boolean;
   pluginCtx?: MessagePluginHostContext;
   onArtifactAction?: ArtifactAction;
 }) {
   const [groupOpen, setGroupOpen] = useState(false);
 
   const runningCall = toolCalls.find((tc) => tc.status === 'running');
-  const errorCount = toolCalls.filter((tc) => tc.status === 'error').length;
+  const blocked = toolCalls.some(blockedWrite);
+  const labels = groupOpen ? [] : toolCalls.flatMap(routingLabels);
+  const showGuard = writeGuard || (blocked && !groupOpen);
+  const errorCount = toolCalls.filter((tc) => tc.status === 'error' && !blockedWrite(tc)).length;
   const doneCount = toolCalls.filter((tc) => tc.status !== 'running').length;
   const totalDurationMs = toolCalls.reduce((sum, tc) => sum + (tc.durationMs ?? 0), 0);
   const durationLabel = totalDurationMs > 0 ? formatDurationCompact(totalDurationMs) : '';
@@ -487,12 +548,14 @@ function ToolExecutionGroup({
           type="button"
           aria-expanded={groupOpen}
           onClick={() => setGroupOpen((v) => !v)}
-          className="inline-flex items-center gap-2 py-1 px-1.5 -ml-1.5 rounded-lg text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100/80 dark:hover:bg-zinc-800/60 transition max-w-full"
+          className={`inline-flex items-center gap-x-2 gap-y-1 py-1 px-1.5 -ml-1.5 rounded-lg text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100/80 dark:hover:bg-zinc-800/60 transition max-w-full ${showGuard || labels.length ? 'flex-wrap' : ''}`}
         >
           {runningCall ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-500 dark:text-zinc-400 shrink-0" />
           ) : errorCount > 0 ? (
             <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+          ) : blocked ? (
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
           ) : (
             <CheckCircle2 className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500 shrink-0" />
           )}
@@ -501,6 +564,8 @@ function ToolExecutionGroup({
               ? `正在执行 ${runningCall.summary || toolFriendlyLabel(runningCall.name)}`
               : `已执行 ${toolCalls.length} 个步骤`}
           </span>
+          <RoutingPill labels={labels} />
+          {showGuard && <TracePill label={writeGuard ? '只读保护中' : '已拦截写入'} />}
           {runningCall && (
             <span className="font-mono text-[11px] text-zinc-400 tabular-nums shrink-0">
               {doneCount}/{toolCalls.length}
@@ -563,6 +628,7 @@ function ToolExecutionGroup({
 export const ChatMessageCard = memo(function ChatMessageCard({
   message,
   isStreaming,
+  steeringGuard,
   pluginCtx,
   onArtifactAction,
   onEditResend,
@@ -572,6 +638,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
 }: {
   message: ChatMessageItem;
   isStreaming?: boolean;
+  steeringGuard?: boolean;
   pluginCtx?: MessagePluginHostContext;
   onArtifactAction?: ArtifactAction;
   onEditResend?: (messageId: string, newContent: string) => void;
@@ -583,6 +650,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   const [showThinking, setShowThinking] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState(message.content);
+  const writeGuard = isStreaming && (steeringGuard || hasWriteGuard(message) || message.toolCalls.some(blockedWrite));
 
   if (message.role === 'user') {
     const attachments = message.attachments ?? [];
@@ -713,7 +781,10 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       )}
 
       {message.toolCalls.length > 0 && (
-        <ToolExecutionGroup toolCalls={message.toolCalls} pluginCtx={pluginCtx} onArtifactAction={onArtifactAction} />
+        <ToolExecutionGroup toolCalls={message.toolCalls} writeGuard={writeGuard} pluginCtx={pluginCtx} onArtifactAction={onArtifactAction} />
+      )}
+      {writeGuard && !message.toolCalls.length && message.content && (
+        <div className="flex"><TracePill label="只读保护中" /></div>
       )}
 
       <div className="prose-chat text-[14.5px] text-zinc-800 dark:text-zinc-100 [&_:not(pre)>code]:bg-zinc-100 dark:[&_:not(pre)>code]:bg-zinc-800">
@@ -774,6 +845,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           <span className="inline-flex items-center gap-2 text-zinc-400 text-sm">
             <Loader2 className="w-4 h-4 animate-spin" />
             正在思考...
+            {writeGuard && !message.toolCalls.length && <TracePill label="只读保护中" />}
           </span>
         ) : null}
       </div>
