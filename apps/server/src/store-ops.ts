@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { redactDiagnostic as redact } from '@harness/runtime';
 import type { DatabaseSync } from 'node:sqlite';
 import { computeDigest, newId, type BackupExportSummary, type InboundTriggerView, type NotificationChannelView,
@@ -40,12 +41,37 @@ export interface DeliveryAttempt {
   storageError?: Error;
 }
 
+export interface HeartbeatRun {
+  id: string;
+  triggeredBy: 'manual' | 'scheduled';
+  outcome: 'outside_active_hours' | 'ok_skipped' | 'ok' | 'alert' | 'error';
+  suppressed: boolean;
+  summary: string;
+  error: string | null;
+  tokensUsed: number;
+  durationMs: number;
+  createdAt: string;
+}
+
+function heartbeatRow(row: Record<string, unknown>): HeartbeatRun {
+  return {
+    id: String(row.id), triggeredBy: row.triggered_by as HeartbeatRun['triggeredBy'],
+    outcome: row.outcome as HeartbeatRun['outcome'], suppressed: Boolean(row.suppressed),
+    summary: String(row.summary), error: row.error === null ? null : String(row.error),
+    tokensUsed: Number(row.tokens_used), durationMs: Number(row.duration_ms), createdAt: String(row.created_at),
+  };
+}
+
 export class OpsStore {
   readonly deliveryContext = new AsyncLocalStorage<DeliveryAttempt>();
   private readonly ring: RuntimeLogEntry[] = [];
 
   constructor(public readonly db: DatabaseSync) {
     db.exec(`
+      CREATE TABLE IF NOT EXISTS heartbeat_runs(
+        id TEXT PRIMARY KEY, triggered_by TEXT NOT NULL, outcome TEXT NOT NULL,
+        suppressed INTEGER NOT NULL, summary TEXT NOT NULL, error TEXT, tokens_used INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS ops_notification_channels(id TEXT PRIMARY KEY,data TEXT NOT NULL,encrypted TEXT);
       CREATE TABLE IF NOT EXISTS ops_triggers(id TEXT PRIMARY KEY,data TEXT NOT NULL,encrypted TEXT);
       CREATE TABLE IF NOT EXISTS ops_trigger_deliveries(
@@ -89,6 +115,34 @@ export class OpsStore {
         WHEN NEW.last_status='error' AND OLD.last_status='running'
         BEGIN INSERT INTO ops_cron_errors(job_id) VALUES(NEW.id); END;
     `);
+  }
+
+  recordHeartbeat(run: HeartbeatRun) {
+    return this.transaction(() => {
+      this.db.prepare(`INSERT INTO heartbeat_runs
+        (id,triggered_by,outcome,suppressed,summary,error,tokens_used,duration_ms,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(run.id, run.triggeredBy, run.outcome, Number(run.suppressed),
+          run.summary, run.error, run.tokensUsed, run.durationMs, run.createdAt);
+      const saved = heartbeatRow(this.db.prepare('SELECT * FROM heartbeat_runs WHERE id=?').get(run.id)!);
+      if (!isDeepStrictEqual(saved, run)) throw new Error('Heartbeat readback failed');
+      return saved;
+    });
+  }
+
+  listHeartbeatRuns() {
+    return this.db.prepare('SELECT * FROM heartbeat_runs ORDER BY rowid DESC').all().map(heartbeatRow);
+  }
+
+  lastHeartbeatAt() {
+    return this.db.prepare('SELECT created_at FROM heartbeat_runs ORDER BY rowid DESC').get()?.created_at as string | undefined;
+  }
+
+  failedTasksSinceHeartbeat() {
+    // Quiet windows and failed checks must not consume unreported task failures.
+    const since = this.db.prepare(`SELECT created_at FROM heartbeat_runs
+      WHERE outcome IN ('ok','ok_skipped','alert') ORDER BY rowid DESC`).get()?.created_at;
+    return Number(this.db.prepare(`SELECT count(*) AS n FROM async_tasks
+      WHERE status='failed' AND coalesce(ended_at,updated_at)>?`).get(since ?? '')!.n);
   }
 
   transaction<T>(fn: () => T): T {

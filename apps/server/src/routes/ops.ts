@@ -2,6 +2,7 @@ import { html } from 'hono/html';
 import { Hono, type Context } from 'hono';
 import type { ServerRouteContext } from './context.js';
 import { OpsError } from '../store-ops.js';
+import { HeartbeatEngine } from '../heartbeat.js';
 import type { DeliveryQueue } from '../plugins/extensions/track10-ops.js';
 import { required, saveChannel } from '../ops/notifier.js';
 import { TriggerService } from '../ops/webhooks.js';
@@ -74,6 +75,15 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
     return instance;
   }
   const notifier = () => service<DeliveryQueue>('ops.notifier');
+  const heartbeat = new HeartbeatEngine({
+    store: ctx.store, dataDir: ctx.config.dataDir,
+    resolveModelClient: () => ctx.resolveModelClient(),
+    notify: (summary, outcome) => notifier().notify({
+      event: outcome === 'alert' ? 'cron_failed' : 'run_completed', summary: '心跳检查 | ' + summary,
+    }),
+  });
+  ctx.scheduler.setHeartbeatCallback(now => heartbeat.tick(now));
+  ctx.kernel.rootScope.beforeDispose(() => heartbeat.close());
   const triggers = () => service<TriggerService>('ops.triggers');
   routes.onError((error, c) => {
     if (error instanceof OpsError) return c.json({ error: error.message }, error.status);
@@ -89,6 +99,20 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
       throw new OpsError(403,'请使用同源管理页面');
     await next();
   });
+  const pulse = base + '/heartbeat';
+  routes.get(pulse, c => c.json(heartbeat.status()));
+  async function heartbeatInput(c: Context) {
+    const input = await c.req.json().catch(() => { throw new OpsError(400, '无效 JSON'); });
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new OpsError(400, '需要 JSON 对象');
+    return input as Record<string, unknown>;
+  }
+  routes.put(pulse, async c => c.json({ config: heartbeat.saveConfig(await heartbeatInput(c)) }));
+  routes.get(pulse + '/checklist', c => c.json({ content: heartbeat.readChecklist(), checklistPath: heartbeat.checklistPath }));
+  routes.put(pulse + '/checklist', async c => {
+    const input = await heartbeatInput(c);
+    return c.json({ content: heartbeat.saveChecklist(input.content), checklistPath: heartbeat.checklistPath });
+  });
+  routes.post(pulse + '/run', async c => c.json({ run: await heartbeat.runNow({ manual: true }) }));
   routes.get(`${base}/channels`, c => c.json({ channels: ops.list('channels') }));
   routes.post(`${base}/channels`, async c => c.json({ channel: saveChannel(ops, ctx.vault, await body(c)) }));
   routes.patch(`${base}/channels/:id`, async c => {

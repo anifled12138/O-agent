@@ -145,6 +145,24 @@ function due(job: ScheduledJob, lastTick: number | null, now: number) {
 export class CronScheduler {
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly runningJobs = new Set<string>();
+  private heartbeat?: (now: Date) => void | Promise<void>;
+  private heartbeatMinute?: number;
+
+  setHeartbeatCallback(callback?: (now: Date) => void | Promise<void>) {
+    this.heartbeat = callback;
+    this.heartbeatMinute = undefined;
+  }
+
+  private async tickHeartbeat(now: Date) {
+    const slot = Math.floor(now.getTime() / minute);
+    if (!this.heartbeat || this.heartbeatMinute === slot) return;
+    this.heartbeatMinute = slot;
+    try {
+      await this.heartbeat(now);
+    } catch (error) {
+      this.store.ops.log('error', 'heartbeat', String(error));
+    }
+  }
 
   constructor(
     private readonly store: HarnessStore,
@@ -163,6 +181,7 @@ export class CronScheduler {
   }
 
   stop(): void {
+    this.setHeartbeatCallback(undefined);
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -275,7 +294,7 @@ export class CronScheduler {
     const instant = now.getTime();
     if (!Number.isFinite(instant)) throw new Error('Invalid tick');
     const triggered: string[] = [];
-    await Promise.all(this.store.listScheduledJobs().map(async record => {
+    const jobs = this.store.listScheduledJobs().map(async record => {
       if (!record.enabled) return;
       try {
         const row = this.state(record.id);
@@ -306,7 +325,8 @@ export class CronScheduler {
       } catch {
         this.store.ops.log('error', 'scheduler', 'Schedule evaluation or execution failed');
       }
-    }));
+    });
+    await Promise.all([...jobs, this.tickHeartbeat(now)]);
     return triggered;
   }
 
