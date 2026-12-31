@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { lstatSync } from 'node:fs';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, realpath, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -26,6 +26,18 @@ async function git(cwd: string, args: string[], signal?: AbortSignal) {
 
 function canonical(file: string) {
   return process.platform === 'win32' ? file.toLowerCase() : file;
+}
+
+// Windows junctions must be detached before handing the checkout to Git.
+// Inspect the link itself, including dangling links and a replaced checkout root.
+async function detachLinks(file: string) {
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) await unlink(file);
+  else if (stat?.isDirectory()) {
+    for (const entry of await readdir(file, { withFileTypes: true })) {
+      if (entry.isDirectory() || entry.isSymbolicLink()) await detachLinks(path.join(file, entry.name));
+    }
+  }
 }
 
 const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color',
@@ -55,18 +67,22 @@ function overlaps(left: string, right: string) {
 // Each task owns a fresh branch. Never reset, stage or clean the parent checkout.
 export class TaskWorktree {
   readonly key = randomUUID();
-  readonly dir = path.join(tmpdir(), 'o-sub-' + this.key);
+  private directory = path.join(tmpdir(), 'o-sub-' + this.key);
+  get dir() { return this.directory; }
   readonly branch = 'agents/' + this.key;
   private base = '';
   private added = false;
 
-  private readonly root: string;
+  private root: string;
   constructor(root: string) { this.root = path.resolve(root); }
 
   async open(signal: AbortSignal) {
     if (this.base) throw new Error('Worktree already opened');
+    this.root = await realpath(this.root);
+    this.directory = path.join(await realpath(path.dirname(this.dir)), path.basename(this.dir));
     const top = (await git(this.root, ['rev-parse', '--show-toplevel'], signal)).trim();
-    if (canonical(await realpath(top)) !== canonical(await realpath(this.root))) throw new Error('可写任务必须使用 Git 仓库根目录');
+    if (canonical(await realpath(top)) !== canonical(this.root)) throw new Error('可写任务必须使用 Git 仓库根目录');
+    if (lstatSync(this.dir, { throwIfNoEntry: false })) throw new Error('Worktree path already exists: ' + this.dir);
     this.base = (await git(this.root, ['rev-parse', '--verify', 'HEAD'], signal)).trim();
     signal.throwIfAborted();
     // Let git finish its atomic registration before checking cancellation.
@@ -128,10 +144,10 @@ export class TaskWorktree {
       applied: false, baseSha: t.base, files: [], conflicts: [],
     }));
     if (!trees.length) return results;
-    const root = trees[0].root;
     try {
+      const root = await realpath(trees[0].root);
       for (const [i, tree] of trees.entries()) {
-        if (canonical(tree.root) !== canonical(root)) throw new Error('Cannot merge different repositories');
+        if (canonical(await realpath(tree.root)) !== canonical(root)) throw new Error('Cannot merge different repositories');
         results[i].files = await tree.files(signal);
       }
       const plans = results.map((): Change[] => []);
@@ -199,7 +215,19 @@ export class TaskWorktree {
     // Re-query on retry: removal may already have unregistered this tree.
     for (let attempt = 0; ; attempt++) {
       try {
-        if (this.added || await registered()) await git(this.root, ['worktree', 'remove', '--force', this.dir]);
+        await detachLinks(this.dir);
+        if (this.added || await registered()) {
+          try {
+            await git(this.root, ['worktree', 'remove', '--force', this.dir]);
+          } catch (error) {
+            if (await registered()) {
+              if (lstatSync(this.dir, { throwIfNoEntry: false })) throw error;
+              await git(this.root, ['worktree', 'prune', '--expire=now']);
+            }
+          }
+        }
+        // Git can unregister a checkout even if directory removal failed.
+        if (lstatSync(this.dir, { throwIfNoEntry: false })) await rm(this.dir, { recursive: true });
         this.added = false;
         if (await hasRef()) await git(this.root, ['branch', '-D', this.branch]);
         if (await registered() || await hasRef() || lstatSync(this.dir, { throwIfNoEntry: false }))

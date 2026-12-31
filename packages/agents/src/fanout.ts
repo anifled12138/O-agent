@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { availableParallelism } from 'node:os';
 import { newId } from '@harness/protocol';
 import { BudgetExceeded, deadlineSignal, createAgentTask, executeTask, type AgentTask, type Execution } from './runner.js';
@@ -63,11 +64,11 @@ class LiveBudget {
       await new Promise<void>(resolve => {
         const wake = () => {
           this.waiters.delete(wake);
-          signal.removeEventListener('abort', wake);
+          listener[Symbol.dispose]();
           resolve();
         };
         this.waiters.add(wake);
-        signal.addEventListener('abort', wake, { once: true });
+        const listener = addAbortListener(signal, wake);
       });
     }
     signal.throwIfAborted();
@@ -86,12 +87,6 @@ class LiveBudget {
       for (const wake of this.waiters) wake();
     } };
   }
-}
-
-function fail(task: AgentTask, error: string, cancelled = false) {
-  task.status = cancelled ? 'cancelled' : 'failed';
-  task.error = task.error ? task.error + ' / ' + error : error;
-  task.finishedAt = new Date().toISOString();
 }
 
 export async function runFanOutSubagents(options: FanOutOptions): Promise<FanOutResult> {
@@ -115,9 +110,19 @@ export async function runFanOutSubagents(options: FanOutOptions): Promise<FanOut
   const timeout = deadlineSignal(parentBudget.timeoutMs);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
   const trees = new Map<FanOutTaskResult, TaskWorktree>();
+  function fail(task: AgentTask, error: unknown) {
+    const cause = signal.aborted ? signal.reason : error;
+    task.status = options.signal?.aborted ? 'cancelled'
+      : cause instanceof BudgetExceeded ? 'budget_exhausted' : 'failed';
+    const message = error instanceof BudgetExceeded ? error.message : String(error);
+    task.error = task.error ? task.error + ' / ' + message : message;
+    task.finishedAt = new Date().toISOString();
+    if (task.status === 'cancelled') task.endedAt = task.finishedAt;
+  }
+
   let next = 0;
   async function worker() {
-    while (next < jobs.length) {
+    while (!signal.aborted && next < jobs.length) {
       const i = next++;
       const task = tasks[i];
       const role = jobs[i].role;
@@ -132,8 +137,13 @@ export async function runFanOutSubagents(options: FanOutOptions): Promise<FanOut
           pool: { reserve: (input, signal) => pool.reserve(task, input, signal) },
           authorize: (...args) => options.authorize(...args, task),
         });
+        // The caller owns cancellation even if its abort reason is a BudgetExceeded.
+        if (options.signal?.aborted && task.status === 'budget_exhausted') {
+          task.status = 'cancelled';
+          task.endedAt = task.finishedAt;
+        }
       } catch (error) {
-        fail(task, String(error));
+        fail(task, error);
       } finally {
         pool.finish(task);
         if (task.budget.maxSteps !== undefined) task.budget.maxSteps = Math.max(task.budget.maxSteps, task.steps);
@@ -144,17 +154,19 @@ export async function runFanOutSubagents(options: FanOutOptions): Promise<FanOut
 
   try {
     await Promise.all(Array.from({ length: Math.min(maxConcurrency, jobs.length) }, worker));
+    while (next < jobs.length) fail(tasks[next++], signal.reason);
     const ready = tasks.filter(t => trees.has(t) && t.status === 'completed');
-    if (mergePolicy === 'atomic_all' && tasks.some(t => t.mode === 'writable_worktree' && t.status !== 'completed')) {
-      for (const task of ready) fail(task, 'Atomic merge blocked by failed subagent', signal.aborted);
+    if (signal.aborted) {
+      for (const task of ready) fail(task, signal.reason);
+    } else if (mergePolicy === 'atomic_all' && tasks.some(t => t.mode === 'writable_worktree' && t.status !== 'completed')) {
+      for (const task of ready) fail(task, 'Atomic merge blocked by failed subagent');
     } else {
       const merges = await TaskWorktree.mergeBatch(ready.map(t => trees.get(t)!), mergePolicy, { signal });
       for (const [i, merge] of merges.entries()) {
         const task = ready[i];
         task.merge = merge;
         if (!merge.applied) {
-          fail(task, merge.error ?? merge.conflicts[0]?.reason ?? 'Merge failed', signal.aborted);
-          if (signal.reason instanceof BudgetExceeded) task.status = 'budget_exhausted';
+          fail(task, merge.error ?? merge.conflicts[0]?.reason ?? 'Merge failed');
         }
       }
     }
@@ -168,7 +180,9 @@ export async function runFanOutSubagents(options: FanOutOptions): Promise<FanOut
         delete task.worktreePath;
         delete task.branchName;
       } catch (error) {
-        fail(task, 'Worktree cleanup failed: ' + String(error));
+        const message = 'Worktree cleanup failed: ' + String(error);
+        if (task.error) task.error += ' / ' + message;
+        else fail(task, message);
       }
     }
   }
