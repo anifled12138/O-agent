@@ -21,8 +21,12 @@ import type {
   PluginUpgradePreview,
 } from '@harness/api-contracts';
 import { pluginLifecycleApi } from '../../services/platformApi';
+import { VersionDiff } from './VersionDiff';
+import { canOverride, usePluginRegistry } from '../../services/usePluginRegistry';
 import { PermissionDiffModal } from './PermissionDiffModal';
 import { PluginSettingsForm } from './PluginSettingsForm';
+
+const lifecycleButton = 'rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -48,6 +52,9 @@ export function PluginBundlesPane({
   const [importJson, setImportJson] = useState('');
   const [busyAction, setBusyAction] = useState(false);
 
+  const { registry, refreshRegistry, operate } = usePluginRegistry(onRefreshGlobal);
+  const [compareFrom, setCompareFrom] = useState<string>();
+
   // Permission Diff Approval modal state (either from pending upgrade OR live import preview)
   const [diffModal, setDiffModal] = useState<{
     mode: 'pending_upgrade' | 'import_preview';
@@ -62,7 +69,8 @@ export function PluginBundlesPane({
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await pluginLifecycleApi.listLifecycles();
+      const [res] = await Promise.all([pluginLifecycleApi.listLifecycles(), refreshRegistry()]);
+      setCompareFrom(undefined);
       setItems(res.data);
       setLoadState(res);
       setSelectedId((prev) => (prev && res.data.some((b) => b.id === prev) ? prev : (res.data[0]?.id ?? null)));
@@ -70,7 +78,7 @@ export function PluginBundlesPane({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refreshRegistry]);
 
   useEffect(() => {
     void loadAll();
@@ -78,6 +86,25 @@ export function PluginBundlesPane({
 
   const selected = items.find((b) => b.id === selectedId) ?? null;
   const selectedPanels = selected ? mountedPanels.filter((p) => p.pluginId === selected.id) : [];
+
+  const meta = registry?.data.find(item => item.id === selectedId);
+  const system = meta?.forkOf ? registry?.data.find(item => item.id === meta.forkOf) : undefined;
+  const overriding = !!meta && system?.overrideBundleId === meta.id;
+
+  async function handleLifecycle(action: 'deprecate' | 'enable' | 'override' | 'restore_system') {
+    const target = action === 'override' || action === 'restore_system' ? system : meta;
+    if (!meta || !target) return;
+    setBusyAction(true);
+    try {
+      await operate(target, action, action === 'override' ? meta.id : undefined);
+      onToast({ deprecate: '插件已标记废弃', enable: '插件已恢复启用',
+        override: '已启用自定义覆盖', restore_system: '已恢复系统默认' }[action]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyAction(false);
+    }
+  }
 
   async function refreshVersion(id: string, version: string) {
     const result = await loadAll();
@@ -268,6 +295,7 @@ export function PluginBundlesPane({
                   type="button"
                   onClick={() => {
                     setImporting(false);
+                    setCompareFrom(undefined);
                     setSelectedId(item.id);
                   }}
                   className={`w-full text-left rounded-xl p-3 space-y-1.5 transition ${
@@ -418,6 +446,34 @@ export function PluginBundlesPane({
               </div>
             </div>
 
+            {!registry ? <p className="text-xs text-zinc-500">正在读取插件状态…</p> : !meta ? (
+              <p role="alert" className="text-xs">{registry.source === 'live' ? '注册表中未找到此插件' : registry.error}</p>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
+                <span className="rounded-md bg-zinc-100 dark:bg-zinc-800 px-2 py-1 font-mono">{meta.lifecycle}</span>
+                <span>{meta.origin === 'custom' ? '自定义' : '系统'} / {meta.origin}</span>
+                <span className="tabular-nums">代次 {meta.generation}</span>
+                {meta.forkOf && <span className="rounded-md bg-zinc-100 dark:bg-zinc-800 px-2 py-1 break-all">派生自 {meta.forkOf}</span>}
+                <div className="ml-auto flex flex-wrap gap-2">
+                  {meta.lifecycle !== 'deprecated' && (
+                    <button type="button" className={lifecycleButton} disabled={busyAction || overriding} title={overriding ? '请先恢复系统默认' : undefined}
+                      onClick={() => void handleLifecycle('deprecate')}>标记废弃</button>
+                  )}
+                  {(meta.lifecycle === 'deprecated' || meta.lifecycle === 'disabled') && (
+                    <button type="button" className={lifecycleButton} disabled={busyAction || overriding}
+                      onClick={() => void handleLifecycle('enable')}>恢复启用</button>
+                  )}
+                  {meta.forkOf && (overriding ? (
+                    <button type="button" className={lifecycleButton} disabled={busyAction} onClick={() => void handleLifecycle('restore_system')}>恢复系统默认</button>
+                  ) : (
+                    <button type="button" className={lifecycleButton} disabled={busyAction || !system || !canOverride(system, meta)}
+                      onClick={() => void handleLifecycle('override')}>设为系统覆盖</button>
+                  ))}
+                </div>
+                {meta.health.lastError && <p className="w-full">{meta.health.lastError}</p>}
+              </div>
+            )}
+
             {/* Pending Escalated Upgrade Banner */}
             {selected.pendingUpgrade && (
               <div className="rounded-2xl border border-amber-300 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/25 p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -467,7 +523,7 @@ export function PluginBundlesPane({
                         {ver.isActive ? (
                           <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium whitespace-nowrap shrink-0">
                             <CheckCircle2 className="w-3 h-3 shrink-0" />
-                            当前激活
+                            当前版本
                           </span>
                         ) : ver.status === 'pending_approval' ? (
                           <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium whitespace-nowrap shrink-0">
@@ -497,15 +553,28 @@ export function PluginBundlesPane({
                     </div>
 
                     {!ver.isActive && ver.status === 'archived' && (
-                      <button
-                        type="button"
-                        disabled={busyAction}
-                        onClick={() => void handleRollback(selected.id, ver.version)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 font-medium disabled:opacity-40"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        一键回滚至此版
-                      </button>
+                      <>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button type="button" disabled={busyAction} aria-expanded={compareFrom === ver.version}
+                            className="rounded-lg px-3 py-1.5 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                            onClick={() => setCompareFrom(compareFrom === ver.version ? undefined : ver.version)}>
+                            对比当前版本
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={() => void handleRollback(selected.id, ver.version)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 font-medium disabled:opacity-40"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            一键回滚至此版
+                          </button>
+                        </div>
+                        {compareFrom === ver.version && (
+                          <VersionDiff key={JSON.stringify([selected.id, ver.version, selected.activeVersion])}
+                            id={selected.id} from={ver.version} to={selected.activeVersion} onClose={() => setCompareFrom(undefined)} />
+                        )}
+                      </>
                     )}
                   </div>
                 ))}

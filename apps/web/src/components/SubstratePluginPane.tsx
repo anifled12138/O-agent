@@ -1,3 +1,4 @@
+import { canOverride, usePluginRegistry } from '../services/usePluginRegistry';
 import { VisionModelSettings } from './VisionModelSettings';
 import { OcrBridgeSettings } from './OcrBridgeSettings';
 import { useEffect, useState } from 'react';
@@ -53,52 +54,35 @@ export function SubstratePluginPane({
 }) {
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [registryMeta, setRegistryMeta] = useState<{
-    lifecycle?: string;
-    generation?: number;
-    hasUserOverride?: boolean;
-    overrideBundleId?: string;
-    health?: { status: string; lastError?: string };
-  } | null>(null);
+  const { registry, refreshRegistry, operate } = usePluginRegistry(onRefresh);
+  const registryMeta = registry?.data.find(item => item.id === plugin.id);
+  const forks = registry?.data.filter(item => item.origin === 'custom' && item.forkOf === plugin.id &&
+    item.lifecycle !== 'uninstalled');
 
   useEffect(() => {
-    let cancelled = false;
-    apiFetch<{ plugin?: typeof registryMeta }>(`/api/v2/plugin-registry/${encodeURIComponent(plugin.id)}`)
-      .then((res) => {
-        if (!cancelled) setRegistryMeta(res.plugin ?? null);
-      })
-      .catch(() => {
-        if (!cancelled) setRegistryMeta(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [plugin.id, plugin.enabled]);
+    void refreshRegistry();
+  }, [plugin.id, plugin.enabled, refreshRegistry]);
 
-  async function handleSystemLifecycleOp(action: 'fork' | 'restore_system' | 'reload') {
+  async function handleSystemLifecycleOp(action: 'fork' | 'override' | 'restore_system' | 'enable' | 'disable', forkId?: string) {
+    if (!registryMeta) return;
     setBusy(true);
     try {
-      await apiFetch(`/api/v2/plugin-registry/${encodeURIComponent(plugin.id)}/operations`, {
-        method: 'POST',
-        body: JSON.stringify({
-          action,
-          ...(registryMeta?.generation !== undefined ? { expectedGeneration: registryMeta.generation } : {}),
-        }),
-      });
-      await onRefresh();
-      onToast(
-        action === 'fork'
-          ? `已将系统插件 ${plugin.name} 派生为可编辑自定义副本`
-          : action === 'restore_system'
-            ? `已恢复系统插件 ${plugin.name} 默认实现`
-            : `已热重载系统插件 ${plugin.name}`,
-      );
+      await operate(registryMeta, action, forkId);
+      onToast({
+        fork: `已将系统插件 ${plugin.name} 派生为可编辑自定义副本`,
+        override: `已启用自定义覆盖 ${forkId}`,
+        restore_system: `已恢复系统插件 ${plugin.name} 默认实现`,
+        enable: `已启用基座插件「${plugin.name}」`,
+        disable: `已停用基座插件「${plugin.name}」`,
+      }[action]);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
       setBusy(false);
     }
   }
+
+  const enabled = registryMeta?.desiredState === 'enabled';
 
   // Web search / fetch / terminal specific config state
   const ws = plugin.webSearchSettings;
@@ -178,22 +162,6 @@ export function SubstratePluginPane({
       onToast('已更新网页抓取驱动模式');
     } catch (err) {
       setFetchMode(prevMode);
-      onToast(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleToggle() {
-    setBusy(true);
-    try {
-      await apiFetch(`/api/v2/plugins/${encodeURIComponent(plugin.id)}/toggle`, {
-        method: 'POST',
-        body: JSON.stringify({ enabled: !plugin.enabled }),
-      });
-      await onRefresh();
-      onToast(!plugin.enabled ? `已启用基座插件「${plugin.name}」` : `已停用基座插件「${plugin.name}」`);
-    } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), true);
     } finally {
       setBusy(false);
@@ -287,8 +255,8 @@ export function SubstratePluginPane({
                   系统插件
                 </span>
                 {registryMeta?.hasUserOverride && (
-                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300">
-                    已自定义覆写
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                    已自定义覆盖
                   </span>
                 )}
                 {registryMeta?.lifecycle === 'degraded' && (
@@ -326,6 +294,26 @@ export function SubstratePluginPane({
                   )}
                 </div>
               )}
+              {registry && !registryMeta && (
+                <p role="alert" className="text-xs">
+                  {registry.source === 'live' ? '注册表中未找到此插件' : registry.error}
+                  <button type="button" className="ml-2 underline" onClick={() => void refreshRegistry()}>重试</button>
+                </p>
+              )}
+              {registryMeta && forks?.map(fork => (
+                <div key={fork.id} className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-zinc-600 dark:text-zinc-300">
+                  <span>{fork.name} v{fork.version}</span>
+                  <code className="break-all">{fork.id}</code>
+                  <span>{fork.lifecycle}</span>
+                  {registryMeta.overrideBundleId === fork.id ? <span>当前覆盖</span> : (
+                    <button type="button" disabled={busy || !canOverride(registryMeta, fork)}
+                      onClick={() => void handleSystemLifecycleOp('override', fork.id)}
+                      className="rounded-lg border border-zinc-200 px-2 py-1 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800 disabled:opacity-40">
+                      启用自定义覆盖
+                    </button>
+                  )}
+                </div>
+              ))}
               {plugin.requires && plugin.requires.length > 0 && (
                 <div className="text-[11px] font-mono text-zinc-400">
                   声明依赖：{plugin.requires.join(', ')}
@@ -337,15 +325,15 @@ export function SubstratePluginPane({
 
           <button
             type="button"
-            disabled={busy}
-            onClick={() => void handleToggle()}
+            disabled={busy || !registryMeta}
+            onClick={() => void handleSystemLifecycleOp(enabled ? 'disable' : 'enable')}
             className={`px-3.5 py-1.5 rounded-xl text-xs font-medium border transition shrink-0 ${
-              plugin.enabled
+              enabled
                 ? 'border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
                 : 'border-zinc-200 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70'
             }`}
           >
-            {plugin.enabled ? '已启用（点击停用）' : '已停用（点击启用）'}
+            {!registryMeta ? '状态待确认' : enabled ? '已启用（点击停用）' : '已停用（点击启用）'}
           </button>
         </div>
 
