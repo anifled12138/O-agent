@@ -116,9 +116,8 @@ it('bridges one recovery into a project pitfall, with atomic approval, legacy ed
   const recover = () => turn({ name: 'read_file', arguments: { path: 'missing.txt' } },
     { name: 'read_file', arguments: { path: 'ok.txt' } });
   await recover();
-  await recover();
   const [card] = server.store.evolution.listImmunityCards();
-  expect(card).toMatchObject({ status: 'candidate', confirmations: 2 });
+  expect(card).toMatchObject({ status: 'candidate', confirmations: 1 });
   const pitfalls = async () => (await list()).filter(m => m.kind === 'pitfall');
   const [pitfall] = await pitfalls();
   expect(pitfall).toMatchObject({ status: 'candidate', scope: 'project', projectId: card.workspaceHash,

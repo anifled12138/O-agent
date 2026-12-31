@@ -324,7 +324,7 @@ describe('Iteration 3: Async Task Reactive Wakeup, Preset Scripts & ROI Trace Cr
     });
     expect(matSkill.status).toBe(200);
     const skillContent = await fs.readFile(
-      path.join(session.workspaceDir, '.o-agent', 'skills', 'search_and_read.md'),
+      path.join(session.workspaceDir, '.oagent', 'skills', 'search_and_read', 'SKILL.md'),
       'utf8',
     );
     expect(skillContent).toContain('grep_search');
