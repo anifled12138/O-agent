@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Check, FileText, Plus, RefreshCw } from 'lucide-react';
-import { memoryApi, type MemoryFile, type MemoryFiles, type MemorySlot } from '../../services/workbenchApi';
+import { memoryApi, type MemoryDreamReport, type MemoryFile, type MemoryFiles, type MemorySlot } from '../../services/workbenchApi';
 import { appendBullet } from './markdown';
 
 export type MemoryTab = MemorySlot | 'advanced';
@@ -16,6 +16,19 @@ const placeholders = {
 const filename = (path: string) => path.split(/[\\/]/).pop()!;
 const errorText = (err: unknown) => err instanceof Error ? err.message : String(err);
 
+function describeDream(report: MemoryDreamReport) {
+  if (report.skipped) {
+    if (report.reason === 'privacy_paused') return '隐私设置已暂停自动学习，本次未整理';
+    if (report.reason === 'workspace_unavailable') return '工作区不可用，本次未整理';
+    return report.reason || '本次未整理';
+  }
+  const { prunedStaleMemories, promotedBullets, crystallizedSkills, reconciledArchived } = report;
+  if (!prunedStaleMemories && !promotedBullets && !crystallizedSkills.length && !reconciledArchived)
+    return '记忆已是最新状态';
+  return `归档失效记忆 ${prunedStaleMemories} 条 / 写入项目记忆 ${promotedBullets} 条 / 生成技能 ${crystallizedSkills.length} 个`
+    + (reconciledArchived ? ` / 归档建议 ${reconciledArchived} 条` : '');
+}
+
 export function MarkdownMemory({ workspaceDir, tab, setTab, onToast }: {
   workspaceDir?: string;
   tab: MemoryTab;
@@ -26,7 +39,11 @@ export function MarkdownMemory({ workspaceDir, tab, setTab, onToast }: {
   const [files, setFiles] = useState<MemoryFiles>();
   const [drafts, setDrafts] = useState<Record<string, { base: MemoryFile; text: string }>>({});
   const [error, setError] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [writing, setWriting] = useState(false);
+  const [operation, setOperation] = useState<'run' | 'undo'>();
+  const saving = writing || !!operation;
+  const [dream, setDream] = useState<{ workspaceDir: string; message: string; ids: string[]; failure?: string }>();
+  const result = dream?.workspaceDir === workspaceDir ? dream : undefined;
   const [revision, setRevision] = useState(0);
   const refresh = () => setRevision(value => value + 1);
 
@@ -43,8 +60,51 @@ export function MarkdownMemory({ workspaceDir, tab, setTab, onToast }: {
     return () => { current = false; };
   }, [workspaceDir, date, tab, revision]);
 
-  const navigation = (
-    <nav aria-label="记忆分类" className="flex flex-wrap items-center gap-x-5 border-b border-zinc-200 dark:border-zinc-800">
+  async function organize(action: 'run' | 'undo') {
+    if (!workspaceDir || saving || !files) return;
+    setOperation(action);
+    let ids = new Set(result?.ids);
+    let message = '';
+    let failure: string | undefined;
+    try {
+      if (action === 'run') {
+        // Dream reports counts only. Never guess which decisions belong to a concurrent run.
+        const before = new Set((await memoryApi.dreamDecisions()).map(d => d.id));
+        const report = await memoryApi.runMemoryDream(workspaceDir);
+        message = describeDream(report);
+        ids.clear();
+        if (report.prunedStaleMemories || report.crystallizedSkills.length) {
+          const added = (await memoryApi.dreamDecisions()).filter(d => !before.has(d.id));
+          if (added.some(d => !d.reversible || d.revertedAt) ||
+              added.filter(d => d.action === 'pruned_stale').length !== report.prunedStaleMemories ||
+              added.filter(d => d.action === 'crystallized_skill').length !== report.crystallizedSkills.length)
+            throw new Error('无法确认本次整理的撤销范围');
+          ids = new Set(added.map(d => d.id));
+        }
+      } else {
+        for (const id of ids) {
+          const receipt = await memoryApi.undoMemoryDream(id, workspaceDir);
+          if (receipt.id !== id || !receipt.revertedAt) throw new Error('无法核实撤销结果');
+          ids.delete(id);
+        }
+        const decisions = new Map((await memoryApi.dreamDecisions()).map(d => [d.id, d]));
+        if (result?.ids.some(id => !decisions.get(id)?.revertedAt || decisions.get(id)?.reversible))
+          throw new Error('无法核实撤销记录');
+        message = '已撤销可恢复的更改，项目记忆保持不变';
+      }
+    } catch (err) {
+      failure = errorText(err);
+    } finally {
+      setDream({ workspaceDir, message, ids: [...ids], failure });
+      // Reuse the editor's workspace/date-aware readback and draft conflict handling.
+      setFiles(undefined);
+      refresh();
+      setOperation(undefined);
+    }
+  }
+
+  const navigation = <>
+    <nav aria-label="记忆分类" className="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-zinc-200 dark:border-zinc-800">
       {tabs.map(([id, label]) => (
         <button key={id} type="button" disabled={saving} aria-pressed={tab === id} onClick={() => setTab(id)}
           className={`border-b-2 py-3 ${id === 'advanced' ? 'sm:ml-auto text-xs' : 'text-sm font-medium'} ${tab === id
@@ -53,8 +113,27 @@ export function MarkdownMemory({ workspaceDir, tab, setTab, onToast }: {
           {label}
         </button>
       ))}
+      {tab !== 'advanced' && (
+        <button type="button" disabled={!workspaceDir || saving || !files}
+          title={workspaceDir ? '整理已保存的记忆' : '请先选择工作区'}
+          onClick={() => void organize('run')}
+          className="my-1 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 enabled:hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:enabled:hover:bg-zinc-800">
+          {operation === 'run' ? '正在整理…' : operation === 'undo' ? '正在撤销…' : '整理记忆'}
+        </button>
+      )}
     </nav>
-  );
+    {tab !== 'advanced' && result && !operation && (
+      <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-600 [overflow-wrap:anywhere] dark:text-zinc-300">
+        {files && <span role="status">{result.message}</span>}
+        {result.failure && <span role="alert">{result.failure}</span>}
+        {result.ids.length > 0 && (
+          <button type="button" disabled={saving || !files} onClick={() => void organize('undo')}
+            title="仅恢复归档的记忆卡片和移除生成的技能，保留项目记忆"
+            className="ml-auto font-medium underline underline-offset-4 disabled:opacity-50">撤销整理</button>
+        )}
+      </div>
+    )}
+  </>;
   if (tab === 'advanced') return navigation;
   if (!files) return <>{navigation}
     {error ? <p role="alert" className="text-sm">{error} <button type="button" className="underline" onClick={refresh}>重新读取</button></p>
@@ -87,7 +166,7 @@ export function MarkdownMemory({ workspaceDir, tab, setTab, onToast }: {
 
   async function save() {
     if (!draft || saving || changed) return;
-    setSaving(true);
+    setWriting(true);
     try {
       const location = {
         workspaceDir: file.slot === 'project' ? workspaceDir : undefined,
@@ -106,7 +185,7 @@ export function MarkdownMemory({ workspaceDir, tab, setTab, onToast }: {
     } catch (err) {
       onToast(errorText(err), true);
     } finally {
-      setSaving(false);
+      setWriting(false);
     }
   }
 
@@ -182,7 +261,7 @@ export function MarkdownMemory({ workspaceDir, tab, setTab, onToast }: {
           <kbd className="ml-auto hidden text-zinc-500 sm:inline">Ctrl + S</kbd>
           <button type="button" disabled={!draft || saving || changed} onClick={() => void save()}
             className="ml-auto rounded-lg bg-zinc-900 px-4 py-2 font-medium text-white disabled:opacity-40 sm:ml-0 dark:bg-zinc-100 dark:text-zinc-900">
-            {saving ? '正在验读…' : '保存并验读'}
+            {writing ? '正在验读…' : '保存并验读'}
           </button>
         </div>
       </div>

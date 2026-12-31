@@ -216,7 +216,48 @@ function getMemoryFile(slot: MemorySlot, { workspaceDir, date }: { workspaceDir?
   return apiFetch<MemoryFile>(`/api/v2/memory/files/${slot}${params.size ? '?' + params : ''}`);
 }
 
+export interface MemoryDreamReport {
+  skipped: boolean;
+  reason?: string;
+  prunedStaleMemories: number;
+  promotedBullets: number;
+  crystallizedSkills: string[];
+  reconciledArchived: number;
+  memoryFilePath?: string;
+}
+
+export interface MemoryDreamUndo {
+  id: string;
+  targetId: string;
+  revertedAt: string;
+}
+
+interface DreamDecision {
+  id: string;
+  action: string;
+  automated: boolean;
+  reversible: boolean;
+  revertedAt: string | null;
+}
+
 export const memoryApi = {
+  runMemoryDream(workspaceDir: string) {
+    return apiFetch<MemoryDreamReport>('/api/v2/memory/dream', {
+      method: 'POST', body: JSON.stringify({ workspaceDir }),
+    });
+  },
+
+  undoMemoryDream(decisionId: string, workspaceDir: string) {
+    return apiFetch<MemoryDreamUndo>(`/api/v2/memory/dream/${encodeURIComponent(decisionId)}/undo`, {
+      method: 'POST', body: JSON.stringify({ workspaceDir }),
+    });
+  },
+
+  async dreamDecisions() {
+    const { decisions } = await apiFetch<{ decisions: DreamDecision[] }>('/api/v2/evolution/activity');
+    return decisions.filter(d => d.automated && (d.action === 'pruned_stale' || d.action === 'crystallized_skill'));
+  },
+
   getMemoryFiles(workspaceDir?: string, date?: string) {
     const params = new URLSearchParams();
     if (workspaceDir) params.set('workspaceDir', workspaceDir);

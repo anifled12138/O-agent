@@ -208,7 +208,7 @@ export function RuntimeOpsPane({
             className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition shrink-0 disabled:opacity-40 ${
               approvalSettings.protectVaultFiles
                 ? 'border-zinc-300 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300'
-                : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300'
+                : 'border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
             }`}
           >
             {approvalSettings.protectVaultFiles ? '已开启保护' : '已关闭（零拦截）'}
@@ -408,7 +408,7 @@ export function RuntimeOpsPane({
                         type="button"
                         disabled={recyclingId === key}
                         onClick={() => void handleRecycle(proc.kind, proc.id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:text-rose-600 hover:border-rose-300 dark:hover:border-rose-800 font-medium disabled:opacity-40 shrink-0"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:border-zinc-400 font-medium disabled:opacity-40 shrink-0"
                       >
                         <RotateCcw className="w-3 h-3" />
                         {recyclingId === key ? '回收中...' : '安全回收'}
@@ -459,9 +459,9 @@ export function RuntimeOpsPane({
                 <span
                   className={`px-1.5 py-0.5 rounded text-[10px] uppercase shrink-0 ${
                     log.level === 'error'
-                      ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                      ? 'bg-zinc-200 font-bold text-zinc-900 dark:bg-zinc-700 dark:text-zinc-100'
                       : log.level === 'warn'
-                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        ? 'bg-zinc-100 font-semibold text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200'
                         : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-500'
                   }`}
                 >
@@ -489,13 +489,13 @@ function V5DiagnosticsCard({ data, busy, reconcile }: {
   const available = (table: string) => !unavailableTables.includes(table);
   const runs = available('runs') ? data.activeRuns : undefined;
   return (
-    <section aria-label="V5 运行态诊断" className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 divide-y divide-zinc-100 dark:divide-zinc-800 tabular-nums">
+    <section aria-label="V5 运行态诊断" className="min-w-0 max-w-full [overflow-wrap:anywhere] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 divide-y divide-zinc-100 dark:divide-zinc-800 tabular-nums">
       <h3 className="px-4 py-3 font-semibold text-zinc-900 dark:text-zinc-100">V5 运行态诊断</h3>
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
         <span>待整理进化建议 <strong>{available('evolution_inbox') ? pending : '不可用'}</strong></span>
         {available('evolution_inbox') && pending > 0 && (
           <button type="button" disabled={busy} onClick={() => void reconcile()}
-            className="rounded-lg bg-zinc-900 px-3 py-1.5 text-white dark:bg-zinc-100 dark:text-zinc-900 disabled:opacity-50">
+            className="rounded-lg border border-zinc-300 px-3 py-1.5 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800 disabled:opacity-50">
             {busy ? '正在整理并核实...' : '一键整理待审核建议'}
           </button>
         )}
@@ -504,14 +504,14 @@ function V5DiagnosticsCard({ data, busy, reconcile }: {
         <div className="space-y-2 px-4 py-3">
           <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
             <span>活跃运行 <strong>{runs?.total ?? '不可用'}</strong></span>
-            <span className={runs && runs.staleCount > 0 ? 'text-amber-700 dark:text-amber-400' : undefined}>
+            <span className={runs && runs.staleCount > 0 ? 'font-semibold text-zinc-900 dark:text-zinc-100' : undefined}>
               僵死运行 <strong>{runs?.staleCount ?? '不可用'}</strong>
             </span>
           </div>
           {runs && runs.staleRunIds.length > 0 && (
             <details>
               <summary className="cursor-pointer text-zinc-500 dark:text-zinc-400">查看僵死运行 ID</summary>
-              <ul className="mt-1 space-y-1 font-mono">
+              <ul className="mt-1 min-w-0 space-y-1 break-all font-mono">
                 {runs.staleRunIds.map(id => <li key={id}>{id}</li>)}
               </ul>
             </details>
@@ -532,6 +532,13 @@ function V5DiagnosticsCard({ data, busy, reconcile }: {
           <dd>自定义覆盖 {available('plugin_bindings') ? plugins.systemOverrides : '不可用'} / 有降级记录的插件 {available('plugin_health_events') ? plugins.degradedPlugins : '不可用'}</dd>
         </div>
       </dl>
+      {(data.warnings.length > 0 || unavailableTables.length > 0) && (
+        <details className="min-w-0 space-y-2 px-4 py-3">
+          <summary className="cursor-pointer">诊断提示</summary>
+          {unavailableTables.length > 0 && <p>无法读取的数据表 {unavailableTables.join('、')}</p>}
+          {data.warnings.map(warning => <p key={warning} className="leading-relaxed">{warning}</p>)}
+        </details>
+      )}
       <details className="px-4 py-3">
         <summary className="cursor-pointer">最近 Hook 错误 {available('ops_error_logs') ? errors.total : '不可用'}</summary>
         {errors.topFingerprints.map(group => (
