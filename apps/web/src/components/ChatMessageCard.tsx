@@ -335,6 +335,94 @@ function TracePill({ label }: { label: string }) {
   );
 }
 
+const deliveryLabels = {
+  verified: '已验证',
+  partially_verified: '部分验证',
+  failed: '验收未通过',
+};
+
+const assertionLabels = {
+  file_exists: '文件存在',
+  json_valid: 'JSON 有效',
+  file_deleted: '文件已删除',
+  command_passed: '命令通过',
+};
+
+// Only the display fields from the runtime report cross this untyped message boundary.
+interface DeliveryEvidenceView {
+  honestStatus: keyof typeof deliveryLabels;
+  verifiedAssertions: { kind: keyof typeof assertionLabels; target: string; ok: true }[];
+  unverifiedFiles: string[];
+  failedAssertions: { target: string; detail: string }[];
+  suggestedVerificationCommands?: { command: string }[];
+}
+
+function isDeliveryEvidence(value: unknown): value is DeliveryEvidenceView {
+  const { honestStatus, verifiedAssertions, unverifiedFiles, failedAssertions, suggestedVerificationCommands } = fields(value);
+  const nonempty = (text: unknown) => typeof text === 'string' && !!text.trim();
+  if (Array.isArray(value) ||
+    !Array.isArray(verifiedAssertions) || !verifiedAssertions.every(a => a?.ok === true && nonempty(a.target) &&
+      typeof a.kind === 'string' && Object.hasOwn(assertionLabels, a.kind)) ||
+    !Array.isArray(unverifiedFiles) || !unverifiedFiles.every(nonempty) ||
+    !Array.isArray(failedAssertions) || !failedAssertions.every(a => nonempty(a?.target) && typeof a.detail === 'string') ||
+    (suggestedVerificationCommands !== undefined && (!Array.isArray(suggestedVerificationCommands) ||
+      !suggestedVerificationCommands.every(item => nonempty(item?.command))))) return false;
+
+  // Never show a success label alongside unresolved failures or unchecked files.
+  if (failedAssertions.length) return honestStatus === 'failed';
+  return honestStatus === (unverifiedFiles.length ? 'partially_verified' : 'verified');
+}
+
+function DeliveryEvidencePill({ message }: { message: ChatMessageItem }) {
+  const [open, setOpen] = useState(false);
+  const data = fields(message);
+  const metadata = fields(data.metadata);
+  const evidence = fields(data.verification).deliveryEvidence ?? fields(data.verificationReport).deliveryEvidence ??
+    fields(metadata.verification).deliveryEvidence ?? metadata.deliveryEvidence ?? data.deliveryEvidence;
+  if (!isDeliveryEvidence(evidence)) return null;
+  const { honestStatus, verifiedAssertions, unverifiedFiles, failedAssertions, suggestedVerificationCommands } = evidence;
+
+  return (
+    <div data-oa-region="delivery-evidence" className="text-xs text-zinc-600 dark:text-zinc-300">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(v => !v)}
+        className="inline-flex items-center gap-1 rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700"
+      >
+        {deliveryLabels[honestStatus]}
+        <ChevronDown aria-hidden className={`size-3 motion-safe:transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+      <div
+        aria-hidden={!open}
+        className={`grid motion-safe:transition-[grid-template-rows,visibility] ${open ? 'grid-rows-[1fr]' : 'invisible grid-rows-[0fr]'}`}
+      >
+        <div className="min-h-0 overflow-hidden">
+          <div className="mt-1.5 space-y-1.5 rounded-lg bg-zinc-50 px-3 py-2 leading-relaxed [overflow-wrap:anywhere] dark:bg-zinc-900">
+            <div>
+              已验证 {verifiedAssertions.length} 项
+              {verifiedAssertions.map(({ kind, target }, i) => <div key={i}>{assertionLabels[kind]}：{target}</div>)}
+            </div>
+            {unverifiedFiles.length > 0 && (
+              <div>未验证文件{unverifiedFiles.map(file => <div key={file}>{file}</div>)}</div>
+            )}
+            {failedAssertions.length > 0 && (
+              <div>未通过的检查{failedAssertions.map(({ target, detail }, i) => (
+                <div key={i}>{target}：{detail}</div>
+              ))}</div>
+            )}
+            {!!suggestedVerificationCommands?.length && (
+              <div>建议验证命令{suggestedVerificationCommands.map(({ command }, i) => (
+                <code key={i} className="block whitespace-pre-wrap font-mono">{command}</code>
+              ))}</div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function RoutingPill({ labels }: { labels: string[] }) {
   const unique = [...new Set(labels)];
   return unique.length ? <TracePill label={unique.join('、')} /> : null;
@@ -852,6 +940,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
 
       <MessageDecorators message={message} position="after-content" dark={Boolean(pluginCtx?.dark)} />
 
+      {!isStreaming && <DeliveryEvidencePill message={message} />}
       {!isStreaming && (
         <div className="flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs text-zinc-400">
           <ActionIconButton
