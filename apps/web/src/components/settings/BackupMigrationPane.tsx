@@ -1,17 +1,19 @@
 import { LoadStatus } from '../LoadStatus';
 import { type DomainState } from '../../services/httpClient';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
   Database,
   Download,
+  FileJson,
   KeyRound,
   RefreshCw,
   ShieldCheck,
+  Upload,
 } from 'lucide-react';
 import type { BackupExportSummary, VaultRotateResult } from '@harness/api-contracts';
-import { opsApi, type CasStorageStats } from '../../services/platformApi';
+import { opsApi, type CasStorageStats, type ProfileImportResult } from '../../services/platformApi';
 
 function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -27,6 +29,97 @@ function formatBytes(bytes: number): string {
 type PaneProps = {
   onToast: (msg: string, err?: boolean) => void;
 };
+
+function PortableProfile({ onToast }: PaneProps) {
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [lastProfileImport, setLastProfileImport] = useState<ProfileImportResult>();
+
+  async function exportProfile() {
+    setBusy(true);
+    try {
+      const { profile } = await opsApi.exportProfile();
+      const blob = new Blob([JSON.stringify(profile, null, 2)], { type: 'application/json' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      try {
+        link.download = 'o-agent-profile-v2.json';
+        link.click();
+      } finally {
+        // Let the browser start the download before releasing its URL.
+        setTimeout(() => URL.revokeObjectURL(link.href));
+      }
+      onToast('已导出不含密钥的配置文件');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function importProfile(file: File) {
+    setBusy(true);
+    setLastProfileImport(undefined);
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      setLastProfileImport(await opsApi.importProfile(parsed));
+    } catch (err) {
+      onToast(err instanceof SyntaxError ? '导入失败，文件不是有效的 JSON' :
+        err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const buttonClass = 'inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 dark:border-zinc-700 px-3.5 py-2 font-medium enabled:hover:bg-zinc-100 dark:enabled:hover:bg-zinc-800 disabled:opacity-40';
+  return (
+    <section aria-label="可移植配置包 (Profile)" className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-3 text-zinc-900 dark:text-zinc-100">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <FileJson className="size-4 text-zinc-500" />
+            可移植配置包 (Profile)
+          </h2>
+          <p className="text-zinc-600 dark:text-zinc-400">在设备间迁移笔记、定时任务、工具和插件配置。导出文件不含密钥。</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={buttonClass} disabled={busy} onClick={exportProfile}>
+            <Download className="size-3.5" />导出配置 JSON
+          </button>
+          <button type="button" className={buttonClass} disabled={busy} onClick={() => input.current?.click()}>
+            <Upload className="size-3.5" />导入配置 JSON
+          </button>
+          <input hidden ref={input} type="file" accept=".json,application/json" data-testid="profile-import-input"
+            onChange={({ currentTarget }) => {
+              const file = currentTarget.files?.[0];
+              currentTarget.value = '';
+              if (file) void importProfile(file);
+            }}
+          />
+        </div>
+      </div>
+      <div aria-live="polite" className="empty:hidden space-y-2">
+        {lastProfileImport && (
+          <>
+            <p className="font-medium tabular-nums">
+              已导入：笔记 {lastProfileImport.importedNotes} / 定时任务 {lastProfileImport.importedAutomations} / 工具 {lastProfileImport.importedTools} / 插件 {lastProfileImport.appliedPlugins}
+            </p>
+            {lastProfileImport.warnings.length > 0 && (
+              <details open className="rounded-xl bg-zinc-50 dark:bg-zinc-800 p-3">
+                <summary className="cursor-pointer font-medium">已跳过 {lastProfileImport.skippedCount} 项</summary>
+                <ul className="mt-2 space-y-1 break-words text-zinc-700 dark:text-zinc-300">
+                  {lastProfileImport.warnings.map(({ kind, name, reason }, index) => (
+                    <li key={index}><strong>{kind} / {name}</strong>：{reason}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
 
 function CasMaintenance({ onToast }: PaneProps) {
   const [state, setState] = useState<DomainState>();
@@ -252,6 +345,7 @@ export function BackupMigrationPane({ onToast }: PaneProps) {
   return (
     <div className="space-y-6 text-xs">
       {backupSection}
+      <PortableProfile onToast={onToast} />
       <CasMaintenance onToast={onToast} />
 
       <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3.5">

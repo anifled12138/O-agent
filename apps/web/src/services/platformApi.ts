@@ -363,7 +363,37 @@ export interface CasPruneResult {
   stats: CasStorageStats;
 }
 
+export interface ProfileImportWarning {
+  kind: 'plugin' | 'tool' | 'note' | 'automation' | 'mcp';
+  name: string;
+  reason: string;
+}
+
+export interface ProfileImportResult {
+  ok: true;
+  appliedPlugins: number;
+  importedTools: number;
+  importedNotes: number;
+  importedAutomations: number;
+  skippedCount: number;
+  warnings: ProfileImportWarning[];
+}
+
+export interface DeclarativeProfileExportResponse {
+  ok: true;
+  profile: Record<string, unknown>;
+}
+
 export const opsApi = {
+  exportProfile() {
+    return apiFetch<DeclarativeProfileExportResponse>('/api/v2/profile/export');
+  },
+  importProfile(payload: unknown) {
+    return apiFetch<ProfileImportResult>('/api/v2/profile/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
   getCasStats() {
     return fetchDomain(async () => (await apiFetch<{ stats: CasStorageStats }>('/api/v2/ops/cas-stats')).stats, null);
   },
