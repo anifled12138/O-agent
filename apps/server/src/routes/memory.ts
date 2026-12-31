@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono';
-import type { EvolutionInboxDecision, MemoryCardKind, MemoryLifecycleStatus, MemoryScope } from '@harness/protocol';
+import type { EvolutionInboxDecision, MemoryCard, MemoryCardKind, MemoryLifecycleStatus, MemoryScope } from '@harness/protocol';
 import { MemoryInputError } from '@harness/wiki';
 import { computeWorkspaceHash, resolveProjectIdentity } from '../plugins/project-identity.js';
 import { pitfallId } from '../store-memory.js';
@@ -17,11 +17,24 @@ async function body(c: Context) {
   return value as Record<string, unknown>;
 }
 
-function text(value: unknown, max: number) {
+function text(value: unknown, max: number, message?: string) {
   if (typeof value !== 'string' || !value.trim() || value.length > max) {
-    throw new InputError(`文本不能为空或超过 ${max} 个字符`);
+    throw new InputError(message ?? `文本不能为空或超过 ${max} 个字符`);
   }
   return value.trim();
+}
+
+function timestamp(value: unknown): string {
+  const message = '时间戳格式无效';
+  // Keep the existing 64-character route contract for temporal fields.
+  const trimmed = text(value, 64, message);
+  const iso = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?)?$/i;
+  const parsed = Date.parse(trimmed);
+  if (!iso.test(trimmed) || !Number.isFinite(parsed)) throw new InputError(message);
+  // Date.parse can roll an impossible calendar day into the following month.
+  if (trimmed.length === 'YYYY-MM-DD'.length && !new Date(parsed).toISOString().startsWith(trimmed))
+    throw new InputError(message);
+  return trimmed;
 }
 
 function statusOf(value: unknown): MemoryLifecycleStatus {
@@ -34,7 +47,7 @@ function kindOf(value: unknown): MemoryCardKind {
   throw new InputError('记忆类型无效');
 }
 
-function fields(input: Record<string, unknown>) {
+function fields(input: Record<string, unknown>, existing?: Pick<MemoryCard, 'validFrom' | 'validTo'>) {
   const { title, content, tags, evidenceFiles, enabled, pinned, status, kind, subject, predicate, summary,
     validFrom, validTo, recordedAt, invalidatedAt } = input;
   if (enabled !== undefined && typeof enabled !== 'boolean') throw new InputError('enabled 必须是布尔值');
@@ -42,7 +55,7 @@ function fields(input: Record<string, unknown>) {
   if (evidenceFiles !== undefined && (!Array.isArray(evidenceFiles) || evidenceFiles.length > 100))
     throw new InputError('证据文件最多 100 个');
   if (tags !== undefined && (!Array.isArray(tags) || tags.length > 50)) throw new InputError('标签最多 50 个');
-  return {
+  const draft = {
     ...(title !== undefined && { title: text(title, 200) }),
     ...(content !== undefined && { content: text(content, 16000) }),
     ...(evidenceFiles !== undefined && { evidenceFiles: evidenceFiles.map(file => text(file, 4096)) }),
@@ -54,11 +67,17 @@ function fields(input: Record<string, unknown>) {
     ...(subject !== undefined && { subject: text(subject, 200) }),
     ...(predicate !== undefined && { predicate: text(predicate, 200) }),
     ...(summary !== undefined && { summary: text(summary, 1000) }),
-    ...(validFrom !== undefined && { validFrom: text(validFrom, 64) }),
-    ...(validTo !== undefined && { validTo: validTo === null ? undefined : text(validTo, 64) }),
-    ...(recordedAt !== undefined && { recordedAt: text(recordedAt, 64) }),
-    ...(invalidatedAt !== undefined && { invalidatedAt: invalidatedAt === null ? undefined : text(invalidatedAt, 64) }),
+    ...(validFrom !== undefined && { validFrom: timestamp(validFrom) }),
+    ...(validTo !== undefined && { validTo: validTo === null ? undefined : timestamp(validTo) }),
+    ...(recordedAt !== undefined && { recordedAt: timestamp(recordedAt) }),
+    ...(invalidatedAt !== undefined && { invalidatedAt: invalidatedAt === null ? undefined : timestamp(invalidatedAt) }),
   };
+  if (validFrom !== undefined || validTo !== undefined) {
+    const from = draft.validFrom ?? existing?.validFrom;
+    const to = validTo === undefined ? existing?.validTo : draft.validTo;
+    if (from && to && Date.parse(to) < Date.parse(from)) throw new InputError('validTo 不能早于 validFrom');
+  }
+  return draft;
 }
 
 function scopeOf(value: unknown): MemoryScope {
@@ -245,14 +264,18 @@ export function registerMemoryRoutes(app: Hono, ctx: ServerRouteContext): void {
       });
       return c.json({ memory: saved });
     }
-    const changes = fields(input);
+    const changes = fields(input, record);
     if (!Object.keys(changes).length) throw new InputError('缺少可编辑字段');
     return c.json({ memory: memory.edit(record, changes) });
   });
   routes.get('/memory/:id/history', c => c.json({ history: memory.history(current(c.req.param('id')).id) }));
   routes.post('/memory/:id/restore/:version', c => {
     const record = editable(c.req.param('id'));
-    const prior = memory.history(record.id).find(m => m.version === Number(c.req.param('version')));
+    const rawVersion = c.req.param('version');
+    const version = Number(rawVersion);
+    if (!/^\d+$/.test(rawVersion) || !Number.isSafeInteger(version) || version < 1)
+      throw new InputError('版本号无效', 400);
+    const prior = memory.history(record.id).find(m => m.version === version);
     if (!prior) throw new InputError('版本不存在', 404);
     return c.json({ memory: memory.edit(record, { title: prior.title, content: prior.content,
       tags: prior.tags, enabled: prior.enabled }) });
