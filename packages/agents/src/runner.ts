@@ -52,10 +52,14 @@ export interface Execution {
 }
 
 function abortable<T>(result: Promise<T>, signal: AbortSignal) {
-  signal.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
+    const abort = () => {
+      signal.removeEventListener('abort', abort);
+      reject(signal.reason);
+    };
     signal.addEventListener('abort', abort, { once: true });
+    // A provider can abort synchronously while constructing its promise.
+    if (signal.aborted) abort();
     result.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
 }
@@ -85,16 +89,9 @@ export async function executeTask(input: Execution) {
   const timeout = deadlineSignal(allowance('timeoutMs', role.timeoutMs));
   const signal = AbortSignal.any([input.signal, timeout.signal]);
   const tree = role.mode === 'writable_worktree' ? input.worktree ?? new TaskWorktree(input.workspaceDir) : undefined;
-  const dir = tree?.dir ?? input.workspaceDir;
   // Older persisted profiles may still contain an empty menu.
   const allTools = !role.allowedTools?.length || role.allowedTools.includes('*');
-  const history: ChatMessage[] = [
-    { role: 'system', content: [role.systemPrompt, '工作区 ' + dir,
-      tree ? '只在此目录工作，不提交，不操作 Git 元数据。仅用 run_command 执行验证。' : '仅限只读调研。',
-      '简要报告结论、依据、产物路径和未完成事项，不要复制工具记录或原始输出。'].join('\n') },
-    ...(input.history ?? []).filter(m => m.role !== 'system'),
-    { role: 'user', content: task.prompt },
-  ];
+  let history: ChatMessage[] = [];
   const tracker = new BudgetTracker(undefined, undefined, true);
   const usage = tracker.usage;
   let stage: ReasoningStage | undefined;
@@ -112,11 +109,20 @@ export async function executeTask(input: Execution) {
     }
     if (tree) {
       if (input.remote) throw new Error('远程会话不支持可写工作树');
-      task.worktreePath = dir;
+      task.worktreePath = tree.dir;
       task.branchName = tree.branch;
     }
     save?.(task);
     await tree?.open(signal);
+    const dir = tree?.dir ?? input.workspaceDir;
+    if (tree) task.worktreePath = dir;
+    history = [
+      { role: 'system', content: [role.systemPrompt, '工作区 ' + dir,
+        tree ? '只在此目录工作，不提交，不操作 Git 元数据。仅用 run_command 执行验证。' : '仅限只读调研。',
+        '简要报告结论、依据、产物路径和未完成事项，不要复制工具记录或原始输出。'].join('\n') },
+      ...(input.history ?? []).filter(m => m.role !== 'system'),
+      { role: 'user', content: task.prompt },
+    ];
     while (steps === undefined || task.steps < steps) {
       signal.throwIfAborted();
       const lease = kernel.acquireLease();
