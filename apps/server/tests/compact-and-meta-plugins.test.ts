@@ -6,6 +6,7 @@ import { MockModelClient, type CompletionResponse } from '@harness/provider';
 import { createInitialTaskState, defaultContextCompactor, resolveCompressAt, type ContextCompactorService } from '@harness/runtime';
 import { registerPromptContributor, runRealAgentTurn, type StreamEvent } from '../src/agent-runner.js';
 import { HarnessServerApp } from '../src/app.js';
+import { compactSessionContext, estimateSessionContextTokens } from '../src/compaction.js';
 import type { ChatSession } from '../src/store.js';
 
 let dir: string;
@@ -61,6 +62,42 @@ afterEach(async () => {
 });
 
 describe('compact and run-bound plugins', () => {
+  it('counts incoming only for estimates and keeps the full audited exchange after a checkpoint', async () => {
+    const { store } = server;
+    history(6);
+    const messages = store.listMessages(session.id);
+    const prior = 'prior deployment facts';
+    store.saveCompaction(session.id, prior, 'm1');
+    session = store.getSession(session.id)!;
+    const row = { sessionId: session.id, runId: 'run', stepIndex: 0, createdAt: messages[2].createdAt };
+    store.runtime.appendTurn({ ...row, id: 'm2', role: 'user', content: 'covered' });
+    store.runtime.appendTurn({ ...row, id: 'context_checkpoint_auto', role: 'guidance',
+      content: JSON.stringify([{ role: 'user', content: 'anchor containing ' + prior }]) });
+    store.runtime.appendTurn({ ...row, id: 'm4', role: 'user', content: 'kept' });
+    store.runtime.appendTurn({ ...row, id: 'call', role: 'assistant', content: '',
+      toolCalls: [{ id: 'read', name: 'read_file', arguments: {} }] });
+    store.runtime.appendTurn({ ...row, id: 'result', role: 'tool', content: 'file', toolCallId: 'read', toolName: 'read_file' });
+    store.runtime.appendTurn({ ...row, id: 'audit-reply', role: 'assistant', content: 'done' });
+    const incoming = { ...messages[0], id: 'pending', content: 'new request '.repeat(1000) };
+    const estimate = () => estimateSessionContextTokens(session, [...messages, incoming], undefined, store).estimatedTokens;
+    const beforeTokens = estimate();
+    const modelClient = new MockModelClient(() => ({ ...response(), content: '<summary>verified</summary>' }));
+    modelClient.config.contextWindow = beforeTokens;
+    modelClient.config.compressAt = 50;
+    const service = { ...defaultContextCompactor, compact: vi.fn(defaultContextCompactor.compact) };
+    const params = { session, store, messages, service, modelClient };
+    expect((await compactSessionContext({ ...params, incoming: { ...incoming, content: 'short' } })).compacted).toBe(false);
+    expect(service.compact).not.toHaveBeenCalled();
+    const result = await compactSessionContext({ ...params, incoming });
+    const [request] = service.compact.mock.calls[0];
+    expect(request.messages.map(m => m.content)).toEqual(['anchor containing ' + prior, 'kept', '', 'file', 'done']);
+    expect(request.keepRecentCount).toBe(4);
+    expect(request.priorSummary).toBeUndefined();
+    session = store.getSession(session.id)!;
+    expect(session.compactedUpToMessageId).toBe('m3');
+    expect(result).toMatchObject({ compacted: true, beforeTokens, afterTokens: estimate() });
+  });
+
   it('retains long recovery details without repeating the runtime task block', async () => {
     const taskState = createInitialTaskState('recover');
     taskState.activeFiles = ['source/' + 'a'.repeat(400) + '/last.ts'];

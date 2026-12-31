@@ -64,22 +64,27 @@ function project(messages: StoredMessage[]): ChatMessage[] {
   }));
 }
 
-export function estimateSessionContextTokens(
+function sessionContext(
   session: ChatSession,
   messages: StoredMessage[],
   service: ContextCompactorService = defaultContextCompactor,
   store?: HarnessStore,
   branchId = session.activeBranchId,
+  incoming?: StoredMessage,
 ) {
   const start = session.compactedUpToMessageId
     ? messages.findIndex(m => m.id === session.compactedUpToMessageId) + 1 : 0;
   const activeMessages = messages.slice(start);
   const window = store && retainedWindow(store, session, activeMessages, branchId);
   const turns = window?.turns ?? [];
-  const prompt = hydrateTurnsToMessages(turns);
+  const history: ChatMessage[] = [];
+  // User IDs are shared between the transcript and audit log. Assistant IDs
+  // can differ, and one visible reply can span many tool calls and results.
+  const offsets = new Map<string, number>();
   if (window && store && (turns.length || store.runtime.hasHiddenTurns(session.id) || branchId)) {
-    const ids = new Set(turns.map(t => t.id));
-    const missing = activeMessages.filter(m => m.role === 'user' && !ids.has(m.id));
+    const positions = new Map(turns.map((t, i) => [t.id, i]));
+    const missing = activeMessages.filter(m => m.role === 'user' && !positions.has(m.id));
+    const covered = new Set<string>();
     if (missing.length) {
       // Batch ID lookups without fetching old payloads or assuming a SQLite parameter limit.
       // Exclude both summarized users and those invisible on this branch. Keep the incoming request.
@@ -88,19 +93,57 @@ export function estimateSessionContextTokens(
         WHERE t.session_id = ? AND (t.rowid <= ? OR t.superseded_by IS NOT NULL
           OR (t.branch_id IS NOT NULL AND t.branch_id <> ?))
       `).all(JSON.stringify(missing.map(m => m.id)), session.id, window.coveredUpToRowid, branchId ?? 'main');
-      const covered = new Set(excluded.map(row => row.id));
-      for (const m of missing) {
-        if (!covered.has(m.id)) prompt.push(...project([m]));
+      for (const row of excluded) covered.add(String(row.id));
+    }
+    // Flush complete audit exchanges at user boundaries. This keeps the
+    // checkpoint intact and places unaudited exchanges in transcript order.
+    let next = 0;
+    function flush(end: number) {
+      if (end <= next) return;
+      for (const message of hydrateTurnsToMessages(turns.slice(next, end))) history.push(message);
+      next = end;
+    }
+    function flushExchange() {
+      let end = next + 1;
+      while (end < turns.length && turns[end].role !== 'user') end++;
+      flush(end);
+    }
+    if (turns.length && turns[0].role !== 'user') flushExchange();
+    let unaudited = false;
+    for (const m of activeMessages) {
+      if (m.role === 'user') {
+        const position = positions.get(m.id);
+        unaudited = position === undefined && !covered.has(m.id);
+        if (position !== undefined) {
+          flush(position);
+          offsets.set(m.id, history.length);
+          flushExchange();
+        }
+      }
+      if (unaudited) {
+        offsets.set(m.id, history.length);
+        history.push(...project([m]));
       }
     }
+    flush(turns.length);
   } else {
-    for (const message of project(activeMessages)) prompt.push(message);
+    for (const message of project(activeMessages)) history.push(message);
+    activeMessages.forEach((m, i) => offsets.set(m.id, i));
   }
-  prompt.unshift({ role: 'system', content: systemPromptFor(session, store).text });
-  if (session.compactedSummary && !prompt.some(m => m.content.includes(session.compactedSummary!))) {
-    prompt.push({ role: 'user', content: session.compactedSummary });
-  }
-  return { estimatedTokens: service.estimate(prompt), activeMessages, turns };
+  const prompt: ChatMessage[] = [{ role: 'system', content: systemPromptFor(session, store).text }, ...history];
+  if (incoming) prompt.push(...project([incoming]));
+  const summary = session.compactedSummary;
+  const priorSummary = summary && !history.some(m => m.content.includes(summary)) ? summary : undefined;
+  if (priorSummary) prompt.push({ role: 'user', content: priorSummary });
+  return { estimatedTokens: service.estimate(prompt), activeMessages, turns, history, offsets, priorSummary };
+}
+
+export function estimateSessionContextTokens(
+  session: ChatSession, messages: StoredMessage[], service = defaultContextCompactor,
+  store?: HarnessStore, branchId = session.activeBranchId,
+) {
+  const { estimatedTokens, activeMessages, turns } = sessionContext(session, messages, service, store, branchId);
+  return { estimatedTokens, activeMessages, turns };
 }
 
 function assertEligible(store: HarnessStore, session: ChatSession) {
@@ -146,41 +189,45 @@ export async function compactSessionContext(params: CompactionOptions & {
   const config = modelClient.config;
   const contextWindow = config.contextWindow || 128_000;
   const percent = session.compressAt ?? resolveCompressAt(null, config.compressAt);
-  const { estimatedTokens: beforeTokens, activeMessages } = estimateSessionContextTokens(
-    session, incoming ? [...messages, incoming] : messages, service, store,
+  const { estimatedTokens: beforeTokens, activeMessages, history, offsets, priorSummary } = sessionContext(
+    session, messages, service, store, session.activeBranchId, incoming,
   );
   const unchanged = { compacted: false as const, beforeTokens, afterTokens: beforeTokens };
   if (incoming && beforeTokens < contextWindow * percent / 100) return unchanged;
-  if (incoming) activeMessages.pop();
   // A short history can still contain very large messages. Keep a recent pair
   // where possible, without leaving an over-threshold prefix untouched.
-  const split = findSafeCompactionSplitIndex(project(activeMessages));
-  let keep = params.keepRecentCount ?? (split > 0 ? activeMessages.length - split : 0);
-  if (params.keepRecentCount === undefined && keep > 0) {
-    // Never cut between a user turn and its assistant reply, or retainedTurns would drag
-    // the already-summarized user turn's tool history back into active context.
-    const firstKept = activeMessages[activeMessages.length - keep];
-    if (firstKept?.role === 'assistant') {
-      keep = keep + 1 < activeMessages.length ? keep + 1 : Math.max(0, keep - 1);
-    }
-  }
+  const lastUser = activeMessages.findLastIndex(m => m.role === 'user');
+  const keep = params.keepRecentCount ?? (lastUser > 0 ? activeMessages.length - lastUser : 0);
   const cutoff = activeMessages[activeMessages.length - keep - 1];
   if (!cutoff) return unchanged;
   assertEligible(store, session);
+  const firstKept = activeMessages[activeMessages.length - keep];
+  let split = history.length;
+  if (firstKept) {
+    // An explicit assistant-only suffix starts after its user's audit row.
+    const userOffset = offsets.get(cutoff.id);
+    const boundary = offsets.get(firstKept.id) ??
+      (firstKept.role === 'assistant' && userOffset !== undefined ? userOffset + 1 : undefined);
+    if (boundary === undefined) return unchanged;
+    split = boundary;
+  }
+  const keepRecentCount = history.length - split;
+  if (findSafeCompactionSplitIndex(history, keepRecentCount) !== split) return unchanged;
   const result = await service.compact({
     sessionId: session.id, workspaceDir: params.workspaceDir,
-    messages: project(activeMessages), modelClient, contextWindow, compressAt: percent,
-    force: true, keepRecentCount: keep, priorSummary: session.compactedSummary,
+    messages: history, closedHistory: history.slice(history[0]?.role === 'system' ? 1 : 0, split),
+    modelClient, contextWindow, compressAt: percent,
+    force: true, keepRecentCount, priorSummary,
     taskState: params.taskState, focus: params.focus, signal: params.signal,
     localOnly: params.localOnly || needsLocalCompaction(config),
   });
-  if (!result.compacted) return unchanged;
+  if (!result.compacted || result.method === 'mask') return unchanged;
   const summary = result.summary?.trim();
   if (!summary) throw new Error('压缩器未生成有效摘要');
   params.signal?.throwIfAborted();
   const saved = saveVerifiedSummary(store, session, summary, cutoff);
-  const { estimatedTokens: afterTokens } = estimateSessionContextTokens(
-    saved, incoming ? [...messages, incoming] : messages, service, store,
+  const { estimatedTokens: afterTokens } = sessionContext(
+    saved, messages, service, store, saved.activeBranchId, incoming,
   );
   return { compacted: true as const, summary, compactedUpToMessageId: cutoff.id, beforeTokens, afterTokens, method: result.method };
 }
