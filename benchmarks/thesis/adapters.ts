@@ -214,7 +214,7 @@ export function detect(arm: string) {
   return { binary: null, note: names.map((name) => probe + ' ' + name).join(' / ') + ': not found on PATH' };
 }
 export const commands: Record<string, (p: Input) => string[]> = {
-  pi: (p) => ['--provider', 'thesis', '--model', p.model, '-p', p.task.prompt],
+  pi: (p) => ['--provider', 'thesis', '--model', p.model, '--no-session', '-p', p.task.prompt],
   hermes: (p) => ['chat', '--provider', 'custom', '--model', p.model, '-q', p.task.prompt],
   'deepseek-harness': (p) => [
     '--profile',
@@ -274,8 +274,9 @@ export async function external(p: Input, binary: string): Promise<Outcome> {
           thesis: {
             baseUrl: p.url,
             api: 'openai-completions',
-            apiKey: '$OPENAI_API_KEY',
+            apiKey: 'OPENAI_API_KEY',
             authHeader: true,
+            compat: { supportsDeveloperRole: false, supportsReasoningEffort: false },
             models: [{ id: p.model, name: p.model }],
           },
         },
