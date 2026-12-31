@@ -195,6 +195,8 @@ export function createInitialTaskState(goal: string, prior?: TaskState): TaskSta
   }
   return {
     ...prior,
+    resumeSummary: undefined,
+    artifactPaths: prior.resumeSummary?.artifactPaths ?? prior.artifactPaths,
     goal: prior.goal || goal.trim(),
     updatedAt: now,
   };
@@ -205,8 +207,10 @@ export function recoveryBlock(state?: TaskState): string {
   const fields: [string, (string | undefined)[]][] = [
     ['目标', [state.goal]], ['不可违反约束', [...state.constraints, state.forbidWriteConstraint]],
     ['后台任务', [...(state.activeAsyncTaskIds ?? []), ...(state.activeBackgroundTaskIds ?? [])]],
+    ['计划（不要重复已完成步骤）', state.plan?.map(s => JSON.stringify(s)) ?? []],
+    ['已验证变更', state.verifiedModifiedFiles ?? []],
     ['待验证变更', state.unverifiedModifiedFiles ?? []], ['已删除文件', state.deletedFiles ?? []], ['验收条件', state.acceptanceCriteria],
-    ['已完成', state.completedSteps], ['关键产物', state.artifacts], ['失败方案', state.failedApproaches],
+    ['已完成', state.completedSteps], ['关键产物', [...state.artifacts, ...state.artifactPaths ?? [], ...state.resumeSummary?.artifactPaths ?? []]], ['失败方案', state.failedApproaches],
     ['待确认', state.openQuestions], ['下一步', [state.nextAction]],
     ['活跃文件', state.activeFiles ?? []], ['已激活工具', state.activatedTools ?? []],
   ];

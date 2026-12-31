@@ -88,6 +88,7 @@ export function createVerificationLoop(ctx: RunContext, journal: ToolJournal) {
       signal: params.signal,
     });
     if (report.status === 'passed' && taskState.unverifiedModifiedFiles) {
+      taskState.verifiedModifiedFiles = [...new Set([...taskState.verifiedModifiedFiles ?? [], ...mutatedPaths])];
       taskState.unverifiedModifiedFiles = taskState.unverifiedModifiedFiles.filter(path => !mutatedPaths.includes(path));
     }
     lastVerification = report;
