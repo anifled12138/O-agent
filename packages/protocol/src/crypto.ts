@@ -2,21 +2,43 @@ import { createHash, randomBytes } from 'node:crypto';
 
 /**
  * Deterministic canonical JSON serialization with sorted object keys.
- * Ensures identical semantic values always hash to the exact same digest.
+ * Values omitted from objects become null in arrays and at the root.
  */
 export function canonicalJSON(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
+  const ancestors = new WeakSet<object>();
+
+  function serialize(item: unknown, key: string): string | undefined {
+    // Like JSON.stringify, apply the hook once per property, before cycle detection.
+    if (item !== null && typeof item === 'object') {
+      const { toJSON } = item as { toJSON?: unknown };
+      if (typeof toJSON === 'function') item = Reflect.apply(toJSON, item, [key]);
+    }
+    if (item === null || typeof item !== 'object') return JSON.stringify(item);
+
+    if (ancestors.has(item)) throw new TypeError('Circular reference in canonicalJSON');
+    ancestors.add(item);
+    try {
+      const entries: string[] = [];
+      if (Array.isArray(item)) {
+        // Visit sparse slots too, so holes are encoded as null.
+        const length = item.length;
+        for (let i = 0; i < length; i++) {
+          entries.push(serialize(item[i], String(i)) ?? 'null');
+        }
+        return `[${entries.join(',')}]`;
+      }
+      const obj = item as Record<string, unknown>;
+      for (const name of Object.keys(obj).sort()) {
+        const encoded = serialize(obj[name], name);
+        if (encoded !== undefined) entries.push(`${JSON.stringify(name)}:${encoded}`);
+      }
+      return `{${entries.join(',')}}`;
+    } finally {
+      ancestors.delete(item);
+    }
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJSON(item)).join(',')}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined)
-    .sort();
-  const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalJSON(obj[k])}`);
-  return `{${entries.join(',')}}`;
+
+  return serialize(value, '') ?? 'null';
 }
 
 export function sha256Hex(input: string | Uint8Array): string {
