@@ -11,6 +11,33 @@ const digest = (s: string | Buffer) => createHash('sha256').update(s).digest();
 const hash = (s: string | Buffer) => digest(s).toString('hex');
 const invalid = () => new OpsError(401, '签名或时间戳无效');
 
+function comparablePath(dir: string) {
+  return process.platform === 'win32' ? dir.toLowerCase() : dir;
+}
+
+function canonicalDir(dir: string) {
+  const absolute = path.resolve(dir);
+  let current = absolute;
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const resolved = path.resolve(realpathSync.native(current), ...missing.reverse());
+      return comparablePath(resolved);
+    } catch (error) {
+      // Preserve junctions and short-name expansion even when the leaf does not exist yet.
+      const parent = path.dirname(current);
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (parent === current) return comparablePath(absolute);
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function sameWorkspaceDir(a: string, b: string): boolean {
+  return canonicalDir(a) === canonicalDir(b);
+}
+
 function verifyToken(value: unknown, secret: string) {
   if (typeof value !== 'string' || !secret || !timingSafeEqual(digest(value), digest(secret))) throw invalid();
 }
@@ -34,11 +61,28 @@ function telegram(body: Record<string, unknown>) {
   if (updateId === undefined) throw new OpsError(400, '需要有效的 update_id');
   const callback = record(body.callback_query);
   const message = record(body.message ?? body.edited_message);
-  const text = message.text ?? callback.data;
+  const text = message.text ?? message.caption ?? callback.data;
   if (typeof text !== 'string') throw new OpsError(400, '需要 Telegram 消息文本');
   const chat = record(message.chat ?? record(callback.message).chat);
   const sender = record(message.from ?? callback.from);
   return { platform: 'telegram', updateId, chatId: identifier(chat.id), from: identifier(sender.id), text };
+}
+
+function postText(post: Record<string, unknown>) {
+  if (!Array.isArray(post.content)) return;
+  const lines = typeof post.title === 'string' && post.title.trim() ? [post.title] : [];
+  for (const row of post.content) {
+    if (!Array.isArray(row)) continue;
+    const line = row.map(span => {
+      const { text, href } = record(span);
+      const label = typeof text === 'string' ? text : '';
+      if (typeof href !== 'string' || !href || href === label) return label;
+      return label ? `${label} (${href})` : href;
+    }).join('');
+    if (line.trim()) lines.push(line);
+  }
+  const result = lines.join('\n');
+  if (result.trim()) return result;
 }
 
 function feishuText(content: unknown) {
@@ -47,9 +91,16 @@ function feishuText(content: unknown) {
     try { data = JSON.parse(content); }
     catch { return content; } // Some gateways forward plain text.
   }
-  const text = record(data).text;
-  if (typeof text === 'string') return text;
-  if (typeof content === 'string') return content;
+  const message = record(data);
+  if (typeof message.text === 'string') return message.text;
+  const direct = postText(message);
+  if (direct) return direct;
+  for (const [locale, value] of Object.entries(message)) {
+    if (!/^[a-z]{2}_[a-z]{2}$/i.test(locale)) continue;
+    const localized = postText(record(value));
+    if (localized) return localized;
+  }
+  if (typeof content === 'string' && (data === null || typeof data !== 'object')) return content;
   throw new OpsError(400, '需要飞书消息文本');
 }
 
@@ -59,7 +110,7 @@ function platformEvidence(delivery: string, raw: Buffer) {
 
 function authenticate(kind: Trigger['kind'], headers: Headers, raw: Buffer, secret: string) {
   const github = kind === 'github_webhook';
-  const signature = headers.get(github ? 'x-hub-signature-256' : 'x-oagent-signature')?.replace(/^sha256=/i, '');
+  const signature = headers.get(github ? 'x-hub-signature-256' : 'x-oagent-signature')?.trim().replace(/^sha256=/i, '');
   if (!signature || !/^[a-f0-9]{64}$/i.test(signature)) throw invalid();
   const timestamp = headers.get('x-oagent-timestamp');
   const delivery = headers.get(github ? 'x-github-delivery' : 'x-oagent-delivery') ?? headers.get('x-oagent-delivery-id');
@@ -145,7 +196,7 @@ export class TriggerService {
     }
     if (!dir || !path.isAbsolute(dir)) throw new OpsError(400, '需要会话或绝对工作区目录');
     const workspaceDir = path.resolve(dir);
-    if (session && (session.executionNodeId !== config.runtimeId || path.resolve(session.workspaceDir) !== workspaceDir))
+    if (session && (session.executionNodeId !== config.runtimeId || !sameWorkspaceDir(session.workspaceDir, workspaceDir)))
       throw new OpsError(409, '会话工作区不匹配');
     try {
       if (!statSync(workspaceDir).isDirectory()) throw new Error();
@@ -154,7 +205,7 @@ export class TriggerService {
     const globs = input.watchGlobs ?? prev?.watchGlobs ?? ['**/*'];
     const debounce = input.debounceMs ?? prev?.debounceMs ?? 1000;
     if (!Array.isArray(globs) || !globs.length || globs.length > 30 || typeof debounce !== 'number' ||
-        !Number.isInteger(debounce) || debounce > 3600000) throw new OpsError(400, '监听参数无效');
+        !Number.isInteger(debounce) || debounce < 0 || debounce > 3600000) throw new OpsError(400, '监听参数无效');
     const watchGlobs = globs.map(g => required(g, 256));
     for (const glob of watchGlobs) {
       if (glob.includes('..') || /[{}()!\\]/.test(glob) || path.isAbsolute(glob)) throw new OpsError(400, '仅支持工作区内的简单 glob');
@@ -250,7 +301,8 @@ export class TriggerService {
           executionNodeId: config.runtimeId, status: 'idle', planSteps: [], createdAt: now, updatedAt: now };
         store.saveSession(session);
       }
-      if (!session || session.executionNodeId !== config.runtimeId || path.resolve(session.workspaceDir) !== view.workspaceDir)
+      if (!session || session.executionNodeId !== config.runtimeId || !view.workspaceDir ||
+          !sameWorkspaceDir(session.workspaceDir, view.workspaceDir))
         throw new OpsError(409, '目标会话或工作区已改变');
       try {
         store.runtime.assertReconciled(session.id);
@@ -271,10 +323,10 @@ export class TriggerService {
   }
 
   private listen(view: Trigger) {
-    const dir = realpathSync(view.workspaceDir!);
+    const dir = realpathSync.native(view.workspaceDir!);
     const data = this.ctx.config.dataDir;
     if (data !== ':memory:') {
-      const relative = path.relative(dir, realpathSync(data));
+      const relative = path.relative(comparablePath(dir), canonicalDir(data));
       if (!relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative)))
         throw new OpsError(400, '监听范围不能包含服务数据目录');
     }
