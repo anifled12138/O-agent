@@ -8,27 +8,58 @@ import { EventsStore } from '../store-events.js';
 import { ProvidersStore } from '../store-providers.js';
 import { display, errorMessage, type Args } from './args.js';
 
+function reconcile(file: string) {
+  const store = new HarnessStore(file);
+  try {
+    store.evolution.bindMemory(store.memory);
+    return store.memory.transaction(() => {
+      const beforePending = Number(store.getRawDb().prepare(
+        "SELECT count(*) AS n FROM evolution_inbox WHERE status='pending'").get()!.n);
+      return { beforePending, ...store.evolution.reconcilePendingInbox() };
+    });
+  } finally {
+    store.close();
+  }
+}
+
 export async function doctor(dataDir: string, args: Args) {
   const file = path.join(dataDir, 'harness.db');
-  const existed = existsSync(file);
+  let reconciled: (ReturnType<typeof reconcile> & { afterPending: number }) | undefined;
   let dbOk = false;
   let chain: ReturnType<EventsStore['verifyEventChain']> | undefined;
   let providerCount: number | undefined;
   let v5: ReturnType<typeof collectV5Diagnostics> | undefined;
   let error: string | undefined;
-  try {
-    // Bootstrap an empty installation once. Never migrate or run recovery against an existing DB.
-    if (!existed) new HarnessStore(file).close();
+  function inspect() {
+    dbOk = false;
+    chain = undefined;
+    v5 = undefined;
+    providerCount = undefined;
+    if (!existsSync(file)) throw Error('Missing database: ' + file);
     const db = new DatabaseSync(file, { readOnly: true });
     try {
       const checks = db.prepare('PRAGMA integrity_check').all();
       dbOk = checks.length === 1 && checks[0].integrity_check === 'ok';
-      if (!dbOk) error = checks.map(row => row.integrity_check).join(', ');
+      if (!dbOk) throw Error('SQLite integrity_check failed: ' + checks.map(row => row.integrity_check).join(', '));
       v5 = collectV5Diagnostics(db);
       providerCount = new ProvidersStore(db).listProviders().length;
       chain = new EventsStore(db).verifyEventChain();
+      if (!chain.valid) throw Error('Invalid event chain at ' + chain.brokenEventId);
+      return v5;
     } finally {
       db.close();
+    }
+  }
+  try {
+    inspect();
+    if (args.flags.reconcile) {
+      const result = reconcile(file);
+      const after = inspect();
+      if (after.unavailableTables.includes('evolution_inbox')) throw Error('Cannot verify evolution_inbox after reconciliation');
+      const afterPending = after.evolutionInboxPending;
+      if (afterPending !== result.pendingHumanApprovalCount)
+        throw Error(`Reconciliation readback mismatch: expected ${result.pendingHumanApprovalCount} pending, found ${afterPending}`);
+      reconciled = { ...result, afterPending };
     }
   } catch (err) {
     error = errorMessage(err);
@@ -36,8 +67,12 @@ export async function doctor(dataDir: string, args: Args) {
   const eventChainValid = chain?.valid ?? false;
   const chromiumAvailable = Boolean(chromiumPath());
   const bwrapAvailable = await probeBwrap().catch(() => false);
-  const ok = dbOk && eventChainValid;
+  const ok = dbOk && eventChainValid && error === undefined && (!args.flags.reconcile || !!reconciled);
   const summary: string[] = [];
+  if (reconciled) {
+    const { beforePending, afterPending, archivedCount, autoActivatedCount, pendingHumanApprovalCount } = reconciled;
+    summary.push(`Inbox pending: ${beforePending} before, ${afterPending} after. Archived: ${archivedCount}, auto-activated: ${autoActivatedCount}, awaiting human approval: ${pendingHumanApprovalCount}`);
+  }
   if (v5) {
     const { immunityCards: cards, compactionCheckpoints: checkpoints, pluginBindings } = v5;
     if (cards.active || cards.candidate || cards.deprecated)
@@ -48,7 +83,7 @@ export async function doctor(dataDir: string, args: Args) {
     summary.push(...v5.warnings.map(warning => '[V5 warning] ' + warning));
   }
   display(args, {
-    ok, nodeVersion: process.version, dbExists: existsSync(file), initialized: !existed && dbOk,
+    ok, nodeVersion: process.version, dbExists: existsSync(file), initialized: false, reconciled,
     dbOk, eventChainValid, chain, providerCount, chromiumAvailable, bwrapAvailable, error, v5,
   }, [
     'Node.js ' + process.version,

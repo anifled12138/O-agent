@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -28,10 +28,10 @@ afterEach(async () => {
   dir = undefined;
 });
 
-async function cli() {
+async function cli(...flags: string[]) {
   const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
   try {
-    const code = await doctor(dir!, parseCli(['doctor', '--json']));
+    const code = await doctor(dir!, parseCli(['doctor', '--json', ...flags]));
     return { code, output: JSON.parse(String(stdout.mock.calls.at(-1)![0])) };
   } finally {
     stdout.mockRestore();
@@ -46,6 +46,76 @@ async function read() {
 }
 
 const note = { workspaceHash: 'ws', title: 'note', summary: 'check', payload: { content: 'check' }, confidence: 1 };
+
+it('reports only dead local owners across active run states', () => {
+  const db = new DatabaseSync(':memory:');
+  const kill = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+    if (pid === process.pid) return true;
+    throw Object.assign(Error('PID probe'), { code: pid === 999999 ? 'ESRCH' : 'EPERM' });
+  });
+  try {
+    db.exec(`CREATE TABLE runs(id TEXT, status TEXT, owner_pid INTEGER, owner_host TEXT);
+      INSERT INTO runs VALUES ('dead','running',999999,NULL), ('live','verifying',${process.pid},NULL),
+      ('protected','waiting_approval',123,NULL), ('unknown','waiting_user',0,NULL),
+      ('remote','running',999999,'other.invalid'), ('finished','completed',999999,NULL)`);
+    const snapshot = collectV5Diagnostics(db);
+    expect(snapshot.activeRuns).toEqual({ total: 5, staleCount: 1, staleRunIds: ['dead'] });
+    expect(snapshot.warnings.join(' ')).toContain('stale active runs');
+    expect(kill.mock.calls).toEqual([[999999, 0], [process.pid, 0], [123, 0]]);
+  } finally {
+    kill.mockRestore();
+    db.close();
+  }
+});
+
+it('only reconciles on request and persists duplicate and obsolete decisions across restart', async () => {
+  const { store } = await open();
+  for (const id of ['a', 'b']) store.memory.propose({ ...note, id, kind: 'wiki_note' });
+  store.memory.propose({ ...note, id: 'obsolete', kind: 'immunity_card' });
+  store.memory.propose({ ...note, id: 'review', kind: 'preset_script' });
+  const rows = () => store.getRawDb().prepare('SELECT * FROM evolution_inbox ORDER BY id').all();
+  const before = rows();
+  const plain = await cli();
+  expect(plain).toMatchObject({ code: 0, output: { v5: { evolutionInboxPending: 4 } } });
+  expect(plain.output).not.toHaveProperty('reconciled');
+  expect(rows()).toEqual(before);
+  const { code, output } = await cli('--reconcile');
+  expect(code).toBe(0);
+  expect(output.reconciled).toEqual({ beforePending: 4, afterPending: 1, archivedCount: 3,
+    autoActivatedCount: 0, pendingHumanApprovalCount: 1 });
+  expect(output.v5.evolutionInboxPending).toBe(1);
+  await server!.shutdown();
+  const { store: reopened } = await open();
+  expect(reopened.memory.item('b')?.payload.reconciliationReason).toBe('Duplicate proposal');
+  expect(reopened.memory.item('obsolete')?.payload.reconciliationReason).toBe('Obsolete proposal');
+  expect(reopened.memory.inbox(undefined, 'pending').map(item => item.id)).toEqual(['review']);
+  expect((await read()).evolutionInboxPending).toBe(1);
+});
+
+it('leaves pending proposals untouched when SQLite reports an integrity violation', async () => {
+  const { store } = await open();
+  store.memory.propose({ ...note, id: 'keep', kind: 'wiki_note' });
+  // Make the test index disagree with its stored keys on the next connection.
+  store.getRawDb().exec(`CREATE TABLE damaged(a INTEGER, b INTEGER);
+    INSERT INTO damaged VALUES(1,2);
+    CREATE INDEX damaged_idx ON damaged(a);
+    PRAGMA writable_schema = ON;
+    UPDATE sqlite_schema SET sql='CREATE INDEX damaged_idx ON damaged(b)' WHERE name='damaged_idx';
+    PRAGMA writable_schema = OFF`);
+  const failed = await cli('--reconcile');
+  expect(failed).toMatchObject({ code: 1, output: { dbOk: false, ok: false,
+    error: expect.stringContaining('integrity_check failed') } });
+  expect(store.memory.item('keep')?.status).toBe('pending');
+});
+
+it('refuses missing and corrupt databases without writing them', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'broken-v5-'));
+  const file = join(dir, 'harness.db');
+  expect(await cli('--reconcile')).toMatchObject({ code: 1, output: { dbExists: false, ok: false } });
+  await writeFile(file, 'invalid SQLite');
+  expect(await cli('--reconcile')).toMatchObject({ code: 1, output: { dbOk: false, ok: false } });
+  expect(await readFile(file, 'utf8')).toBe('invalid SQLite');
+});
 
 it('reports the same persisted metrics from doctor and ops, including after reconciliation and restart', async () => {
   const { store, app } = await open();
@@ -103,6 +173,10 @@ it('reads back rollback on a failed decision and preserves human approvals on re
   store.memory.propose({ ...note, id: 'archive', kind: 'wiki_note' });
   store.ops.db.exec(`CREATE TRIGGER reject_decision BEFORE INSERT ON evolution_decisions
     BEGIN SELECT RAISE(ABORT, 'decision rejected'); END`);
+  const failed = await cli('--reconcile');
+  expect(failed).toMatchObject({ code: 1, output: { ok: false, error: expect.stringContaining('decision rejected') } });
+  expect(failed.output).not.toHaveProperty('reconciled');
+  expect(store.memory.item('archive')?.status).toBe('pending');
   expect((await app.request(reconcile, { method: 'POST' })).ok).toBe(false);
   expect((await read()).evolutionInboxPending).toBe(2);
   store.ops.db.exec('DROP TRIGGER reject_decision');

@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 import { redactDiagnostic } from '@harness/runtime';
 
@@ -35,6 +36,30 @@ function hookErrors(db: DatabaseSync, warnings: string[]) {
   return { total, topFingerprints };
 }
 
+function inspectActiveRuns(db: DatabaseSync, warnings: string[]) {
+  // RuntimeStore leases are local to harness.db. Respect explicit host metadata when present.
+  const columns = db.prepare('PRAGMA table_info(runs)').all();
+  const host = columns.some(column => column.name === 'owner_host') ? 'owner_host' : 'NULL';
+  const local = hostname().toLowerCase();
+  const staleRunIds: string[] = [];
+  let total = 0;
+  for (const row of db.prepare(`SELECT id, owner_pid, ${host} AS host FROM runs
+    WHERE status IN ('running','verifying','waiting_approval','waiting_user') ORDER BY id`).iterate()) {
+    total++;
+    if (row.host && String(row.host).toLowerCase() !== local) continue;
+    const pid = row.owner_pid;
+    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) continue;
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ESRCH') staleRunIds.push(String(row.id));
+      else if (code !== 'EPERM') warnings.push(`Cannot check owner PID ${pid}: ${redactDiagnostic(String(error))}`);
+    }
+  }
+  return { total, staleCount: staleRunIds.length, staleRunIds };
+}
+
 export function collectV5Diagnostics(db: DatabaseSync) {
   const warnings: string[] = [];
   const unavailableTables: string[] = [];
@@ -53,6 +78,9 @@ export function collectV5Diagnostics(db: DatabaseSync) {
       return fallback;
     }
   }
+  const activeRuns = read('runs', { total: 0, staleCount: 0, staleRunIds: [] as string[] },
+    () => inspectActiveRuns(db, warnings));
+  if (activeRuns.staleCount) warnings.push(`${activeRuns.staleCount} stale active runs have dead owner PIDs. Review activeRuns.staleRunIds and restart the local runtime for orphan recovery.`);
   const evolutionInboxPending = read('evolution_inbox', 0, () =>
     Number(db.prepare("SELECT count(*) AS n FROM evolution_inbox WHERE status='pending'").get()!.n));
   const immunityCards = read('immunity_cards', { candidate: 0, active: 0, deprecated: 0 }, () => {
@@ -74,9 +102,9 @@ export function collectV5Diagnostics(db: DatabaseSync) {
   // PluginsStore records errors only. This measures persisted evidence, not live mount state.
   const degradedPlugins = read('plugin_health_events', 0, () =>
     Number(db.prepare("SELECT count(DISTINCT plugin_id) AS n FROM plugin_health_events WHERE level='error'").get()!.n));
-  if (evolutionInboxPending) warnings.push(`${evolutionInboxPending} pending proposals. Run POST /api/v2/evolution/reconcile and review remaining approvals.`);
+  if (evolutionInboxPending) warnings.push(`${evolutionInboxPending} pending proposals. Run o-agent doctor --reconcile or POST /api/v2/evolution/reconcile and review remaining approvals.`);
   if (degradedPlugins) warnings.push(`Review health events for ${degradedPlugins} plugins with recorded errors.`);
   if (recentHookErrors.total) warnings.push(`Inspect ${recentHookErrors.total} retained hook failures. Most frequent group occurred ${recentHookErrors.topFingerprints[0].count} times.`);
-  return { evolutionInboxPending, immunityCards, compactionCheckpoints, recentHookErrors,
+  return { activeRuns, evolutionInboxPending, immunityCards, compactionCheckpoints, recentHookErrors,
     pluginBindings: { systemOverrides, degradedPlugins }, warnings, unavailableTables };
 }
