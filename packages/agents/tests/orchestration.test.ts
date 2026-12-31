@@ -314,12 +314,12 @@ it('persists custom role, binds the chosen model after restart and supports upda
   await request(path, 'POST', { id: 'defaults', name: 'defaults' });
   expect(app.store.agents.getRole('defaults')?.allowedTools).toEqual(['*']);
   expect((await request(path, 'POST', { id: 'small', name: 'small', providerId: 'local', modelId: 'cheap',
-    maxTokens: 4000, allowedTools: [] })).status).toBe(201);
+    maxTokens: 8000, allowedTools: [] })).status).toBe(201);
   expect((await request(path + '/small', 'PATCH', { maxSteps: 2 })).status).toBe(200);
   await app.shutdown();
   app = make();
   await app.init();
-  expect(app.store.agents.getRole('small')).toMatchObject({ maxSteps: 2, maxTokens: 4000, allowedTools: ['*'] });
+  expect(app.store.agents.getRole('small')).toMatchObject({ maxSteps: 2, maxTokens: 8000, allowedTools: ['*'] });
   const url = 'sessions/' + session.id + '/subagents';
   const result = await request(url, 'POST', { roleId: 'small', prompt: 'hello' });
   expect(await result.json()).toMatchObject({ status: 'completed', modelUsed: 'cheap' });
