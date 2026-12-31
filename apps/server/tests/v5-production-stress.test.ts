@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MockModelClient, catalog } from '@harness/provider';
-import { defaultContextCompactor, hydrateTurnsToMessages } from '@harness/runtime';
+import { defaultContextCompactor, hydrateTurnsToMessages, type ContextCompactorService } from '@harness/runtime';
 import { messageKnowledge } from '../../../packages/runtime/src/pipeline/prompt-assembler.js';
 import { HarnessServerApp } from '../src/app.js';
 import { runRealAgentTurn } from '../src/agent-runner.js';
@@ -46,7 +46,7 @@ async function session(providerId?: string) {
   return server.store.getSession(created.session.id)!;
 }
 
-it('seeks the final anchor in 2200 turns and persists a streamed low-effort summary', async ({ onTestFinished }) => {
+it.for([2, 6])('compacts 2200 turns with %i turns after the final anchor and restores the kept pair', async (tail, { onTestFinished }) => {
   const requests: { messages: { content: string }[] }[] = [];
   const summary = '<summary>retain the final deployment check</summary>';
   const provider = createServer(async (req, res) => {
@@ -89,8 +89,8 @@ it('seeks the final anchor in 2200 turns and persists a streamed low-effort summ
         budget: {}, usage: { steps: perRun, modelRequests: 1, promptTokens: 1, completionTokens: 1,
           totalTokens: 2, cachedPromptTokens: 0, elapsedMs: 1, consecutiveFailures: 0, noProgressSteps: 0 } });
       const row = { createdAt, sessionId, runId, stepIndex };
-      if ((i + recent) % (turns / anchors) === 0) {
-        const n = (i + recent) / (turns / anchors);
+      if ((i + tail) % (turns / anchors) === 0) {
+        const n = (i + tail) / (turns / anchors);
         runtime.appendTurn({ ...row, id: checkpoint(n), role: 'guidance',
           content: JSON.stringify([{ role: 'user', content: payload(n) }]) });
       }
@@ -103,7 +103,7 @@ it('seeks the final anchor in 2200 turns and persists a streamed low-effort summ
   expect(runtime.listRunsBySession(sessionId, runs + 1)).toHaveLength(runs);
   const history = store.listMessages(sessionId);
   expect(history).toHaveLength(turns);
-  const expected = [checkpoint(anchors), ...history.slice(-recent).map(m => m.id)];
+  const expected = [checkpoint(anchors), ...history.slice(-tail).map(m => m.id)];
   const estimate = vi.fn(defaultContextCompactor.estimate);
   // Sample once per checkpoint and compare medians to tolerate scheduling pauses under parallel CI.
   function measure<T>(task: () => T) {
@@ -132,12 +132,17 @@ it('seeks the final anchor in 2200 turns and persists a streamed low-effort summ
   console.info({ readMs, estimateMs, fullMs });
   expect(readMs).toBeLessThan(fullMs);
   expect(estimateMs).toBeLessThan(fullMs);
+  const compact = vi.spyOn(server.kernel.services.require<ContextCompactorService>('context.compactor'), 'compact');
   const response = await api('sessions/' + sessionId + '/compact', { keepRecentCount: recent });
   expect(requests).toMatchObject([{ stream: true, reasoning_effort: 'low' }]);
   const wire = requests[0].messages.map(m => m.content);
-  // Manual compaction currently projects the transcript independently of SQL hydration.
-  console.info({ providerMessages: wire.length, includesCoveredUser: wire.includes(history[0].content),
-    includesLatestCheckpoint: wire.some(text => text.includes('anchor-' + anchors)) });
+  expect(wire.includes(history[0].content)).toBe(false);
+  expect(wire.some(text => text.includes('anchor-' + anchors))).toBe(true);
+  expect(wire.length).toBeLessThan(20);
+  const [request] = compact.mock.calls[0];
+  expect(request.keepRecentCount).toBe(recent);
+  expect(request.messages.map(m => m.content)).toEqual([payload(anchors), ...expected.slice(1)]);
+  expect(wire.slice(0, -1)).toEqual([payload(anchors), ...expected.slice(1, -recent)]);
   expect(response).toMatchObject({ method: 'model', summary, beforeTokens: before.estimatedTokens });
   await restart();
   const restored = server.store.getSession(sessionId)!;
@@ -145,7 +150,9 @@ it('seeks the final anchor in 2200 turns and persists a streamed low-effort summ
   const after = estimateSessionContextTokens(restored, server.store.listMessages(sessionId), undefined, server.store);
   expect(after.estimatedTokens).toBe(response.afterTokens);
   expect(after.estimatedTokens).toBeLessThan(before.estimatedTokens);
-  expect(after.turns.map(t => t.id)).toEqual(expected.slice(1));
+  expect(after.turns.map(t => t.id)).toEqual(expected.slice(-recent));
+  expect(after.activeMessages).toEqual(history.slice(-recent));
+  expect(hydrateTurnsToMessages(after.turns).map(m => m.content)).toEqual(expected.slice(-recent));
 });
 
 async function run(userContent: string, paths: string[]) {
