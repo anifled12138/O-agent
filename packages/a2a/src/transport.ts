@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { isPrivateIp, pinnedFetch } from '@harness/kernel';
+import { FrameError, parseSse } from './streaming.js';
 
 export function endpoint(raw: string, localMcp = false): URL {
   if (typeof raw !== 'string' || raw.length > 8192) throw new Error('Invalid endpoint');
@@ -26,58 +27,82 @@ export async function requestEndpoint(raw: string, options: {
   const res = ['127.0.0.1', '[::1]'].includes(url.hostname)
     ? await fetch(url, init) : await pinnedFetch(url, init);
   if (!res.ok && !accepted.includes(res.status)) {
-    await res.body?.cancel();
-    throw new Error('Remote HTTP ' + res.status);
+    const token = new Headers(options.headers).get('authorization')?.replace(/^Bearer /i, '');
+    let body: { error?: unknown } | undefined;
+    try { body = await readJson(res, undefined, options.signal); }
+    catch {
+      options.signal.throwIfAborted();
+      throw new PeerError('Remote HTTP ' + res.status, res.status);
+    }
+    throw peerError(body?.error ?? body, token, res.status);
   }
   return res;
 }
 
-async function* decoded(res: Response, limit: number) {
-  if (!res.body) throw new Error('Empty response');
+export class PeerError extends Error {
+  constructor(message: string, readonly status?: number, readonly code?: number, readonly data?: unknown) {
+    super(message);
+    this.name = 'PeerError';
+  }
+}
+
+export function peerError(error: unknown, token?: string, status?: number) {
+  const detail = error as { message?: unknown; code?: number; data?: unknown } | undefined;
+  const clean = (value: string) => (token ? value.replaceAll(token, '[redacted]') : value)
+    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/((?:password|secret|token|api[_-]?key)\s*[:=]\s*)\S+/gi, '$1[redacted]');
+  const redact = (value: unknown): unknown => {
+    if (typeof value === 'string') return clean(value);
+    if (Array.isArray(value)) return value.map(redact);
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [clean(key),
+      /authorization|cookie|password|secret|token|api[_-]?key/i.test(key) ? '[redacted]' : redact(item)]));
+  };
+  const fallback = status ? 'Remote HTTP ' + status : 'Invalid A2A error';
+  return new PeerError(typeof detail?.message === 'string' ? clean(detail.message) : fallback,
+    status, Number.isInteger(detail?.code) ? detail?.code : undefined, redact(detail?.data));
+}
+
+async function* decoded(res: Response, limit?: number, signal?: AbortSignal) {
+  if (!res.body) throw new FrameError('Empty response');
   const reader = res.body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const decode = (bytes?: Uint8Array) => {
+    try { return decoder.decode(bytes, { stream: bytes !== undefined }); }
+    catch { throw new FrameError('Invalid UTF-8 response'); }
+  };
+  let cancel: Promise<void> | undefined;
+  const abort = () => { cancel = reader.cancel(signal?.reason); };
   try {
     for (;;) {
+      signal?.throwIfAborted();
+      signal?.addEventListener('abort', abort, { once: true });
       const { done, value } = await reader.read();
+      signal?.removeEventListener('abort', abort);
+      signal?.throwIfAborted();
       if (done) break;
-      limit -= value.byteLength;
-      if (limit < 0) throw new Error('Response size limit exceeded');
-      yield decoder.decode(value, { stream: true });
+      if (limit !== undefined && (limit -= value.byteLength) < 0)
+        throw new FrameError('Response size limit exceeded');
+      yield decode(value);
     }
-    yield decoder.decode();
+    yield decode();
   } finally {
-    await reader.cancel();
-    reader.releaseLock();
+    signal?.removeEventListener('abort', abort);
+    try { await (cancel ?? reader.cancel()); }
+    finally { reader.releaseLock(); }
   }
 }
 
-export async function readJson<T>(res: Response, limit = 4 * 1024 * 1024): Promise<T> {
+export async function readJson<T>(res: Response, limit?: number, signal?: AbortSignal): Promise<T> {
   let text = '';
-  for await (const chunk of decoded(res, limit)) text += chunk;
-  try { return JSON.parse(text) as T; } catch { throw new Error('Invalid JSON response'); }
+  for await (const chunk of decoded(res, limit, signal)) text += chunk;
+  try { return JSON.parse(text) as T; } catch { throw new FrameError('Invalid JSON response'); }
 }
 
-export async function* rpcFrames<T>(res: Response): AsyncGenerator<T> {
-  if (!res.headers.get('content-type')?.includes('text/event-stream')) {
-    yield await readJson<T>(res);
-    return;
-  }
-  let buffer = '';
-  for await (const chunk of decoded(res, 16 * 1024 * 1024)) {
-    buffer += chunk;
-    let split;
-    while ((split = /\r?\n\r?\n/.exec(buffer))) {
-      const frame = buffer.slice(0, split.index);
-      buffer = buffer.slice(split.index + split[0].length);
-      const data = frame.split(/\r?\n/).filter(s => s.startsWith('data:'))
-        .map(s => s.slice(5).trimStart()).join('\n');
-      if (data) {
-        let parsed: T;
-        try { parsed = JSON.parse(data) as T; }
-        catch { throw new Error('Invalid SSE response'); }
-        yield parsed;
-      }
-    }
-    if (buffer.length > 4 * 1024 * 1024) throw new Error('SSE frame too large');
+export async function* rpcFrames<T>(res: Response, signal?: AbortSignal): AsyncGenerator<T> {
+  if (res.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+    yield* parseSse<T>(decoded(res, undefined, signal), signal);
+  } else {
+    yield await readJson<T>(res, undefined, signal);
   }
 }

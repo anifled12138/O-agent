@@ -1,8 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { newId, type A2AAgentCard } from '@harness/protocol';
-import { endpoint, readJson, requestEndpoint, rpcFrames } from './transport.js';
+import { endpoint, PeerError, peerError, readJson, requestEndpoint, rpcFrames } from './transport.js';
 import { boundary, isTaskState, type Artifact, type Part, type RemoteUpdate, type TaskEvent } from './types.js';
-import { ArtifactBuffer, partSummary } from './streaming.js';
+import { ArtifactBuffer, FrameError, partSummary } from './streaming.js';
 
 function authorization(token?: string): Record<string, string> {
   if (!token) return {};
@@ -47,21 +47,27 @@ interface Result {
   status?: { state: string; timestamp?: string; message?: { parts: Part[] } };
   final?: boolean;
 }
-interface Frame { jsonrpc: string; id: string; result?: Result; error?: { code: number } }
+interface Frame { jsonrpc: string; id: string; result?: Result; error?: { code: number; message: string; data?: unknown } }
 
 async function* requestRpc(url: string, token: string | undefined, method: string,
   params: Record<string, unknown>, signal?: AbortSignal) {
   const id = newId('rpc');
-  const timeout = method === 'tasks/get' || method === 'tasks/cancel' ? 20000 : 630000;
+  const requestSignal = signal ?? new AbortController().signal;
+  requestSignal.throwIfAborted();
   const res = await requestEndpoint(url, {
     method: 'POST', headers: { ...authorization(token), 'content-type': 'application/json',
       accept: 'application/json, text/event-stream' },
     body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-    signal: AbortSignal.any([AbortSignal.timeout(timeout), ...(signal ? [signal] : [])]),
+    signal: requestSignal,
   });
-  for await (const frame of rpcFrames<Frame>(res)) {
-    if (frame?.jsonrpc !== '2.0' || frame.id !== id || (token && containsCredential(frame, token)))
-      throw new Error('Invalid A2A response');
+  for await (const frame of rpcFrames<Frame>(res, requestSignal)) {
+    if (frame?.jsonrpc !== '2.0' || (frame.id !== id && !(frame.id === null && frame.error)) ||
+        (frame.error !== undefined) === (frame.result !== undefined))
+      throw new FrameError('Invalid A2A response');
+    if (frame.error !== undefined && (!Number.isInteger(frame.error?.code) || typeof frame.error?.message !== 'string'))
+      throw new FrameError('Invalid A2A error');
+    if (frame.result && token && containsCredential(frame, token))
+      throw new FrameError('Invalid A2A response');
     yield frame;
   }
 }
@@ -83,7 +89,7 @@ export async function probePeerHealth(agentCardUrl: string, token?: string) {
     }
     return { healthy: true as const, latencyMs: latency(), card };
   } catch (error) {
-    const unauthorized = error instanceof Error && /^Remote HTTP (401|403)$/.test(error.message);
+    const unauthorized = error instanceof PeerError && (error.status === 401 || error.status === 403);
     return { healthy: false as const, latencyMs: latency(), error: unauthorized ? 'Peer authentication failed' : 'Peer probe failed' };
   }
 }
@@ -98,10 +104,11 @@ export async function callPeer(card: Pick<A2AAgentCard, 'url'>, token: string | 
   let context = message?.contextId;
   let last: RemoteUpdate | undefined;
   for await (const frame of requestRpc(card.url, token, method, params, signal)) {
+    if (frame.error) throw peerError(frame.error, token);
     const r = frame.result;
     if ((method === 'tasks/get' || method === 'tasks/cancel') && r?.kind !== 'task')
       throw new Error('Expected an A2A task snapshot');
-    if (frame.error || !r || !['task', 'message', 'artifact-update', 'status-update'].includes(r.kind))
+    if (!r || !['task', 'message', 'artifact-update', 'status-update'].includes(r.kind))
       throw new Error('A2A RPC failed');
     const remoteId = r.kind === 'task' ? r.id : r.kind === 'message' ? r.messageId : r.taskId;
     if (!remoteId || typeof remoteId !== 'string' || (expectedId !== undefined && remoteId !== expectedId))
@@ -174,7 +181,7 @@ export async function exchangeMessage(card: A2AAgentCard, token: string | undefi
     if (!streaming && card.capabilities.streaming && !boundary(result.state))
       result = await callPeer(card, token, 'tasks/resubscribe', { id: result.remoteId }, observe, signal);
   } catch (error) {
-    if (!latest || signal.aborted) throw error;
+    if (!latest || signal.aborted || error instanceof PeerError || error instanceof FrameError) throw error;
     result = await callPeer(card, token, 'tasks/get', { id: latest.remoteId }, observe, signal);
   }
   while (!boundary(result.state)) {

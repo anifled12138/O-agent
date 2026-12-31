@@ -71,3 +71,43 @@ export class ArtifactBuffer {
 
   snapshot() { return [...this.items.values()]; }
 }
+
+export class FrameError extends Error {}
+
+// Treat CR as a line ending immediately, even when LF arrives in a later chunk.
+export async function* parseSse<T>(chunks: AsyncIterable<string>, signal?: AbortSignal): AsyncGenerator<T> {
+  let line = '';
+  let afterCR = false;
+  let data: string[] = [];
+  const field = (value: string) => {
+    if (value === 'data') data.push('');
+    else if (value.startsWith('data:')) data.push(value.substring(value[5] === ' ' ? 6 : 5));
+    // Comments and other SSE fields carry no JSON payload.
+  };
+  for await (const chunk of chunks) {
+    let start = 0;
+    for (let i = 0; i < chunk.length; i++) {
+      const char = chunk[i];
+      const skip = afterCR && char === '\n';
+      afterCR = char === '\r';
+      if (skip) { start = i + 1; continue; }
+      if (!afterCR && char !== '\n') continue;
+      line += chunk.substring(start, i);
+      start = i + 1;
+      if (line) field(line);
+      else if (data.length) {
+        signal?.throwIfAborted();
+        let value: T;
+        try { value = JSON.parse(data.join('\n')); }
+        catch { throw new FrameError('Invalid SSE response'); }
+        data = [];
+        yield value;
+        signal?.throwIfAborted();
+      }
+      line = '';
+    }
+    line += chunk.substring(start);
+  }
+  field(line);
+  if (data.length) throw new FrameError('Incomplete SSE response');
+}
