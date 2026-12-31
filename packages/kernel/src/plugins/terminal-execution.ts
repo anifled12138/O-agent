@@ -8,7 +8,7 @@ import { buildWindowsShellCommand, createCommandOutputDecoder, normalizeExitCode
 import { constants } from 'node:buffer';
 import { scheduleDeadline } from '../deadline.js';
 import { killProcessTree } from '../process-tree.js';
-import { safeResolveReal } from './shared.js';
+import { safeResolve, safeResolveReal } from './shared.js';
 
 // Login profiles can replace the inherited PATH, including CI toolchain directories.
 const posixShell = () => existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
@@ -279,20 +279,26 @@ export function createTerminalExecutor(readCfg: () => TerminalSandboxConfig) {
     const timeout = params.timeoutMs ?? cfg.maxTimeoutMs;
     if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > (cfg.maxTimeoutMs ?? Infinity)))
       throw new RangeError('Timeout outside configured bounds');
-    const log = await safeResolveReal(root, logRelPath);
+    let log: string;
     let created: string | undefined;
     let temporaryLog: string | undefined;
     try {
+      log = await safeResolveReal(root, logRelPath);
       created = await fs.mkdir(path.dirname(log), { recursive: true });
     } catch (error) {
-      // Preserve foreground artifact failure reporting when .o-artifacts is occupied.
-      // Promotion must fail with the exact retained path, never register a missing log.
-      if (params.previewChars === undefined || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      // A file at .o-artifacts can fail realpath on POSIX or mkdir on Windows.
+      // Verify the parent independently before allowing foreground-only capture.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (params.previewChars === undefined || (code !== 'ENOTDIR' && code !== 'EEXIST')) throw error;
+      const safeLog = safeResolve(root, logRelPath);
+      const parent = await safeResolveReal(root, path.dirname(safeLog));
+      if (!(await fs.stat(parent)).isFile()) throw error;
       created = await fs.mkdtemp(path.join(os.tmpdir(), 'o-command-'));
-      temporaryLog = path.join(created, path.basename(log));
+      temporaryLog = path.join(created, path.basename(safeLog));
+      log = temporaryLog;
     }
     signal?.throwIfAborted();
-    const writer = createWriteStream(temporaryLog ?? log, { flags: 'wx', mode: 0o600 });
+    const writer = createWriteStream(log, { flags: 'wx', mode: 0o600 });
     await once(writer, 'open');
     const startedAt = new Date().toISOString();
     let child: ChildProcess;
@@ -414,7 +420,7 @@ export function createTerminalExecutor(readCfg: () => TerminalSandboxConfig) {
         // A JS artifact string cannot exceed V8's physical string limit.
         if (bytes + JSON.stringify(command).length >= constants.MAX_STRING_LENGTH) return;
         const capture = temporaryLog ?? await safeResolveReal(root, logRelPath);
-        if (capture !== (temporaryLog ?? log)) throw new Error('Command log path changed');
+        if (capture !== log) throw new Error('Command log path changed');
         const data = await fs.readFile(capture);
         if (data.length !== bytes) throw new Error('Command log changed during capture');
         const parts = { stdout: [] as Buffer[], stderr: [] as Buffer[] };

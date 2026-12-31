@@ -207,6 +207,8 @@ it('allows cross-directory read_file in workspace_auto and full_auto without pro
     expect(wsApprovals).toEqual([]);
     expect(wsMsg.toolCalls[0]).toMatchObject({status: 'done', output: {content: 'outside-content-ok'}});
 
+    // Test approval policy with the host's /tmp visible, even when bwrap is available.
+    app.pluginCenter.updateTerminalSettings({ sandboxMode: 'host', networkIsolated: false, failClosed: false });
     const fullSession = await create('full_auto');
     const output = join(outsideDir, 'new.txt');
     const fullApprovals: unknown[] = [];
