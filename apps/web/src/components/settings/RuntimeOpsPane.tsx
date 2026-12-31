@@ -151,8 +151,8 @@ export function RuntimeOpsPane({
   }
 
   return (
-    <div className="space-y-5 text-xs">
-      <div className="flex items-center justify-between gap-2">
+    <div className="min-w-0 space-y-5 text-xs [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
             模型用量与运行监控
@@ -191,7 +191,7 @@ export function RuntimeOpsPane({
       {approvalSettings && (
         <section className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-[#16161a] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-start gap-2.5 min-w-0">
-            <ShieldCheck className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
+            <ShieldCheck className="w-4 h-4 text-zinc-500 mt-0.5 shrink-0" />
             <div className="space-y-0.5">
               <div className="font-semibold text-zinc-900 dark:text-zinc-100">
                 完全免审模式保护密钥库与数据库（可选）
@@ -207,7 +207,7 @@ export function RuntimeOpsPane({
             onClick={() => void handleToggleVaultProtection()}
             className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition shrink-0 disabled:opacity-40 ${
               approvalSettings.protectVaultFiles
-                ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                ? 'border-zinc-300 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300'
                 : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300'
             }`}
           >
@@ -291,12 +291,12 @@ export function RuntimeOpsPane({
                   <span>输出 {metrics[`completionTokens${period}`].toLocaleString()}</span>
                 </div>
                 <div className="space-y-1.5">
-                  <div className="flex flex-wrap justify-between gap-1 text-emerald-700 dark:text-emerald-400">
+                  <div className="flex flex-wrap justify-between gap-1 text-zinc-700 dark:text-zinc-400">
                     <span>Prompt Cache 命中 {metrics[`cachedPromptTokens${period}`].toLocaleString()}</span>
                     <span className="font-semibold">{(rate * 100).toFixed(1)}%</span>
                   </div>
                   <div aria-hidden="true" className="h-1.5 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
-                    <div className="h-full bg-emerald-500" style={{ width: `${rate * 100}%` }} />
+                    <div className="h-full bg-zinc-500" style={{ width: `${rate * 100}%` }} />
                   </div>
                 </div>
               </div>
@@ -360,7 +360,7 @@ export function RuntimeOpsPane({
                       <td className="px-3">{row.cachedPromptTokens.toLocaleString()}</td>
                       <td className="px-3">{row.completionTokens.toLocaleString()}</td>
                       <td className="px-3 font-semibold">{row.totalTokens.toLocaleString()}</td>
-                      <td className="px-3 font-semibold text-emerald-700 dark:text-emerald-400">
+                      <td className="px-3 font-semibold text-zinc-700 dark:text-zinc-400">
                         {(row.cacheHitRate * 100).toFixed(1)}%
                       </td>
                     </tr>
@@ -388,7 +388,7 @@ export function RuntimeOpsPane({
               {metrics.subprocesses.map((proc) => {
                 const key = `${proc.kind}:${proc.id}`;
                 return (
-                  <div key={key} className="px-4 py-2.5 flex items-center justify-between gap-3">
+                  <div key={key} className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-2">
                         <Terminal className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
@@ -429,7 +429,7 @@ export function RuntimeOpsPane({
             <ScrollText className="w-4 h-4 text-zinc-500" />
             <span>运行日志</span>
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={levelFilter}
               onChange={(e) => setLevelFilter(e.target.value as 'all' | 'info' | 'warn' | 'error')}
@@ -455,7 +455,7 @@ export function RuntimeOpsPane({
             <div className="p-6 text-center text-zinc-400 font-sans">暂无匹配日志</div>
           ) : (
             logs.map((log) => (
-              <div key={log.id} className="px-4 py-2 flex items-start gap-2.5">
+              <div key={log.id} className="px-4 py-2 flex flex-wrap items-start gap-2.5">
                 <span
                   className={`px-1.5 py-0.5 rounded text-[10px] uppercase shrink-0 ${
                     log.level === 'error'
@@ -468,7 +468,7 @@ export function RuntimeOpsPane({
                   {log.level}
                 </span>
                 <span className="text-zinc-400 shrink-0">{new Date(log.timestamp).toLocaleTimeString()}</span>
-                <span className="text-zinc-500 dark:text-zinc-400 shrink-0">[{log.module}]</span>
+                <span className="text-zinc-500 dark:text-zinc-400 min-w-0">[{log.module}]</span>
                 <span className="text-zinc-700 dark:text-zinc-300 break-all">{log.message}</span>
               </div>
             ))
@@ -487,6 +487,7 @@ function V5DiagnosticsCard({ data, busy, reconcile }: {
   const { evolutionInboxPending: pending, immunityCards: cards, compactionCheckpoints: checkpoints,
     pluginBindings: plugins, recentHookErrors: errors, unavailableTables } = data;
   const available = (table: string) => !unavailableTables.includes(table);
+  const runs = available('runs') ? data.activeRuns : undefined;
   return (
     <section aria-label="V5 运行态诊断" className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 divide-y divide-zinc-100 dark:divide-zinc-800 tabular-nums">
       <h3 className="px-4 py-3 font-semibold text-zinc-900 dark:text-zinc-100">V5 运行态诊断</h3>
@@ -499,6 +500,24 @@ function V5DiagnosticsCard({ data, busy, reconcile }: {
           </button>
         )}
       </div>
+      {data.activeRuns && (
+        <div className="space-y-2 px-4 py-3">
+          <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            <span>活跃运行 <strong>{runs?.total ?? '不可用'}</strong></span>
+            <span className={runs && runs.staleCount > 0 ? 'text-amber-700 dark:text-amber-400' : undefined}>
+              僵死运行 <strong>{runs?.staleCount ?? '不可用'}</strong>
+            </span>
+          </div>
+          {runs && runs.staleRunIds.length > 0 && (
+            <details>
+              <summary className="cursor-pointer text-zinc-500 dark:text-zinc-400">查看僵死运行 ID</summary>
+              <ul className="mt-1 space-y-1 font-mono">
+                {runs.staleRunIds.map(id => <li key={id}>{id}</li>)}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
       <dl className="grid gap-3 px-4 py-3 sm:grid-cols-2">
         <div>
           <dt className="mb-1 text-zinc-500 dark:text-zinc-400">免疫卡片</dt>
