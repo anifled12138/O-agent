@@ -18,13 +18,15 @@ export function hasBearer(c: Context, ctx: ServerRouteContext) {
 }
 
 class RpcError extends Error {
-  constructor(readonly code: number, message: string) { super(message); }
+  constructor(readonly code: number, message: string, readonly data?: object) { super(message); }
 }
 
 type InboundTask = Task & { replies?: Record<string, string> };
 
 function checkedText(ctx: ServerRouteContext, content: string) {
-  const text = promptText(content);
+  let text: string;
+  try { text = promptText(content); }
+  catch { throw new RpcError(-32602, 'Invalid prompt'); }
   if (ctx.config.authToken && containsCredential(text, ctx.config.authToken)) throw new RpcError(-32602, 'Invalid input');
   return text;
 }
@@ -48,13 +50,16 @@ export function inbound(ctx: ServerRouteContext, id: string) {
   return finalize(ctx, task, task.runId ? ctx.store.runtime.getRun(task.runId) : undefined);
 }
 
-export function submit(ctx: ServerRouteContext, content: string, messageId = newId('msg')) {
-  const prompt = checkedText(ctx, content);
+function reserve(ctx: ServerRouteContext, prompt: string, messageId: string, taskId?: string) {
   const db = ctx.store.a2a;
-  const previous = db.byMessage(messageId);
+  const byId = taskId ? db.task(taskId) : undefined;
+  const byKey = db.byMessage(messageId);
+  if (byId && byKey && byId.id !== byKey.id) throw new RpcError(-32602, 'Conflicting identifiers');
+  const previous = byId || byKey;
   if (previous) {
-    if (previous.prompt !== prompt) throw new RpcError(-32602, 'Conflicting messageId');
-    return inbound(ctx, previous.id);
+    if (previous.direction !== 'inbound' || previous.prompt !== prompt)
+      throw new RpcError(-32602, 'Conflicting submission');
+    return { first: previous };
   }
   const configured = process.env.HARNESS_A2A_MAX_CONCURRENT_SESSIONS;
   if (configured !== undefined) {
@@ -71,12 +76,30 @@ export function submit(ctx: ServerRouteContext, content: string, messageId = new
     executionNodeId: ctx.config.runtimeId, permissionProfile: 'workspace_auto', status: 'idle',
     planSteps: [], createdAt: now, updatedAt: now,
   };
-  mkdirSync(session.workspaceDir, { recursive: true });
   ctx.store.saveSession(session);
-  const first = db.saveTask({ id: newId('task'), messageId, sessionId: id, direction: 'inbound',
+  const first = db.saveTask({ id: taskId ?? newId('task'), messageId, sessionId: id, direction: 'inbound',
     prompt, state: 'submitted', createdAt: now, updatedAt: now });
+  mkdirSync(session.workspaceDir, { recursive: true });
+  return { first, session };
+}
+
+export function submit(ctx: ServerRouteContext, content: string, messageId = newId('msg'), taskId?: string) {
+  const prompt = checkedText(ctx, content);
+  const db = ctx.store.a2a;
+  // Serialize both unique-key lookups with task/session creation. Never hold the lock during a run.
+  db.db.exec('BEGIN IMMEDIATE');
+  let reservation;
+  try {
+    reservation = reserve(ctx, prompt, messageId, taskId);
+    db.db.exec('COMMIT');
+  } catch (error) {
+    db.db.exec('ROLLBACK');
+    throw error;
+  }
+  const { first, session } = reservation;
+  if (!session) return inbound(ctx, first.id);
   let task = first;
-  ctx.runManager.startRun(id, async ({ signal, emit, runId }) => {
+  ctx.runManager.startRun(session.id, async ({ signal, emit, runId }) => {
     try {
       const result = await runRealAgentTurn({
         runId,
@@ -108,12 +131,13 @@ export function submit(ctx: ServerRouteContext, content: string, messageId = new
         },
       });
       task = finalize(ctx, task, result.run && ctx.store.runtime.getRun(result.run.id));
-    } catch (error) {
+    } catch {
       const run = task.runId ? ctx.store.runtime.getRun(task.runId) : undefined;
       if (run && terminal(taskState(run.status))) finalize(ctx, task, run);
       else db.saveTask({ ...task, state: 'failed',
         error: signal.aborted ? 'Cancellation unconfirmed' : 'Agent execution failed', outputSummary: undefined });
-      throw error;
+      // RunManager logs executor errors. Never forward private model or tool diagnostics.
+      throw new Error(signal.aborted ? 'A2A execution interrupted' : 'A2A execution failed');
     }
   });
   return first;
@@ -122,13 +146,16 @@ export function submit(ctx: ServerRouteContext, content: string, messageId = new
 export async function cancel(ctx: ServerRouteContext, id: string) {
   const task = inbound(ctx, id);
   if (terminal(task.state) || !ctx.runManager.stopRun(task.sessionId!))
-    throw new RpcError(-32002, 'Task not cancelable');
+    throw new RpcError(-32002, 'Task not cancelable', { reason: 'task_not_cancelable', taskId: id, state: task.state });
   const sub = ctx.runManager.subscribe(task.sessionId!, () => undefined);
   sub.unsubscribe();
   await sub.promise;
   const saved = inbound(ctx, id);
   if (saved.state !== 'canceled' || !saved.runId || ctx.store.runtime.getRun(saved.runId)?.status !== 'cancelled')
-    throw new RpcError(-32002, 'Cancellation unconfirmed');
+    throw new RpcError(-32002, 'Cancellation unconfirmed', {
+      reason: terminal(saved.state) && saved.state !== 'canceled' ? 'task_not_cancelable' : 'cancellation_unconfirmed',
+      taskId: id, state: saved.state,
+    });
   return saved;
 }
 
@@ -200,7 +227,7 @@ export function registerA2ARoutes(root: Hono, ctx: ServerRouteContext): void {
   });
   app.post('/api/v2/a2a/rpc', async c => {
     const req = await c.req.json().catch(() => undefined);
-    const id = req?.id ?? null;
+    const id = typeof req?.id === 'string' || Number.isFinite(req?.id) ? req.id : null;
     if (ctx.config.authToken && containsCredential(req ?? null, ctx.config.authToken))
       return c.json({ jsonrpc: '2.0', id: null, error: { code: -32602, message: 'Invalid input' } });
     const success = (result: unknown) => ({ jsonrpc: '2.0', id, result });
@@ -208,21 +235,36 @@ export function registerA2ARoutes(root: Hono, ctx: ServerRouteContext): void {
       if (req === undefined) throw new RpcError(-32700, 'Parse error');
       if (req?.jsonrpc !== '2.0' || !['string', 'number'].includes(typeof id) || typeof req.method !== 'string')
         throw new RpcError(-32600, 'Invalid request');
-      const params = req.params ?? {};
+      const params = req.params;
       const method = req.method;
+      const validId = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
+      if (['tasks/get', 'tasks/cancel', 'tasks/resubscribe'].includes(method) && !validId(params?.id))
+        throw new RpcError(-32602, 'Expected task ID');
       if (method === 'tasks/get') return c.json(success(wireTask(inbound(ctx, params.id))));
       if (method === 'tasks/cancel') return c.json(success(wireTask(await cancel(ctx, params.id))));
       let task: Task;
       if (method === 'tasks/resubscribe') task = inbound(ctx, params.id);
-      else if (method === 'message/send' || method === 'message/stream') {
+      else if (method === 'message/send' || method === 'message/stream' ||
+          method === 'tasks/send' || method === 'tasks/sendSubscribe') {
+        const legacy = method.startsWith('tasks/');
+        if (!params || (params.id !== undefined && !validId(params.id)) ||
+            (params.idempotencyKey !== undefined && !validId(params.idempotencyKey)) ||
+            (params.configuration !== undefined && (!params.configuration || typeof params.configuration !== 'object' ||
+              Array.isArray(params.configuration) || (params.configuration.blocking !== undefined &&
+                typeof params.configuration.blocking !== 'boolean'))))
+          throw new RpcError(-32602, 'Invalid parameters');
         const msg = params.message;
-        if (msg?.role !== 'user' || typeof msg.messageId !== 'string' || !msg.messageId || msg.messageId.length > 256 ||
-            !Array.isArray(msg.parts) || !msg.parts.every((p: { kind: string; text: string }) => p?.kind === 'text' && typeof p.text === 'string'))
+        if (msg?.role !== 'user' || ((!legacy || msg.messageId !== undefined) && !validId(msg.messageId)) ||
+            (msg.taskId !== undefined && (legacy || !validId(msg.taskId))) ||
+            !Array.isArray(msg.parts) || !msg.parts.every((p: { kind?: string; type?: string; text?: string }) =>
+              (p?.kind ?? (legacy ? p?.type : undefined)) === 'text' && typeof p.text === 'string'))
           throw new RpcError(-32602, 'Expected user message with text parts');
         const prompt = checkedText(ctx, msg.parts.map((p: { text: string }) => p.text).join('\n'));
-        task = msg.taskId === undefined ? submit(ctx, prompt, msg.messageId)
+        const key = params.idempotencyKey === undefined ? msg.messageId
+          : 'a2a-key:' + computeDigest(params.idempotencyKey);
+        task = msg.taskId === undefined ? submit(ctx, prompt, key, legacy ? params.id : undefined)
           : resume(ctx, msg.taskId, msg.contextId, msg.messageId, prompt);
-        if (method === 'message/send') {
+        if (method === 'message/send' || method === 'tasks/send') {
           if (params.configuration?.blocking) task = await waitTask(ctx, task, c.req.raw.signal);
           return c.json(success(wireTask(task)));
         }
@@ -252,8 +294,8 @@ export function registerA2ARoutes(root: Hono, ctx: ServerRouteContext): void {
         }
       });
     } catch (e) {
-      const error = e instanceof RpcError ? e : new RpcError(-32602, 'Invalid parameters');
-      return c.json({ jsonrpc: '2.0', id, error: { code: error.code, message: error.message } });
+      const error = e instanceof RpcError ? e : new RpcError(-32603, 'Internal error');
+      return c.json({ jsonrpc: '2.0', id, error: { code: error.code, message: error.message, data: error.data } });
     }
   });
 

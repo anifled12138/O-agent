@@ -28,7 +28,9 @@
 }
 ```
 
-- 每条新任务使用唯一 messageId。相同 ID 和相同内容重试返回原任务。输入限 64000 个字符。任务使用独立会话、工作区、默认模型、workspace_auto 权限及非交互运行预算。实例已有 16 个活动会话时暂停接收新任务。
+- 每条新任务使用唯一 messageId。相同 ID 和相同内容重试返回原任务。输入限 64000 个字符。任务使用独立会话、工作区、默认模型、workspace_auto 权限及非交互运行预算。可通过 `HARNESS_A2A_MAX_CONCURRENT_SESSIONS` 配置并发上限。
+- 兼容 `tasks/send` 和 `tasks/sendSubscribe`。使用上述 user 消息格式，也可省略 messageId、用 `type: "text"` 表示文本。重试时保持 `params.id`（客户端指定的任务 ID）或 `params.idempotencyKey`（优先于 messageId）不变。没有这些标识时每次创建新任务。外层 JSON-RPC id 仅用于关联响应。相同标识、不同提示词返回 -32602。重启后仍可查询原任务。
+- 取消终态任务返回 -32002，`error.data.reason` 为 `task_not_cancelable`，同时提供 taskId 和 state。客户端通过 `PeerError` 暴露 HTTP 失败状态 status 和脱敏的 code、message、data。调用方可传入 AbortSignal 控制请求期限。SSE 数据损坏或帧不完整会抛出 `FrameError`。
 - `message/send` 默认返回任务快照，设置 `params.configuration.blocking=true` 等待终态或需要输入。流式请求先返回任务快照，再发送 `status-update` 和 `artifact-update`。状态为 submitted、working、input-required、completed、failed 或 canceled，只有终态和 input-required 的 final 为 true。仅分块导出已落库的最终回答，按 artifactId 和 append 拼接，lastChunk 表示最后一块。text 保留原文，data 保留 JSON 对象回答，纯文本回答附带任务 ID、状态和时间戳。工作区文件、推理过程和工具轨迹不随响应发送。
 - `tasks/get`、`tasks/cancel` 和 `tasks/resubscribe` 使用 `params.id` 指定任务。断开 SSE 不会取消任务。重订阅从当前快照继续，已完成任务可重读产物。预算耗尽、中断和待核实的副作用映射为 failed。取消以运行记录为准。
 - 提问或审批挂起时用 `message/send` 或 `message/stream`、新的 messageId、原任务 taskId 和 contextId 回答。重试同一回答时沿用 messageId。仅接受当前会话的待处理问题或一次性审批（`allow` 或 `deny`），不能自动提高权限。服务重启后通过任务查询核对运行器恢复状态，不自动重放副作用。
