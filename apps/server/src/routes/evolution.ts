@@ -8,6 +8,31 @@ import type { ServerRouteContext } from './context.js';
  * Evolution, MVCC branch staging, presets, crystallizer, immunity cards, and wiki notes routes (Track 5 territory).
  */
 export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): void {
+  const evolution = ctx.store.evolution;
+  evolution.bindMemory(ctx.store.memory);
+  app.get('/api/v2/evolution/activity', c => {
+    c.header('Cache-Control', 'no-store');
+    return c.json(evolution.activity(c.req.query('workspaceHash')));
+  });
+  app.post('/api/v2/evolution/reconcile', async c => {
+    const text = await c.req.text();
+    let body;
+    try { body = text ? JSON.parse(text) : {}; }
+    catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    const workspace = body?.workspaceHash ?? c.req.query('workspaceHash');
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        (workspace !== undefined && (typeof workspace !== 'string' || !workspace.trim())))
+      return c.json({ error: 'Invalid workspace' }, 400);
+    return c.json(evolution.reconcilePendingInbox(workspace));
+  });
+  app.post('/api/v2/evolution/decisions/:id/undo', c => {
+    try {
+      return c.json(evolution.undoDecision(c.req.param('id')));
+    } catch (error) {
+      return c.json({ error: String(error) }, 409);
+    }
+  });
+
   // Exploration Branches (MVCC Branch Staging + Squash Merge / Atomic Abort)
   app.get('/api/v2/sessions/:id/branches', (c) => {
     const id = c.req.param('id');

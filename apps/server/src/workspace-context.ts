@@ -119,7 +119,7 @@ export function formatProjectContextForPrompt(ctx: WorkspaceProjectContext): str
   }
   if (ctx.skills.length > 0) {
     const lines = ctx.skills.map(
-      (s) => `- **${s.name}**（${s.relPath}）：${s.description}`,
+      (s) => `- **${s.name}**（${s.relPath}）`,
     );
     parts.push(
       `## 可用项目技能（按需用 read_file 读取对应 SKILL.md 后执行）\n${lines.join('\n')}`,

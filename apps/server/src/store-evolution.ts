@@ -1,3 +1,7 @@
+import { newId, sha256Hex, type EvolutionInboxItem } from '@harness/protocol';
+import { resolveProjectIdentity } from './plugins/project-identity.js';
+import { classifyEvolutionProposal, commandFamily, normalizeErrorSignature, isPermissionAdjacentInstruction } from '@harness/wiki';
+import { pitfallId, type MemoryStore } from './store-memory.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { BrowserCheckProposal, PermissionManifest, RuntimeFailureClass } from '@harness/protocol';
 import type { WorkspaceManifest } from '@harness/dag';
@@ -134,9 +138,36 @@ export interface AbortIntent {
   issue?: string;
 }
 
+type DecisionAction = 'auto_activated' | 'suspended' | 'reconciled';
+type DecisionKind = 'immunity_card' | 'advisory_sop' | 'inbox';
+
+function fingerprint(card: ImmunityCard) {
+  return sha256Hex(JSON.stringify([card.workspaceHash, card.toolName, card.commandPrefix,
+    card.errorPattern, card.avoidAction, card.recommendedFix, card.failureClass]));
+}
+
 export class EvolutionStore {
+  // HarnessStore constructs the memory facade after this store on the same connection.
+  private memory!: MemoryStore;
+
+  bindMemory(memory: MemoryStore) {
+    if (memory.db !== this.db) throw new Error('Evolution requires the shared memory transaction');
+    this.memory = memory;
+  }
+
   constructor(private readonly db: DatabaseSync) {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS evolution_decisions (
+        id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, target_id TEXT NOT NULL,
+        target_kind TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
+        automated INTEGER NOT NULL, reversible INTEGER NOT NULL, reverted_at TEXT, created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS evolution_by_target ON evolution_decisions(target_id, target_kind);
+      CREATE TABLE IF NOT EXISTS immunity_recoveries (
+        card_id TEXT NOT NULL REFERENCES immunity_cards(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL, run_id TEXT NOT NULL, verified INTEGER NOT NULL,
+        PRIMARY KEY(card_id, fingerprint, run_id)
+      );
       CREATE TABLE IF NOT EXISTS branch_abort_intents (
         branch_id TEXT PRIMARY KEY, intent_json TEXT NOT NULL
       );
@@ -221,6 +252,14 @@ export class EvolutionStore {
       );
       CREATE INDEX IF NOT EXISTS idx_immunity_lookup ON immunity_cards(workspace_hash, tool_name, status);
 
+      CREATE TRIGGER IF NOT EXISTS supersede_immunity_decision AFTER UPDATE ON immunity_cards
+      WHEN old.status<>new.status OR old.recommended_fix<>new.recommended_fix OR old.avoid_action<>new.avoid_action BEGIN
+        UPDATE evolution_decisions SET reversible=0 WHERE target_kind='immunity_card' AND target_id=new.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS retire_immunity_decision AFTER DELETE ON immunity_cards BEGIN
+        UPDATE evolution_decisions SET reversible=0 WHERE target_kind='immunity_card' AND target_id=old.id;
+      END;
+
       CREATE TABLE IF NOT EXISTS crystallization_candidates (
         id TEXT PRIMARY KEY,
         workspace_hash TEXT NOT NULL,
@@ -252,6 +291,7 @@ export class EvolutionStore {
         updated_at TEXT NOT NULL
       );
     `);
+    this.installMiningCursor();
     if (!db.prepare('PRAGMA table_info(acceptance_contracts)').all().some(row => row.name === 'browser_check_json'))
       db.exec('ALTER TABLE acceptance_contracts ADD COLUMN browser_check_json TEXT');
     if (!db.prepare('PRAGMA table_info(crystallization_candidates)').all().some(row => row.name === 'sample_cwd'))
@@ -497,6 +537,328 @@ export class EvolutionStore {
     }));
   }
 
+  // The work queue is a durable per-workspace cursor. A changed or late-finalized
+  // run gets a new position even if its invocation rowid predates the last scan.
+  private installMiningCursor() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mining_queue (
+        position INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL, run_id TEXT NOT NULL,
+        UNIQUE(workspace,run_id)
+      );
+      CREATE TABLE IF NOT EXISTS mining_cursor (workspace TEXT PRIMARY KEY, position INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS mining_facts (
+        workspace TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        pattern TEXT NOT NULL, occurrences INTEGER NOT NULL, tokens INTEGER NOT NULL, samples INTEGER NOT NULL,
+        PRIMARY KEY(workspace,run_id,pattern)
+      );
+      CREATE TRIGGER IF NOT EXISTS mine_run_change AFTER UPDATE OF status ON runs
+      WHEN old.status<>new.status BEGIN
+        INSERT INTO mining_queue(workspace,run_id) VALUES(new.workspace_dir,new.id)
+        ON CONFLICT(workspace,run_id) DO UPDATE SET position=excluded.position;
+      END;
+      CREATE TRIGGER IF NOT EXISTS mine_run_delete AFTER DELETE ON runs BEGIN
+        DELETE FROM mining_facts WHERE run_id=old.id;
+        DELETE FROM mining_queue WHERE run_id=old.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS mine_branch AFTER UPDATE OF status ON branches BEGIN
+        INSERT INTO mining_queue(workspace,run_id)
+        SELECT workspace_dir,id FROM runs WHERE session_id=new.session_id
+        ON CONFLICT(workspace,run_id) DO UPDATE SET position=excluded.position;
+      END;
+    `);
+    for (const [table, action, ref] of [
+      ['tool_invocations', 'INSERT', 'new'], ['tool_invocations', 'UPDATE', 'new'],
+      ['tool_invocations', 'DELETE', 'old'], ['turns', 'UPDATE OF superseded_by', 'new'],
+    ]) this.db.exec(`CREATE TRIGGER IF NOT EXISTS mine_${table}_${action.split(' ')[0]} AFTER ${action} ON ${table} BEGIN
+      INSERT INTO mining_queue(workspace,run_id)
+      SELECT workspace_dir,id FROM runs WHERE id=${ref}.run_id AND status='completed'
+      ON CONFLICT(workspace,run_id) DO UPDATE SET position=excluded.position;
+    END;`);
+  }
+
+  mine(workspace: string, extract: (calls: { tool: string; args: string; share: number }[]) =>
+    Map<string, { count: number; tokens: number; samples: number }>) {
+    return this.publishBranch(() => {
+      const cursor = this.db.prepare('SELECT position FROM mining_cursor WHERE workspace=?');
+      const last = cursor.get(workspace);
+      if (!last) this.db.prepare(`INSERT INTO mining_queue(workspace,run_id)
+        SELECT workspace_dir,id FROM runs WHERE workspace_dir=? AND status='completed'
+        ON CONFLICT(workspace,run_id) DO NOTHING`).run(workspace);
+      const queue = this.db.prepare('SELECT position,run_id FROM mining_queue WHERE workspace=? AND position>? ORDER BY position')
+        .all(workspace, last?.position ?? 0);
+      const calls = this.db.prepare(`SELECT i.tool_name,i.args_json,json_extract(i.evidence_json,'$.modelTokensShare') share
+        FROM tool_invocations i JOIN runs r ON r.id=i.run_id AND r.session_id=i.session_id
+        JOIN sessions s ON s.id=i.session_id LEFT JOIN turns t ON t.id=i.turn_id
+        LEFT JOIN branches b ON b.id=i.branch_id AND b.session_id=i.session_id
+        WHERE i.run_id=? AND r.workspace_dir=? AND s.workspace_dir=? AND r.status='completed' AND i.status='done'
+          AND (i.branch_id IS NULL OR i.branch_id='main' OR b.status='committed') AND t.superseded_by IS NULL
+          AND (i.evidence_json IS NULL OR json_extract(i.evidence_json,'$.outcome')='confirmed_success')
+        ORDER BY i.started_at,i.rowid`);
+      const insert = this.db.prepare('INSERT INTO mining_facts VALUES(?,?,?,?,?,?)');
+      for (const row of queue) {
+        const facts = extract(calls.all(row.run_id, workspace, workspace).map(r => ({
+          tool: String(r.tool_name), args: String(r.args_json), share: Number(r.share) || 0,
+        })));
+        this.db.prepare('DELETE FROM mining_facts WHERE workspace=? AND run_id=?').run(workspace, row.run_id);
+        for (const [pattern, fact] of facts)
+          if (!insert.run(workspace, row.run_id, pattern, fact.count, fact.tokens, fact.samples).changes)
+            throw new Error('Mining evidence missing');
+      }
+      if (queue.length || !last) {
+        const position = queue.at(-1)?.position ?? 0;
+        this.db.prepare('INSERT OR REPLACE INTO mining_cursor VALUES(?,?)').run(workspace, position);
+        this.db.prepare('DELETE FROM mining_queue WHERE workspace=? AND position<=?').run(workspace, position);
+        if (cursor.get(workspace)?.position !== position ||
+            this.db.prepare('SELECT 1 FROM mining_queue WHERE workspace=? AND position<=?').get(workspace, position))
+          throw new Error('Mining cursor readback failed');
+      }
+      return this.db.prepare(`SELECT pattern,sum(occurrences) occurrences,sum(tokens) tokens,sum(samples) samples
+        FROM mining_facts WHERE workspace=? GROUP BY pattern`).all(workspace);
+    });
+  }
+
+  activateWorkflow(candidate: CrystallizationCandidate, workspace: string, projectId: string) {
+    const item = this.memory.item(candidate.id);
+    const privacy = this.memory.getPrivacySettings();
+    if (!item || item.status !== 'pending' || candidate.recommendedForm !== 'skill' ||
+        privacy.autoLearnPaused || privacy.isolatedProjectIds.includes(projectId)) return;
+    const runIds = this.db.prepare('SELECT run_id FROM mining_facts WHERE workspace=? AND pattern=?')
+      .all(workspace, JSON.stringify(['seq', ...candidate.toolSequence])).map(r => String(r.run_id));
+    const content = candidate.toolSequence.map((tool, i) => `${i + 1}. 调用 ${tool} 并核验结果。`).join('\n');
+    if (classifyEvolutionProposal({ kind: 'advisory_sop', toolSequence: candidate.toolSequence,
+      content, runIds }) !== 'auto_activate') return;
+    const sop = this.memory.create({
+      kind: 'sop', scope: 'workspace', workspaceHash: candidate.workspaceHash, workspaceId: candidate.workspaceHash,
+      projectId, title: candidate.title, content, pinned: false, enabled: true, tags: candidate.toolSequence,
+      sourceSessionId: item.sourceSessionId, sourceRunId: item.sourceRunId,
+    }, item);
+    if (!this.memory.get(sop.id)?.enabled || sop.pinned) throw new Error('Workflow was not activated');
+    this.memory.resolve({ ...item, payload: { ...item.payload, memoryId: sop.id } }, 'accepted');
+    this.decide(candidate.workspaceHash, sop.id, 'advisory_sop', 'auto_activated', 'Repeated read-only workflow');
+  }
+
+  private decide(workspace: string, targetId: string, kind: DecisionKind, action: DecisionAction, reason: string) {
+    const id = newId('decision');
+    const reversible = action !== 'reconciled';
+    if (reversible) this.db.prepare('UPDATE evolution_decisions SET reversible=0 WHERE target_id=? AND target_kind=?')
+      .run(targetId, kind);
+    this.db.prepare('INSERT INTO evolution_decisions VALUES(?,?,?,?,?,?,1,?,NULL,?)')
+      .run(id, workspace, targetId, kind, action, reason, Number(reversible), new Date().toISOString());
+    if (!this.db.prepare('SELECT id FROM evolution_decisions WHERE id=? AND target_id=? AND action=?').get(id, targetId, action))
+      throw new Error('Evolution decision was not recorded');
+  }
+
+  private pending(workspace?: string): EvolutionInboxItem[] {
+    return this.db.prepare(`SELECT data FROM evolution_inbox WHERE status='pending'
+      AND (? IS NULL OR workspace_hash=?) ORDER BY rowid`).all(workspace ?? null, workspace ?? null)
+      .map(row => JSON.parse(String(row.data)));
+  }
+
+  activity(workspace?: string) {
+    const decisions = this.db.prepare(`SELECT id, target_id AS targetId, target_kind AS targetKind,
+      action, reason, automated, reversible, reverted_at AS revertedAt, created_at AS createdAt
+      FROM evolution_decisions WHERE (? IS NULL OR workspace_hash=?) ORDER BY rowid DESC`)
+      .all(workspace ?? null, workspace ?? null).map(row => ({
+        ...row, action: String(row.action), automated: Boolean(row.automated), reversible: Boolean(row.reversible),
+        undoId: row.reversible ? row.id : undefined,
+      }));
+    return {
+      autoActivatedCount: decisions.filter(d => d.action === 'auto_activated').length,
+      suspendedCount: decisions.filter(d => d.action === 'suspended').length,
+      pendingHumanApprovalCount: this.pending(workspace).filter(item => this.needsApproval(item)).length,
+      decisions,
+    };
+  }
+
+  undoDecision(id: string) {
+    return this.memory.transaction(() => {
+      const row = this.db.prepare(`SELECT * FROM evolution_decisions WHERE id=? AND automated=1
+        AND reversible=1 AND reverted_at IS NULL`).get(id);
+      if (!row) throw new Error('No reversible decision');
+      const target = String(row.target_id);
+      const now = new Date().toISOString();
+      if (row.target_kind === 'immunity_card') {
+        const card = this.getImmunityCard(target);
+        if (!card || card.status !== (row.action === 'suspended' ? 'deprecated' : 'active'))
+          throw new Error('Card has changed');
+        // Undo never restores a contradicted instruction to active use.
+        this.saveVerifiedCard({ ...card, status: 'deprecated', updatedAt: now });
+      } else {
+        const sop = this.memory.get(target);
+        if (sop?.kind !== 'sop' || sop.status !== 'active') throw new Error('SOP has changed');
+        this.memory.edit(sop, { enabled: false, status: 'archived' });
+        const saved = this.memory.get(target);
+        if (saved?.status !== 'archived' || saved.enabled) throw new Error('SOP archive failed');
+      }
+      this.db.prepare('UPDATE evolution_decisions SET reverted_at=?, reversible=0 WHERE id=?').run(now, id);
+      if (!this.db.prepare('SELECT id FROM evolution_decisions WHERE id=? AND reverted_at=? AND reversible=0').get(id, now))
+        throw new Error('Undo was not persisted');
+      return { id, targetId: target, status: 'archived', revertedAt: now };
+    });
+  }
+
+  saveVerifiedCard(card: ImmunityCard) {
+    this.saveImmunityCard(card);
+    const saved = this.getImmunityCard(card.id);
+    const memory = this.memory.get(pitfallId(card.id));
+    if (!saved || fingerprint(saved) !== fingerprint(card) || saved.status !== card.status ||
+        saved.confirmations !== card.confirmations || saved.hits !== card.hits ||
+        saved.falsePositives !== card.falsePositives || memory?.enabled !== (card.status === 'active') ||
+        memory.status !== (card.status === 'deprecated' ? 'archived' : card.status))
+      throw new Error('Immunity card or pitfall readback failed');
+  }
+
+  suspend(card: ImmunityCard) {
+    this.memory.transaction(() => {
+      const memory = this.memory.get(pitfallId(card.id));
+      if (!memory) throw new Error('Missing pitfall');
+      this.memory.counterexample(memory);
+      this.saveVerifiedCard({ ...card, status: 'deprecated', falsePositives: card.falsePositives + 1,
+        updatedAt: new Date().toISOString() });
+      if (this.memory.get(memory.id)?.counterexamples !== memory.counterexamples + 1)
+        throw new Error('Counterexample readback failed');
+      this.decide(card.workspaceHash, card.id, 'immunity_card', 'suspended', 'Failure after delivered advisory');
+    });
+  }
+
+  private classifyCard(card: ImmunityCard) {
+    const rows = this.db.prepare('SELECT run_id, verified FROM immunity_recoveries WHERE card_id=? AND fingerprint=?')
+      .all(card.id, fingerprint(card));
+    return classifyEvolutionProposal({
+      kind: 'execution_pitfall', toolName: card.toolName,
+      content: [card.avoidAction, card.recommendedFix, card.errorPattern, card.commandPrefix, card.failureClass].join('\n'),
+      failedCommand: card.commandPrefix, correction: card.recommendedFix,
+      verifiedFailure: !!rows.length, verifiedRecovery: !!rows.length, changedInput: !!rows.length,
+      verificationPassed: rows.some(r => r.verified), runIds: rows.map(r => String(r.run_id)),
+    });
+  }
+
+  private promote(card: ImmunityCard) {
+    const privacy = this.memory.getPrivacySettings();
+    if (privacy.autoLearnPaused || privacy.isolatedProjectIds.includes(card.workspaceHash) ||
+        card.status !== 'candidate' || card.falsePositives || (card.expiresAt && Date.parse(card.expiresAt) <= Date.now()) ||
+        this.classifyCard(card) !== 'auto_activate') return false;
+    this.saveVerifiedCard({ ...card, status: 'active', updatedAt: new Date().toISOString() });
+    this.decide(card.workspaceHash, card.id, 'immunity_card', 'auto_activated', 'Corroborated changed-input recovery');
+    return true;
+  }
+
+  recordRecovery(card: ImmunityCard, runId: string, passed: boolean) {
+    const key = fingerprint(card);
+    this.db.prepare(`INSERT INTO immunity_recoveries VALUES(?,?,?,?)
+      ON CONFLICT(card_id,fingerprint,run_id) DO UPDATE SET verified=max(verified,excluded.verified)`)
+      .run(card.id, key, runId, Number(passed));
+    const rows = this.db.prepare('SELECT run_id,verified FROM immunity_recoveries WHERE card_id=? AND fingerprint=?')
+      .all(card.id, key);
+    if (!rows.some(row => row.run_id === runId && (!passed || row.verified))) throw new Error('Missing recovery');
+    if (rows.length > card.confirmations) this.saveVerifiedCard({ ...card, confirmations: rows.length });
+    const item = this.memory.item(card.id);
+    if (item?.status === 'pending' && this.needsApproval(item)) return;
+    if (this.promote({ ...card, confirmations: Math.max(card.confirmations, rows.length) })) {
+      for (const item of this.pending(card.workspaceHash))
+        if (item.kind === 'immunity_card' && (item.id === card.id || item.payload.cardId === card.id))
+          this.memory.resolve(item, 'accepted');
+    }
+  }
+
+  // Older cards have retry counts but no independent run IDs. Rebuild evidence
+  // only on explicit reconciliation, from completed, non-superseded main runs.
+  private recoverLegacyEvidence(card: ImmunityCard, item: EvolutionInboxItem) {
+    if (!item.sourceSessionId || !card.errorPattern || card.workspaceHash !== item.workspaceHash ||
+        this.classifyCard(card) !== 'insufficient_evidence') return;
+    const workspace = this.db.prepare('SELECT workspace_dir FROM sessions WHERE id=?').get(item.sourceSessionId)?.workspace_dir;
+    const privacy = this.memory.getPrivacySettings();
+    if (privacy.autoLearnPaused || privacy.isolatedProjectIds.includes(card.workspaceHash)) return;
+    if (typeof workspace !== 'string' || resolveProjectIdentity(workspace).projectId !== card.workspaceHash) return;
+    const rows = this.db.prepare(`SELECT i.run_id,i.status,i.args_json,i.failure_class,i.error
+      FROM runs r JOIN tool_invocations i ON i.run_id=r.id AND i.session_id=r.session_id
+      JOIN sessions s ON s.id=r.session_id LEFT JOIN turns t ON t.id=i.turn_id
+      WHERE r.workspace_dir=? AND s.workspace_dir=? AND r.status='completed' AND i.tool_name=?
+        AND (i.branch_id IS NULL OR i.branch_id='main') AND t.superseded_by IS NULL
+        AND (i.evidence_json IS NULL OR json_extract(i.evidence_json,'$.outcome')=
+          CASE i.status WHEN 'error' THEN 'confirmed_failure' ELSE 'confirmed_success' END)
+      ORDER BY i.run_id,i.started_at,i.rowid`).iterate(workspace, workspace, card.toolName);
+    const recovered = new Set<string>();
+    let failed: { run: string; input: string } | undefined;
+    for (const row of rows) {
+      let args;
+      try { args = JSON.parse(String(row.args_json)); }
+      catch { failed = undefined; continue; } // Truncated historical arguments cannot prove recovery.
+      const input = card.commandPrefix ? String(args?.command ?? '').trim() :
+        card.toolName + '(' + JSON.stringify(args) + ')';
+      const run = String(row.run_id);
+      if (row.status === 'error') {
+        failed = row.failure_class === card.failureClass && normalizeErrorSignature(String(row.error)) === card.errorPattern &&
+          (!card.commandPrefix || card.commandPrefix === input) && !isPermissionAdjacentInstruction(input)
+          ? { run, input } : undefined;
+      } else if (row.status === 'done' && failed?.run === run) {
+        if (card.commandPrefix && commandFamily(input) !== commandFamily(card.commandPrefix)) continue;
+        if (input !== failed.input && input === card.recommendedFix) recovered.add(run);
+        failed = undefined;
+      }
+    }
+    const key = fingerprint(card);
+    for (const run of recovered) {
+      this.db.prepare('INSERT OR IGNORE INTO immunity_recoveries VALUES(?,?,?,0)').run(card.id, key, run);
+      if (!this.db.prepare('SELECT 1 FROM immunity_recoveries WHERE card_id=? AND fingerprint=? AND run_id=?')
+        .get(card.id, key, run)) throw new Error('Historical evidence missing');
+    }
+    if (recovered.size > card.confirmations) {
+      card.confirmations = recovered.size;
+      this.saveVerifiedCard(card);
+    }
+  }
+
+  private needsApproval(item: EvolutionInboxItem) {
+    if (item.kind === 'preset_script' || item.payload.type === 'conflict' ||
+        item.payload.executable || item.payload.mutating || item.payload.sourceCode ||
+        isPermissionAdjacentInstruction([item.title, item.summary, JSON.stringify(item.payload)].join('\n'))) return true;
+    if (item.kind === 'immunity_card') {
+      const card = this.getImmunityCard(item.id);
+      return card?.status === 'candidate' && this.classifyCard(card) === 'approval_required';
+    }
+    const candidate = this.getCrystallizationCandidate(item.id);
+    if (candidate) return candidate.status === 'proposed' && (candidate.recommendedForm !== 'skill' ||
+      classifyEvolutionProposal({ kind: 'advisory_sop', content: candidate.title,
+        toolSequence: candidate.toolSequence }) === 'approval_required');
+    return !!item.payload.recommendedForm && item.payload.recommendedForm !== 'advisory_sop';
+  }
+
+  reconcilePendingInbox(workspaceHash?: string) {
+    return this.memory.transaction(() => {
+      const seen = new Set<string>();
+      let archivedCount = 0;
+      let activatedCount = 0;
+      for (const item of this.pending(workspaceHash)) {
+        const card = item.kind === 'immunity_card' ? this.getImmunityCard(item.id) : undefined;
+        const candidate = this.getCrystallizationCandidate(item.id);
+        const approval = this.needsApproval(item);
+        const key = JSON.stringify([item.workspaceHash, item.kind, approval, card ? fingerprint(card) :
+          candidate?.fingerprint ?? [item.payload.content ?? item.summary, item.payload.cwd, item.payload.command,
+            item.payload.scope, item.payload.sourceCode, item.payload.toolSequence, item.payload.executable, item.payload.mutating,
+            item.payload.type, item.payload.recommendedForm, item.payload.type === 'conflict' ? item.payload : null]]);
+        const duplicate = seen.has(key);
+        const obsolete = (item.kind === 'immunity_card' && (!card || card.status !== 'candidate' ||
+          !!(card.expiresAt && Date.parse(card.expiresAt) <= Date.now()))) ||
+          (candidate && candidate.status !== 'proposed');
+        if (!obsolete) seen.add(key);
+        if (!duplicate && !obsolete && approval) continue;
+        if (!duplicate && !obsolete && card) this.recoverLegacyEvidence(card, item);
+        const activated = !duplicate && !obsolete && card && card.workspaceHash === item.workspaceHash && this.promote(card);
+        if (activated) activatedCount++;
+        const reason = duplicate ? 'Duplicate proposal' : obsolete ? 'Obsolete proposal' :
+          activated ? 'Activated from recovery evidence' : 'Retained as database evidence only';
+        this.memory.resolve({ ...item, payload: { ...item.payload, reconciliationReason: reason } },
+          activated || card?.status === 'active' ? 'accepted' : 'dismissed');
+        if (!activated && card?.status !== 'active') archivedCount++;
+        this.decide(item.workspaceHash, item.id, 'inbox', 'reconciled', reason);
+      }
+      const remaining = this.pending(workspaceHash);
+      if (remaining.some(item => !this.needsApproval(item))) throw new Error('Unresolved advisory');
+      return { archivedCount, autoActivatedCount: activatedCount, pendingHumanApprovalCount: remaining.length };
+    });
+  }
+
   saveImmunityCard(card: ImmunityCard): void {
     this.db
       .prepare(
@@ -565,7 +927,7 @@ export class EvolutionStore {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
-      .prepare(`SELECT * FROM immunity_cards ${where} ORDER BY confidence DESC, updated_at DESC LIMIT 200`)
+      .prepare(`SELECT * FROM immunity_cards ${where} ORDER BY confidence DESC, updated_at DESC`)
       .all(...args) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapImmunity(r));
   }
@@ -634,7 +996,7 @@ export class EvolutionStore {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
-      .prepare(`SELECT * FROM crystallization_candidates ${where} ORDER BY updated_at DESC LIMIT 100`)
+      .prepare(`SELECT * FROM crystallization_candidates ${where} ORDER BY updated_at DESC`)
       .all(...args) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapCrystallization(r));
   }
