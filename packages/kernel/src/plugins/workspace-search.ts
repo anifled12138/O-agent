@@ -11,17 +11,20 @@ async function resolveSearchPath(workspaceDir: string, targetPath: string, allow
   return safeResolveReal(workspaceDir, targetPath);
 }
 
-function globToRegExp(pattern: string): RegExp {
-  const normalized = pattern.trim().replace(/\\/g, '/');
-  let re = '^';
+function globFragment(pattern: string): string {
+  let re = '';
   let i = 0;
-  while (i < normalized.length) {
-    const ch = normalized[i];
+  while (i < pattern.length) {
+    const ch = pattern[i];
     if (ch === '*') {
-      if (normalized[i + 1] === '*') {
-        re += '.*';
+      if (pattern[i + 1] === '*') {
         i += 2;
-        if (normalized[i] === '/') i++;
+        if (pattern[i] === '/') {
+          re += '(?:.*/)?';
+          i++;
+        } else {
+          re += '.*';
+        }
       } else {
         re += '[^/]*';
         i++;
@@ -37,8 +40,31 @@ function globToRegExp(pattern: string): RegExp {
       i++;
     }
   }
-  re += '$';
-  return new RegExp(re, 'i');
+  return re;
+}
+
+export function globToRegExp(pattern: string): RegExp {
+  const normalized = pattern.trim().replace(/\\/g, '/');
+  let source = '^';
+  let start = 0;
+  let open = 0;
+  let depth = 0;
+  // Scan once so nested or unclosed groups stay literal without rescanning their suffixes.
+  for (let i = 0; i < normalized.length; i++) {
+    if (normalized[i] === '{') {
+      if (depth === 0) open = i;
+      depth++;
+    } else if (normalized[i] === '}' && depth > 0) {
+      depth--;
+      if (depth !== 0) continue;
+      const body = normalized.slice(open + 1, i);
+      if (body.includes('{') || !body.includes(',')) continue;
+      source += globFragment(normalized.slice(start, open));
+      source += '(?:' + body.split(',').map(globFragment).join('|') + ')';
+      start = i + 1;
+    }
+  }
+  return new RegExp(source + globFragment(normalized.slice(start)) + '$', 'i');
 }
 
 function diagnostics(root: string) {
@@ -71,7 +97,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           inputSchema: {
             type: 'object',
             properties: {
-              pattern: { type: 'string', description: '如 **/*.ts' },
+              pattern: { type: 'string', description: '如 src/**/*.{ts,tsx}，支持正斜杠和反斜杠' },
               path: { type: 'string', description: '子目录，默认 .' },
               maxResults: { type: 'integer', description: '预览条数' },
             },
@@ -87,15 +113,14 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
           const wsRoot = await resolveSearchPath(ctx.workspaceDir, '.', ctx.allowOutsideWorkspace);
           const startDir = await resolveSearchPath(ctx.workspaceDir, relRoot, ctx.allowOutsideWorkspace);
           const displayRoot = ctx.allowOutsideWorkspace && path.isAbsolute(relRoot) ? startDir : wsRoot;
-          const regex = globToRegExp(pattern.includes('/') ? pattern : `**/${pattern}`);
-          const baseRegex = globToRegExp(pattern);
+          const regex = globToRegExp(pattern);
           const matches: Array<{ path: string; size: number }> = [];
 
           const { readErrors, display, record } = diagnostics(displayRoot);
           for await (const { full, entry } of walkWorkspace(startDir, ctx.signal, record)) {
             if (!entry.isFile()) continue;
             const name = display(full);
-            if (!regex.test(name) && !baseRegex.test(entry.name)) continue;
+            if (!regex.test(name) && !regex.test(entry.name)) continue;
             ctx.onAccess?.('read', name);
             const st = await fs.stat(full).catch(error => { record(full, error); });
             if (st) matches.push({ path: name, size: st.size });
@@ -125,7 +150,7 @@ export function createWorkspaceSearchPlugin(): KernelPlugin {
             properties: {
               query: { type: 'string' },
               path: { type: 'string', description: '文件或目录，默认 .' },
-              filePattern: { type: 'string', description: '如 *.ts' },
+              filePattern: { type: 'string', description: '如 src/**/*.{ts,tsx}，支持正斜杠和反斜杠' },
               isRegex: { type: 'boolean' },
               caseSensitive: { type: 'boolean' },
               maxMatches: { type: 'integer', description: '预览行数' },
