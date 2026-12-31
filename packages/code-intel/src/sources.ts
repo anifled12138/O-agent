@@ -24,8 +24,9 @@ export async function sourceFiles(root: string, start = '.', signal?: AbortSigna
   const visited = new Set<string>();
   function add(file: string) {
     const rel = path.relative(base, file).split(path.sep).join('/');
-    const id = family(language(rel));
-    if (!id) return;
+    const lang = language(rel);
+    if (!lang) return;
+    const id = family(lang);
     files.push(rel);
     if (!projects.get(id)) projects.set(id, rel);
   }
@@ -40,9 +41,10 @@ export async function sourceFiles(root: string, start = '.', signal?: AbortSigna
     if (visited.has(key)) continue;
     visited.add(key);
     for (const entry of await fs.readdir(real, { withFileTypes: true })) {
-      if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
+      const lowerName = entry.name.toLowerCase();
+      if (entry.name.startsWith('.') || IGNORED_DIRS.has(lowerName) || entry.isSymbolicLink()) continue;
       const file = path.join(real, entry.name);
-      if (entry.isDirectory() && !['vendor','venv','target'].includes(entry.name)) queue.push(file);
+      if (entry.isDirectory() && !['vendor','venv','target'].includes(lowerName)) queue.push(file);
       if (entry.isFile()) {
         const id = manifests.get(entry.name);
         if (id && !projects.has(id)) projects.set(id, undefined);
@@ -50,5 +52,6 @@ export async function sourceFiles(root: string, start = '.', signal?: AbortSigna
       }
     }
   }
+  files.sort();
   return { files, projects };
 }
