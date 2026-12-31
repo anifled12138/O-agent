@@ -1,6 +1,6 @@
 import { makeCoreContract, type KernelPlugin } from '@harness/kernel';
 import { defaultContextCompactor, type ContextCompactorService } from '@harness/runtime';
-import { compactSessionContext, parseCompactionOptions } from '../compaction.js';
+import { compactSessionContext, parseCompactionOptions, saveVerifiedSummary } from '../compaction.js';
 import { registerRunTool } from './meta-tools.js';
 
 export function contextCompactorPlugin(): KernelPlugin {
@@ -23,7 +23,7 @@ export function contextCompactorPlugin(): KernelPlugin {
         name: 'compact_context',
         exposure: 'deferred',
         effectClass: 'read_only',
-        description: '整理当前上下文（先试算批量观测折叠，必要时前缀共享结构化摘要），并持久化已结束的早期对话摘要。原始消息不删除。隔离分支或隐藏历史仅整理当前回合。',
+        description: '整理当前上下文（先试算批量观测折叠，必要时前缀共享结构化摘要），仅在摘要精确覆盖已结束对话时同步会话摘要。原始消息不删除。隔离分支或隐藏历史仅整理当前回合。',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
@@ -37,12 +37,22 @@ export function contextCompactorPlugin(): KernelPlugin {
         const options = parseCompactionOptions(args);
         const isolated = run.branchId || session.activeBranchId || run.priorMessagesOverride !== undefined ||
           store.runtime.hasHiddenTurns(session.id);
-        const durable = isolated ? undefined : await compactSessionContext({
+        const live = await run.compactLive?.({ ...options, localOnly: false });
+        // A live checkpoint is already durable. Only mirror an exact, closed prefix
+        // into the session cursor. A prior cursor may carry facts outside that prefix.
+        const cutoff = priorMessages.at(-1);
+        let mirrored = false;
+        if (!isolated && live?.compacted && live.summary &&
+            'summarizedClosedHistory' in live && live.summarizedClosedHistory === true &&
+            !session.compactedUpToMessageId && !session.compactedSummary && cutoff?.role === 'assistant') {
+          signal.throwIfAborted();
+          saveVerifiedSummary(store, session, live.summary, cutoff);
+          mirrored = true;
+        }
+        const durable = isolated || run.compactLive ? undefined : await compactSessionContext({
           ...options, service, store, session, signal, modelClient, localOnly: false, messages: priorMessages,
           taskState: store.runtime.getLatestRun(session.id)?.taskState,
         });
-        // The live context also contains tool spans not yet present in the session log.
-        const live = await run.compactLive?.({ ...options, localOnly: false });
         if (durable?.compacted && !live?.compacted) {
           run.emit({ type: 'context_compacted', summary: durable.summary,
             beforeTokens: durable.beforeTokens, afterTokens: durable.afterTokens });
@@ -50,7 +60,7 @@ export function contextCompactorPlugin(): KernelPlugin {
         const result = live?.compacted ? live : durable ?? live;
         const compacted = !!result?.compacted;
         return {
-          output: { compacted, persisted: !!durable?.compacted, beforeTokens: result?.beforeTokens,
+          output: { compacted, persisted: mirrored || !!durable?.compacted, beforeTokens: result?.beforeTokens,
             afterTokens: result?.afterTokens, method: result?.compacted ? result.method : undefined },
           summary: compacted ? `上下文已压缩（${result!.beforeTokens} → ${result!.afterTokens} tokens）` : '暂无可压缩的早期记录',
         };

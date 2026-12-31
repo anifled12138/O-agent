@@ -4,7 +4,7 @@ import { probeCapabilities as runProbe } from './adapters/capability-probe.js';
 import { MockModelClient } from './adapters/mock.js';
 import { completeChat } from './adapters/openai-chat.js';
 import { completeResponses } from './adapters/openai-responses.js';
-import { fetchWithRetry } from './adapters/retry-policy.js';
+import { transportAttempts, fetchWithRetry } from './adapters/retry-policy.js';
 import type {
   CompletionRequest, CompletionResponse, ModelClient, ProviderConfig, StreamCallbacks,
 } from './adapters/types.js';
@@ -27,7 +27,8 @@ export class HttpModelClient implements ModelClient {
   private dispatch(request: CompletionRequest, callbacks?: StreamCallbacks) {
     const { kind, baseUrl } = this.config;
     if (kind === 'ollama' || (kind === 'gemini' && !/\/openai\/?$/.test(baseUrl))) {
-      return nativeCompletion(this.config, request, fetchWithRetry, callbacks);
+      return nativeCompletion(this.config, request, (url, init, signal) =>
+        fetchWithRetry(url, init, signal, transportAttempts(request.purpose)), callbacks);
     }
     if (kind === 'anthropic') return completeAnthropic(this.config, request, callbacks);
     if (/\/responses\/*$/.test(baseUrl)) return completeResponses(this.config, request, callbacks);

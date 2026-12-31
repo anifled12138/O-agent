@@ -201,6 +201,7 @@ export async function prepareTurnPrompt(
   if (compactor && !hasHiddenTurns && !effectiveBranchId && priorMessagesOverride === undefined) {
     const result = await compactSessionContext({
       service: compactor, store, session, messages: priorMessages, incoming: userMsg,
+      workspaceDir: remoteToolExecutor ? undefined : session.workspaceDir,
       modelClient, signal, taskState: previousState,
       localOnly: needsLocalCompaction(modelClient.config, budget?.maxTotalTokens),
     });
@@ -212,7 +213,7 @@ export async function prepareTurnPrompt(
 
   // Restore tool calls together with their results.
   const { activeMessages: messagesToSend, turns: activePersistedTurns } =
-    estimateSessionContextTokens(session, priorMessages, compactor, store);
+    estimateSessionContextTokens(session, priorMessages, compactor, store, effectiveBranchId ?? session.activeBranchId);
   const supportsVision = Boolean(modelClient.config.supportsVision);
   const ocr = kernel.getService<VisionBridge>('vision.ocr');
   const vision = !supportsVision ? kernel.getService<() => VisionTurn>('vision.model')?.() : undefined;
@@ -315,7 +316,10 @@ export async function prepareTurnPrompt(
     knowledge.push(...revisions);
   }
   extensionBlocks.unshift('当前工作区目录：' + session.workspaceDir);
-  const tail = turnContext(session, notes, projectCtxBlock, combinedStateBlock, extensionBlocks, true);
+  const summaryInCheckpoint = session.compactedSummary && priorChatMessages.some(
+    m => m.content === '[上下文动态压缩摘要]\n' + session.compactedSummary,
+  );
+  const tail = turnContext(session, notes, projectCtxBlock, combinedStateBlock, extensionBlocks, !summaryInCheckpoint);
   // Keep compactedSummary out of persisted user turns so it is never cloned across future turns.
   const durableTail = turnContext(session, notes, projectCtxBlock, combinedStateBlock, extensionBlocks, false);
   const userPrompt = hydratedCurrentUser.content;

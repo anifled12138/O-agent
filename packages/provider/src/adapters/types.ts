@@ -45,7 +45,10 @@ export interface ProviderConfig extends ModelPolicy {
   temperature?: number;
 }
 
+export type CompletionPurpose = 'agent' | 'compaction' | 'verification' | 'distillation';
+
 export interface CompletionRequest {
+  purpose?: CompletionPurpose;
   /** Stable routing key for OpenAI requests sharing a prompt prefix. */
   promptCacheKey?: string;
   effort?: string;

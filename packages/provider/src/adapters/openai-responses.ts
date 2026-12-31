@@ -86,7 +86,7 @@ export async function completeResponses(
 ): Promise<CompletionResponse> {
   const started = performance.now();
   const generation: Record<string, unknown> = { temperature: request.temperature ?? config.temperature };
-  applyGeneration(generation, config, request.maxTokens, request.effort);
+  applyGeneration(generation, config, request.maxTokens, request.effort, request.purpose);
   const body: Record<string, unknown> = {
     model: config.model,
     ...(config.kind === 'openai' && request.promptCacheKey ? { prompt_cache_key: request.promptCacheKey } : {}),
@@ -99,7 +99,7 @@ export async function completeResponses(
     max_output_tokens: generation.max_completion_tokens ?? generation.max_tokens,
     reasoning: generation.reasoning_effort ? { effort: generation.reasoning_effort, summary: 'auto' } : undefined,
   };
-  const res = await sendOpenAI(config, config.baseUrl.replace(/\/+$/, ''), body, request.signal);
+  const res = await sendOpenAI(config, config.baseUrl.replace(/\/+$/, ''), body, request.signal, request.purpose);
   let content = '', reasoning = '';
   let incompleteItem = false;
   const snapshots = new Map<number, OutputItem>();

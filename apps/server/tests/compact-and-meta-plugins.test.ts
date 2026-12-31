@@ -170,8 +170,13 @@ describe('compact and run-bound plugins', () => {
       { id: 'chart', name: 'render_ui', arguments: { title: 'Chart', html } },
       { id: 'compact', name: 'compact_context', arguments: { focus: 'schema', keepRecentCount: 2 } },
     ];
+    let summaries = 0;
     const model = new MockModelClient((req, idx) => {
       if (!idx) return response(calls);
+      if (req.purpose === 'compaction') {
+        summaries++;
+        return { ...response(), content: '<summary>schema verified</summary>' };
+      }
       expect(req.messages.some(m => m.content.includes('[上下文动态压缩摘要]'))).toBe(true);
       expect(req.messages.find(m => m.toolName === 'render_ui')?.content).toContain('"rendered":true');
       expect(req.messages.find(m => m.toolName === 'render_ui')?.content).not.toContain(html);
@@ -181,7 +186,8 @@ describe('compact and run-bound plugins', () => {
     expect(msg.run?.status).toBe('completed');
     expect(events.map(e => e.type)).toEqual(expect.arrayContaining(['plan_update', 'context_compacted', 'tool_result']));
     const saved = server.store.getSession(session.id)!;
-    expect(saved.compactedSummary).toContain('schema');
+    expect(summaries).toBe(1);
+    expect(saved.compactedSummary).toContain('<summary>schema verified</summary>');
     expect(server.store.getCheckpoint(saved.planSteps[0].checkpointId!)?.sessionId).toBe(session.id);
     const traces = server.store.listMessages(session.id).at(-1)!.toolCalls;
     expect(traces.map(t => t.status)).toEqual(['done', 'done', 'done']);

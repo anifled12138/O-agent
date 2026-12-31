@@ -70,6 +70,8 @@ afterEach(async () => {
 });
 
 it('masks old observations in one batch, preserves reasoning, then restores the exact checkpoint after restart', async () => {
+  params.persistence.getTurnById = vi.fn((sessionId, turnId) =>
+    turns.find(t => t.sessionId === sessionId && t.id === turnId));
   const output = 'ab\n'.repeat(2500);
   const history = [user('original'), ...group('old', output), ...group('protected', 'recent')];
   const requests: CompletionRequest[] = [];
@@ -79,6 +81,7 @@ it('masks old observations in one batch, preserves reasoning, then restores the 
   expect(requests).toHaveLength(1);
   expect(requests[0].messages[2]).toEqual(history[1]);
   expect(history[2].content).toBe(output);
+  expect(params.persistence.getTurnById).toHaveBeenCalledWith('s', expect.stringContaining(checkpointPrefix));
   const artifact = first.artifacts[0];
   expect(requests[0].messages[3].content).toContain(artifact.relPath);
   expect(await readFile(join(params.workspaceDir, artifact.relPath), 'utf8')).toBe(output);
@@ -90,7 +93,7 @@ it('masks old observations in one batch, preserves reasoning, then restores the 
   expect(requests[1].messages.at(-1)?.content).toBe('continue');
 });
 
-it('keeps the exact warm prefix when masking is insufficient, strips analysis and protects a whole tail group', async () => {
+it('masks a large summary fork when masking alone is insufficient, strips analysis and protects a whole tail group', async () => {
   const messages: ChatMessage[] = [{ role: 'system', content: 'system' }, user('X'.repeat(27000)),
     ...group('old', 'x'.repeat(500)), ...group('recent', 'y'.repeat(400))];
   const original = structuredClone(messages);
@@ -108,7 +111,9 @@ it('keeps the exact warm prefix when masking is insufficient, strips analysis an
   expect(requests).toHaveLength(1);
   expect(requests[0]).toMatchObject({ tools: [tool], promptCacheKey: 'key' });
   expect(requests[0]).not.toHaveProperty('maxTokens');
-  expect(requests[0].messages.slice(0, -1)).toEqual(original);
+  expect(requests[0].messages.slice(0, 3)).toEqual(original.slice(0, 3));
+  expect(requests[0].messages[3].content).toContain('.o-artifacts/');
+  expect(requests[0].messages.slice(4, -1)).toEqual(original.slice(4));
   expect(requests[0].messages.at(-1)?.content).toContain('TEXT ONLY, do NOT call tools');
   expect(result.messages.slice(-2)).toEqual(original.slice(-2));
   expect(result.summary).toBe('<summary>review</summary>\n' + recoveryBlock(state));

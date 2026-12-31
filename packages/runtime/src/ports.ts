@@ -48,6 +48,10 @@ export interface RuntimePersistencePort {
   appendTurn(turn: TurnRecord): void;
   /** A negative limit requests all visible rows (SQLite LIMIT -1). */
   listTurnsBySession(sessionId: string, limit?: number): TurnRecord[];
+  getTurnById?(sessionId: string, turnId: string): TurnRecord | undefined;
+  readContextWindow?(sessionId: string, options?: { visibleBoundaryRowid?: number; branchId?: string | null }): {
+    turns: TurnRecord[]; checkpointRowid: number | null; coveredUpToRowid: number;
+  };
   listTurnsByRun(runId: string): TurnRecord[];
 
   saveToolInvocation(inv: ToolInvocationRecord): void;
@@ -83,6 +87,9 @@ export interface CompactionRequest extends CompactionOptions {
   /** Undefined means no task token budget. */
   remainingTokens?: number;
   onUsage?: (usage: ModelUsage) => void;
+  /** Only an exact match with this closed prefix can advance a session cursor. */
+  closedHistory?: ChatMessage[];
+  onSummaryProgress?: (characters: number) => void;
   onRequestFailed?: () => void;
   workspaceDir?: string;
   runId?: string;
@@ -113,6 +120,7 @@ export interface CompactionResult {
   method?: 'model' | 'local' | 'fallback' | 'mask';
   error?: string;
   maskedCount?: number;
+  summarizedClosedHistory?: boolean;
 }
 
 /** Both durable history and live tool spans use the same policy and summary engine. */

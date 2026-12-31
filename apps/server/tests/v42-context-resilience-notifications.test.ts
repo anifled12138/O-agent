@@ -399,17 +399,22 @@ describe('V4.2 context bloat, local resilience & notification settings', () => {
       expect(out.logPath).toMatch(/^\.o-artifacts\/proc_/);
       promotedId = out.processId!;
 
-      // Wait for the promoted background process to finish naturally and verify both early and late output were preserved!
-      await new Promise((r) => setTimeout(r, 1100));
-      const polled = await lease.invoke('manage_process', { action: 'output', processId: promotedId }, ctx);
-      const polledOut = polled.output as { status?: string; exitCode?: number | null; output?: string };
+      // Windows shell startup varies under load. Observe exit within Vitest's test deadline.
+      const poll = async () => (await lease.invoke('manage_process', {
+        action: 'output', processId: promotedId,
+      }, ctx)).output as { status?: string; exitCode?: number | null; output?: string };
+      let polledOut = await poll();
+      while (polledOut.status === 'running') {
+        await new Promise(resolve => setTimeout(resolve, 250)); // Same polling cadence as the foreground wait.
+        polledOut = await poll();
+      }
       expect(polledOut.status).toBe('exited');
       expect(polledOut.exitCode).toBe(0);
       expect(polledOut.output).toContain('BOOT_READY');
       expect(polledOut.output).toContain('LATE_DONE');
     } finally {
       if (promotedId) {
-        await lease.invoke('manage_process', { action: 'stop', processId: promotedId }, ctx).catch(() => {});
+        await lease.invoke('manage_process', { action: 'stop', processId: promotedId }, ctx);
       }
       await lease.release();
     }

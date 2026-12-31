@@ -1,4 +1,10 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import type { CompletionPurpose } from './types.js';
+
+// Compaction can recover locally on the first transport failure without waiting through backoff.
+export function transportAttempts(purpose?: CompletionPurpose) {
+  return purpose === 'compaction' ? 1 : DEFAULT_MAX_RETRY_ATTEMPTS;
+}
 
 function retryAfterMs(header: string | null, now = Date.now()) {
   const value = header?.trim();
@@ -7,6 +13,32 @@ function retryAfterMs(header: string | null, now = Date.now()) {
   const delay = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000
     : /[a-z]/i.test(value) ? Date.parse(value) - now : NaN;
   return Number.isFinite(delay) ? Math.max(0, delay) : undefined;
+}
+
+function bodyRetryAfterMs(body: string) {
+  let data;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    // Plain-text gateway responses are handled by the same message parser.
+    data = body;
+  }
+  for (const source of [data?.error, data]) {
+    for (const [value, unit] of [[source?.retry_after_ms, 1], [source?.retry_after, 1000]]) {
+      if (typeof value !== 'number' && typeof value !== 'string') continue;
+      const delay = Number(value) * unit;
+      if (/^\d+(?:\.\d+)?$/.test(String(value).trim()) && Number.isFinite(delay)) return delay;
+    }
+  }
+  for (const source of [data?.error, data]) {
+    const message = typeof source === 'string' ? source : source?.message;
+    if (typeof message !== 'string') continue;
+    const match = /\b(?:retry\s+(?:after|in)|try\s+again\s+in)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?)\b/i.exec(message);
+    if (match) {
+      const delay = Number(match[1]) * (/^m/i.test(match[2]) ? 1 : 1000);
+      if (Number.isFinite(delay)) return delay;
+    }
+  }
 }
 
 function errorCode(body: string) {
@@ -50,7 +82,8 @@ export class ProviderHttpError extends Error {
 
   static async fromResponse(response: Response, attempts = 1, retryExhausted = false) {
     const delay = retryAfterMs(response.headers.get('retry-after'));
-    return new ProviderHttpError(response.status, await response.text(), delay, attempts, retryExhausted);
+    const body = await response.text();
+    return new ProviderHttpError(response.status, body, delay ?? bodyRetryAfterMs(body), attempts, retryExhausted);
   }
 }
 
