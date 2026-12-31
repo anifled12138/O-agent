@@ -98,7 +98,18 @@ export class EventStore {
         if (computeDigest(rest) !== digest || (known && known.digest !== digest)) {
           throw new Error('Event integrity violation for ' + evt.id + ': digest mismatch');
         }
-        if (!known) batch.set(evt.id, freeze(structuredClone(evt)));
+        if (known) continue;
+        const parent = evt.parentEventId ? (batch.get(evt.parentEventId) ?? this.getById(evt.parentEventId)) : undefined;
+        if (evt.parentEventId !== null && !parent) {
+          throw new Error('Event integrity violation for ' + evt.id + ': missing parent ' + evt.parentEventId);
+        }
+        const expectedPrefix = computePrefixHash(parent?.prefixHash ?? null, {
+          kind: evt.kind, nodeId: evt.nodeId, payload: evt.payload,
+        });
+        if (evt.prefixHash !== expectedPrefix) {
+          throw new Error('Event integrity violation for ' + evt.id + ': prefixHash mismatch');
+        }
+        batch.set(evt.id, freeze(structuredClone(evt)));
       }
       for (const evt of batch.values()) this.put(evt);
       return batch.size;
