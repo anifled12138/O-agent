@@ -60,9 +60,11 @@ export function redactDiagnostic(text: string) {
   return text.replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
     .replace(/\/ops\/callback\/[^\s"'<>]+/gi, '[callback]')
     .replace(/\b(?:Bearer|Basic)\s+[^\s,;"']+/gi, '[redacted]')
+    .replace(/--(?:api[-_]?key|token|secret|password|auth(?:orization)?)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;"']+)/gi, '[redacted]')
     .replace(/((?:api[\s_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;"']+)/gi, '$1[redacted]')
     .replace(/\b(api[\s_-]?key|token|secret|password)\s+[^\s,;"']+/gi, '$1 [redacted]')
     .replace(/\b(?:(?:sk-|pt_live[_-])[\w.-]+|\d{5,}:[\w-]{15,}|enc:v1:\S+)/gi, '[redacted]')
+    .replace(/\b(?:(?:whsec_|xox[baprs]-|gh[pousr]_|github_pat_|glpat-)[\w-]+|AIza[\w-]{10,})/g, '[redacted]')
     .replace(/\s+/g, ' ').trim();
 }
 
@@ -187,6 +189,7 @@ export class RuntimeHookRegistry {
         expire(error);
         controller.abort(error);
       }, hook.timeoutMs);
+      timer.unref?.();
     };
     resume();
     const work = Promise.resolve().then(() => run(controller.signal, pause, resume));
@@ -205,7 +208,10 @@ export class RuntimeHookRegistry {
       controller.abort();
       // Allow cooperative cancellation to finish cleanup without blocking the run.
       // A callback ignoring its signal cannot hold the scope forever.
-      if (calls.has(done)) grace = setTimeout(release, 1000);
+      if (calls.has(done)) {
+        grace = setTimeout(release, 1000);
+        grace.unref?.();
+      }
     }
   }
 
@@ -350,16 +356,21 @@ export class RuntimeHookRegistry {
           toolCall: { ...ctx.toolCall, arguments: currentArgs },
         }));
         if (!res) continue;
-        if (res.action === 'deny') {
+        const { action } = res;
+        if (action === undefined || action === 'allow') continue;
+        if (action === 'deny') {
           return {
             allowed: false,
             reason: res.reason || `Blocked by runtime hook "${hook.id}"`,
             args: currentArgs,
           };
         }
-        if (res.action === 'modify' && res.modifiedArgs) {
-          currentArgs = res.modifiedArgs;
+        if (action !== 'modify') throw new Error('Invalid beforeToolCall hook result');
+        const { modifiedArgs } = res;
+        if (typeof modifiedArgs !== 'object' || modifiedArgs === null || Array.isArray(modifiedArgs)) {
+          throw new Error('Invalid modifiedArgs in beforeToolCall hook');
         }
+        currentArgs = modifiedArgs;
       } catch (err) {
         this.report(ctx, hook, 'beforeToolCall', err);
         if (hook.failClosed) {
