@@ -2,6 +2,7 @@ import { html } from 'hono/html';
 import { Hono, type Context } from 'hono';
 import type { ServerRouteContext } from './context.js';
 import { OpsError } from '../store-ops.js';
+import { verifyActivePromises } from '../goal-promises.js';
 import { HeartbeatEngine } from '../heartbeat.js';
 import type { DeliveryQueue } from '../plugins/extensions/track10-ops.js';
 import { required, saveChannel } from '../ops/notifier.js';
@@ -83,7 +84,19 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
     }),
   });
   ctx.kernel.provideService(ctx.kernel.rootScope, 'ops.selfManagement', { heartbeat, toolManager: ctx.toolManager });
-  ctx.scheduler.setHeartbeatCallback(now => heartbeat.tick(now));
+  ctx.kernel.provideService(ctx.kernel.rootScope, 'ops.extensionActive', async (id: string) => {
+    const response = await app.request('/api/v2/client-extensions', {
+      headers: ctx.config.authToken ? { Authorization: 'Bearer ' + ctx.config.authToken } : {},
+    });
+    if (!response.ok) throw new Error('Extension registry unavailable');
+    const { extensions } = await response.json() as {
+      extensions: { id: string; enabled: boolean; trusted: boolean; error?: string }[];
+    };
+    return extensions.some(e => e.id === id && e.enabled && e.trusted && !e.error);
+  });
+  ctx.scheduler.setHeartbeatCallback(async now => {
+    await Promise.all([heartbeat.tick(now), verifyActivePromises(ctx, { onlyOnVersionChange: true })]);
+  });
   ctx.kernel.rootScope.beforeDispose(() => heartbeat.close());
   const triggers = () => service<TriggerService>('ops.triggers');
   routes.onError((error, c) => {
@@ -100,6 +113,8 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
       throw new OpsError(403,'请使用同源管理页面');
     await next();
   });
+  routes.get(base + '/promises', c => c.json({ promises: ops.listPromises(c.req.query('sessionId')) }));
+  routes.post(base + '/promises/:id/cancel', c => c.json({ promise: ops.cancelPromise(c.req.param('id')!) }));
   const pulse = base + '/heartbeat';
   routes.get(pulse, c => c.json(heartbeat.status()));
   async function heartbeatInput(c: Context) {

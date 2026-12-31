@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import { replaceWorkspaceFile } from '@harness/kernel';
-import { sha256Hex, type EffectRecord } from '@harness/protocol';
+import { canonicalJSON, sha256Hex, type EffectRecord } from '@harness/protocol';
 import { workspaceCAS, workspacePath, manifestHash, type WorkspaceManifest } from './cas.js';
 
 export async function captureWorkspaceSnapshot(root: string, portable = false, verified?: WorkspaceManifest) {
@@ -12,7 +12,9 @@ export async function captureWorkspaceSnapshot(root: string, portable = false, v
   }
   // The legacy checkpoint column only stores the map. Preserve incomplete status on round trip.
   if (manifest.captureStatus === 'partial') workspaceSnapshot[''] = JSON.stringify(manifest.skipped);
-  return { ...manifest, workspaceSnapshot, manifest };
+  // Persist the exclusions too: an excluded file is never proof of absence.
+  const snapshotId = await cas.put(Buffer.from(canonicalJSON(manifest)));
+  return { ...manifest, workspaceSnapshot, manifest, snapshotId };
 }
 
 export async function restoreWorkspaceSnapshot(

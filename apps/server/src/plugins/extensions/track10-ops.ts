@@ -7,6 +7,10 @@ import type { TrackPluginExtensionContext } from './types.js';
 import { Notifier } from '../../ops/notifier.js';
 import type { TriggerService } from '../../ops/webhooks.js';
 import { aiSelfOps } from '../ai-self-ops.js';
+import { makeCoreContract } from '@harness/kernel';
+import { runContexts } from '../meta-tools.js';
+import { managePromises, verifyActivePromises } from '../../goal-promises.js';
+import { promiseKinds } from '../../store-ops.js';
 
 type Notice = Parameters<Notifier['notify']>[0];
 
@@ -153,7 +157,7 @@ export function registerTrack10OpsPlugins(ctx: TrackPluginExtensionContext): voi
     factory: () => aiSelfOps(ctx),
   });
   ctx.pluginCenter.registerSpec({
-    id: 'core:ops', name: '无人值守触发与通知', category: 'runtime', tools: [], defaultEnabled: true,
+    id: 'core:ops', name: '无人值守触发与通知', category: 'runtime', tools: ['manage_promises'], defaultEnabled: true,
     description: '接收签名 Webhook、Telegram 和飞书验证事件，监听工作区文件，按渠道异步通知，最多尝试三次，退避 250/500 毫秒，失败后可手动重放。外部消息作为不可信数据入队。审批链接仅供查看，须在 15 分钟内提交一次允许或拒绝。',
     factory: () => ({
       id: 'core:ops', name: '无人值守触发与通知', provides: ['ops.notifier', 'ops.triggers'],
@@ -161,6 +165,26 @@ export function registerTrack10OpsPlugins(ctx: TrackPluginExtensionContext): voi
         const createTriggers = kernel.getService<() => TriggerService>('ops.createTriggers');
         if (!createTriggers || !ctx.approvalBroker || !ctx.interactionBroker) throw new Error('Missing ops host');
         const ops = ctx.store.ops;
+        kernel.registerScopedCapability(scope, makeCoreContract({
+          id: 'ops.manage_promises', pluginId: 'core:ops', name: 'manage_promises', exposure: 'deferred',
+          effectClass: 'compensatable', tags: ['run-bound', 'goals', '持续承诺'],
+          description: 'Manage ongoing promises in this session. Register only on explicit ongoing intent. ' +
+            'Supply goalSummary, checkKind and checkTarget (workspace relative file, capability name or client extension ID). ' +
+            'file_contains requires literal expectedValue. Verify checks all ongoing promises, optionally skipping healthy ' +
+            'ones on the same build. Cancel by id stops checks without undoing files. undoHint is descriptive only.',
+          inputSchema: { type: 'object', additionalProperties: false, required: ['action'], properties: {
+            action: { type: 'string', enum: ['register','list','verify','cancel'] }, id: { type: 'string' },
+            goalSummary: { type: 'string' }, checkKind: { type: 'string', enum: [...promiseKinds] },
+            checkTarget: { type: 'string' }, expectedValue: { type: 'string' }, undoHint: { type: 'string' },
+            onlyOnVersionChange: { type: 'boolean' },
+          } },
+        }), async (args, call) => {
+          const run = call.runId || call.source ? runContexts(kernel).require(call) : undefined;
+          if ((run?.branchId || run?.session.activeBranchId) && args.action !== 'list')
+            throw new Error('Exploration branches cannot mutate promises');
+          const output = await managePromises(ctx, run?.session.id ?? call.sessionId ?? call.taskId, args);
+          return { output, summary: 'manage_promises ' + args.action };
+        });
         const notifier = new DeliveryQueue(ops, ctx.vault, ctx.approvalBroker);
         const triggers = createTriggers();
         kernel.provideService(scope, 'ops.notifier', notifier);
@@ -190,7 +214,9 @@ export function registerTrack10OpsPlugins(ctx: TrackPluginExtensionContext): voi
         }, scope);
         ctx.runtimeHooks?.register({
           id: 'plugin:ops', priority: 1100,
-          onRunEnd({ status, sessionId, runId }) {
+          async onRunEnd({ status, sessionId, runId }) {
+            await verifyActivePromises(ctx, { sessionId }).catch(error =>
+              ops.log('error', 'promises', redact(String(error))));
             const event = status === 'completed' ? 'run_completed' : status === 'budget_exhausted' ? status :
               ['failed','interrupted','needs_reconciliation'].includes(status) ? 'run_failed' : undefined;
             if (!event) return;
