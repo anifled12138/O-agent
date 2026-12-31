@@ -17,7 +17,11 @@ import type {
   VerificationCheckResult,
   VerificationReport,
 } from '@harness/protocol';
-import { createInitialBudgetUsage, type RuntimePersistencePort } from '@harness/runtime';
+import { createInitialBudgetUsage, type DeliveryEvidence, type RuntimePersistencePort } from '@harness/runtime';
+
+interface PersistedVerification extends VerificationReport {
+  deliveryEvidence?: DeliveryEvidence;
+}
 
 function isLocalPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -144,6 +148,7 @@ export class RuntimeStore implements RuntimePersistencePort {
         expires_at TEXT NOT NULL
       );
     `);
+    this.ensureColumn('verification_results', 'delivery_evidence_json', 'TEXT');
     this.ensureColumn('turns', 'step_id', 'TEXT');
     this.ensureColumn('turns', 'branch_id', 'TEXT');
     this.ensureColumn('turns', 'superseded_by', 'TEXT');
@@ -484,13 +489,13 @@ export class RuntimeStore implements RuntimePersistencePort {
     }));
   }
 
-  saveVerification(report: VerificationReport): void {
+  saveVerification(report: PersistedVerification): void {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO verification_results (
-           id, run_id, session_id, attempt, status, checks_json, summary, created_at
+           id, run_id, session_id, attempt, status, checks_json, summary, created_at, delivery_evidence_json
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         report.id,
@@ -501,14 +506,40 @@ export class RuntimeStore implements RuntimePersistencePort {
         JSON.stringify(report.checks),
         report.summary,
         report.createdAt,
+        report.deliveryEvidence ? JSON.stringify(report.deliveryEvidence) : null,
       );
   }
 
-  listVerificationsByRun(runId: string): VerificationReport[] {
+  listVerificationsByRun(runId: string): PersistedVerification[] {
     const rows = this.db
       .prepare('SELECT * FROM verification_results WHERE run_id = ? ORDER BY attempt ASC')
       .all(runId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+    return rows.map((row) => this.mapVerification(row));
+  }
+
+  listLatestVerificationsByMessageId(sessionId: string): Map<string, PersistedVerification> {
+    // SQLite scalar subqueries take the first row. The run/attempt index also orders ties by rowid.
+    const rows = this.db.prepare(`
+      SELECT r.final_message_id, v.*
+      FROM runs r
+      JOIN verification_results v ON v.rowid = (
+        SELECT rowid FROM verification_results
+        WHERE run_id = r.id AND session_id = r.session_id
+        ORDER BY attempt DESC, rowid DESC
+      )
+      WHERE r.session_id = ? AND r.final_message_id IS NOT NULL
+      ORDER BY r.created_at DESC, r.rowid DESC
+    `).iterate(sessionId);
+    const latest = new Map<string, PersistedVerification>();
+    for (const row of rows) {
+      const messageId = String(row.final_message_id);
+      if (!latest.has(messageId)) latest.set(messageId, this.mapVerification(row));
+    }
+    return latest;
+  }
+
+  private mapVerification(r: Record<string, unknown>): PersistedVerification {
+    const report: PersistedVerification = {
       id: String(r.id),
       runId: String(r.run_id),
       sessionId: String(r.session_id),
@@ -517,7 +548,21 @@ export class RuntimeStore implements RuntimePersistencePort {
       checks: JSON.parse(String(r.checks_json || '[]')) as VerificationCheckResult[],
       summary: String(r.summary),
       createdAt: String(r.created_at),
-    }));
+    };
+    if (typeof r.delivery_evidence_json === 'string') {
+      try {
+        const evidence = JSON.parse(r.delivery_evidence_json);
+        if (evidence && ['verified', 'partially_verified', 'failed'].includes(evidence.honestStatus)
+          && Array.isArray(evidence.verifiedAssertions) && Array.isArray(evidence.failedAssertions)
+          && Array.isArray(evidence.unverifiedFiles)) {
+          report.deliveryEvidence = evidence;
+        }
+      } catch (error) {
+        // A malformed optional payload must leave the original report readable.
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+    }
+    return report;
   }
 
   acquireRunLease(lease: RunLeaseRecord): boolean {
