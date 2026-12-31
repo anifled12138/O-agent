@@ -7,6 +7,7 @@ import {
   type ChatMessage,
   type RunArtifactRecord,
   type TaskState,
+  type ToolCallRequest,
   type TurnRecord,
 } from '@harness/protocol';
 import { responseUsage } from './request-budget.js';
@@ -221,19 +222,91 @@ export function findSafeCompactionSplitIndex(messages: ChatMessage[], keepTailCo
   return split > (messages[0]?.role === 'system' ? 1 : 0) ? split : -1;
 }
 
+const maskPrefix = '[观测已折叠';
+
+function firstLine(value: unknown): string {
+  return typeof value === 'string' ? /^[^\r\n]*/.exec(value)![0].trim() : '';
+}
+
+function toolLocator(name: string, args?: ToolCallRequest['arguments']) {
+  if (!args) return name;
+  let target = '';
+  switch (name) {
+    case 'read_file': case 'write_file': case 'edit_file':
+      target = firstLine(args.path);
+      if (target && Number.isInteger(args.startLine)) {
+        target += ':' + args.startLine;
+        if (Number.isInteger(args.endLine)) target += '-' + args.endLine;
+      }
+      break;
+    case 'grep_search':
+      target = [firstLine(args.pattern), firstLine(args.path)].filter(Boolean).join(', ');
+      break;
+    case 'glob_files': target = firstLine(args.pattern); break;
+    case 'run_command': target = firstLine(args.command); break;
+  }
+  return target ? name + '(' + target + ')' : name;
+}
+
+function diagnosticLine(text: string) {
+  const marker = /\b(?:FAIL|ERROR|AssertionError|TypeError|SyntaxError|ReferenceError|RangeError|Exception|ENOENT|EACCES|EPERM)\b/i.exec(text);
+  if (!marker) return '';
+  // Locate only the matching line without splitting a large log into an array.
+  const start = Math.max(text.lastIndexOf('\n', marker.index), text.lastIndexOf('\r', marker.index)) + 1;
+  return firstLine(text.slice(start));
+}
+
+function observationOutcome(text: string) {
+  // The dispatcher serializes results, so a whole multiline log may occupy one JSON string.
+  let result: unknown;
+  if (/^\s*[\[{"]/.test(text)) {
+    try { result = JSON.parse(text); }
+    catch { result = text; } // Plain log or partial spill preview.
+  }
+  const fields = result && typeof result === 'object' ? result as Record<string, unknown> : undefined;
+  const exit = /\bexitCode["']?\s*[:=]\s*["']?(-?\d+)\b/i.exec(text)?.[1];
+  const failed = /\bstatus["']?\s*[:=]\s*["']?failed\b/i.test(text);
+  const outcome = exit && Number(exit) !== 0 ? 'exit=' + exit : failed ? 'status=failed' : '';
+  if (!fields) return { outcome, clue: diagnosticLine(typeof result === 'string' ? result : text) };
+
+  const error = fields.error;
+  const message = error && typeof error === 'object' ? (error as Record<string, unknown>).message : error;
+  let clue = firstLine(message);
+  for (const key in fields) {
+    if (clue) break;
+    if (key === 'command' || key === 'path' || key === 'pattern') continue;
+    const value = fields[key];
+    if (typeof value === 'string') clue = diagnosticLine(value);
+  }
+  return { outcome, clue: clue || (error ? 'error' : failed ? firstLine(fields.message) : '') };
+}
+
 function maskPlan(params: CompactionRequest, split: number) {
   const messages = params.messages.slice();
+  const calls = new Map<string, ToolCallRequest>();
   const pending: { relPath: string; message: ChatMessage }[] = [];
   let count = 0;
   for (let i = 0; i < split; i++) {
     const m = messages[i];
-    if (m.role !== 'tool' || m.content.startsWith('[观测已折叠')) continue;
+    if (m.role === 'assistant' && m.toolCalls) {
+      for (const call of m.toolCalls) calls.set(call.id, call);
+    }
+    if (m.role !== 'tool' || m.content.startsWith(maskPrefix)) continue;
+    const call = m.toolCallId ? calls.get(m.toolCallId) : undefined;
+    const name = call?.name ?? m.toolName ?? '';
     const existing = /(?:^|\n)\[(?:完整输出 |工具输出已截断，.*?落盘至 )(\.o-artifacts\/[\w.-]+)/.exec(m.content)?.[1];
     const relPath = existing ?? (params.workspaceDir ? '.o-artifacts/' + newId('obs') + '.txt' : undefined);
     // Remote read-only tools can be re-read from the preserved assistant arguments.
-    if (!relPath && !['read_file', 'grep_search', 'glob_files'].includes(m.toolName ?? '')) continue;
-    const content = relPath ? '[观测已折叠，read_file ' + relPath + ']' :
-      '[观测已折叠，按原参数重新调用 ' + m.toolName + '，调用 ID ' + m.toolCallId + ']';
+    if (!relPath && !['read_file', 'grep_search', 'glob_files'].includes(name)) continue;
+    const locator = toolLocator(name, call?.arguments);
+    const hint = relPath ? (locator ? locator + ' -> ' : '') + 'read_file ' + relPath :
+      '按原参数重新调用 ' + locator + (m.toolCallId ? '，调用 ID ' + m.toolCallId : '');
+    const { outcome, clue } = observationOutcome(m.content);
+    const base = maskPrefix + '，' + hint + (outcome ? ' | ' + outcome : '');
+    const diagnostic = clue ? ' | 线索: ' + clue : '';
+    // Drop an oversized line as a whole, keeping the recovery pointer intact.
+    const content = (base.length + diagnostic.length + ']'.length < m.content.length
+      ? base + diagnostic + ']' : base + ']').replace(/\u00b7/g, ' ');
     if (content.length >= m.content.length) continue;
     if (!existing && relPath) pending.push({ relPath, message: m });
     messages[i] = { ...m, content };
