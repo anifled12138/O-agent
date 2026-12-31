@@ -417,6 +417,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
     sandboxBackend?: 'bwrap' | 'host';
     logRelPath: string;
   }> {
+    if (typeof params.command !== 'string' || !params.command.trim()) throw new RangeError('执行命令不能为空');
     const taskId = newId('atask');
     const isDaemon = !!params.isDaemon;
     const wait = params.waitMsBeforeAsync ?? (isDaemon ? 0 : 5000);
@@ -478,7 +479,14 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
     if (!this.subagentExecutor) {
       throw new Error('子代理执行器尚未挂载');
     }
-    const taskId = params.existingTaskId ?? newId('sub');
+    const { existingTaskId } = params;
+    if (existingTaskId !== undefined && (
+      typeof existingTaskId !== 'string' || !/^[\w.-]+$/.test(existingTaskId) ||
+      existingTaskId === '.' || existingTaskId.includes('..')
+    )) {
+      throw new RangeError('无效的子代理任务 ID');
+    }
+    const taskId = existingTaskId ?? newId('sub');
     const logRelPath = `.o-artifacts/subagent_${taskId}.log`;
     const logAbsPath = await safeResolveReal(params.workspaceDir, logRelPath);
     await fs.mkdir(path.dirname(logAbsPath), { recursive: true });
@@ -486,7 +494,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
     const historyKey = 'subagent-history:' + JSON.stringify([params.sessionId, taskId]);
     let priorHistory: ChatMessage[] = [];
     if (this.disposed) throw new Error('Coordinator unavailable');
-    if (params.existingTaskId) {
+    if (existingTaskId !== undefined) {
       if (this.liveHandles.has(taskId)) throw new Error('子任务仍在运行');
       const previous = this.store.async.getTask(taskId);
       if (previous) {
@@ -558,6 +566,8 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
     prompt: string;
     cancelOn?: string;
   }): AsyncTaskRecord {
+    const prompt = typeof params.prompt === 'string' ? params.prompt.trim() : '';
+    if (!prompt) throw new RangeError('定时唤醒提示不能为空');
     const secs = Number(params.durationSeconds);
     if (!Number.isFinite(secs * 1000) || secs < 0) throw new RangeError('Invalid durationSeconds');
     if (this.disposed) throw new Error('Coordinator unavailable');
@@ -569,7 +579,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
       branchId: params.branchId ?? null,
       kind: 'timer',
       title: `定时唤醒 (${secs}s)`,
-      prompt: params.prompt.trim(),
+      prompt,
       isDaemon: false,
       status: 'running',
       ownerRuntimeId: this.runtimeId,
@@ -585,7 +595,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
     };
     handle.cancelTimer = scheduleDeadline(secs * 1000, () => {
       if (this.disposed || this.liveHandles.get(taskId) !== handle) return;
-      try { this.finish(handle, 'completed', params.prompt.trim(), undefined, true); }
+      try { this.finish(handle, 'completed', prompt, undefined, true); }
       catch (error) { console.error('Timer finalization failed', taskId, error); }
     }, true);
 
@@ -657,7 +667,7 @@ export function createAsyncTasksPlugin(params: {
           '按当前终端沙箱策略执行，返回输出尾部预览和完整日志 logRelPath。在 waitMsBeforeAsync 内完成则同步返回，否则自动转入后台并在完成后主动唤醒主 Agent（无需轮询）。常驻开发服务器请设 isDaemon=true。',
           'irreversible',
           {
-            command: { type: 'string', description: '要执行的 Shell / PowerShell 命令' },
+            command: { type: 'string', description: '要执行的 Shell / PowerShell 命令（不能为空或仅含空白）' },
             cwd: { type: 'string', description: '可选相对工作区子目录' },
             title: { type: 'string', description: '简洁的任务标题（用于 UI 展示）' },
             waitMsBeforeAsync: {
@@ -759,7 +769,7 @@ export function createAsyncTasksPlugin(params: {
           'read_only',
           {
             durationSeconds: { type: 'number', description: '等待秒数（非负秒数）' },
-            prompt: { type: 'string', description: '唤醒时投递给自己的提示信息' },
+            prompt: { type: 'string', description: '唤醒时投递给自己的提示信息（去除首尾空白后不能为空）' },
             cancelOn: {
               type: 'string',
               description: "可选提前取消条件：'never'（默认）、'any'（任意后台任务完成或失败即取消）、或具体 taskId",
