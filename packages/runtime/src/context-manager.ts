@@ -1,5 +1,5 @@
 import type { RuntimeTaskState as TaskState } from './steering-intent.js';
-import { classifySteeringIntent } from './steering-intent.js';
+import { auditCompactionContinuity, classifySteeringIntent } from './steering-intent.js';
 import { safeResolveReal } from '@harness/kernel';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -202,7 +202,7 @@ export function createInitialTaskState(goal: string, prior?: TaskState): TaskSta
   };
 }
 
-export function recoveryBlock(state?: TaskState): string {
+export function recoveryBlock(state?: TaskState, covered?: ChatMessage[]): string {
   if (!state) return '';
   const fields: [string, (string | undefined)[]][] = [
     ['目标', [state.goal]], ['不可违反约束', [...state.constraints, state.forbidWriteConstraint]],
@@ -215,15 +215,23 @@ export function recoveryBlock(state?: TaskState): string {
     ['活跃文件', state.activeFiles ?? []], ['已激活工具', state.activatedTools ?? []],
   ];
   const lines = fields.flatMap(([label, values]) => {
-    const clean = [...new Set(values.filter(v => v?.trim()))];
+    const clean = [...new Set(values.filter(v => v?.trim() && !covered?.some(m => m.role !== 'system' && m.content.includes(v))))];
     return clean.length ? [label + '：' + clean.join('、')] : [];
   });
   return lines.length ? ['[工作现场回填]', ...lines].join('\n') : '';
 }
 
-function ensureRecovery(existing: string, state?: TaskState) {
-  const block = recoveryBlock(state);
-  return existing.includes(block) ? existing : [existing, block].filter(Boolean).join('\n');
+function recover(params: CompactionRequest, before: CompactionRequest['taskState'],
+  view: ChatMessage[], stage: 1 | 2 | 3) {
+  const { suffix, audit, hasRequirements } = auditCompactionContinuity(before, view, params.taskState, stage);
+  const covered: ChatMessage[] = [...view, { role: 'user', content: suffix }];
+  // Keep existing plan, goal and next-action recovery without duplicating audited facts.
+  const cleanSummary = stage === 2 && hasRequirements && !suffix;
+  const extra = cleanSummary ? '' : recoveryBlock(params.taskState, covered);
+  const custom = params.recovery && params.recovery !== recoveryBlock(before) &&
+    !covered.some(m => m.content.includes(params.recovery!)) ? params.recovery : '';
+  const block = extra && suffix ? extra + suffix.substring(suffix.indexOf('\n')) : extra || suffix;
+  return { audit, text: [custom, block].filter(Boolean).join('\n') };
 }
 
 export const formatTaskStateBlock = recoveryBlock;
@@ -357,14 +365,14 @@ export async function compactInTurnMessages(
   const old = params.messages.slice(system.length, split);
   if (old.length === 1 && old[0].content.startsWith('[上下文动态压缩摘要]')) return unchanged;
   signal?.throwIfAborted();
+  const before = structuredClone(params.taskState);
   await params.beforeCompaction?.(beforeTokens);
 
   const source = { runId: params.runId ?? '', sessionId: params.sessionId ?? '' };
   const plan = maskPlan(params, split);
-  const recovery = ensureRecovery(params.recovery ?? '', params.taskState);
   const maskedMessages = plan.messages.slice();
-  if (recovery && !maskedMessages.some(m => m.role === 'user' && m.content.includes(recovery)))
-    maskedMessages.splice(split, 0, { role: 'user', content: recovery });
+  const maskRecovery = plan.count ? recover(params, before, maskedMessages, 1) : undefined;
+  if (maskRecovery?.text) maskedMessages.splice(split, 0, { role: 'user', content: maskRecovery.text });
   const masked = estimate(active(maskedMessages));
   const commitMask = async () => {
     for (const { relPath, message } of plan.pending) {
@@ -378,12 +386,12 @@ export async function compactInTurnMessages(
   if (plan.count && masked < contextWindow && masked < beforeTokens &&
       (masked <= contextWindow * 0.6 || beforeTokens - masked >= contextWindow * 0.25)) {
     await commitMask();
-    return { compacted: true, method: 'mask', maskedCount: plan.count,
+    return { compacted: true, method: 'mask', audit: maskRecovery?.audit, maskedCount: plan.count,
       messages: maskedMessages, beforeTokens, afterTokens: masked };
   }
 
   const focus = params.focus?.trim() && '保留重点：' + params.focus;
-  const prior = recovery ? params.priorSummary?.split('\n[工作现场回填]')[0] : params.priorSummary;
+  const prior = params.taskState || params.recovery ? params.priorSummary?.split('\n[工作现场回填]')[0] : params.priorSummary;
   const suffix: ChatMessage = { role: 'user', content: [instruction, focus, prior].filter(Boolean).join('\n') };
   let summary = '';
   let error: string | undefined;
@@ -461,12 +469,14 @@ export async function compactInTurnMessages(
     summary = ['早期记录（本地摘要）', prior, record, toolsUsed.length && '工具：' + toolsUsed.join('、')]
       .filter(Boolean).join('\n');
   }
-  summary = [focus, summary, recovery].filter(Boolean).join('\n');
+  const tail = params.messages.slice(split);
+  const recovery = recover(params, before, [{ role: 'user', content: summary }, ...tail], method === 'model' ? 2 : 3);
+  summary = [focus, summary, recovery.text].filter(Boolean).join('\n');
   const messages: ChatMessage[] = [
-    ...system, { role: 'user', content: '[上下文动态压缩摘要]\n' + summary }, ...params.messages.slice(split),
+    ...system, { role: 'user', content: '[上下文动态压缩摘要]\n' + summary }, ...tail,
   ];
   const afterTokens = estimate(active(messages));
   if ((!params.force || params.requireSavings) && afterTokens >= beforeTokens) return { ...unchanged, error, method };
   return { compacted: true, messages, beforeTokens, afterTokens, summary, method, error,
-    summarizedClosedHistory: exactHistory && method === 'model' };
+    audit: recovery.audit, summarizedClosedHistory: exactHistory && method === 'model' };
 }

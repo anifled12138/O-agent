@@ -4,6 +4,7 @@ export * from './steering-intent.js';
 export * from './hooks.js';
 export * from './failure-verifier.js';
 export * from './context-manager.js';
+export * from './compaction-audit.js';
 export * from './ports.js';
 export * from './runner.js';
 export type { ToolSelection } from './pipeline/prompt-assembler.js';

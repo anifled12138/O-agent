@@ -258,6 +258,35 @@ describe('approval-gate', () => {
 });
 
 describe('compaction-bridge', () => {
+  it('rechecks host output after concurrent steering and emits the repaired audit before the next turn', async () => {
+    const { kernel, sessionId } = ctx.params;
+    const conversation = startConversation(ctx);
+    const prefix = conversation.messages[0];
+    const outstanding: ChatMessage = { role: 'assistant', content: '', toolCalls: [call] };
+    conversation.messages.push(outstanding);
+    ctx.taskState.activeBackgroundTaskIds = ['job-live'];
+    kernel.provideService(kernel.rootScope, 'context.compactor', {
+      estimate: estimateChatMessagesTokens,
+      async compact() {
+        ctx.taskState.constraints.push('switch to staging');
+        ctx.taskState.forbidWriteConstraint = 'stop editing files';
+        return { compacted: true, method: 'model', summary: 'job-live',
+          messages: [prefix, { role: 'user', content: 'job-live' }, outstanding] };
+      },
+    });
+    const result = await createCompactionBridge(ctx, conversation, () => 1)({});
+    expect(conversation.messages[0]).toBe(prefix);
+    expect(conversation.messages.at(-1)).toBe(outstanding);
+    const recovered = conversation.messages.at(-2)!.content;
+    expect(recovered).toContain('switch to staging');
+    expect(recovered).toContain('stop editing files');
+    expect(recovered).not.toContain('job-live');
+    expect(result.afterTokens).toBe(estimateChatMessagesTokens(conversation.messages));
+    const event = kernel.events.getById(kernel.events.getLastEventId(sessionId)!);
+    expect(event?.payload).toMatchObject({ audit: { stage: 2, passed: true,
+      recoveredItems: ['switch to staging', 'stop editing files'] } });
+  });
+
   it('counts recovery text and preserves the prefix and live call during automatic and forced compaction', async () => {
     ctx.params.modelClient.config.contextWindow = 4096;
     ctx.budgetTracker.budget.maxTotalTokens = 8000;
