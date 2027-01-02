@@ -30,6 +30,25 @@ const MAX_KV_VALUE_BYTES = 512 * 1024;
 export class PluginsStore {
   constructor(public readonly db: DatabaseSync) {
     db.exec(`
+      CREATE TABLE IF NOT EXISTS extension_calls (
+        id TEXT PRIMARY KEY, plugin TEXT NOT NULL, capability TEXT NOT NULL, grant_id TEXT NOT NULL,
+        session TEXT, workflow TEXT, status TEXT NOT NULL, charged INTEGER NOT NULL, created TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS extension_usage ON extension_calls(grant_id,status);
+      CREATE TABLE IF NOT EXISTS extension_jobs (
+        id TEXT PRIMARY KEY, plugin TEXT NOT NULL, revision TEXT NOT NULL, workflow TEXT NOT NULL,
+        event_id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, detail TEXT, created TEXT NOT NULL,
+        UNIQUE(plugin, revision, workflow, event_id)
+      );
+      CREATE TABLE IF NOT EXISTS extension_inputs (
+        id TEXT PRIMARY KEY, payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS extension_progress (
+        binding TEXT PRIMARY KEY, cursor INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS extension_state (
+        binding TEXT NOT NULL, session TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(binding,session)
+      );
       CREATE TABLE IF NOT EXISTS plugin_bindings (
         plugin_id TEXT PRIMARY KEY, origin TEXT NOT NULL, desired_state TEXT NOT NULL,
         selected_version TEXT, override_bundle_id TEXT, generation INTEGER NOT NULL DEFAULT 1,

@@ -7,6 +7,7 @@ import { OpsError, redact } from '../store-ops.js';
 import { required } from './notifier.js';
 
 type Trigger = InboundTriggerView;
+type Dispatch = (id:string,name:string,revision:string,sessionId:string,payload?:unknown) => string | undefined;
 const digest = (s: string | Buffer) => createHash('sha256').update(s).digest();
 const hash = (s: string | Buffer) => digest(s).toString('hex');
 const invalid = () => new OpsError(401, '签名或时间戳无效');
@@ -185,9 +186,17 @@ export class TriggerService {
     const now = new Date().toISOString();
     const triggerId = id ?? newId('trigger');
     const name = required(input.name ?? prev?.name ?? kind, 100);
-    const promptTemplate = required(input.promptTemplate ?? prev?.promptTemplate, 8000);
+    const promptTemplate = required(input.promptTemplate ?? prev?.promptTemplate ?? (input.workflow ? '后台工作流' : undefined), 8000);
     const sessionId = input.sessionId === undefined ? prev?.sessionId : required(input.sessionId, 200);
     const session = sessionId ? store.getSession(sessionId) : undefined;
+    const workflow = input.workflow === undefined ? prev?.workflow : input.workflow as Trigger['workflow'];
+    if (workflow && enabled) {
+      if (!session || typeof workflow.pluginId !== 'string' || typeof workflow.name !== 'string' ||
+          typeof workflow.moduleRevision !== 'string') throw new OpsError(400,'请选择会话和后台工作流');
+      try { this.ctx.kernel.services.require<Dispatch>('extension.trigger')(
+        workflow.pluginId,workflow.name,workflow.moduleRevision,session.id); }
+      catch { throw new OpsError(409,'工作流未授权或版本已变更'); }
+    }
     if (sessionId && !session) throw new OpsError(404, '会话不存在');
     let dir = input.workspaceDir === undefined ? session?.workspaceDir ?? prev?.workspaceDir : required(input.workspaceDir);
     if (!dir && !sessionId) {
@@ -227,7 +236,7 @@ export class TriggerService {
         watchGlobs.some(glob => glob.includes(secret)))))
       throw new OpsError(400, '请勿将密钥写入名称或模板');
     const view: Trigger = {
-      ...prev, id: triggerId, name, enabled, kind, sessionId, workspaceDir, promptTemplate,
+      ...prev, id: triggerId, name, enabled, kind, sessionId, workspaceDir, promptTemplate, workflow,
       webhookPath: file ? undefined : '/hooks/' + triggerId, hasSecret: Boolean(secret),
       watchGlobs: file ? watchGlobs : undefined, debounceMs: file ? Math.max(500, debounce) : undefined,
       triggerCount: prev?.triggerCount ?? 0, createdAt: prev?.createdAt ?? now, updatedAt: now,
@@ -307,18 +316,21 @@ export class TriggerService {
       try {
         store.runtime.assertReconciled(session.id);
         store.workspace.assertNoRewrite(session.id);
-        this.ctx.resolveModelClient(session.providerId, session.model);
+        if (!view.workflow) this.ctx.resolveModelClient(session.providerId, session.model);
       } catch { throw new OpsError(409, '运行环境未就绪'); }
       if (!runManager.isRunning(session.id) && store.runtime.getActiveLease(session.id))
         throw new OpsError(409, '会话正在其他运行时执行');
-      const item = runManager.steer(session.id, prompt, 'follow_up');
-      if (!runManager.listPendingSteering(session.id).some(s => s.id === item.id)) throw new Error('Queue verification failed');
+      const target = view.workflow;
+      const item = target ? { id:this.ctx.kernel.services.require<Dispatch>('extension.trigger')(
+        target.pluginId,target.name,target.moduleRevision,session.id,{triggerId:view.id,kind:view.kind,data:payload})! }
+        : runManager.steer(session.id, prompt, 'follow_up');
+      if (!target && !runManager.listPendingSteering(session.id).some(s => s.id === item.id)) throw new Error('Queue verification failed');
       const current = store.ops.get('triggers', view.id)!;
       store.ops.save('triggers', { ...current.view, lastTriggeredAt: now, triggerCount: current.view.triggerCount+1 }, current.encrypted);
       return { sessionId: session.id, inboxId: item.id, status: 'queued' as const };
     });
     store.ops.log('info', 'triggers', '已入队 ' + view.id);
-    runManager.resumePending(queued.sessionId);
+    if (!view.workflow) runManager.resumePending(queued.sessionId);
     return queued;
   }
 

@@ -49,6 +49,7 @@ export interface NotificationLogEntry {
 export type InboundTriggerKind = 'webhook' | 'github_webhook' | 'file_watch';
 
 export interface InboundTriggerView {
+  workflow?: { pluginId:string; name:string; moduleRevision:string };
   id: string;
   name: string;
   kind: InboundTriggerKind;

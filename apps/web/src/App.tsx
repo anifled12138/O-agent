@@ -82,6 +82,7 @@ export default function App() {
       getDark: () => ui.dark,
       toggleDark: () => ui.setDark((d) => !d),
       getActiveSession: () => sess.activeSession,
+      sessionUpdated: (id,title) => data.setSessions(rows => rows.map(s => s.id === id ? { ...s,title } : s)),
       getRuntimeKind: () => data.health?.runtime.kind ?? 'local',
       toast: ui.showToast,
       openWorkspaceFile: ui.openWorkspaceFile,

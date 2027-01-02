@@ -1,3 +1,7 @@
+import { ExtensionWorkflows, validateFlows } from './extension-workflows.js';
+import { registerResources } from './extension-resources.js';
+import { permit, reserve, type Permit } from './extension-ledger.js';
+import { CapabilityError, modelId, modelOperation, operationPrefix, operations, provideExtensionOperation, requests } from './extension-capabilities.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -17,7 +21,7 @@ import { extensionPlanner } from './extension-repair.js';
 import { registerUiAuthoring } from './meta-tools.js';
 import { authorFiles, authorManifest, checkModule, diagnostic, invalid, regions, validated } from '../plugin-bundle.js';
 
-const actions = ['list', 'status', 'fork_dev', 'scaffold', 'set_dev', 'publish_dev', 'delete_dev'];
+const actions = ['catalog', 'list', 'status', 'fork_dev', 'scaffold', 'set_dev', 'publish_dev', 'delete_dev'];
 const key = 'client_extensions_state';
 
 async function preflight(raw: Files, id: string) {
@@ -32,7 +36,7 @@ async function preflight(raw: Files, id: string) {
 }
 const base = '/api/v2/client-extensions';
 const builtin = wallpaper.manifest.id;
-type State = Partial<Pick<ClientExtensionView, 'enabled' | 'devEnabled' | 'trusted' | 'trustReason'>> & { modelGrant?: string };
+type State = Partial<Pick<ClientExtensionView, 'enabled' | 'devEnabled' | 'trusted' | 'trustReason'>> & { modelGrant?: string; grants?: Record<string, string>; permits?: Record<string, Permit> };
 type Active = { view: ClientExtensionView; files: ReadonlyMap<string, Buffer> };
 type Grant = { id: string; snapshot: Active; expires: number };
 const css = (name: string) => name.toLowerCase().endsWith('.css');
@@ -58,9 +62,8 @@ function capture(raw: Files, id: string) {
     files.set(name, bytes);
     if (name !== 'plugin.json') (css(name) ? styles : modules)[name] = bytes;
   }
-  if (client.modelPurpose !== undefined && !nonempty(client.modelPurpose))
-    invalid('manifest.client.modelPurpose', 'Expected a non-empty description');
-  const moduleRevision = short(client.maintenance || client.modelPurpose
+  validateFlows(client.workflows, requests(client));
+  const moduleRevision = short(client.maintenance || client.modelPurpose || client.capabilityRequests || client.workflows
     ? sha256Hex(digest(modules) + ':' + canonicalJSON(client)) : digest(modules));
   const styleRevision = Object.keys(styles).length ? short(digest(styles)) : 'none';
   const revision = short(sha256Hex(moduleRevision + ':' + styleRevision));
@@ -96,8 +99,22 @@ class Extensions {
   private tail = Promise.resolve();
   private get manager() { return this.ctx.pluginBundleManager; }
 
+  readonly flows: ExtensionWorkflows;
+  private inflight = new Map<string, Set<AbortController>>();
   constructor(private ctx: ServerRouteContext) {
+    registerResources(ctx, message => {
+      this.send('data: ' + JSON.stringify({ type: 'notification', serverInstanceId: this.serverInstanceId,
+        seq: ++this.seq, message }) + '\n\n');
+      return this.streams.size;
+    }, (sessionId,title) => this.send('data: ' + JSON.stringify({ type:'session-updated',
+      serverInstanceId:this.serverInstanceId,seq:++this.seq,sessionId,title }) + '\n\n'));
+    this.flows = new ExtensionWorkflows(ctx, () => this.list().extensions,
+      (v,key,input,signal,session,job) => this.dispatch(v.id, { source:v.activeSource,moduleRevision:v.moduleRevision },
+        key,input,signal,session,job));
     this.devRootDir = path.join(this.manager.pluginsRootDir, '.dev');
+    ctx.kernel.services.subscribe(ctx.kernel.rootScope, ({ name }) => {
+      if (name.startsWith(operationPrefix) && !this.closed) this.scheduleRefresh();
+    });
     const unsubscribe = this.manager.subscribe(({ pluginId }) => {
       if (this.active.get(pluginId)?.view.activeSource === 'installed') this.revoke(pluginId);
       this.scheduleRefresh();
@@ -227,12 +244,22 @@ class Extensions {
     const enabled = state.enabled !== false && (activeSource !== 'dev' || !!state.devEnabled) &&
       (activeSource !== 'installed' ||
       !!installed?.enabled && installed.lifecycleState === 'mounted' && !installed.error);
+    const declared = Object.entries(requests(info.client));
+    const catalog = declared.length ? operations(this.ctx) : undefined;
+    const access = declared.map(([key, purpose]) => {
+      const { revision, description } = catalog?.get(key)?.info ?? {};
+      const binding = scope + ':' + info.moduleRevision;
+      const stored = state.grants?.[key];
+      const grantedRevision = stored?.startsWith(binding + ':') ? stored.substring(binding.length + 1)
+        : key === modelId && state.modelGrant === binding ? 'v1' : undefined;
+      const allowed = !!revision && trusted && enabled && grantedRevision === revision;
+      return { id: key, purpose, description, revision, allowed, policy: grantedRevision ? state.permits?.[key]?.policy : undefined, canRevoke: !!grantedRevision };
+    });
     const view: ClientExtensionView = {
       id, name, description: description ?? '', version, author, activeSource, hasBuiltin: id === builtin,
       hasInstalled: !!installed, installedVersion: installed?.version, hasDev, devDir: hasDev ? devDir : undefined,
       devEnabled: !!state.devEnabled, enabled, trusted, trustReason: scope, ...info,
-      modelAllowed: !!info.client.modelPurpose && trusted && enabled &&
-        state.modelGrant === scope + ':' + info.moduleRevision,
+      access, modelAllowed: access.some(item => item.id === modelId && item.allowed),
       reports: [...(this.reports.get(id)?.values() ?? [])],
     };
     return { view, files };
@@ -247,8 +274,16 @@ class Extensions {
     const view = next?.view;
     if (!view?.trusted || !view.enabled || old?.activeSource !== view.activeSource) this.revoke(id);
     if ((!old && !view) || (old && view && canonicalJSON(old) === canonicalJSON(view))) return;
+    if (old) for (const item of old.access ?? []) {
+      if (!view?.enabled || !view.trusted || view.error || view.moduleRevision !== old.moduleRevision ||
+          view.activeSource !== old.activeSource || !view.access?.some(a => a.id === item.id && a.allowed && a.revision === item.revision))
+        for (const ctrl of this.inflight.get(JSON.stringify([id,item.id])) ?? []) ctrl.abort();
+    }
     if (next) this.active.set(id, next);
     else this.active.delete(id);
+    if (old && (!view || old.moduleRevision !== view.moduleRevision || old.trustReason !== view.trustReason))
+      this.flows.reconcile({ ...old, enabled:false });
+    if (view) this.flows.reconcile(view);
     const meta = { serverInstanceId: this.serverInstanceId, seq: ++this.seq, id };
     const event: ClientExtensionEvent = !view ? { ...meta, type: 'removed' }
       : !view.enabled || (old?.activeSource === view.activeSource && old.trusted && !view.trusted)
@@ -257,7 +292,7 @@ class Extensions {
     this.send('data: ' + JSON.stringify(event) + '\n\n');
   }
 
-  private async refresh(diskChange: boolean) {
+  async refresh(diskChange: boolean) {
     await this.watchRoot();
     const all = this.state();
     const projects = await fs.readdir(this.devRootDir, { withFileTypes: true }).catch(e => {
@@ -288,7 +323,7 @@ class Extensions {
   }
 
 
-  private async commit(id: string, patch: State, allowRemoval = false) {
+  private async commit(id: string, patch: State, allowRemoval = false, verify?: (view?: ClientExtensionView) => boolean) {
     const prev = this.state()[id];
     const state = { ...prev, ...patch };
     await this.watchRoot();
@@ -296,12 +331,15 @@ class Extensions {
     if (!selected && !allowRemoval) throw Error('Extension not found');
     if (state.devEnabled && !selected?.view.hasDev) throw Error('Missing development source');
     if (patch.trusted !== undefined) state.trustReason = selected?.view.trustReason;
-    if (patch.trusted === false || patch.enabled === false || patch.devEnabled === false)
+    if (patch.trusted === false || patch.enabled === false || patch.devEnabled === false) {
       delete state.modelGrant;
+      delete state.grants;
+      delete state.permits;
+    }
     this.save(id, state);
     try {
       const next = await this.resolve(id, this.state()[id]);
-      if (next?.view.revision !== selected?.view.revision ||
+      if ((verify && !verify(next?.view)) || next?.view.revision !== selected?.view.revision ||
           next?.view.trustReason !== selected?.view.trustReason ||
           next?.view.activeSource !== selected?.view.activeSource ||
           (patch.enabled !== undefined && patch.enabled !== next?.view.enabled) ||
@@ -315,16 +353,90 @@ class Extensions {
     }
   }
 
-  async allowModel(id: string, body: Record<string, unknown>) {
+  async requestAccess(id: string, body: Record<string, unknown>) {
+    const grant = body.allow === true ? permit(this.ctx,body.policy) : undefined;
+    if (grant && String(body.capability).startsWith('mcp.') && grant.policy.scope !== 'once')
+      throw Error('外部 MCP 工具需要逐次授权');
+    if (grant && this.ctx.config.confirmExtensionAccess) {
+      const view = await this.run(() => this.active.get(id)?.view);
+      const item = view?.access?.find(a => a.id === body.capability);
+      if (!view?.trusted || !view.enabled || !item?.revision || item.revision !== body.revision ||
+          view.moduleRevision !== body.moduleRevision || view.activeSource !== body.source)
+        throw Error('请刷新授权请求');
+      const target = grant.policy.sessionId && this.ctx.store.getSession(grant.policy.sessionId);
+      const detail = JSON.stringify({ extension: id, source:view.activeSource, module:view.moduleRevision,
+        capability:item.id, provider:item.revision, description:item.description, purpose:item.purpose,
+        session:target ? target.title : undefined, workspace:grant.workspace, policy:grant.policy,
+        workflows:view.client.workflows?.filter(f => f.steps.some(s => s.use === item.id)).map(f => [f.id,f.on]) }, null, 2);
+      if (!await this.ctx.config.confirmExtensionAccess(detail, typeof body.code === 'string' ? body.code : undefined))
+        throw Error('用户未授权');
+    }
+    return this.run(() => this.setAccess(id,body,grant));
+  }
+
+  private async setAccess(id: string, body: Record<string, unknown>, grant?: Permit) {
     const view = this.active.get(validateId(id))?.view;
-    if (!view?.trusted || !view.enabled || view.error || !view.client.modelPurpose ||
+    const item = view?.access?.find(x => x.id === body.capability);
+    if (!view?.trusted || !view.enabled || view.error || !item || (body.allow && !item.revision) ||
         body.source !== view.activeSource || body.moduleRevision !== view.moduleRevision ||
-        typeof body.allow !== 'boolean') throw Error('请刷新扩展状态后重新授权');
-    const extension = await this.commit(id, {
-      modelGrant: body.allow ? view.trustReason + ':' + view.moduleRevision : undefined,
-    });
-    if (extension?.modelAllowed !== body.allow) throw Error('扩展已变化，请刷新后重试');
+        item.revision !== body.revision || typeof body.allow !== 'boolean')
+      throw Error('请刷新扩展和能力版本后重新授权');
+    if (grant && grant.policy.scope !== 'session' && view.client.workflows?.some(f =>
+        f.on === 'schedule' && f.steps[0].use === item.id))
+      throw Error('定时工作流的首个能力需要绑定会话');
+    const permits = { ...this.state()[id]?.permits };
+    if (grant) permits[item.id] = grant;
+    else delete permits[item.id];
+    const grants = { ...this.state()[id]?.grants };
+    if (body.allow) grants[item.id] = view.trustReason + ':' + view.moduleRevision + ':' + item.revision;
+    else delete grants[item.id];
+    const extension = await this.commit(id, { grants, permits, ...(item.id === modelId ? { modelGrant: undefined } : {}) }, false,
+      next => next?.moduleRevision === view.moduleRevision && next.activeSource === view.activeSource &&
+        !!next.access?.some(x => x.id === item.id && x.revision === item.revision && x.allowed === body.allow && x.canRevoke === body.allow));
     return { extension };
+  }
+
+  catalog() {
+    return Array.from(operations(this.ctx).values(), op => op.info);
+  }
+
+  authorize(id: string, body: Record<string, unknown>, key: string) {
+    const view = this.active.get(id)?.view;
+    if (!view?.enabled || !view.trusted || view.error || view.moduleRevision !== body.moduleRevision ||
+        view.activeSource !== body.source) throw new CapabilityError('请重新加载当前受信任的扩展版本', 403);
+    const access = view.access?.find(item => item.id === key);
+    if (!access) throw new CapabilityError('请在 manifest.client.capabilityRequests 中声明能力和用途', 403);
+    const op = operations(this.ctx).get(key);
+    if (!op) throw new CapabilityError('能力不可用，请检查提供工具的插件是否已安装并启用', 409);
+    if (!access.allowed || op.info.revision !== access.revision)
+      throw new CapabilityError('请在设置 → 扩展中为当前版本授权：' + key, 403);
+    return op;
+  }
+
+  async dispatch(id: string, identity: Record<string,unknown>, key: string, args: Record<string, unknown>,
+    signal: AbortSignal, sessionId?: string, workflow?: string) {
+    const op = this.authorize(id,identity,key);
+    const current = () => this.state()[id]?.permits?.[key];
+    const grant = current() ?? { id: canonicalJSON([id,key,identity]), policy:{scope:'version' as const} };
+    const finish = reserve(this.ctx,grant,id,key,sessionId,workflow);
+    const handle = JSON.stringify([id,key]);
+    const controller = new AbortController();
+    const running = this.inflight.get(handle) ?? new Set<AbortController>();
+    this.inflight.set(handle,running);
+    running.add(controller);
+    try {
+      const result = await op.invoke(args, AbortSignal.any([signal,controller.signal]));
+      if (controller.signal.aborted || this.authorize(id,identity,key).info.revision !== op.info.revision ||
+          (current()?.id ?? grant.id) !== grant.id) throw new CapabilityError('能力授权已变化',409);
+      finish('completed');
+      return result;
+    } catch (e) {
+      finish(controller.signal.aborted ? 'revoked' : 'failed');
+      throw e;
+    } finally {
+      running.delete(controller);
+      if (!running.size) this.inflight.delete(handle);
+    }
   }
 
   async update(id: string, body: Record<string, unknown>) {
@@ -595,6 +707,7 @@ class Extensions {
 
 export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
   registerUiAuthoring(ctx);
+  provideExtensionOperation(ctx.kernel, ctx.kernel.rootScope, modelOperation(ctx));
   const service = new Extensions(ctx);
   ctx.kernel.provideService(ctx.kernel.rootScope, 'projects.extensions', () =>
     service.run(() => service.list().extensions.flatMap(view => view.hasDev && view.devDir ? [{
@@ -628,7 +741,7 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
     // Do not block the extension service queue while the model is running.
     return c.json({ property: await plan(view.id, view.revision, body) });
   });
-  app.get(base, c => service.run(() => c.json(service.list())));
+  app.get(base, c => service.run(async () => { await service.refresh(false); return c.json(service.list()); }));
   app.get(base + '/events', c => service.run(() => service.events(c.req.raw.signal)));
   app.get('/ext-client/:ticket/:rev/*', c => {
     const raw = new URL(c.req.url).pathname.replace(/^\/ext-client\/[^/]+\/[^/]+\//, '');
@@ -646,38 +759,60 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
         return result instanceof Response ? result : c.json(result as object);
       } catch (e) { return c.json({ error: String(e) }, 400); }
     };
-  app.put(base + '/:id/model-access', handle((id, body) => service.allowModel(id, body)));
-  app.post(base + '/:id/complete', async c => {
-    const body = await input(c).catch(() => null);
-    if (!body || !nonempty(body.sessionId) || !Array.isArray(body.messages) || !body.messages.length ||
-        Object.keys(body).some(k => !['sessionId', 'source', 'moduleRevision', 'messages'].includes(k)))
-      return c.json({ error: '需要 sessionId 和文本消息' }, 400);
-    const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [];
-    for (const m of body.messages) {
-      if (!object(m) || (m.role !== 'system' && m.role !== 'user' && m.role !== 'assistant') ||
-          !nonempty(m.content) || Object.keys(m).some(k => k !== 'role' && k !== 'content'))
-        return c.json({ error: '仅支持 system/user/assistant 文本消息' }, 400);
-      messages.push({ role: m.role, content: m.content });
-    }
-    const allowed = () => {
-      const view = service.list().extensions.find(v => v.id === c.req.param('id'));
-      return view?.modelAllowed && view.enabled && view.trusted && !view.error &&
-        view.moduleRevision === body.moduleRevision && view.activeSource === body.source;
-    };
-    if (!await service.run(allowed)) return c.json({ error: '请在设置的开放前端扩展中为当前版本允许调用模型' }, 403);
-    const session = ctx.store.getSession(body.sessionId);
-    if (!session) return c.json({ error: '会话不存在' }, 404);
+  app.get(base + '/capabilities', c => service.run(() => c.json({ capabilities: service.catalog() })));
+  async function access(c: Context, legacy: boolean) {
     try {
-      const result = await ctx.resolveModelClient(session.providerId, session.model)
-        .complete({ messages, signal: c.req.raw.signal });
-      if (!await service.run(allowed)) return c.json({ error: '扩展模型授权已失效' }, 403);
-      if (result.finishReason !== 'stop' || result.toolCalls.length || !result.content.trim())
-        return c.json({ error: '模型未返回完整文本，请调整输入后重试' }, 422);
-      return c.json({ content: result.content });
-    } catch {
-      return c.json({ error: '模型请求失败，请检查会话模型配置和服务商连接' }, 502);
-    }
+      const body = await input(c);
+      return c.json(await service.requestAccess(c.req.param('id')!,legacy ?
+        { ...body, capability:modelId, revision:'v1' } : body));
+    } catch (error) { return c.json({ error:String(error) },400); }
+  }
+  app.put(base + '/:id/access', c => access(c,false));
+  app.put(base + '/:id/model-access', c => access(c,true));
+  app.get(base + '/:id/workflow-settings', c => c.json({
+    settings:ctx.store.plugins.kvGet(c.req.param('id')!, 'workflow.settings')?.value ?? {},
+  }));
+  app.put(base + '/:id/workflow-settings', handle(async (id,body) => {
+    const view = service.list().extensions.find(v => v.id === id);
+    if (!view?.trusted || !view.enabled || !view.client.workflows?.length ||
+        view.moduleRevision !== body.moduleRevision || view.activeSource !== body.source || !object(body.settings))
+      throw Error('工作流版本或设置无效');
+    return { settings:ctx.store.plugins.kvSet(id,'workflow.settings',body.settings).value };
+  }));
+  app.get(base + '/:id/activity', c => {
+    const db = ctx.store.plugins.db;
+    const id = c.req.param('id')!;
+    return c.json({ calls: db.prepare('SELECT id,capability,session,workflow,status,charged,created FROM extension_calls WHERE plugin=? ORDER BY rowid DESC').all(id),
+      jobs: db.prepare('SELECT id,workflow,session,status,detail,created FROM extension_jobs WHERE plugin=? ORDER BY rowid DESC').all(id) });
   });
+  app.post(base + '/:id/workflows/:name', async c => {
+    const body = await input(c).catch(() => null);
+    const view = await service.run(() => service.list().extensions.find(v => v.id === c.req.param('id')));
+    if (!body || !nonempty(body.sessionId) || !view?.trusted || !view.enabled ||
+        view.activeSource !== body.source || view.moduleRevision !== body.moduleRevision)
+      return c.json({ error:'扩展或会话不可用' },403);
+    try { return c.json(await service.flows.manual(view,c.req.param('name')!,body.sessionId)); }
+    catch (e) { return c.json({ error:String(e) },400); }
+  });
+  async function invoke(c: Context, legacy: boolean) {
+    const body = await input(c).catch(() => null);
+    if (!body) return c.json({ error: '需要 JSON 对象' }, 400);
+    const { source, moduleRevision, ...rest } = body;
+    const key = legacy ? modelId : body.capability;
+    const args = legacy ? rest : body.input;
+    if (!nonempty(key) || !object(args)) return c.json({ error: '需要 capability 和 input' }, 400);
+    try {
+      await service.run(() => undefined);
+      const result = await service.dispatch(c.req.param('id')!,{source,moduleRevision},key,args,c.req.raw.signal,
+        typeof args.sessionId === 'string' ? args.sessionId : undefined);
+      return c.json(result as object);
+    } catch (e) {
+      if (e instanceof CapabilityError) return c.json({ error: e.message, capability: key }, e.status);
+      return c.json({ error: key === modelId ? '模型请求失败，请检查会话模型配置和服务商连接' : '能力调用失败，请检查提供方状态' }, 502);
+    }
+  }
+  app.post(base + '/:id/complete', c => invoke(c, true));
+  app.post(base + '/:id/invoke', c => invoke(c, false));
   app.post(base + '/:id/report', handle((id, body, c) => service.report(c, id, body)));
   app.put(base + '/:id/dev', handle((id, body) => service.update(id, body)));
   app.post(base + '/:id/fork-dev', handle((id, body) => service.create(id, body, false)));
@@ -696,7 +831,7 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
       name: 'manage_client_extension',
       effectClass: 'compensatable',
       description:
-        '管理 O-Agent 开放前端实时扩展（Open UI Runtime）：列出扩展与实机浏览器激活/报错状态（list/status）、派生内置或已安装扩展到可热重载的 .dev/ 目录（fork_dev）、新建实时扩展（scaffold）、开关或授权（set_dev）、发布正式版（publish_dev）或删除开发副本（delete_dev）。修改 .dev/<id>/client/ 下文件后会自动热重载，可用 status 回读实机生效结果与报错堆栈。需要模型时在 manifest.client.modelPurpose 声明用途，引导用户在设置的开放前端扩展中允许调用模型，再 await ctx.host.complete({sessionId,messages:[{role:"user",content:"..."}]}) 获取 {content}。按会话模型计费，勿读取或索要 Key，拒绝时保留原数据。',
+        '管理 O-Agent 开放前端实时扩展（Open UI Runtime）：列出扩展与实机浏览器激活/报错状态（list/status）、派生内置或已安装扩展到可热重载的 .dev/ 目录（fork_dev）、新建实时扩展（scaffold）、开关或授权（set_dev）、发布正式版（publish_dev）或删除开发副本（delete_dev）。修改 .dev/<id>/client/ 下文件后会自动热重载，可用 status 回读实机生效结果与报错堆栈。catalog 列出可申请能力与输入结构。manifest.client.capabilityRequests 填写 {能力ID:用途}，用户在设置 → 扩展授权后调用 ctx.host.invoke(能力ID,input)。可用 manage_plugin 创建纯计算工具扩充目录。后台流程声明 client.workflows:[{id,on:"task.completed",steps:[{use:能力ID,map:"input => ({args:{sessionId: input.sessionId}})"}]}]，map 是 L1 纯函数，可读取 results、state、now、manual，返回 {skip:true} 跳过。用 ctx.host.runWorkflow(id,sessionId) 手动触发。需要模型时在 manifest.client.modelPurpose 声明用途，引导用户在设置的开放前端扩展中允许调用模型，再 await ctx.host.complete({sessionId,messages:[{role:"user",content:"..."}]}) 获取 {content}。按会话模型计费，勿读取或索要 Key，拒绝时保留原数据。',
       tags: ['core', 'ui', 'extensions'],
       inputSchema: {
         type: 'object',
@@ -742,6 +877,10 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
           invalid('action', 'dryRun supports authoring only', ['scaffold', 'fork_dev', 'publish_dev']);
         if (action !== 'scaffold' && (args.files !== undefined || args.manifest !== undefined))
           invalid('files', 'Only scaffold accepts manifest/files. Edit the development copy before publish_dev.');
+        if (action === 'catalog') {
+          const capabilities = service.catalog();
+          return { output: { capabilities }, summary: '可申请的扩展能力：' + capabilities.length };
+        }
         if (action !== 'list' && !id) invalid('id', 'Required extension ID');
         if (action === 'list') {
           const out = service.list();

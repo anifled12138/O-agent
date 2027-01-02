@@ -1,3 +1,5 @@
+import { extensionRuntime } from '../../extensions/runtime';
+import { useExtensionRegistry } from '../../extensions/useExtensionRegistry';
 import { LoadStatus } from '../LoadStatus';
 import { type DomainState } from '../../services/httpClient';
 import { useCallback, useEffect, useState } from 'react';
@@ -100,6 +102,10 @@ export function TriggersNotificationsPane({
 
   // Add trigger form
   const [addingTrigger, setAddingTrigger] = useState(false);
+  const [destination,setDestination] = useState('');
+  const flows = useExtensionRegistry().statuses.flatMap(({view}) =>
+    view.enabled && view.trusted ? (view.client.workflows ?? []).filter(f=>f.on==='trigger')
+      .map(f=>({pluginId:view.id,name:f.id,moduleRevision:view.moduleRevision})) : []);
   const [trKind, setTrKind] = useState<InboundTriggerKind>('github_webhook');
   const [trName, setTrName] = useState('');
   const [trWorkspace, setTrWorkspace] = useState('');
@@ -212,14 +218,15 @@ export function TriggersNotificationsPane({
   }
 
   async function handleSaveTrigger() {
-    if (!trName.trim() || !trPrompt.trim()) return;
+    if (!trName.trim() || (!destination && !trPrompt.trim())) return;
     try {
       const res = await opsApi.saveTrigger({
         name: trName.trim(),
+        ...(destination ? { workflow:JSON.parse(destination),sessionId:extensionRuntime.activeSession()?.id } : {}),
         kind: trKind,
         enabled: true,
         workspaceDir: trWorkspace.trim() || undefined,
-        promptTemplate: trPrompt.trim(),
+        promptTemplate: destination ? '后台工作流' : trPrompt.trim(),
         watchGlobs:
           trKind === 'file_watch'
             ? trGlobs
@@ -231,6 +238,7 @@ export function TriggersNotificationsPane({
       });
       setAddingTrigger(false);
       setTrName('');
+      setDestination('');
       if (res.generatedSecret && res.trigger.webhookPath) {
         setNewTriggerSecret({ path: res.trigger.webhookPath, secret: res.generatedSecret });
       }
@@ -675,6 +683,11 @@ export function TriggersNotificationsPane({
                 className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent px-3 py-2 font-mono"
               />
             </div>
+            <select aria-label="执行目标" value={destination} onChange={e=>setDestination(e.target.value)}
+              className="w-full rounded-xl border bg-transparent p-2">
+              <option value="">启动 Agent 执行提示词</option>
+              {flows.map(f=><option key={JSON.stringify(f)} value={JSON.stringify(f)}>当前会话的后台流程 {f.pluginId} / {f.name}</option>)}
+            </select>
             {trKind === 'file_watch' && (
               <div className="grid sm:grid-cols-2 gap-3">
                 <input
@@ -694,17 +707,17 @@ export function TriggersNotificationsPane({
                 />
               </div>
             )}
-            <textarea
+            {destination ? <p className="text-xs text-zinc-500">事件交给已授权的后台工作流。请先选择本机会话，工作区留空时使用会话目录。</p> : <textarea
               value={trPrompt}
               onChange={(e) => setTrPrompt(e.target.value)}
               rows={3}
               placeholder="触发后交给 Agent 的任务模板（外部载荷会以不可信数据边界附加）"
               className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-transparent p-3"
-            />
+            />}
             <div className="flex justify-end">
               <button
                 type="button"
-                disabled={!trName.trim() || !trPrompt.trim()}
+                disabled={!trName.trim() || (!destination && !trPrompt.trim())}
                 onClick={() => void handleSaveTrigger()}
                 className="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-900 font-medium disabled:opacity-40"
               >
@@ -743,7 +756,7 @@ export function TriggersNotificationsPane({
                     监听: {t.watchGlobs.join(', ')} (防抖 {t.debounceMs ?? 2000}ms)
                   </div>
                 )}
-                <p className="text-zinc-600 dark:text-zinc-300">{t.promptTemplate}</p>
+                <p className="text-zinc-600 dark:text-zinc-300">{t.workflow ? t.workflow.pluginId + ' / ' + t.workflow.name : t.promptTemplate}</p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button

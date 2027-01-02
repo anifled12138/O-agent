@@ -247,6 +247,7 @@ export interface SaveNotificationChannelInput {
 }
 
 export interface SaveInboundTriggerInput {
+  workflow?: InboundTriggerView['workflow'];
   id?: string;
   name: string;
   kind: InboundTriggerKind;

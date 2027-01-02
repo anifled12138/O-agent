@@ -407,6 +407,7 @@ function startManagedBackend(port, runtime = resolveRuntimePaths()) {
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
+      HARNESS_EXTENSION_DIALOG: '1',
       HARNESS_HOST: '127.0.0.1',
       HARNESS_PORT: String(port),
       HARNESS_AUTH_TOKEN: backendToken,
@@ -419,10 +420,24 @@ function startManagedBackend(port, runtime = resolveRuntimePaths()) {
         .replace(/[^a-z0-9]/g, '_')}`,
       HARNESS_RUNTIME_NAME: `${os.hostname()} (桌面端)`,
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
   });
 
+  child.on('message', async message => {
+    if (message?.type !== 'extension-access' || typeof message.detail !== 'string') return;
+    let allow = false;
+    try {
+      if (child === backendChild && mainWindow && !mainWindow.isDestroyed()) {
+        const answer = await dialog.showMessageBox(mainWindow, {
+          type: 'warning', title: 'O-Agent 扩展授权', message: '是否允许此扩展使用以下能力？',
+          detail: message.detail, buttons: ['拒绝', '允许'], defaultId: 0, cancelId: 0,
+        });
+        allow = answer.response === 1;
+      }
+    } catch (error) { console.error('Extension approval unavailable', error); }
+    if (child.connected) child.send({ type: 'extension-decision', id: message.id, allow });
+  });
   child.stdout?.on('data', (chunk) => {
     process.stdout.write(`[O-Agent Server] ${chunk}`);
   });

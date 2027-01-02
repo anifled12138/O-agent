@@ -1,0 +1,40 @@
+{
+  "id": "oa.auto-title",
+  "name": "会话标题自动命名",
+  "description": "用模型按对话内容生成会话标题（MM/DD 类型：事件叙述）；超长对话按阈值重写，支持手动 /retitle。",
+  "version": "2.0.0",
+  "apiVersion": 2,
+  "author": "local",
+  "client": {
+    "entry": "client/entry.mjs",
+    "style": "client/style.css",
+    "hostApi": "^1.0.0",
+    "execution": "trusted-main",
+    "capabilityRequests": {
+      "session.read": "获取会话正文和创建日期以生成标题",
+      "model.complete": "根据对话开头和近期进展生成会话标题，每次重写调用一次。",
+      "session.rename": "标题未被修改时保存生成结果"
+    },
+    "workflows": [
+      {
+        "id": "retitle",
+        "on": "task.completed",
+        "steps": [
+          {
+            "use": "session.read",
+            "map": "input => !input.manual && input.settings.enabled === false ? {skip:true} : {args:{sessionId:input.sessionId}}"
+          },
+          {
+            "use": "model.complete",
+            "map": "input => {\n const {results,manual,settings,state,sessionId,now}=input;\n const s=results[0], messages=s.messages.map(m=>({role:m.role,text:m.content}));\n const users=messages.filter(m=>m.role==='user' && m.text.trim());\n if(!users.length) return {skip:true};\n if(!manual){\n   if(state.title && s.title!==state.title) return {skip:true};\n   if(!state.title && s.title && s.title!=='新对话' && !users[0].text.replace(/\\s+/g,' ').trim().startsWith(s.title)) return {skip:true};\n   if(state.title && (now-state.at<(settings.minIntervalSec??180)*1000 ||\n      (messages.length-state.messages<(settings.rewriteAfterMessages??20) &&\n       users.length-state.turns<(settings.rewriteAfterUserTurns??5)))) return {skip:true};\n }\n const BOILERPLATE_PATTERNS = [\n  /^请基于已有执行轨迹/,\n  /^默认跟随用户的语言回复/,\n  /^\\[本轮参考上下文/,\n  /^\\[工作现场回填\\]/,\n  /^\\[运行时提示\\]/,\n  /^spawn_subagent 使用 role/,\n  /^继续。?$/,\n];\n\nfunction cleanText(value) {\n  return String(value ?? '')\n    .replace(/```[\\s\\S]*?```/g, ' ')\n    .replace(/`[^`]*`/g, ' ')\n    .replace(/https?:\\/\\/\\S+/g, ' ')\n    .replace(/[A-Za-z]:\\\\[^\\s]+/g, ' ')\n    .replace(/\\b[\\w.-]+\\/[\\w./-]+/g, ' ')\n    .replace(/[#>*_~|\\[\\]{}()]+/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction messageText(content) {\n  if (typeof content === 'string') return content;\n  if (Array.isArray(content)) {\n    return content\n      .map((part) => {\n        if (typeof part === 'string') return part;\n        if (!part || typeof part !== 'object') return '';\n        return String(part.text ?? part.content ?? part.value ?? '');\n      })\n      .join(' ');\n  }\n  if (content && typeof content === 'object') return String(content.text ?? content.content ?? '');\n  return '';\n}\n\nfunction truncate(value, max) {\n  const chars = [...String(value)];\n  return chars.length <= max ? String(value) : chars.slice(0, max).join('');\n}\n\nfunction isBoilerplate(text) {\n  const value = String(text ?? '').trim();\n  return BOILERPLATE_PATTERNS.some((pattern) => pattern.test(value));\n}\n\n/**\n * 取出用于生成标题的用户发言：去掉 harness 注入提示和重复模板句。\n */\nfunction pickTexts(messages, limit = messages.length) {\n  const raw = messages\n    .filter((message) => message.role === 'user' && String(message.text ?? '').trim())\n    .map((message) => cleanText(message.text))\n    .filter((text) => text && !isBoilerplate(text));\n\n  const tally = new Map();\n  for (const text of raw) tally.set(text, (tally.get(text) ?? 0) + 1);\n\n  let users = raw.filter((text) => (tally.get(text) ?? 0) === 1);\n  if (!users.length) users = raw;\n  if (!users.length) return [];\n  if (users.length <= limit) return users;\n  return [users[0], ...users.slice(-(limit - 1))];\n}\n\n// ————— 模型生成标题 —————\n\n/**\n * 全局唯一的 system prompt：所有会话、所有阶段（首轮命名 / 长对话重写）共用同一份字节一致的文本。\n *\n * KV cache 要点：这里不能出现日期、会话 ID、消息条数、随机数等易变内容。\n * 供应商的 prompt cache 按前缀匹配，这段静态文本因此在跨会话、跨阶段都能命中缓存；\n * 变化的内容（对话本身）只放在最后一条 user 消息里。\n * 日期由 composeTitle 在本地拼，不经过模型。\n */\nconst SYSTEM_PROMPT = `你是会话标题生成器。输入是一段用户与 AI 助手的对话，输出一条给用户看的会话标题。\n\n输出格式：只输出一行，形如\n<类型>：<事件叙述>\n\n类型只能从这九个词里选一个：开发 修复 调研 配置 写作 整理 评审 答疑 讨论\n\n事件叙述的要求：\n- 讲清这次对话在做什么事：对什么对象、做了什么动作、要达成什么结果\n- 中文  字，读起来是一句完整的话，而不是关键词堆砌\n- 只写主线，不要罗列多个动作\n- 不写日期、时间、文件名、代码、网址、引号、序号、Markdown\n\n示例：\n用户：帮我看看导出 CSV 为什么中文全是乱码\n助手：定位到写文件时没带 BOM，已经修好\n输出：修复：排查并修复 CSV 导出中文乱码\n\n用户：帮我做个插件，按对话内容自动给会话起标题\n助手：实现了 oa.auto-title 扩展并接好模型\n输出：开发：编写按对话自动生成会话标题的插件\n\n用户：这个设计文档的落地方案写得太虚了\n助手：补充了灰度发布与回滚步骤\n输出：写作：补充设计文档的灰度与回滚方案`;\n\n// Preserve the full conversation; provider context handling owns input capacity.\n\n/**\n * 组装送给模型的消息。\n *\n * KV cache 结构：\n *   [system: SYSTEM_PROMPT]                    ← 全局常量，跨会话复用\n *   [user: \"## 会话开头\" + 首条用户消息]        ← 同一会话内多次重写时字节不变\n *   [user: \"## 最近进展\" + 最近若干轮]          ← 唯一会变的部分，永远排在最后\n * 这样同一会话再次重写时，前缀完全一致，只有尾部增量需要重新计算。\n */\nfunction buildTitleMessages(messages) {\n  const cleaned = (messages ?? [])\n    .map((message) => ({ role: message.role === 'assistant' ? 'assistant' : 'user', text: cleanText(message.text) }))\n    .filter((message) => message.text && !isBoilerplate(message.text));\n\n  const firstUser = cleaned.find((message) => message.role === 'user');\n  const head = firstUser ? firstUser.text : '';\n  const recent = cleaned\n    .map((message) => `${message.role === 'user' ? '用户' : '助手'}：${message.text}`);\n\n  const content = ['## 会话开头', head, '', '## 最近进展', ...recent].join('\\n');\n  return [\n    { role: 'system', content: SYSTEM_PROMPT },\n    { role: 'user', content },\n  ];\n}\n\n\n if(settings.llm?.enabled===false) return {value:{content:'讨论：'+truncate(cleanText(users[0].text),settings.maxTopicChars || Infinity)}};\n return {args:{sessionId,messages:buildTitleMessages(messages)}};\n}"
+          },
+          {
+            "use": "session.rename",
+            "map": "input => {\n const {sessionId,results}=input;\n const s=results[0], part=results[1].content.trim().replace(/^[「『“\"]|[」』”\"。]$/g,'').trim();\n if(!/^(开发|修复|调研|配置|写作|整理|评审|答疑|讨论)[：：:][^\\r\\n]+$/.test(part)) throw Error('标题格式错误');\n const day=s.createdLocal.slice(5).replace('-','/');\n return {args:{sessionId,expected:s.title,title:day+' '+part.replace(/[：:]/,'：')}};\n}"
+          }
+        ],
+        "save": "input => ({title:input.results[2].title,at:input.now,messages:input.results[0].messages.length,turns:input.results[0].messages.filter(m=>m.role==='user').length})"
+      }
+    ]
+  }
+}

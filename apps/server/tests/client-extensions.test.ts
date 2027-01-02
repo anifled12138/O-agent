@@ -336,3 +336,186 @@ it('scopes model consent to the extension code and uses only the session model w
   expect((await call()).status).toBe(403);
   expect(complete).toHaveBeenCalledTimes(2);
 });
+
+it('discovers new pure tools, binds both ends of the grant and refuses upgraded or disabled providers', async () => {
+  const manager = server.pluginBundleManager;
+  const draft = { id: 'test.math', name: 'scale_value', description: 'Scale', sampleInput: { x: 3 },
+    sourceCode: 'input => ({ value: input.x * 2 })' };
+  const key = 'bundle.test.math.scale_value';
+  const manifest = clientManifest('test.consumer', 'Consumer', '');
+  manifest.client!.capabilityRequests = { [key]: 'Scale a number' };
+  const path = '/test.consumer';
+  const { extension } = await json<{ extension: ClientExtensionView }>('/scaffold', 'POST',
+    { id: manifest.id, manifest, entryCode: 'export function activate() {}', styleCss: '' });
+  const identity = { source: extension.activeSource, moduleRevision: extension.moduleRevision };
+  const invoke = (capability = key) => api(path + '/invoke', 'POST', { ...identity, capability, input: { x: 7 } });
+  expect((await invoke()).status).toBe(409);
+  await manager.publishDraft('create', draft);
+  const catalog = async () => (await json<{ capabilities: { id: string; revision: string }[] }>('/capabilities')).capabilities;
+  const entries = await catalog();
+  expect(entries.map(x => x.id)).toContain(key);
+  const lease = server.kernel.acquireLease();
+  try {
+    const agent = await lease.invoke('manage_client_extension', { action: 'catalog' },
+      { taskId: 'catalog', nodeId: 'test', toolCallId: 'call', runtimeId: 'test', workspaceDir: dir });
+    expect(agent.output).toEqual({ capabilities: entries });
+  } finally { await lease.release(); }
+  expect(JSON.stringify(entries)).not.toContain('sourceCode');
+  const grant = { ...identity, capability: key, revision: entries.find(x => x.id === key)!.revision, allow: true };
+  expect((await invoke()).status).toBe(403);
+  expect((await invoke('run_command')).status).toBe(403);
+  vi.spyOn(server.store, 'setSetting').mockImplementationOnce(() => undefined);
+  expect((await api(path + '/access', 'PUT', grant)).status).toBe(400);
+  expect((await invoke()).status).toBe(403);
+  vi.restoreAllMocks();
+  await json(path + '/access', 'PUT', grant);
+  expect(await (await invoke()).json()).toEqual({ value: 14 });
+  await server.shutdown();
+  await start();
+  expect(await (await invoke()).json()).toEqual({ value: 14 });
+  await server.pluginBundleManager.publishDraft('update', { ...draft, sourceCode: 'input => ({ value: input.x * 3 })' });
+  expect((await invoke()).status).toBe(403);
+  expect((await api(path + '/access', 'PUT', grant)).status).toBe(400);
+  const updated = { ...grant, revision: (await catalog()).find(x => x.id === key)!.revision };
+  await json(path + '/access', 'PUT', updated);
+  expect(await (await invoke()).json()).toEqual({ value: 21 });
+  await json(path + '/access', 'PUT', { ...updated, allow: false });
+  expect((await invoke()).status).toBe(403);
+  await json(path + '/access', 'PUT', updated);
+  await server.pluginBundleManager.toggleBundle('test.math', false);
+  expect((await invoke()).status).toBe(409);
+  expect((await catalog()).map(x => x.id)).not.toContain(key);
+  await json(path + '/access', 'PUT', { ...identity, capability: key, allow: false });
+  await server.pluginBundleManager.toggleBundle('test.math', true);
+  expect((await invoke()).status).toBe(403);
+});
+
+it('exposes only explicitly published native operations and withdraws them with their owner', async () => {
+  const { provideExtensionOperation } = await import('../src/plugins/extension-capabilities.js');
+  const scope = server.kernel.rootScope.fork('test-native');
+  const capability = 'demo.wordCount';
+  const manifest = clientManifest('test.native', 'Native consumer', '');
+  manifest.client!.capabilityRequests = { [capability]: 'Count words' };
+  const { extension } = await json<{ extension: ClientExtensionView }>('/scaffold', 'POST',
+    { id: manifest.id, manifest, entryCode: 'export function activate() {}', styleCss: '' });
+  const identity = { source: extension.activeSource, moduleRevision: extension.moduleRevision, capability };
+  const invoke = (input: unknown) => api('/test.native/invoke', 'POST', { ...identity, input });
+  server.kernel.provideService(scope, 'demo.private', { value: 'not for clients' });
+  const handler = vi.fn(async (input: Record<string, unknown>) => ({ words: String(input.text).split(' ').length }));
+  provideExtensionOperation(server.kernel, scope, {
+    info: { id: capability, revision: 'one', description: 'Count words', inputSchema: {
+      type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false,
+    } },
+    invoke: handler,
+  });
+  const catalog = await json<{ capabilities: { id: string }[] }>('/capabilities');
+  expect(catalog.capabilities.map(c => c.id)).not.toContain('demo.private');
+  expect((await invoke({ text: 'hello' })).status).toBe(403);
+  await json('/test.native/access', 'PUT', { ...identity, allow: true, revision: 'one' });
+  expect((await invoke({ text: 2 })).status).toBe(400);
+  expect(await (await invoke({ text: 'two words' })).json()).toEqual({ words: 2 });
+  await scope.dispose();
+  expect((await invoke({ text: 'one' })).status).toBe(409);
+  expect(handler).toHaveBeenCalledTimes(1);
+});
+
+async function fixtureSession(title: string) {
+  const created = await server.app.request('/api/v2/sessions', { method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }) });
+  return (await created.json() as { session: { id: string } }).session.id;
+}
+
+it('runs the real title workflow without a renderer, observes user edits and never duplicates on restart', async () => {
+  const files = await snapshot(path.resolve('examples/client-extensions/oa.auto-title'));
+  const id = 'oa.auto-title';
+  const { extension } = await json<{extension:ClientExtensionView}>('/scaffold','POST',{ id,files });
+  const identity = {source:extension.activeSource,moduleRevision:extension.moduleRevision};
+  const prompt = '帮我给导出表格修复乱码' + '，保留完整上下文'.repeat(100) + '，最后要求保留原始列名';
+  const sessionId = await fixtureSession(prompt);
+  server.store.saveMessage({id:'test-msg',sessionId,role:'user',content:prompt,createdAt:new Date().toISOString(),toolCalls:[]});
+  for (const item of extension.access!) await json('/'+id+'/access','PUT',{ ...identity,allow:true,
+    capability:item.id,revision:item.revision,policy:{scope:'session',sessionId} });
+  const complete = vi.fn().mockResolvedValue({content:'修复：解决表格导出时中文乱码问题',finishReason:'stop',toolCalls:[]});
+  vi.spyOn(server as unknown as { resolveModelClient():unknown },'resolveModelClient').mockReturnValue({complete});
+  const trigger = () => server.kernel.events.append({taskId:sessionId,kind:'task.completed',payload:{}});
+  const jobs = async () => (await json<{jobs:{status:string; detail?:string}[]}>('/'+id+'/activity')).jobs;
+  trigger();
+  await vi.waitFor(async () => expect((await jobs())[0]).toMatchObject({status:'completed'}),{timeout:10000});
+  expect(server.store.getSession(sessionId)?.title).toContain('解决表格导出');
+  expect(server.store.getSession(sessionId)?.title).not.toContain(String.fromCodePoint(0x00b7));
+  expect(complete).toHaveBeenCalledTimes(1);
+  expect(complete.mock.calls[0][0].messages[1].content).toContain(prompt);
+  server.store.saveSession({...server.store.getSession(sessionId)!,title:'个人标题'});
+  trigger();
+  await vi.waitFor(async () => expect((await jobs())[0].status).toBe('skipped'),{timeout:10000});
+  expect(complete).toHaveBeenCalledTimes(1);
+  await server.shutdown();
+  await start();
+  await list();
+  expect((await jobs()).length).toBe(2);
+  expect(server.store.getSession(sessionId)?.title).toBe('个人标题');
+});
+
+it('requires current workflow consent even when a pure mapping supplies the result', async () => {
+  const manifest = clientManifest('test.pure-flow', 'Pure workflow', '');
+  manifest.client!.capabilityRequests = { 'session.read': 'Read the selected session' };
+  manifest.client!.workflows = [{ id: 'local', on: 'task.completed',
+    steps: [{ use: 'session.read', map: 'input => ({value:{text:"local result"}})' }],
+    save: 'input => ({text:input.results[0].text})' }];
+  const { extension } = await json<{ extension: ClientExtensionView }>('/scaffold', 'POST',
+    { id: manifest.id, manifest, entryCode: 'export function activate() {}', styleCss: '' });
+  const sessionId = await fixtureSession('Workflow consent');
+  const identity = { source: extension.activeSource, moduleRevision: extension.moduleRevision };
+  const run = () => json<{ id: string; status: string }>('/test.pure-flow/workflows/local', 'POST',
+    { ...identity, sessionId });
+  const denied = await run();
+  expect(denied.status).toBe('waiting_approval');
+  const db = server.store.getRawDb();
+  expect(db.prepare('SELECT status FROM extension_jobs WHERE id=?').get(denied.id)?.status).toBe('waiting_approval');
+  expect(db.prepare('SELECT value FROM extension_state WHERE session=?').get(sessionId)).toBeUndefined();
+  await json('/test.pure-flow/access', 'PUT', { ...identity, capability: 'session.read', revision: 'v1',
+    allow: true, policy: { scope: 'session', sessionId } });
+  expect((await run()).status).toBe('completed');
+  expect(JSON.parse(String(db.prepare('SELECT value FROM extension_state WHERE session=?').get(sessionId)?.value)))
+    .toEqual({ text: 'local result' });
+  db.prepare('DELETE FROM extension_state WHERE session=?').run(sessionId);
+  db.exec(`CREATE TEMP TRIGGER fail_workflow_completion BEFORE UPDATE OF status ON extension_jobs
+    WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END`);
+  try {
+    const failed = await run();
+    expect(failed.status).toBe('failed');
+    expect(db.prepare('SELECT status FROM extension_jobs WHERE id=?').get(failed.id)?.status).toBe('failed');
+    expect(db.prepare('SELECT value FROM extension_state WHERE session=?').get(sessionId)).toBeUndefined();
+  } finally { db.exec('DROP TRIGGER fail_workflow_completion'); }
+  await json('/test.pure-flow/access', 'PUT', { ...identity, capability: 'session.read', revision: 'v1', allow: false });
+  expect((await run()).status).toBe('waiting_approval');
+});
+
+it('reserves calls atomically, enforces budget and scopes, and honors independent refusal', async () => {
+  const manifest=clientManifest('test.limits','Limits','');
+  manifest.client!.capabilityRequests={'session.read':'Read'};
+  const {extension}=await json<{extension:ClientExtensionView}>('/scaffold','POST',
+    {id:manifest.id,manifest,entryCode:'export function activate() {}',styleCss:''});
+  const a=await fixtureSession('First'), b=await fixtureSession('Other');
+  const base={source:extension.activeSource,moduleRevision:extension.moduleRevision,capability:'session.read'};
+  const access=(policy:unknown)=>api('/test.limits/access','PUT',{...base,revision:'v1',allow:true,policy});
+  const invoke=(sessionId:string)=>api('/test.limits/invoke','POST',{...base,input:{sessionId}});
+  server.config.confirmExtensionAccess=async()=>false;
+  expect((await access({scope:'version'})).status).toBe(400);
+  expect((await invoke(a)).status).toBe(403);
+  server.config.confirmExtensionAccess=async()=>true;
+  expect((await access({scope:'once'})).status).toBe(200);
+  expect((await Promise.all([invoke(a),invoke(a)])).map(r=>r.status).sort()).toEqual([200,403]);
+  expect((await access({scope:'workspace',sessionId:a})).status).toBe(200);
+  expect((await invoke(b)).status).toBe(403);
+  expect((await invoke(a)).status).toBe(200);
+  expect((await access({scope:'session',sessionId:a,budgetMicros:5,costPerCallMicros:3})).status).toBe(200);
+  expect((await invoke(b)).status).toBe(403);
+  expect((await invoke(a)).status).toBe(200);
+  await server.shutdown();
+  await start();
+  expect((await invoke(a)).status).toBe(403);
+  const activity=await json<{calls:{charged:number}[]}>('/test.limits/activity');
+  expect(activity.calls.reduce((n,x)=>n+x.charged,0)).toBe(3);
+});

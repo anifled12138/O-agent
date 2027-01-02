@@ -34,6 +34,7 @@ import type { SessionTransferBundle } from './app-session-transfer.js';
 import { providerApiKey } from './store-providers.js';
 
 export interface ServerConfig {
+  confirmExtensionAccess?: (detail: string, code?: string) => Promise<boolean>;
   dataDir: string;
   webDistDir?: string;
   runtimeId: string;

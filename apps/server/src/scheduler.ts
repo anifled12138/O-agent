@@ -178,6 +178,11 @@ function due(job: ScheduledJob, lastTick: number | null, now: number) {
  * Decouples scheduling from what runs — works equally well for human prompts and Agent-bootstrapped tools.
  */
 export class CronScheduler {
+  private readonly listeners = new Set<(now:Date) => void>();
+  subscribeTicks(handler:(now:Date) => void) {
+    this.listeners.add(handler);
+    return () => { this.listeners.delete(handler); };
+  }
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly runningJobs = new Set<string>();
   private heartbeat?: (now: Date) => void | Promise<void>;
@@ -332,6 +337,10 @@ export class CronScheduler {
   async tick(now: Date): Promise<string[]> {
     const instant = now.getTime();
     if (!Number.isFinite(instant)) throw new Error('Invalid tick');
+    for (const listener of this.listeners) {
+      try { listener(now); }
+      catch (e) { this.store.ops.log('error','scheduler','Workflow tick failed ' + String(e)); }
+    }
     const triggered: string[] = [];
     const jobs = this.store.listScheduledJobs().map(async record => {
       if (!record.enabled) return;

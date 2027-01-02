@@ -79,6 +79,7 @@ interface ActiveExtensionRecord {
 }
 
 export interface HostBridgeAdapters {
+  sessionUpdated?: (id:string,title:string) => void;
   getDark: () => boolean;
   toggleDark: () => void;
   getActiveSession: () => ChatSession | null;
@@ -215,6 +216,8 @@ class OpenUiExtensionRuntime {
       });
   }
 
+  activeSession() { return this.hostAdapters.getActiveSession(); }
+
   private async handleEvent(ev: ClientExtensionEvent): Promise<void> {
     if (!ev || typeof ev !== 'object') return;
     if (ev.type === 'snapshot') {
@@ -231,7 +234,11 @@ class OpenUiExtensionRuntime {
     this.lastServerInstanceId = ev.serverInstanceId;
     this.lastSeq = ev.seq;
 
-    if (ev.type === 'changed') {
+    if (ev.type === 'session-updated') {
+      this.hostAdapters.sessionUpdated?.(ev.sessionId,ev.title);
+    } else if (ev.type === 'notification') {
+      this.hostAdapters.toast('扩展通知：' + ev.message);
+    } else if (ev.type === 'changed') {
       await this.reconcileExtension(ev.extension);
     } else if (ev.type === 'disabled') {
       this.deactivateExtension(ev.id, 'disabled');
@@ -607,13 +614,25 @@ class OpenUiExtensionRuntime {
 
     const kvPrefix = `oa_ext_kv:${ext.id}:`;
 
+    const invoke: OAgentClientHostApi['invoke'] = (capability, input) =>
+      apiFetch('/api/v2/client-extensions/' + encodeURIComponent(ext.id) + '/invoke', {
+        method: 'POST', signal: scope.signal,
+        body: JSON.stringify({ capability, input, source: ext.activeSource, moduleRevision: ext.moduleRevision }),
+      });
     const host: OAgentClientHostApi = {
       capabilities,
-      complete: ({ sessionId, messages }) => apiFetch<{ content: string }>(
-        '/api/v2/client-extensions/' + encodeURIComponent(ext.id) + '/complete', {
-          method: 'POST', signal: scope.signal,
-          body: JSON.stringify({ sessionId, messages, source: ext.activeSource, moduleRevision: ext.moduleRevision }),
-        }),
+      invoke,
+      workflowSettings: async settings => (await apiFetch<{ settings:Record<string,unknown> }>(
+        '/api/v2/client-extensions/' + encodeURIComponent(ext.id) + '/workflow-settings',
+        { signal:scope.signal, ...(settings ? {method:'PUT', body:JSON.stringify({settings,
+          source:ext.activeSource,moduleRevision:ext.moduleRevision})} : {}) })).settings,
+      runWorkflow: (name,sessionId) => apiFetch('/api/v2/client-extensions/' + encodeURIComponent(ext.id) +
+        '/workflows/' + encodeURIComponent(name), { method:'POST', signal:scope.signal,
+          body:JSON.stringify({ sessionId,source:ext.activeSource,moduleRevision:ext.moduleRevision }) }),
+      listCapabilities: async () => (await apiFetch<{
+        capabilities: import('@harness/api-contracts').ExtensionCapability[];
+      }>('/api/v2/client-extensions/capabilities', { signal: scope.signal })).capabilities,
+      complete: input => invoke<{ content: string }>('model.complete', input),
       apiFetch: <T = unknown>(url: string, init?: RequestInit) => apiFetch<T>(url, init),
       toast: (msg, isError) => this.hostAdapters.toast(msg, isError),
       openWorkspaceFile: (relPath) => this.hostAdapters.openWorkspaceFile(relPath),

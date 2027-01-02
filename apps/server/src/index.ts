@@ -1,3 +1,4 @@
+import { confirmExtensionAccess } from './plugins/extension-consent.js';
 import http from 'node:http';
 import path from 'node:path';
 import { existsSync } from 'node:fs';
@@ -30,7 +31,7 @@ const webDistDir = existsSync(path.join(candidateWebDist, 'index.html'))
 
 async function main() {
   const harness = new HarnessServerApp({
-    dataDir: DATA_DIR,
+    dataDir: DATA_DIR, confirmExtensionAccess,
     webDistDir,
     runtimeId: RUNTIME_ID,
     runtimeName: RUNTIME_NAME,

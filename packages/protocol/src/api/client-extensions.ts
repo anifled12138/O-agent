@@ -40,9 +40,44 @@ export type ClientExtensionRegion =
   | 'settings'
   | (string & {});
 
+export interface ExtensionCapability {
+  id: string;
+  description: string;
+  revision: string;
+  inputSchema: import('../capability.js').JsonSchema;
+}
+export interface ExtensionPolicy {
+  scope: 'once' | 'session' | 'workspace' | 'version';
+  sessionId?: string;
+  maxCalls?: number;
+  budgetMicros?: number;
+  costPerCallMicros?: number;
+}
+export interface ExtensionWorkflow {
+  id: string;
+  on: string;
+  cron?: string;
+  timezone?: string;
+  steps: { use: string; map: string }[];
+  save?: string;
+}
+export interface ExtensionAccess {
+  policy?: ExtensionPolicy;
+  canRevoke: boolean;
+  description?: string;
+  id: string;
+  purpose: string;
+  revision?: string;
+  allowed: boolean;
+}
+
 export interface ClientExtensionManifestSpec {
-  /** Always-present mount to verify after activation. Never a free-form DOM selector. */
+  /** Capability ID to user-visible purpose. Declaration never grants access. */
+  capabilityRequests?: Record<string, string>;
+  workflows?: ExtensionWorkflow[];
+  /** Compatibility shorthand for capabilityRequests['model.complete']. */
   modelPurpose?: string;
+  /** Always-present mount to verify after activation. Never a free-form DOM selector. */
   maintenance?: {
     region: ClientExtensionRegion;
     className: string;
@@ -101,6 +136,7 @@ export interface ClientExtensionView {
   /** Whether the active source is trusted to execute in the main renderer. */
   trusted: boolean;
   modelAllowed?: boolean;
+  access?: ExtensionAccess[];
   trustReason?: string;
   client: ClientExtensionManifestSpec;
   /** Combined content revision across the active client file tree. */
@@ -134,6 +170,8 @@ export interface ClientExtensionTicketResponse {
 }
 
 export type ClientExtensionEvent =
+  | { type: 'session-updated'; serverInstanceId:string; seq:number; sessionId:string; title:string }
+  | { type: 'notification'; serverInstanceId: string; seq: number; message: string }
   | {
       type: 'snapshot';
       serverInstanceId: string;

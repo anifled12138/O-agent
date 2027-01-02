@@ -1,4 +1,5 @@
 import type {
+  ExtensionCapability,
   ClientExtensionErrorInfo,
   ClientExtensionHostCapabilities,
   ClientExtensionPhase,
@@ -119,6 +120,10 @@ export interface ExtensionMediaHost {
 
 export interface OAgentClientHostApi {
   readonly capabilities: ClientExtensionHostCapabilities;
+  workflowSettings: (settings?: Record<string,unknown>) => Promise<Record<string,unknown>>;
+  runWorkflow: (name: string, sessionId: string) => Promise<{ id: string; status: string; detail?: string; output?: unknown }>;
+  listCapabilities: () => Promise<ExtensionCapability[]>;
+  invoke: <T = unknown>(capability: string, input: Record<string, unknown>) => Promise<T>;
   complete: (input: { sessionId: string; messages: { role: 'system' | 'user' | 'assistant'; content: string }[] }) => Promise<{ content: string }>;
   apiFetch: <T = unknown>(url: string, init?: RequestInit) => Promise<T>;
   toast: (message: string, isError?: boolean) => void;

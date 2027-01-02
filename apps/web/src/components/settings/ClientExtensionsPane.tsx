@@ -1,3 +1,4 @@
+import { AccessControl, ExtensionActivity } from './ExtensionAccess';
 import { useState } from 'react';
 import {
   AlertTriangle,
@@ -36,6 +37,7 @@ export function ClientExtensionsPane({
   onToast: (msg: string, err?: boolean) => void;
 }) {
   const snapshot = useExtensionRegistry();
+  const [catalog, setCatalog] = useState<import('@harness/api-contracts').ExtensionCapability[]>();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [newId, setNewId] = useState('');
@@ -136,6 +138,29 @@ export function ClientExtensionsPane({
           </div>
         </div>
 
+        <details className="text-xs" onToggle={event => {
+          if (!event.currentTarget.open) return;
+          setCatalog(undefined);
+          void apiFetch<{ capabilities: import('@harness/api-contracts').ExtensionCapability[] }>(
+            '/api/v2/client-extensions/capabilities'
+          ).then(result => setCatalog(result.capabilities)).catch(error => {
+            setCatalog([]);
+            onToast(String(error), true);
+          });
+        }}>
+          <summary className="cursor-pointer font-medium">可申请的能力与调用示例</summary>
+          <p className="mt-2">可让 AI 创建纯计算工具，启用后会自动列在这里。扩展声明用途后，在下方逐项授权。仅信任来源可靠的主窗口扩展。</p>
+          {!catalog && <p>正在读取能力目录…</p>}
+          {catalog?.map(item => <details key={item.id} className="mt-2 break-all">
+            <summary className="cursor-pointer">{item.id} — {item.description}</summary>
+            <pre className="mt-2 whitespace-pre-wrap">{[
+              'plugin.json → client.capabilityRequests',
+              JSON.stringify({ [item.id]: '填写具体用途' }, null, 2),
+              '输入结构', JSON.stringify(item.inputSchema, null, 2),
+              'await ctx.host.invoke(' + JSON.stringify(item.id) + ', input)',
+            ].join('\n')}</pre>
+          </details>)}
+        </details>
         {showCreate && (
           <div className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/70 p-3.5 space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -209,6 +234,9 @@ export function ClientExtensionsPane({
                           </span>
                         )}
                       </div>
+                      {ext.enabled && ext.trusted && ext.access?.map(item =>
+                        <AccessControl key={item.id + ext.moduleRevision} ext={ext} item={item} busy={isBusy} run={runAction} toast={onToast}/>)}
+                      {!!ext.access?.length && <ExtensionActivity id={ext.id}/>}
                       {ext.description && (
                         <p className="text-xs text-zinc-500 dark:text-zinc-400">{ext.description}</p>
                       )}
@@ -238,24 +266,6 @@ export function ClientExtensionsPane({
                         {ext.enabled ? '停用' : '启用'}
                       </button>
 
-                      {ext.client.modelPurpose && ext.enabled && ext.trusted && (
-                        <button type="button" disabled={isBusy}
-                          className="px-2.5 py-1 rounded-lg border text-xs font-medium disabled:opacity-40"
-                          title={ext.client.modelPurpose}
-                          onClick={() => void runAction(ext.id, async () => {
-                            if (!ext.modelAllowed && !window.confirm(
-                              ext.name + ' (' + ext.id + ') 请求调用模型。用途由扩展声明：' + ext.client.modelPurpose +
-                              '\n允许后，该版本可自动向各会话的模型发送文本，可能产生费用。可在此撤销。'
-                            )) return;
-                            await apiFetch('/api/v2/client-extensions/' + encodeURIComponent(ext.id) + '/model-access', {
-                              method: 'PUT',
-                              body: JSON.stringify({ allow: !ext.modelAllowed, source: ext.activeSource, moduleRevision: ext.moduleRevision }),
-                            });
-                            onToast(ext.modelAllowed ? '已撤销模型授权' : '已允许当前版本调用模型');
-                          })}>
-                          {ext.modelAllowed ? '撤销模型授权' : '允许调用模型'}
-                        </button>
-                      )}
                       {!ext.trusted ? (
                         <button
                           type="button"

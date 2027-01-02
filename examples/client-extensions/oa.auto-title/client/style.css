@@ -1,0 +1,101 @@
+.oa-st-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.oa-st-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.oa-st-subtitle {
+  font-size: 13px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.oa-st-hint {
+  font-size: 12px;
+  opacity: 0.65;
+}
+
+.oa-st-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.oa-st-check {
+  cursor: pointer;
+}
+
+.oa-st-label {
+  min-width: 12em;
+  opacity: 0.8;
+}
+
+.oa-st-input {
+  min-width: 12em;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(120, 120, 130, 0.35);
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+}
+
+.oa-st-input:focus {
+  outline: 1px solid rgba(120, 120, 130, 0.6);
+}
+
+.oa-st-llm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px dashed rgba(120, 120, 130, 0.35);
+  border-radius: 8px;
+}
+
+.oa-st-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.oa-st-button {
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(120, 120, 130, 0.4);
+  background: rgba(120, 120, 130, 0.12);
+  color: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.oa-st-button:hover {
+  background: rgba(120, 120, 130, 0.22);
+}
+
+.oa-st-log {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.oa-st-log-line {
+  font-size: 12px;
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+}
+
+.oa-st-status {
+  font-size: 12px;
+  opacity: 0.75;
+  min-height: 1.2em;
+}

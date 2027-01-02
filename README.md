@@ -15,6 +15,12 @@
 - [`apps/web`](apps/web)：现代化中文交互界面（React 19 + Vite 6 + Tailwind CSS v4）。
 - [`apps/desktop`](apps/desktop)：独立 Windows 桌面应用（Electron 44，内置服务托管、系统托盘与无感本地鉴权）。
 
+## 让用户和 AI 扩展能力
+
+在「设置 → 扩展」中查看可申请的能力、输入结构和调用示例。AI 可用 `manage_client_extension` 的 `catalog` 操作查询同一目录。已启用的纯计算插件包工具可由其他受信任的前端扩展申请使用，模型调用沿用会话配置。
+
+参见[扩展能力审查与接入指南](docs/design/EXTENSION_CAPABILITIES.md)，了解如何发布工具、声明用途、授权和撤销，以及哪些操作仍需要宿主支持。
+
 ## 开发与构建
 
 ```bash
