@@ -53,7 +53,7 @@ export type SessionPrefix = { text: string; pins?: string; knowledge: import('@h
 
 export function systemPromptFor(session: ChatSession, store?: HarnessStore): SessionPrefix {
   return store?.getSetting<SessionPrefix | null>('prompt-prefix:' + session.id, null) ?? {
-    text: '用工具核实工作区事实和执行结果。按需规划并跟踪进度。默认跟随用户的语言回复。',
+    text: '默认跟随用户的语言回复。根据问题选择回答深度。涉及项目事实或实际执行结果时，用相关工具核实。',
     knowledge: [],
   };
 }
@@ -247,7 +247,7 @@ export async function compactSessionContext(params: CompactionOptions & {
     sessionId: session.id, workspaceDir: params.workspaceDir,
     messages: history, closedHistory: history.slice(history[0]?.role === 'system' ? 1 : 0, split),
     modelClient, contextWindow, compressAt: percent,
-    force: true, keepRecentCount, priorSummary,
+    force: true, requireSummary: true, keepRecentCount, priorSummary,
     taskState: structuredClone(before), focus: params.focus, signal: params.signal,
     localOnly: params.localOnly || needsLocalCompaction(config),
   });

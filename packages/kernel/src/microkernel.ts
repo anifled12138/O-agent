@@ -455,6 +455,11 @@ export class Microkernel {
    * Direct capability registration bound to a caller's Scope (for built-ins & L1 ephemeral extensions).
    * Automatically removes capability and advances epoch when scope disposes!
    */
+  listPluginTools(id: string): string[] {
+    const scope = this.plugins.get(id);
+    return [...this.activeMap.values()].filter(c => scope && c.scope === scope).map(c => c.contract.name);
+  }
+
   registerScopedCapability(scope: Scope, contract: CapabilityContract, handler: CapabilityHandler): void {
     if (
       this.activeMap.has(contract.id) ||

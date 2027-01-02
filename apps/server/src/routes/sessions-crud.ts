@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { projects, rememberProject } from '../project-references.js';
 import { promises as fs } from 'node:fs';
 import type { Hono } from 'hono';
 import { DEFAULT_PERMISSION_PROFILE, isPermissionProfile, newId } from '@harness/protocol';
@@ -47,6 +48,8 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
     return c.json(saved);
   });
 
+  app.get('/api/v2/projects', c => c.json({ projects: projects(ctx.store, ctx.config.runtimeId) }));
+
   // 4. Sessions CRUD
   app.get('/api/v2/sessions', (c) => {
     return c.json({ sessions: ctx.store.listSessions() });
@@ -60,14 +63,22 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
       model?: string;
       executionNodeId?: string;
       workspaceDir?: string;
+      lazyWorkspace?: boolean;
+      projectSessionId?: string;
     };
     if (body.permissionProfile !== undefined && !isPermissionProfile(body.permissionProfile))
       return c.json(invalidProfile(body.permissionProfile), 400);
     const id = newId('sess');
-    const wsDir = body.workspaceDir?.trim()
-      ? path.resolve(body.workspaceDir.trim())
-      : path.join(ctx.getDefaultWorkspacesRoot(), id);
-    await fs.mkdir(wsDir, { recursive: true });
+    const project = body.projectSessionId && ctx.store.getSession(body.projectSessionId);
+    if (body.projectSessionId && !project) return c.json({ error: '找不到关联项目' }, 404);
+    const executionNodeId = (project && project.executionNodeId) || body.executionNodeId?.trim() || ctx.config.runtimeId;
+    const local = executionNodeId === ctx.config.runtimeId;
+    const selected = (project && project.workspaceDir) || body.workspaceDir?.trim();
+    const wsDir = local ? selected ? path.resolve(selected) : path.join(ctx.getDefaultWorkspacesRoot(), id)
+      : selected || ctx.localNodes.get(executionNodeId)?.info.workspaceRoot;
+    if (!wsDir) return c.json({ error: '目标设备离线，无法确定项目目录' }, 409);
+    // Existing API clients can continue to place files immediately after creation.
+    if (local && (selected || body.lazyWorkspace !== true)) await fs.mkdir(wsDir, { recursive: true });
     const now = new Date().toISOString();
     const defaultProv = ctx.store.listProviders()[0];
     const session: ChatSession = {
@@ -75,7 +86,7 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
       title: body.title?.trim() || '新对话',
       providerId: body.providerId ?? defaultProv?.id ?? null,
       model: body.model ?? defaultProv?.model ?? null,
-      executionNodeId: body.executionNodeId ?? ctx.config.runtimeId,
+      executionNodeId,
       workspaceDir: wsDir,
       permissionProfile: body.permissionProfile ?? DEFAULT_PERMISSION_PROFILE,
       status: 'idle',
@@ -84,6 +95,7 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
       updatedAt: now,
     };
     ctx.store.saveSession(session);
+    if (local && selected) rememberProject(ctx.store, session, wsDir);
     const saved = ctx.store.getSession(session.id);
     if (saved?.permissionProfile !== session.permissionProfile) return c.json({ error: '权限保存验证失败' }, 500);
     return c.json({ session: saved });
@@ -93,6 +105,7 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
     const session = ctx.store.getSession(c.req.param('id'));
     if (!session) return c.json({ error: '会话不存在' }, 404);
     const messages = ctx.store.listMessages(session.id);
+    ctx.store.runtime.restoreMessageTools(session.id, messages);
     const prov = session.providerId ? ctx.store.getProvider(session.providerId) : ctx.store.listProviders()[0];
     const activeModelOpt = prov?.models.find((m) => m.id === (session.model || prov.model));
     const contextWindow = activeModelOpt?.contextWindow ?? prov?.contextWindow ?? 128000;
@@ -158,13 +171,14 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
     if (body.providerId !== undefined) session.providerId = body.providerId;
     if (body.model !== undefined) session.model = body.model;
     if (body.executionNodeId !== undefined && body.executionNodeId.trim()) {
-      session.executionNodeId = body.executionNodeId.trim();
-      if (session.executionNodeId !== ctx.config.runtimeId && body.workspaceDir === undefined) {
-        const remote = ctx.localNodes.get(session.executionNodeId);
-        if (remote?.info.workspaceRoot) {
-          session.workspaceDir = remote.info.workspaceRoot;
-        }
+      const next = body.executionNodeId.trim();
+      if (next !== session.executionNodeId && !body.workspaceDir?.trim()) {
+        const root = next === ctx.config.runtimeId ? path.join(ctx.getDefaultWorkspacesRoot(), session.id)
+          : ctx.localNodes.get(next)?.info.workspaceRoot;
+        if (!root) return c.json({ error: '目标设备离线，无法确定项目目录' }, 409);
+        session.workspaceDir = root;
       }
+      session.executionNodeId = next;
     }
     if (body.permissionProfile !== undefined) {
       if (!isPermissionProfile(body.permissionProfile)) return c.json(invalidProfile(body.permissionProfile), 400);
@@ -191,6 +205,8 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
       }
       return verified;
     });
+    if (body.workspaceDir?.trim() && saved.executionNodeId === ctx.config.runtimeId)
+      rememberProject(ctx.store, saved, saved.workspaceDir);
     return c.json({ session: saved });
   });
 

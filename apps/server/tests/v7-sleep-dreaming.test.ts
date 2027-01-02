@@ -170,6 +170,21 @@ it('publishes a discoverable advisory skill, reconciles duplicates and retains d
   expect((await post()).crystallizedSkills).toEqual([]);
 });
 
+it('compensates a failed learning receipt after publication and permits a clean retry', async () => {
+  await evidence();
+  propose('Inspect');
+  const db = server.store.getRawDb();
+  db.exec('CREATE TRIGGER refuse_receipt BEFORE INSERT ON evolution_receipts BEGIN SELECT RAISE(IGNORE); END');
+  await expect(dream()).rejects.toThrow(/receipt/);
+  expect((await loadWorkspaceProjectContext(workspaceDir)).skills).toEqual([]);
+  expect(server.store.memory.item('Inspect')?.status).toBe('pending');
+  expect(server.store.evolution.activity(workspaceHash).decisions).toEqual([]);
+  db.exec('DROP TRIGGER refuse_receipt');
+  expect((await dream()).crystallizedSkills).toEqual(['.oagent/skills/dream-inspect/SKILL.md']);
+  expect(server.store.evolution.activity(workspaceHash).decisions[0]).toMatchObject({ evidenceCount: 2 });
+  expect((await loadWorkspaceProjectContext(workspaceDir)).skills.map(s => s.name)).toEqual(['dream-inspect']);
+});
+
 it('rolls back a published skill, archive and inbox on malformed managed markers', async () => {
   await evidence();
   propose('Inspect');

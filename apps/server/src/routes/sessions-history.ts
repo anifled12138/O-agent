@@ -28,6 +28,7 @@ export function registerSessionSteps(app: Hono, ctx: ServerRouteContext): void {
     const session = ctx.store.getSession(c.req.param('id'));
     if (!session) return c.json({ error: '会话不存在' }, 404);
     const stepId = c.req.param('stepId');
+    if (session.executionNodeId !== ctx.config.runtimeId) return c.json({ error: '请在原设备回滚' }, 409);
     const target = session.planSteps.find((s) => s.id === stepId);
     if (!target) return c.json({ error: '步骤不存在' }, 404);
     if (!target.checkpointId) {
@@ -119,6 +120,7 @@ export function registerSessionSteps(app: Hono, ctx: ServerRouteContext): void {
     const session = ctx.store.getSession(c.req.param('id'));
     if (!session) return c.json({ error: '会话不存在' }, 404);
     const stepId = c.req.param('stepId');
+    if (session.executionNodeId !== ctx.config.runtimeId) return c.json({ error: '请在原设备改写' }, 409);
     if (!session.planSteps.some(step => step.id === stepId)) return c.json({ error: 'Missing plan step' }, 404);
     if (session.activeBranchId || ctx.runManager.isRunning(session.id)) {
       return c.json({ error: 'Finish the active run or exploration branch before rewriting' }, 409);

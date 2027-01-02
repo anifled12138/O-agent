@@ -84,6 +84,8 @@ export interface VerificationSpec {
   name: string;
   kind: 'file_exists' | 'command' | 'custom';
   relPath?: string;
+  /** A repeated failure needs an external state change before another attempt makes sense. */
+  pauseOnUnchangedFailure?: boolean;
   command?: string;
   timeoutMs?: number;
   run?: (ctx: {
@@ -94,6 +96,8 @@ export interface VerificationSpec {
 }
 
 export interface VerificationInput {
+  remote?: boolean;
+  verifyRemoteFiles?: typeof runConsumerAcceptanceChecks;
   runId: string;
   sessionId: string;
   attempt: number;
@@ -105,6 +109,7 @@ export interface VerificationInput {
   commandFailures?: string[];
   onArtifact?: (artifact: RunArtifactRecord) => void;
   expectedDigests?: ReadonlyMap<string, string>;
+  externalWrites?: import('./consumer-verifier.js').ConsumerAcceptanceInput['externalWrites'];
   deletedFiles?: readonly string[];
   signal?: AbortSignal;
 }
@@ -153,6 +158,8 @@ export async function runVerificationGate(input: VerificationInput): Promise<Run
   for (const spec of effectiveSpecs) {
     const started = performance.now();
     try {
+      if (input.remote && spec.kind !== 'custom')
+        throw new Error('文件和命令契约需在项目所在设备执行，不能在控制端代验');
       if (spec.kind === 'file_exists' && spec.relPath) {
         const abs = await resolveConsumerFile(input.workspaceDir, spec.relPath);
         const st = await fs.stat(abs).catch(() => null);
@@ -207,11 +214,29 @@ export async function runVerificationGate(input: VerificationInput): Promise<Run
   let deliveryEvidence: DeliveryEvidence | undefined;
   if (hasFiles) {
     const started = performance.now();
-    deliveryEvidence = await runConsumerAcceptanceChecks({
+    const files = {
       workspaceDir: input.workspaceDir, modifiedFiles: input.mutatedPaths,
       deletedFiles: input.deletedFiles, expectedDigests: input.expectedDigests,
-      existingVerification: { checks },
-    });
+    };
+    if (input.remote) {
+      try {
+        if (!input.verifyRemoteFiles) throw new Error('远程文件验收不可用');
+        const evidence = await input.verifyRemoteFiles(files);
+        const removed = new Set(files.deletedFiles);
+        const unresolved = [...new Set([...files.modifiedFiles, ...removed])].filter(target =>
+          !evidence.verifiedAssertions.some(a => a.ok && a.target === target &&
+            a.kind === (removed.has(target) ? 'file_deleted' : 'file_exists')));
+        if (unresolved.length && !evidence.failedAssertions.length) throw new Error('远程验收证据不完整');
+        deliveryEvidence = evidence;
+      } catch (err) {
+        deliveryEvidence = { verifiedAssertions: [], unverifiedFiles: files.modifiedFiles, honestStatus: 'failed',
+          failedAssertions: [{ kind: 'remote', target: '执行设备', detail: String(err) }] };
+      }
+    } else {
+      deliveryEvidence = await runConsumerAcceptanceChecks({
+        ...files, externalWrites: input.externalWrites, existingVerification: { checks },
+      });
+    }
     const failures = deliveryEvidence.failedAssertions.filter(a => a.kind !== 'verification');
     checks.push({
       id: 'consumer_acceptance', name: '交付文件验收', kind: 'custom',

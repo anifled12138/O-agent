@@ -25,6 +25,17 @@ function repeated(window: string[], source: Cycle['source']): Cycle | undefined 
 /** One per run. Keep no raw inputs, outputs or provider call IDs. */
 export class StepMonitor {
   private readonly tools: string[] = [];
+  private readonly observations = new Set<string>();
+  private repeatedReads = 0;
+
+  // Track individual results even if the model changes batching or interleaves other reads.
+  reviewReads(results: string[], changed: boolean) {
+    if (changed) this.observations.clear();
+    const repeated = results.length > 0 && results.every(key => this.observations.has(key));
+    for (const key of results) this.observations.add(key);
+    this.repeatedReads = repeated ? this.repeatedReads + 1 : 0;
+    return this.repeatedReads;
+  }
   private readonly files = new Map<string, string[]>();
   private fileCycle?: Cycle;
   cycle?: Cycle;
@@ -62,6 +73,7 @@ export class StepMonitor {
 
   resetSequence(): void {
     this.tools.length = 0;
+    this.reviewReads([], true);
     this.files.clear();
     this.cycle = this.fileCycle = undefined;
     this.previous = undefined;

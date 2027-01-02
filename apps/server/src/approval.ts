@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import {
   DEFAULT_PERMISSION_PROFILE, isPermissionProfile, newId,
   type ApprovalPolicyOptions, type CapabilityContract, type PermissionProfile,
@@ -75,6 +75,31 @@ function referencesProtectedFile(file: string, workspace?: string, vault?: strin
   } catch {
     // Unresolvable paths cannot safely rule out a protected file.
     return vaultPath.test(file);
+  }
+}
+
+// Inspect literal workspace script operands before launch, including previously
+// generated artifacts. Never follow a script outside the workspace for inspection.
+function scriptReferencesLedger(operands: string[], workspace: string, database: string) {
+  const normalize = (s: string) => s.replace(/\\+/g, '/').toLowerCase();
+  for (const word of operands) {
+    const file = word.replace(/^["']|["']$/g, '');
+    if (!/\.(?:[cm]?[jt]s|py|ps1|bat|cmd|sh|sql)$/i.test(file)) continue;
+    try {
+      const target = realpathSync.native(path.resolve(workspace, file));
+      const rel = path.relative(realpathSync.native(workspace), target);
+      if (path.isAbsolute(rel) || rel.split(path.sep)[0] === '..') continue;
+      const stat = statSync(target);
+      if (!stat.isFile()) continue;
+      if (stat.size > 2 * 1024 * 1024) return 'unknown';
+      const text = readFileSync(target, 'utf8');
+      if (normalize(text).includes(normalize(database)) ||
+          (/harness\.db/i.test(text) && /client_extensions_state/i.test(text))) {
+        return /\b(update|insert|delete|replace|drop|alter)\b/i.test(text) ? 'write' : 'read';
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'unknown';
+    }
   }
 }
 
@@ -204,6 +229,20 @@ export function evaluateToolApproval(
   const operands = command.match(/"[^"]*"|'[^']*'|[^\s"'<>;|&=(),]+/g) ?? [];
   const referencesVault = operands.some(token => protectedPath(token.replace(/^["']|["']$/g, ''))) ||
     ((!fullAuto || !read) && paths.some(protectedPath));
+  // A local agent may not use its file tools to rewrite its own live ledger, even in full_auto.
+  // Shell argument screening is only a guardrail. It is not process isolation.
+  if (options.workspaceDir && options.vaultDir && options.vaultDir !== ':memory:' && !read) {
+    const database = path.resolve(options.vaultDir, 'harness.db');
+    const ledger = (file: string) => /harness\.db(?:-wal|-shm)?$/i.test(file) && protectedPath(file);
+    const shellLedger = operands.some(word => ledger(word.replace(/^["']|["']$/g, ''))) ||
+      command.replaceAll('\\', '/').toLowerCase().includes(database.replaceAll('\\', '/').toLowerCase());
+    if (paths.some(ledger) || (shellLedger && /\b(update|insert|delete|replace|drop|alter)\b/i.test(command)))
+      return result('deny', '运行记录由宿主管理，禁止直接修改当前数据库');
+    if (shellLedger) return result('ask', '命令涉及当前运行数据库');
+    const script = command && scriptReferencesLedger(operands, options.workspaceDir, database);
+    if (script === 'write') return result('deny', '脚本试图直接修改宿主数据库，请使用宿主提供的管理接口');
+    if (script) return result('ask', script === 'read' ? '脚本涉及当前运行数据库' : '无法完整检查本地脚本');
+  }
   if (referencesVault) {
     const settings = callSettings.get(args) ?? approvalContext.getStore();
     if (!fullAuto || (options.protectVaultFiles ?? settings?.().protectVaultFiles) !== false) {

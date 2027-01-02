@@ -27,6 +27,7 @@ type TransferContext = Pick<ServerRouteContext, 'config' | 'store' | 'runManager
 export async function exportSessionBundle(ctx: TransferContext, sessionId: string): Promise<SessionTransferBundle> {
   const session = ctx.store.getSession(sessionId);
   if (!session) throw new Error('会话不存在');
+  if (session.executionNodeId !== ctx.config.runtimeId) throw new Error('请在项目所在设备导出工作区');
   ctx.store.runtime.assertReconciled(sessionId);
   ctx.store.workspace.assertNoRewrite(sessionId);
   if (

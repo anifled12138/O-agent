@@ -1,4 +1,5 @@
 import { recordPlan } from './plan-continuation.js';
+import { recordExternalWrite } from '../consumer-verifier.js';
 import {
   computeDigest, newId, type CapabilityContract, type EffectClass, type KnowledgeUse, type RuntimeFailureClass,
   type ToolCallRequest, type ToolInvocationRecord,
@@ -67,6 +68,18 @@ function executeWithHooks(
     });
     const { output, summary, llmOverrideOutput, artifactOutput } =
       name === 'tool_search' ? await selection.discover(invoke) : await invoke();
+    if (allowOutsideWorkspace && params.isWorkspaceLocal !== false &&
+        (name === 'write_file' || name === 'edit_file') && contract?.id === 'core.' + name) {
+      const result = output as { path?: string; digest?: string };
+      if (result.path && result.path === args.path && typeof result.digest === 'string') {
+        const receipt = await recordExternalWrite(workspaceDir, result.path, result.digest, {
+          nodeId: kernel.runtimeId, sessionId, invocationId: invocation.id,
+        });
+        const writes = ctx.taskState.externalWrites?.filter(w => w.target !== result.path) ?? [];
+        if (receipt) writes.push(receipt);
+        if (receipt || ctx.taskState.externalWrites) ctx.taskState.externalWrites = writes;
+      }
+    }
     return { output, summary, llmOverrideOutput, artifactOutput };
   };
   const execute = () => {
@@ -173,6 +186,10 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
     let commandFailure: RuntimeFailureClass | undefined;
     let dispatched = false;
     try {
+      if (params.conversationScope) {
+        await params.conversationScope.beforeTool(cap);
+        params.signal?.throwIfAborted();
+      }
       const execRes = await executeWithHooks(ctx, batch, invocation, { ...tc, arguments: effectiveArgs },
         cap, maxInlineChars, () => { dispatched = true; });
 
@@ -334,7 +351,11 @@ export async function dispatchTools(ctx: StepContext, journal: ToolJournal, batc
       const errMsg = err instanceof Error ? err.message : String(err);
       const noMatches = (failedCommandResult as { exitCode?: number })?.exitCode === 1 &&
         /^\s*(?:(?:git\s+)?grep|rg|findstr)(?:\s|$)/i.test(String(effectiveArgs.command));
-      if (COMMAND_TOOLS.has(tc.name) && !noMatches) commandFailures.set(commandKey,
+      // Optional directory discovery is not an acceptance check. Do not relax
+      // verification for compound commands, writes or test/build invocations.
+      const discovery = tc.name === 'run_command' && effectiveArgs.purpose === 'explore' &&
+        /^\s*(?:ls|dir|pwd|Get-ChildItem|Get-Location)(?:\s+[-\w./\\: *?]+)?\s*$/i.test(String(effectiveArgs.command));
+      if (COMMAND_TOOLS.has(tc.name) && !noMatches && !discovery) commandFailures.set(commandKey,
         invocation.resultArtifactPath ? '验证命令失败，日志：' + invocation.resultArtifactPath : errMsg);
       // Cancellation belongs to the run status. It must not be reported as a command timeout.
       const failureClass = params.signal?.aborted ? 'execution_error'

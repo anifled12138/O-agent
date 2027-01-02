@@ -96,6 +96,7 @@ export interface RuntimeLifecycleHook {
     recovery?: {
       budget: Readonly<import('@harness/protocol').RunBudget>;
       failures: ReadonlyArray<{ id: string; kind: RuntimeFailureClass; effect: EffectClass; chars: number }>;
+      outcomes?: ReadonlyArray<{ name: string; ok: boolean }>;
       shortenFailedOutputs: () => void;
     };
     stopReason?: string;

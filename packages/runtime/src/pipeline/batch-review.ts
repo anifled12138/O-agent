@@ -30,6 +30,13 @@ export async function reviewBatch(
     payload: { runId, branchId, stepId: currentStepId, stepIndex, identicalBatches, cycle, allToolsFailed, stopReason },
   });
   const advice: StepGuidance[] = [];
+  const current = invocations.filter(i => i.turnId === turnId);
+  const observations = current.every(i => i.effectClass === 'read_only' && i.status === 'done')
+    ? toolResults.map(item => fingerprints.get(item.tc) ?? computeDigest([item.tc.name, item.content])) : [];
+  const revisits = monitor.reviewReads(observations, current.some(i => i.effectClass !== 'read_only' && i.status === 'done'));
+  if (revisits === 2 && !cycle && identicalBatches === 1) {
+    advice.push({ reason: 'repetition', message: '最近两批只读操作没有产生新的结果。请根据目标判断还缺什么证据，选择能区分假设的验证，或直接交付已有结果。无需复述计划。' });
+  }
   const failures = invocations.filter(i => i.turnId === turnId && (i.status === 'error' || i.status === 'denied'))
     .map(i => ({ id: i.toolCallId, kind: i.failureClass ?? 'execution_error' as const,
       effect: i.effectClass, chars: i.error?.length ?? 0 }));
@@ -38,6 +45,7 @@ export async function reviewBatch(
     runId, sessionId: params.sessionId, workspaceDir: params.workspaceDir,
     stepIndex, stepId: currentStepId, branchId, usage, identicalBatches, cycle, allToolsFailed, stopReason,
     recovery: { budget: Object.freeze({ ...budgetTracker.budget }), failures,
+      outcomes: current.map(i => ({ name: i.toolName, ok: i.status === 'done' })),
       shortenFailedOutputs: () => { shorten = true; } },
     advise: (message, reason = 'plugin') => {
       if (message.trim()) advice.push({ reason, message });

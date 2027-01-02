@@ -1,3 +1,4 @@
+import { allowsEffort } from '@harness/provider';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
@@ -42,8 +43,11 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
       modelClient = ctx.resolveModelClient(
         body.providerId ?? session.providerId,
         body.model ?? session.model,
-        body.effort,
+        body.effort === 'adaptive' ? undefined : body.effort,
       );
+      if (body.effort === 'adaptive' && allowsEffort(modelClient.config.limits, 'auto')) {
+        modelClient = ctx.resolveModelClient(body.providerId ?? session.providerId, body.model ?? session.model, 'auto');
+      }
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
@@ -63,6 +67,8 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
         await runRealAgentTurn({
           runId,
           interactive: true,
+          directChat: true,
+          adaptive: body.effort === 'adaptive',
           session,
           budget,
           taskMode: body.taskMode,
@@ -133,7 +139,8 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
   app.get('/api/v2/sessions/:id/attachments/:attId', async c => {
     const session = ctx.store.getSession(c.req.param('id'));
     const upload = session && ctx.store.getSetting<Upload | null>(key(session.id, c.req.param('attId')), null);
-    if (!session || !upload) return c.json({ error: 'Attachment not found' }, 404);
+    if (!session || !upload || session.executionNodeId !== ctx.config.runtimeId)
+      return c.json({ error: 'Attachment not found' }, 404);
     try {
       const file = await safeResolveReal(session.workspaceDir, upload.relPath);
       const bytes = await fs.readFile(file);
@@ -154,6 +161,8 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
   app.post('/api/v2/sessions/:id/attachments', async c => {
     const session = ctx.store.getSession(c.req.param('id'));
     if (!session) return c.json({ error: '会话不存在' }, 404);
+    if (session.executionNodeId !== ctx.config.runtimeId)
+      return c.json({ error: '请在原设备添加附件' }, 409);
     const body = (await c.req.json()) as {
       name: string;
       mimeType?: string;

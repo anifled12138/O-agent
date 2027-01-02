@@ -1,3 +1,4 @@
+import { learningAllowed } from '@harness/wiki';
 import { promises as fs, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -7,7 +8,8 @@ import {
   type CapabilityContract,
   type JsonSchema,
 } from '@harness/protocol';
-import { safeResolveReal, type KernelPlugin } from '@harness/kernel';
+import type { PluginBundleManager } from '../plugin-bundle.js';
+import { safeResolveReal, type Microkernel, type KernelPlugin } from '@harness/kernel';
 import type { HarnessStore } from '../store.js';
 import type {
   CrystallizationCandidate,
@@ -23,6 +25,7 @@ export interface WorkspacePresetScript {
   description: string;
   command: string;
   cwd?: string;
+  sourceRevision?: string;
   category?: 'verify' | 'build' | 'package' | 'test' | 'custom';
   async?: boolean;
   waitMsBeforeAsync?: number;
@@ -64,34 +67,22 @@ export async function loadWorkspacePresets(workspaceDir: string): Promise<Worksp
 }
 
 /** Resolve the actual command for approval and pin it until the invocation. */
-export async function bindPresetForApproval(workspaceDir: string, args: Record<string, unknown>) {
-  const preset = (await loadWorkspacePresets(workspaceDir)).find(p => p.name === args.name);
+async function activePresets(workspaceDir: string, kernel?: Microkernel) {
+  const local: WorkspacePresetScript[] = (await loadWorkspacePresets(workspaceDir)).map(({sourceRevision: _, ...p}) => p);
+  const bundles = kernel?.getService<PluginBundleManager>('plugins.bundles')?.listActiveBundlePresets() ?? [];
+  for (const preset of bundles) {
+    if (!local.some(p => p.name === preset.name)) local.push(preset);
+  }
+  return local;
+}
+
+export async function bindPresetForApproval(workspaceDir: string, args: Record<string, unknown>, kernel?: Microkernel) {
+  const preset = (await activePresets(workspaceDir, kernel)).find(p => p.name === args.name);
   if (!preset) return false;
+  args.sourceRevision = preset.sourceRevision;
   args.command = preset.command;
   args.cwd = preset.cwd ?? '.';
   return true;
-}
-
-export async function saveWorkspacePreset(
-  workspaceDir: string,
-  preset: WorkspacePresetScript,
-): Promise<{ path: string; presets: WorkspacePresetScript[] }> {
-  const existing = await loadWorkspacePresets(workspaceDir);
-  const cleanName = slugify(preset.name);
-  const nextPreset: WorkspacePresetScript = {
-    ...preset,
-    name: cleanName,
-    description: preset.description.trim() || preset.command.trim(),
-    command: preset.command,
-  };
-  const merged = existing.some((p) => p.name === cleanName)
-    ? existing.map((p) => (p.name === cleanName ? nextPreset : p))
-    : [...existing, nextPreset];
-
-  const abs = await safeResolveReal(workspaceDir, PRESETS_REL_PATH);
-  await fs.mkdir(path.dirname(abs), { recursive: true });
-  await fs.writeFile(abs, `${JSON.stringify({ presets: merged }, null, 2)}\n`, 'utf8');
-  return { path: PRESETS_REL_PATH, presets: merged };
 }
 
 /**
@@ -160,10 +151,11 @@ export class TraceCrystallizerManager {
   constructor(
     private readonly store: HarnessStore,
     private readonly asyncCoordinator: AsyncTaskCoordinator,
-  ) { store.evolution.bindMemory(store.memory); }
+    private readonly kernel?: Microkernel,
+  ) {}
 
   async listPresets(workspaceDir: string): Promise<WorkspacePresetScript[]> {
-    return loadWorkspacePresets(workspaceDir);
+    return activePresets(workspaceDir, this.kernel);
   }
 
   async runPreset(params: {
@@ -172,18 +164,19 @@ export class TraceCrystallizerManager {
     name: string;
     asyncOverride?: boolean;
     signal?: AbortSignal;
-    approved?: { command: unknown; cwd: unknown };
+    approved?: { command: unknown; cwd: unknown; sourceRevision?: unknown };
   }): Promise<{
     preset: WorkspacePresetScript;
     result: Awaited<ReturnType<AsyncTaskCoordinator['runAsyncCommand']>>;
   }> {
-    const presets = await loadWorkspacePresets(params.workspaceDir);
+    const presets = await this.listPresets(params.workspaceDir);
     const preset = presets.find((p) => p.name === params.name);
     if (!preset) {
       throw new Error(
         `预设脚本 "${params.name}" 不存在。可用预设：${presets.map((p) => p.name).join(', ') || '(无)'}`,
       );
     }
+    if (preset.sourceRevision !== params.approved?.sourceRevision) throw Error('插件预设需要通过 run_preset 审批当前版本');
     if (params.approved && (params.approved.command !== preset.command || params.approved.cwd !== (preset.cwd ?? '.')))
       throw new Error('预设内容已变更，请重新审批');
     const sess = this.store.getSession(params.sessionId);
@@ -212,8 +205,11 @@ export class TraceCrystallizerManager {
     minOccurrences = 3,
     source?: { sourceSessionId: string; sourceRunId: string },
   ): Promise<CrystallizationCandidate[]> {
+    const projectId = resolveProjectIdentity(workspaceDir).projectId;
+    if (source && !learningAllowed(this.store.memory.getPrivacySettings(), projectId)) return [];
     const fresh = await this.collectCandidates(workspaceDir, minOccurrences);
     if (source) this.store.memory.transaction(() => {
+      if (!learningAllowed(this.store.memory.getPrivacySettings(), projectId)) return;
       for (const c of fresh) {
         if (c.status !== 'proposed' || c.roi.netUtilityTokens <= 0) continue;
         // The frozen wire union has no skill kind. Discriminate by payload.recommendedForm.
@@ -226,7 +222,7 @@ export class TraceCrystallizerManager {
             cwd: c.sampleCwd, toolSequence: c.toolSequence, roi: c.roi },
           confidence: Math.min(0.95, 0.5 + c.occurrences * 0.1), estimatedTokenSavings: c.roi.netUtilityTokens,
         });
-        this.store.evolution.activateWorkflow(c, workspaceDir, resolveProjectIdentity(workspaceDir).projectId);
+        this.store.evolution.activateWorkflow(c, workspaceDir, projectId);
       }
     });
     const saved = this.store.evolution.listCrystallizationCandidates({ workspaceHash: computeWorkspaceHash(workspaceDir) });
@@ -530,7 +526,7 @@ export function createTraceCrystallizerPlugin(manager: TraceCrystallizerManager)
         makePresetContract(
           'core.presets.list',
           'list_presets',
-          '列出当前工作区 `.o-agent/presets.json` 中预置的确定性快捷脚本（如 typecheck / test / build / build_desktop）。优先使用预设脚本可大幅节省 Token 并保证命令结果稳定。',
+          '列出已挂载插件和当前工作区 `.o-agent/presets.json` 中预置的确定性快捷脚本（如 typecheck / test / build / build_desktop）。优先使用预设脚本可大幅节省 Token 并保证命令结果稳定。',
           'read_only',
           {},
           [],
@@ -563,7 +559,7 @@ export function createTraceCrystallizerPlugin(manager: TraceCrystallizerManager)
             workspaceDir: ctx.workspaceDir,
             signal: ctx.signal,
             name: String(args.name ?? ''),
-            approved: args.command === undefined && args.cwd === undefined ? undefined : { command: args.command, cwd: args.cwd },
+            approved: args.command === undefined && args.cwd === undefined ? undefined : { command: args.command, cwd: args.cwd, sourceRevision: args.sourceRevision },
             asyncOverride: args.async !== undefined ? Boolean(args.async) : undefined,
           });
           return {

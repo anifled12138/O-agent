@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { runConsumerAcceptanceChecks } from '@harness/runtime';
 import { randomUUID } from 'node:crypto';
 import { browserPanel, browserRelay, type BrowserCommand } from './plugins/browser-relay.js';
 import { runRelayedAgent, type BrowserSessions } from './plugins/browser.js';
@@ -77,6 +78,7 @@ export class CloudLinkClient {
     private readonly sessionHandlers?: {
       listSessions: () => unknown[];
       exportSession: (sessionId: string) => Promise<unknown>;
+      sessionContext?: (sessionId: string) => Promise<unknown>;
     },
     private readonly timing: { heartbeatMs?: number; reconnectBaseMs?: number } = {},
   ) {
@@ -196,6 +198,7 @@ export class CloudLinkClient {
       const node: RuntimeNodeInfo = {
         sessionTransfer: true,
         ...selfInfo,
+        sessionContext: !!this.sessionHandlers?.sessionContext,
         name: this.config.deviceName || selfInfo.name,
         kind: 'local',
       };
@@ -427,6 +430,23 @@ export class CloudLinkClient {
       return;
     }
 
+    if (msg.type === 'remote.verify_files') {
+      try {
+        const result = await runConsumerAcceptanceChecks({
+          workspaceDir: msg.workspaceDir, modifiedFiles: msg.modifiedFiles,
+          deletedFiles: msg.deletedFiles, expectedDigests: new Map(msg.expectedDigests),
+        });
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({
+          type: 'remote.ack', requestId: msg.requestId, ok: true, result,
+        }));
+      } catch (err) {
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({
+          type: 'remote.ack', requestId: msg.requestId, ok: false, error: this.errorMessage(err),
+        }));
+      }
+      return;
+    }
+
     if (msg.type === 'remote.list_sessions') {
       try {
         const sessions = this.sessionHandlers ? this.sessionHandlers.listSessions() : [];
@@ -449,10 +469,13 @@ export class CloudLinkClient {
       return;
     }
 
-    if (msg.type === 'remote.export_session') {
+    if (msg.type === 'remote.export_session' || msg.type === 'remote.session_context') {
       try {
         if (!this.sessionHandlers) throw new Error('当前节点未启用会话导出');
-        const bundle = await this.sessionHandlers.exportSession(msg.sessionId);
+        const handler = msg.type === 'remote.session_context' ? this.sessionHandlers.sessionContext :
+          this.sessionHandlers.exportSession;
+        if (!handler) throw new Error('当前节点未启用远程续聊');
+        const bundle = await handler(msg.sessionId);
         const ack: WsControlMessage = {
           type: 'remote.ack',
           requestId: msg.requestId,

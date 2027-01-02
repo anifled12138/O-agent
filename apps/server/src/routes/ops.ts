@@ -11,6 +11,7 @@ import { TriggerService } from '../ops/webhooks.js';
 import { metrics, recycle } from '../ops/metrics.js';
 import { collectV5Diagnostics } from '../ops/v5-diagnostics.js';
 import { Backups, rotate } from '../ops/migration.js';
+import { storageUsage } from '../ops/storage.js';
 
 async function read(c: Context, max = 256 * 1024) {
   const reader = c.req.raw.body?.getReader();
@@ -78,23 +79,13 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
   }
   const notifier = () => service<DeliveryQueue>('ops.notifier');
   const heartbeat = new HeartbeatEngine({
-    store: ctx.store, dataDir: ctx.config.dataDir,
+    store: ctx.store, kernel: ctx.kernel, dataDir: ctx.config.dataDir,
     resolveModelClient: () => ctx.resolveModelClient(),
     notify: (summary, outcome) => notifier().notify({
       event: outcome === 'alert' ? 'cron_failed' : 'run_completed', summary: '心跳检查 | ' + summary,
     }),
   });
   ctx.kernel.provideService(ctx.kernel.rootScope, 'ops.selfManagement', { heartbeat, toolManager: ctx.toolManager });
-  ctx.kernel.provideService(ctx.kernel.rootScope, 'ops.extensionActive', async (id: string) => {
-    const response = await app.request('/api/v2/client-extensions', {
-      headers: ctx.config.authToken ? { Authorization: 'Bearer ' + ctx.config.authToken } : {},
-    });
-    if (!response.ok) throw new Error('Extension registry unavailable');
-    const { extensions } = await response.json() as {
-      extensions: { id: string; enabled: boolean; trusted: boolean; error?: string }[];
-    };
-    return extensions.some(e => e.id === id && e.enabled && e.trusted && !e.error);
-  });
   ctx.scheduler.setHeartbeatCallback(async now => {
     await Promise.all([heartbeat.tick(now), verifyActivePromises(ctx, { onlyOnVersionChange: true })]);
   });
@@ -246,6 +237,8 @@ export function registerOpsRoutes(app: Hono, ctx: ServerRouteContext): void {
   });
 
   routes.get(`${base}/v5-diagnostics`, c => c.json(collectV5Diagnostics(ops.db)));
+  routes.get(base + '/storage', async c =>
+    c.json(await storageUsage(ctx.config.dataDir, ctx.getDefaultWorkspacesRoot())));
   routes.get(`${base}/metrics`, async c => c.json(await metrics(ctx)));
   routes.get(`${base}/logs`, c => {
     const level = c.req.query('level');

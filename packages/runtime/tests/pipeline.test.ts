@@ -150,6 +150,27 @@ describe('prompt-assembler', () => {
 });
 
 describe('stream-consumer', () => {
+  it('rewinds only the failed attempt before retry', async () => {
+    ctx.params.modelClient.streamComplete = async (_, cb) => {
+      cb.onTextDelta?.('partial');
+      cb.onReasoningDelta?.('a');
+      throw new Error('offline');
+    };
+    await expect(consumeStream(ctx.params.modelClient, { messages: [] }, ctx.params.emit)).rejects.toThrow('offline');
+    expect(events.at(-1)).toEqual({ type: 'stream_rewind', text: 7, reasoning: 1 });
+  });
+
+  it('stops even when the provider ignores cancellation', async () => {
+    const controller = new AbortController();
+    ctx.params.modelClient.streamComplete = async (_, cb) => {
+      cb.onTextDelta?.('before');
+      controller.abort();
+      cb.onTextDelta?.('late');
+      return new Promise<never>(() => {});
+    };
+    expect(await consumeStream(ctx.params.modelClient, { messages: [], signal: controller.signal }, ctx.params.emit))
+      .toEqual({ text: 'before', reasoning: '' });
+  });
   it('returns partial text and reasoning on Stop without exposing a tool batch', async () => {
     const controller = new AbortController();
     ctx.params.modelClient.streamComplete = async (request, cb) => {
@@ -216,6 +237,15 @@ describe('tool-dispatcher', () => {
     expect(batch.toolResults[0].content).toContain(failureClass);
     expect(journal.commandFailures.size).toBe(1);
   });
+
+  it.each([['dir', 0], ['dir && npm test', 1], ['npm test', 1]] as const)(
+    'keeps optional discovery separate from delivery checks for %s', async (command, failures) => {
+      ctx.params.extraTools = [contract(call.name)];
+      ctx.params.toolExecutor = async () => ({ output: { exitCode: 2 }, summary: 'failed' });
+      await dispatch({ ...call, arguments: { command, purpose: 'explore' } });
+      expect(journal.invocations[0].status).toBe('error');
+      expect(journal.commandFailures.size).toBe(failures);
+    });
 
   it('stops the run on cancellation without classifying the abort as a timeout', async () => {
     const stop = new AbortController();

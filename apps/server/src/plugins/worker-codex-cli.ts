@@ -312,7 +312,7 @@ function runExternal(params: RunAgentParams) {
       }
       params.emit?.(event);
     },
-    additionalChecks: () => [...(params.additionalChecks?.() ?? []), {
+    additionalChecks: paths => [...(params.additionalChecks?.(paths) ?? []), {
       id: strategyId, kind: 'custom', name,
       run: async () => ({ passed: result?.ok === true, summary: result?.ok ? 'Codex CLI 退出并已复核工作树' : failure }),
     }],

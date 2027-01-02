@@ -4,7 +4,10 @@ export function buildWindowsShellCommand(command: string) {
   return {
     file: 'powershell.exe',
     args: ['-NoProfile', '-NonInteractive', '-Command',
-      '[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); ' + command],
+      '[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); ' +
+      // PS 5.1 otherwise reads BOM-less sources using the system ANSI code page.
+      // Explicit -Encoding (including Byte and Default) still takes precedence.
+      "$PSDefaultParameterValues['Get-Content:Encoding']='UTF8'; " + command],
   };
 }
 

@@ -154,6 +154,20 @@ it.each(['linear', 'dag'])('rechecks %s writes after approval and allows the fol
   await expect(readFile(join(workspaceDir, 'blocked.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+it('does not turn a progress note into a success claim when the model ends silently', async () => {
+  const modelClient = new MockModelClient((_, index) => index ? { ...answer, content: '' } : {
+    ...answer, content: '准备检查文件', finishReason: 'tool_calls',
+    toolCalls: [{ id: 'inspect', name: 'read_file', arguments: {} }],
+  });
+  const result = await runAgentRuntime({ ...options(), modelClient, async toolExecutor() {
+    return { output: 'ok', summary: 'read' };
+  } });
+  expect(result.finalText).toContain('准备检查文件');
+  expect(result.finalText).toContain('本轮未生成最终答复');
+  expect(result.finalText).toContain('1/1');
+  expect(result.finalText).not.toContain('已完成上述操作');
+});
+
 it('answers a final status inquiry without another provider turn or restored guidance', async () => {
   const modelClient = new MockModelClient((_, index) => {
     expect(index).toBe(0);

@@ -113,6 +113,7 @@ export function classifyEvolutionProposal(p: EvolutionProposal) {
     return 'approval_required';
   // Independent corroboration requires two different run identities, never a retry count.
   const repeated = new Set(p.runIds?.map(id => id.trim()).filter(Boolean)).size >= 2;
+  if (p.kind === 'reviewed_feedback') return repeated ? 'auto_activate' : 'insufficient_evidence';
   if (p.kind === 'advisory_sop') {
     if (!p.toolSequence?.length || !p.toolSequence.every(name => readTools.has(name))) return 'approval_required';
     return repeated ? 'auto_activate' : 'insufficient_evidence';

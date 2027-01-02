@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { mkdirSync } from 'node:fs';
+
 import { type Context, Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { agentCard, boundary, containsCredential, promptText, taskEvents, taskState, terminal, wireTask, type TaskEvent } from '@harness/a2a';
@@ -79,7 +79,7 @@ function reserve(ctx: ServerRouteContext, prompt: string, messageId: string, tas
   ctx.store.saveSession(session);
   const first = db.saveTask({ id: taskId ?? newId('task'), messageId, sessionId: id, direction: 'inbound',
     prompt, state: 'submitted', createdAt: now, updatedAt: now });
-  mkdirSync(session.workspaceDir, { recursive: true });
+
   return { first, session };
 }
 

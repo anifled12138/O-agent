@@ -7,11 +7,11 @@ import { sha256Hex } from '@harness/protocol';
 import { resolveProjectIdentity } from './plugins/project-identity.js';
 
 // Claude Code MEMORY.md bootstrap invariant (https://code.claude.com/docs/en/memory).
-// Share the allowance across both indexes. Only the prompt view is bounded.
+// Share the allowance across all indexes. Only the prompt view is bounded.
 export const MAX_INDEX_LINES = 200;
 export const MAX_INDEX_BYTES = 25 * 1024;
 
-export type MemorySlot = 'user' | 'project' | 'daily';
+export type MemorySlot = 'soul' | 'user' | 'project' | 'daily';
 export type MemoryLocation = { dataDir: string; workspaceDir?: string; projectId?: string; date?: string };
 const today = () => new Date().toISOString().split('T')[0];
 function validDate(date: string) {
@@ -20,7 +20,7 @@ function validDate(date: string) {
 }
 
 export function memorySlot(value: unknown): MemorySlot {
-  if (value === 'user' || value === 'project' || value === 'daily') return value;
+  if (value === 'soul' || value === 'user' || value === 'project' || value === 'daily') return value;
   throw new MemoryInputError('未知记忆文件');
 }
 
@@ -68,6 +68,7 @@ function location(loc: MemoryLocation, slot: MemorySlot) {
   if (dataDir === ':memory:') throw new MemoryInputError('当前服务器未配置持久化目录');
   if (!validDate(date)) throw new MemoryInputError('日期须为 YYYY-MM-DD');
   switch (memorySlot(slot)) {
+    case 'soul': return contained(dataDir, 'memory', 'SOUL.md');
     case 'user': return contained(dataDir, 'memory', 'USER.md');
     case 'daily': return contained(dataDir, 'memory', 'daily', date + '.md');
     case 'project': {
@@ -112,7 +113,7 @@ export function listMemoryFiles(loc: MemoryLocation) {
   const dates = stat(dir) ? readdirSync(dir, { withFileTypes: true })
     .filter(entry => entry.isFile() && entry.name.endsWith('.md'))
     .map(entry => path.parse(entry.name).name).filter(validDate).sort().reverse() : [];
-  return { user: readMemoryFile(loc, 'user'), project: readMemoryFile(loc, 'project'),
+  return { soul: readMemoryFile(loc, 'soul'), user: readMemoryFile(loc, 'user'), project: readMemoryFile(loc, 'project'),
     instructions: instructions(loc).map(read), daily, dates };
 }
 
@@ -165,8 +166,12 @@ export function appendDailyMemory(loc: MemoryLocation, summary: string, facts: s
   return appendEntry(before, '[压缩前记忆落盘]', [summary, ...facts.map(f => '- ' + f), marker].filter(Boolean).join('\n'));
 }
 
-export function buildMarkdownMemoryPrefix(loc: MemoryLocation) {
-  const files = [readMemoryFile(loc, 'user'), readMemoryFile(loc, 'project')].filter(f => f.content.trim());
+export function readPersonalFiles(loc: MemoryLocation) {
+  return [readMemoryFile(loc, 'soul'), readMemoryFile(loc, 'user')];
+}
+
+export function buildMarkdownMemoryPrefix(loc: MemoryLocation, personal = readPersonalFiles(loc)) {
+  const files = [...personal, readMemoryFile(loc, 'project')].filter(f => f.content.trim());
   const refs = instructions(loc).map(file => '工作区指令文件：' + file);
   if (!files.length && !refs.length) return;
   let lines = MAX_INDEX_LINES;

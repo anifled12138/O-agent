@@ -64,7 +64,7 @@ async function fixture(onFinish: (cleanup: () => Promise<void>) => void, withTra
     await server.init();
     expect(hooks.listIds()).toContain('file-evidence:apply_patch');
   } else {
-    await kernel.mountPlugin(createWorkspaceAttributionPlugin({ store, hooks, runtimeId: kernel.runtimeId }));
+    await kernel.mountPlugin(createWorkspaceAttributionPlugin({ store, hooks }));
   }
   await mkdir(workspaceDir);
   await writeFile(join(workspaceDir, 'edit.txt'), 'old\n');

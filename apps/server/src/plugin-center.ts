@@ -316,7 +316,6 @@ export class PluginCenter {
           createWorkspaceAttributionPlugin({
             store: this.store,
             hooks,
-            runtimeId: this.kernel.runtimeId,
           }),
       });
 
@@ -542,7 +541,7 @@ export class PluginCenter {
         lifecycleState,
         requires: spec.requires ? [...spec.requires] : undefined,
         replaceable: true,
-        tools: [...spec.tools],
+        tools: lifecycleState === 'mounted' ? this.kernel.listPluginTools(spec.id) : [...spec.tools],
         configurable: spec.configurable,
         requiresConfig: spec.requiresConfig,
         configured: spec.id === 'core:vision-model' ? !!this.visionModels?.settings().selected : spec.id === 'core:web-search' ? wsPublic.configured : true,

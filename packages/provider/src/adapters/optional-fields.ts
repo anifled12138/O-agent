@@ -41,6 +41,10 @@ export async function postCompletion(config: ProviderConfig, url: string, body: 
   headers: Record<string, string>, signal?: AbortSignal, purpose?: CompletionPurpose) {
   const key = JSON.stringify([config.id, config.baseUrl.replace(/\/+$/, ''), config.model]);
   const payload = { ...body };
+  // Some proxies redact the rejected parameter. Remember only the exact effort
+  // after a successful single-variable retry, never a failed guess.
+  const effortKey = JSON.stringify([key, body.stream, body.reasoning_effort]);
+  if (unsupported.has(effortKey)) delete payload.reasoning_effort;
   for (const field of unsupported.get(key) ?? []) delete payload[field];
   for (;;) {
     try {
@@ -49,6 +53,20 @@ export async function postCompletion(config: ProviderConfig, url: string, body: 
     } catch (error) {
       if (!(error instanceof ProviderHttpError)) throw error;
       const field = rejectedHint(error, payload);
+      if (!field && config.kind === 'openai-compatible' && payload.reasoning_effort != null &&
+          error.status === 400 && !error.isContextOverflow && !error.isRateLimit) {
+        let detail;
+        try { detail = JSON.parse(error.body)?.error; } catch { throw error; }
+        if (detail?.type === 'invalid_request_error' && detail.code === 'invalid_request' &&
+            detail.param == null && detail.message === 'The model provider rejected the request') {
+          delete payload.reasoning_effort;
+          signal?.throwIfAborted();
+          const response = await fetchWithRetry(url, { method: 'POST', headers, body: JSON.stringify(payload) },
+            signal, 1);
+          unsupported.set(effortKey, new Set(['reasoning_effort']));
+          return response;
+        }
+      }
       if (!field) throw error;
       // Each distinct hint can trigger one retry. A repeated rejection propagates.
       delete payload[field];

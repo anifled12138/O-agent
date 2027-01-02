@@ -38,7 +38,7 @@ export function registerTrack3AgentPlugins(ctx: TrackPluginExtensionContext): vo
             if (!latest || latest.workspaceDir !== session.workspaceDir || latest.executionNodeId !== session.executionNodeId)
               return false;
             if (mode === 'read_only' && tool.effectClass !== 'read_only') return false;
-            if (tool.name === 'run_preset' && !await bindPresetForApproval(dir, call.arguments)) return false;
+            if (tool.name === 'run_preset' && !await bindPresetForApproval(dir, call.arguments, kernel)) return false;
             // External reads need the interactive policy path even for a read-only role.
             const external = tool.tags.includes('mcp') || tool.tier === 'L3_RELEASE';
             return policyAuthorizer({

@@ -6,6 +6,7 @@ import { chromium } from 'playwright-core';
 import { tmpdir } from 'node:os';
 import { HarnessServerApp } from '../src/app.js';
 import { clientManifest } from '../src/plugins/builtin-wallpaper-extension.js';
+import { findProjects } from '../src/project-references.js';
 import { digest, snapshot } from '../src/plugin-bundle-archive.js';
 import type { ClientExtensionListResponse, ClientExtensionTicketResponse, ClientExtensionView } from '@harness/protocol';
 
@@ -43,6 +44,24 @@ const ticket = (route = wp): Promise<ClientExtensionTicketResponse> => json(rout
 const list = (): Promise<ClientExtensionListResponse> => json('');
 const current = async () => (await list()).extensions.find(v => v.id === id)!;
 const dev = () => json<{ devDir: string; extension: ClientExtensionView }>(wp + '/fork-dev', 'POST');
+
+it('rechecks the edited draft at completion without publishing it or running untrusted code', async () => {
+  const { devDir } = await dev();
+  await json(wp + '/dev', 'PUT', { devEnabled: false });
+  const entry = path.join(devDir, 'client/entry.mjs');
+  const source = await readFile(entry, 'utf8');
+  const inspect = server.kernel.getService<(paths: string[]) => Array<{
+    run(): Promise<{ passed: boolean; summary: string }>;
+  }>>('ops.extensionChecks')!;
+  expect(inspect([path.join(dir, 'other.js')])).toEqual([]);
+  const checks = inspect([entry, entry]);
+  expect(checks).toHaveLength(1);
+  await writeFile(entry, 'export function (');
+  expect(await checks[0].run()).toMatchObject({ passed: false, summary: expect.stringContaining('syntax') });
+  await writeFile(entry, source);
+  expect((await checks[0].run()).passed).toBe(true);
+  expect((await current()).activeSource).toBe('builtin');
+});
 
 it('only diagnoses a current trusted wallpaper failure and accepts finite display states', async () => {
   const { revision, activeSource: source } = await current();
@@ -123,6 +142,16 @@ it('publishes verified archives, preserves dev bytes and restores explicit insta
   expect(await current()).toMatchObject({ activeSource: 'installed', devEnabled: false, trusted: true, hasDev: true });
   const selected = server.pluginBundleManager.getBundle(id)!;
   expect(selected.version).toBe('1.0.1');
+  const verify = server.kernel.getService<(id: string, version: string, revision: string) =>
+    Promise<{ passed: boolean }>>('ops.verifyRelease')!;
+  const { revision } = await current();
+  expect((await verify(id, selected.version, revision)).passed).toBe(false);
+  await json(wp + '/report', 'POST', { clientId: 'renderer', bootId: 'fresh', generation: 1,
+    phase: 'active', source: 'installed', attemptedRevision: revision, appliedRevision: revision });
+  expect((await verify(id, selected.version, revision)).passed).toBe(true);
+  expect(await findProjects(server.store, server.kernel.runtimeId, '壁纸', server.kernel))
+    .toContainEqual(expect.objectContaining({ pluginId: id, directory: devDir, revision, state: 'mounted' }));
+  expect((await verify(id, '1.0.0', revision)).passed).toBe(false);
   expect(digest(await snapshot(selected.sourceDir))).toBe(server.store.plugins.version(id, selected.version).digestSha256);
   const t = await ticket();
   expect(await (await server.app.request(t.entryUrl)).text()).toContain('activate(ctx)');

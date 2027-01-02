@@ -1,3 +1,5 @@
+import { safeResolveReal } from '@harness/kernel';
+import { randomUUID, createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
@@ -191,6 +193,7 @@ export function buildBootstrapMetaContracts(): CapabilityContract[] {
         properties: {
           name: { type: 'string', description: '技能短名称（英文/数字/连字符，如 paper-data-cleaner）' },
           description: { type: 'string', description: '一句话描述何时应触发该技能' },
+          expectedDigest: { type: 'string', description: '仅更新已有技能时传入 load_skill 返回的 digest，保留上一版快照' },
           instructions: { type: 'string', description: 'Markdown 格式的详细操作步骤、规范与示例' },
           scope: {
             type: 'string',
@@ -434,10 +437,32 @@ export async function executeBootstrapMetaTool(params: {
       scope === 'global'
         ? path.join(globalDataDir!, 'skills', slug)
         : path.join(session.workspaceDir, '.oagent', 'skills', slug);
-    await fs.mkdir(rootDir, { recursive: true });
-    const filePath = path.join(rootDir, 'SKILL.md');
-    const content = `---\nname: ${slug}\ndescription: ${description.replace(/\r?\n/g, ' ')}\n---\n\n${instructions}\n`;
-    await fs.writeFile(filePath, content, 'utf8');
+    const base = scope === 'global' ? globalDataDir! : session.workspaceDir;
+    const resolved = await safeResolveReal(base, path.relative(base, rootDir));
+    await fs.mkdir(resolved, { recursive: true });
+    const filePath = path.join(resolved, 'SKILL.md');
+    const content = `---\nname: ${JSON.stringify(slug)}\ndescription: ${JSON.stringify(description)}\n---\n\n${instructions}\n`;
+    const computeDigestRaw = (value: string) => createHash('sha256').update(value).digest('hex');
+    const digest = computeDigestRaw(content);
+    const temp = path.join(resolved, '.' + randomUUID());
+    const lock = await fs.open(filePath + '.lock', 'wx');
+    try {
+      await fs.writeFile(temp, content, { flag: 'wx' });
+      if (await fs.readFile(temp, 'utf8') !== content) throw Error('技能回读失败');
+      if (args.expectedDigest === undefined) {
+        await fs.link(temp, filePath);
+      } else {
+        if (!(await fs.lstat(filePath)).isFile()) throw Error('技能文件无效');
+        const previous = await fs.readFile(filePath, 'utf8');
+        if (computeDigestRaw(previous) !== args.expectedDigest) throw Error('技能已变更，请重新加载');
+        await fs.writeFile(temp + '.snapshot', previous, { flag: 'wx' });
+        await fs.rename(temp, filePath);
+      }
+    } finally {
+      await lock.close();
+      await fs.unlink(filePath + '.lock');
+      await fs.unlink(temp).catch(() => {});
+    }
 
     const displayPath =
       scope === 'workspace' ? `.oagent/skills/${slug}/SKILL.md` : filePath;
@@ -445,6 +470,7 @@ export async function executeBootstrapMetaTool(params: {
       output: {
         ok: true,
         name: slug,
+        digest,
         scope,
         path: displayPath,
         message: `技能 "${slug}" 已沉淀至 ${displayPath}，后续会话进入时会自动发现。`,

@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import { inferTurnPolicy } from '../turn-policy.js';
 import type { createCompactionBridge } from './compaction-bridge.js';
 import { assemblePrompt, measurePrompt, type ToolSelection } from './prompt-assembler.js';
 import { consumeModelTurn, RetryableRequest } from './stream-consumer.js';
@@ -17,6 +18,33 @@ export async function requestTurn(
 ) {
   const { params, budgetTracker, runRecord, transitionTo } = step;
   const { contextWindow } = params.modelClient.config;
+  const scope = params.conversationScope;
+  if (scope?.router && !scope.routed) {
+    scope.routed = true;
+    const { maxModelRequests, maxTotalTokens } = budgetTracker.budget;
+    // Preserve the last request for the answer. Do not spend a user's token cap on classification.
+    if (!maxTotalTokens && (!maxModelRequests || budgetTracker.usage.modelRequests + 1 < maxModelRequests)) {
+      let fallback: string | undefined;
+      try {
+        const eligible = scope.router.eligible?.() ?? true;
+        const result = await inferTurnPolicy(params.modelClient, conversation.effortPrompt, scope.router.skills,
+          params.signal, scope.router.context, eligible ? scope.router.prior : undefined, eligible ? scope.router.methods : undefined);
+        budgetTracker.recordModelRequest(result.usage);
+        scope.plan = result.plan;
+        if (result.review && scope.router.eligible?.()) scope.review = result.review;
+        if (result.reflection && scope.router.permit?.(result.reflection)) scope.reflection = result.reflection;
+        if (!result.plan) fallback = 'invalid_policy';
+        if (scope.plan?.skill) scope.skill = await scope.router.load(scope.plan.skill);
+      } catch {
+        params.signal?.throwIfAborted();
+        fallback = scope.plan ? 'skill_unavailable' : 'policy_unavailable';
+        if (!scope.plan) budgetTracker.usage.modelRequests++;
+      }
+      params.kernel.events.append({ taskId: params.sessionId, kind: 'run.guidance',
+        payload: { runId: runRecord.id, reason: 'turn_policy', plan: scope.plan, fallback, skillLoaded: !!scope.skill,
+          review: scope.review, reflectionEvidence: scope.reflection?.evidence } });
+    }
+  }
   let prompt = await assemblePrompt(step, conversation, selection.exposedTools, retry);
   const refresh = () => measurePrompt(step, conversation, retry);
   const overflow = prompt.inputEstimate >= contextWindow;

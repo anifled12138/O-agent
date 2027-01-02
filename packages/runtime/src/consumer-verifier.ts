@@ -1,7 +1,7 @@
 import { safeResolveReal } from '@harness/kernel';
 import { sha256Hex, type VerificationReport } from '@harness/protocol';
 import { lstat, open, realpath } from 'node:fs/promises';
-import { isAbsolute, normalize, resolve, sep } from 'node:path';
+import { isAbsolute, normalize, relative, resolve, sep } from 'node:path';
 import { discoverVerificationCommands, type SuggestedVerificationCommand } from './verify-discovery.js';
 
 export interface DeliveryAssertion {
@@ -19,7 +19,29 @@ export interface DeliveryEvidence {
   honestStatus: 'verified' | 'partially_verified' | 'failed';
 }
 
+/** Issued only by local core file tools, never from model arguments or verifier specs. */
+export interface ExternalWrite {
+  target: string;
+  canonical: string;
+  digest: string;
+  nodeId: string;
+  sessionId: string;
+  invocationId: string;
+}
+
+export async function recordExternalWrite(workspace: string, target: string, digest: string,
+  identity: Pick<ExternalWrite, 'nodeId' | 'sessionId' | 'invocationId'>): Promise<ExternalWrite | undefined> {
+  const file = resolve(workspace, target);
+  const rel = relative(workspace, file);
+  if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) return;
+  if (!/^sha256:[a-f0-9]{64}$/.test(digest)) return;
+  const canonical = await realpath(file).catch(() => undefined);
+  if (!canonical || relative(file, canonical) !== '') return;
+  return { ...identity, target, canonical, digest };
+}
+
 export interface ConsumerAcceptanceInput {
+  externalWrites?: ReadonlyMap<string, ExternalWrite>;
   workspaceDir: string;
   modifiedFiles: readonly string[];
   deletedFiles?: readonly string[];
@@ -92,20 +114,23 @@ export async function runConsumerAcceptanceChecks(input: ConsumerAcceptanceInput
   for (const target of new Set([...input.modifiedFiles, ...deleted])) {
     let kind: DeliveryAssertion['kind'] = deleted.has(target) ? 'file_deleted' : 'file_exists';
     try {
-      const path = await resolveConsumerFile(input.workspaceDir, target);
+      const receipt = !deleted.has(target) ? input.externalWrites?.get(target) : undefined;
+      const path = receipt ? resolve(input.workspaceDir, target) : await resolveConsumerFile(input.workspaceDir, target);
+      if (receipt && (receipt.target !== target || relative(path, receipt.canonical) !== '' ||
+          await realpath(path) !== receipt.canonical)) throw new Error('External delivery path changed');
       if (kind === 'file_deleted') {
         await confirmDeletion(path);
         verifiedAssertions.push({ kind, target, ok: true });
         continue;
       }
       const name = normalize(target).replace(/[\\/]$/, '');
-      const json = await readArtifact(path, /\.json$/i.test(name), input.expectedDigests?.get(target));
+      const json = await readArtifact(path, /\.json$/i.test(name), receipt?.digest ?? input.expectedDigests?.get(target));
       verifiedAssertions.push({ kind, target, ok: true });
       if (json !== undefined) {
         kind = 'json_valid';
         JSON.parse(json);
         verifiedAssertions.push({ kind, target, ok: true });
-      } else if (!hasCommand && sourceFile.test(name)) {
+      } else if ((!hasCommand || receipt) && sourceFile.test(name)) {
         unverifiedFiles.push(target);
       }
     } catch (error) {

@@ -25,6 +25,7 @@ export interface RuntimeTaskState extends TaskState {
   activeBackgroundTaskIds?: string[];
   unverifiedModifiedFiles?: string[];
   deletedFiles?: string[];
+  externalWrites?: import('./consumer-verifier.js').ExternalWrite[];
 }
 
 // Keep legacy misdecoded inbox text recognizable without rewriting the user's message.
@@ -64,7 +65,7 @@ export function applySteering(params: RunAgentParams, runId: string, stepIndex: 
     const message = '当前步骤 ' + stepIndex + '。已完成步骤或工具：' + (done.join('、') || '暂无记录')
       + '。已记录变更或产物：' + (state.artifacts.join('、') || '暂无记录') + '。';
     params.kernel.events.append({ taskId: params.sessionId, kind: 'run.guidance',
-      payload: { runId, stepIndex, reason: 'status_inquiry', message } });
+      payload: { runId, stepIndex, reason: 'status_inquiry', steeringId: item.id, message } });
     params.emit?.({ type: 'run_guidance', runId, stepIndex, reason: 'plugin', message });
     params.emit?.({ type: 'text_delta', delta: '\n\n' + message + '\n\n' });
     return false;

@@ -49,7 +49,7 @@ const note = { workspaceHash: 'ws', title: 'note', summary: 'check', payload: { 
 
 it('reports only dead local owners across active run states', () => {
   const db = new DatabaseSync(':memory:');
-  const kill = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+  const kill = vi.spyOn(process, 'kill').mockImplementation(pid => {
     if (pid === process.pid) return true;
     throw Object.assign(Error('PID probe'), { code: pid === 999999 ? 'ESRCH' : 'EPERM' });
   });

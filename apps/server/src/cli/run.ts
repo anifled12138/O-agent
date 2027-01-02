@@ -159,8 +159,9 @@ export async function turn(
 }
 
 export async function run(app: CliApp, args: Args) {
-  const task = args.flags.prompt?.trim();
   const context = await readStdin();
+  const task = args.flags.prompt?.trim() ||
+    (!context.trim() && (args.command === 'resume' || args.flags.resume) ? '继续' : undefined);
   const prompt = task && context.trim() ? task + '\n\n--- stdin ---\n' + context : task || context;
   if (!prompt.trim()) throw Error('Provide --prompt "<task>" or pipe a task on stdin');
   return turn(await openSession(app, args, prompt), prompt);

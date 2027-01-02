@@ -123,7 +123,9 @@ describe('O-Agent Real Session & Workspace E2E API', () => {
     const filesData = (await filesRes.json()) as { files: Array<{ path: string }> };
     expect(filesData.files.some((f) => f.path === 'hello.txt')).toBe(true);
 
-    // 3. Stream a real chat turn (records pre-turn workspace checkpoint!)
+    // An answer-only mock will not edit the workspace. Request real file acceptance
+    // so this rewind test exercises the delivery checkpoint, including the 409 guard.
+    server.acceptanceContract.upsertContract(session.id, { goal: '检查工作区', requiredFiles: ['hello.txt'] });
     const chatRes = await server.app.request(`/api/v2/sessions/${session.id}/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -132,6 +134,7 @@ describe('O-Agent Real Session & Workspace E2E API', () => {
     expect(chatRes.status).toBe(200);
     const sseText = await chatRes.text();
     expect(sseText).toContain('event: done');
+    expect(sseText).toContain('event: checkpoint');
 
     // External unrecorded user edit MUST be protected with HTTP 409 Conflict!
     await fs.writeFile(path.join(session.workspaceDir, 'hello.txt'), 'user-external-edit', 'utf8');

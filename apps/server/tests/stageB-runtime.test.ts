@@ -7,6 +7,10 @@ import { WebSocketServer } from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
 import { captureWorkspaceSnapshot } from '@harness/dag';
 import { HarnessServerApp } from '../src/app.js';
+import { runRealAgentTurn } from '../src/agent-runner.js';
+import { findProjects } from '../src/project-references.js';
+import { MockModelClient } from '@harness/provider';
+import { runVerificationGate } from '@harness/runtime';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -143,6 +147,35 @@ describe('Stage B: Detached Runs, Non-Destructive Fork, Subagent Plugin & Cloud-
     expect(server.store.listMessages(session.id).length).toBe(3);
   });
 
+  it('leaves plain chats virtual, materializes on first write and reuses a project without copying it', async () => {
+    const { harness } = await startRealServer({ runtimeId: 'desktop', runtimeName: 'Test', runtimeKind: 'local' });
+    const create = async (input: object) => {
+      const r = await harness.app.request('/api/v2/sessions', { method: 'POST', body: JSON.stringify(input) });
+      const { session } = await r.json() as { session: import('../src/store.js').ChatSession };
+      return session;
+    };
+    const session = await create({ lazyWorkspace: true, permissionProfile: 'workspace_auto' });
+    const turn = (write: boolean) => runRealAgentTurn({
+      session, directChat: true, kernel: harness.kernel, bootstrap: harness.bootstrap, store: harness.store,
+      hooks: harness.runtimeHooks, approvalBroker: harness.approvalBroker,
+      signal: new AbortController().signal, userContent: write ? 'write result' : 'hello', emit() {},
+      modelClient: new MockModelClient((_, index) => ({
+        content: write && !index ? '' : 'done', finishReason: write && !index ? 'tool_calls' : 'stop',
+        toolCalls: write && !index ? [{ id: 'write', name: 'write_file',
+          arguments: { path: 'result.txt', content: 'done' } }] : [],
+        model: 'mock', latencyMs: 1, usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2, cachedPromptTokens: 0 },
+      })),
+    });
+    expect((await turn(false)).run?.status).toBe('completed');
+    await expect(fs.stat(session.workspaceDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await turn(true)).run?.status).toBe('completed');
+    expect(await findProjects(harness.store, 'desktop', session.id)).toMatchObject([{ directory: session.workspaceDir }]);
+    expect(await findProjects(harness.store, 'another-node', session.id)).toEqual([]);
+    const sibling = await create({ projectSessionId: session.id });
+    expect(sibling.workspaceDir).toBe(session.workspaceDir);
+    expect(await fs.readFile(path.join(sibling.workspaceDir, 'result.txt'), 'utf8')).toBe('done');
+  });
+
   it('lets Cloud inspect and pull existing Windows Desktop sessions over WS without local push', async () => {
     const cloud = await startRealServer({
       runtimeId: 'cloud_pull_test',
@@ -187,6 +220,8 @@ describe('Stage B: Detached Runs, Non-Destructive Fork, Subagent Plugin & Cloud-
       createdAt: new Date().toISOString(),
     });
 
+    await fs.writeFile(path.join(deskSess.workspaceDir, 'local.json'), '{}');
+    desktop.harness.exportSessionBundle = async () => { throw Error('Remote control must not export files'); };
     // Cloud inspects Desktop's local sessions directly over WS tunnel!
     const listRes = await fetch(`${cloud.baseUrl}/api/v2/nodes/desktop_pull_test/sessions`);
     expect(listRes.status).toBe(200);
@@ -207,5 +242,16 @@ describe('Stage B: Detached Runs, Non-Destructive Fork, Subagent Plugin & Cloud-
     expect(pulled.messageCount).toBe(1);
     expect(pulled.session.executionNodeId).toBe('desktop_pull_test');
     expect(pulled.session.workspaceDir).toBe(deskSess.workspaceDir);
+    expect(pulled).toMatchObject({ fileCount: 0, importedToolCount: 0 });
+    await expect(fs.stat(path.join(cloud.dataDir, 'workspaces', pulled.session.id)))
+      .rejects.toMatchObject({ code: 'ENOENT' });
+    const remote = cloud.harness['buildRemoteToolExecutor'](cloud.harness.store.getSession(pulled.session.id)!);
+    const check = () => runVerificationGate({
+      runId: 'test', sessionId: pulled.session.id, attempt: 1, workspaceDir: 'unused-on-cloud',
+      mutatedPaths: ['local.json'], hasMutations: true, remote: true, verifyRemoteFiles: remote?.verifyFiles,
+    });
+    expect((await check()).status).toBe('passed');
+    await fs.writeFile(path.join(deskSess.workspaceDir, 'local.json'), '{');
+    expect((await check()).status).toBe('failed');
   });
 });

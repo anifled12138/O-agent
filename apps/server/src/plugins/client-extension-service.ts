@@ -2,9 +2,10 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import type { VerificationSpec } from '@harness/runtime';
 import type { Context } from 'hono';
 import { getMimeType } from 'hono/utils/mime';
-import { makeCoreContract } from '@harness/kernel';
+import { makeCoreContract, type Scope } from '@harness/kernel';
 import { canonicalJSON, sha256Hex, type ClientExtensionEvent, type ClientExtensionListResponse,
   type ClientExtensionStoredReport, type ClientExtensionTicketResponse, type ClientExtensionView } from '@harness/protocol';
 import type { RouteRegistrar, ServerRouteContext } from '../routes/context.js';
@@ -27,7 +28,7 @@ async function preflight(raw: Files, id: string) {
   if (typeof raw[entry] !== 'string') invalid('manifest.client.entry', 'Missing UTF-8 file ' + entry);
   if (style && typeof raw[style] !== 'string') invalid('manifest.client.style', 'Missing UTF-8 file ' + style);
   await checkModule(entry, String(raw[entry]));
-  capture(raw, id);
+  return capture(raw, id);
 }
 const base = '/api/v2/client-extensions';
 const builtin = wallpaper.manifest.id;
@@ -391,11 +392,12 @@ class Extensions {
 
   async publish(id: string, body: Record<string, unknown>) {
     const raw = await this.devFiles(id);
-    await preflight(raw, id);
-    const { manifest, info } = capture(raw, id);
+    const { manifest, info } = await preflight(raw, id);
+    const view = this.active.get(id)?.view;
+    const evidence = view && rendererEvidence(view);
+    if (view?.activeSource === 'dev' && view.revision === info.revision && evidence?.state === 'failed')
+      throw Error('当前开发版本存在客户端运行错误，请修复后再发布');
     if (manifest.client?.maintenance) {
-      const view = this.active.get(id)?.view;
-      const evidence = view && rendererEvidence(view);
       if (view?.activeSource !== 'dev' || view.revision !== info.revision || evidence?.state !== 'mounted' ||
           evidence.reports.some(r => r.repair || r.phase !== 'active' || r.appliedRevision !== info.revision))
         throw Error('发布前请修正开发副本源码并通过当前版本的浏览器验收，不能发布依赖临时修复的版本');
@@ -426,6 +428,56 @@ class Extensions {
       } else if (!versions.length) await this.manager.deleteBundle(id);
       throw e;
     }
+  }
+
+  // Derive the scope from actual writes. A draft check never grants trust or publishes.
+  checksFor(paths: readonly string[]): VerificationSpec[] {
+    const ids = new Set<string>();
+    for (const file of paths) {
+      if (!path.isAbsolute(file)) continue;
+      const rel = path.relative(this.devRootDir, file);
+      const [id, name] = rel.split(path.sep);
+      if (!name || !id || id === '..' || id.startsWith('.') || path.isAbsolute(rel)) continue;
+      ids.add(id);
+    }
+    return [...ids].map(id => ({
+      id: 'extension_draft|' + id, name: '扩展源码检查 ' + id, kind: 'custom', pauseOnUnchangedFailure: true,
+      run: () => this.run(async () => {
+        try {
+          const raw = await this.devFiles(id);
+          const { info } = await preflight(raw, id);
+          for (const file of paths) {
+            if (!path.isAbsolute(file)) continue;
+            const name = path.relative(path.join(this.devRootDir, id), file).split(path.sep).join('/');
+            if (name !== info.client.entry && /\.m?js$/i.test(name) && typeof raw[name] === 'string')
+              await checkModule(name, raw[name]);
+          }
+          const view = this.active.get(id)?.view;
+          if (view?.activeSource === 'dev' && view.enabled && view.trusted) {
+            const evidence = rendererEvidence(view);
+            if (view.revision !== info.revision || evidence.state !== 'mounted' || evidence.reports.some(r => r.repair))
+              return { passed: false, summary: evidence.error || '开发稿尚未在客户端独立生效，请检查 status 并复现交互。' };
+          }
+          return { passed: true, summary: '开发稿语法通过 ' + info.revision + '，交互行为须单独验证。' };
+        } catch (error) {
+          return { passed: false, summary: String(error).slice(0, 800) + '。请修复开发稿，勿覆盖正式版。' };
+        }
+      }),
+    }));
+  }
+
+  async verifyRelease(id: string, version: string, revision: string) {
+    const active = this.active.get(id)?.view;
+    if (!active || active.activeSource !== 'installed' || active.version !== version ||
+        active.revision !== revision) return { passed: false, summary: '当前版本与发布记录不一致' };
+    const archive = await this.resolve(id, this.state()[id]);
+    const evidence = rendererEvidence(active);
+    const passed = archive?.view.activeSource === 'installed' && archive.view.version === version &&
+      archive.view.revision === revision && archive.view.enabled && archive.view.trusted &&
+      evidence.state === 'mounted' && evidence.reports.every(r =>
+        !r.repair && r.phase === 'active' && r.appliedRevision === revision);
+    return { passed, summary: passed ? '正式版已由客户端加载 ' + revision :
+      evidence.error || '尚未确认客户端加载正式版 ' + revision + '，请检查扩展状态和客户端连接' };
   }
 
   list(): ClientExtensionListResponse {
@@ -526,6 +578,24 @@ class Extensions {
 export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
   registerUiAuthoring(ctx);
   const service = new Extensions(ctx);
+  ctx.kernel.provideService(ctx.kernel.rootScope, 'projects.extensions', () =>
+    service.run(() => service.list().extensions.flatMap(view => view.hasDev && view.devDir ? [{
+      name: view.name, directory: view.devDir, pluginId: view.id, source: view.activeSource,
+      version: view.version, revision: view.revision, state: rendererEvidence(view).state,
+    }] : [])));
+  ctx.kernel.provideService(ctx.kernel.rootScope, 'ops.extensionChecks',
+    (paths: readonly string[]) => service.checksFor(paths));
+  ctx.kernel.provideService(ctx.kernel.rootScope, 'ops.verifyRelease',
+    (id: string, version: string, revision: string) =>
+      service.run(() => service.verifyRelease(id, version, revision)));
+  ctx.kernel.provideService(ctx.kernel.rootScope, 'ops.extensionActive', (id: string) =>
+    service.run(() => {
+      const view = service.list().extensions.find(e => e.id === id);
+      if (!view?.enabled || !view.trusted || view.error) return false;
+      const { state } = rendererEvidence(view);
+      // A trusted archive can still be waiting for its first renderer report.
+      return state === 'suspended' ? null : state === 'mounted';
+    }));
   const plan = extensionPlanner(ctx);
   app.post(base + '/:id/repair', async c => {
     const body = await input(c).catch(() => null);
@@ -567,8 +637,9 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
 
   // Expose native Agent tool so O-Agent can fork, scaffold, edit, verify live browser reports, and publish
   // Open Client Extensions directly without needing the desktop HTTP Bearer token.
-  ctx.kernel.registerScopedCapability(
-    ctx.kernel.rootScope,
+  ctx.kernel.provideService(ctx.kernel.rootScope, 'extensions.registerTool', (scope: Scope) =>
+    ctx.kernel.registerScopedCapability(
+    scope,
     makeCoreContract({
       pluginId: 'core:client-extensions',
       id: 'core.manage_client_extension',
@@ -615,6 +686,8 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
       const id = typeof args.id === 'string' ? args.id.trim() : '';
       return service.run(async () => {
         if (!actions.includes(action)) invalid('action', 'Unknown action', actions);
+        if (args.maintenance !== undefined && action !== 'scaffold')
+          invalid('maintenance', 'Only scaffold accepts maintenance. Edit client.maintenance in the development manifest.');
         if (args.dryRun && !['scaffold', 'fork_dev', 'publish_dev'].includes(action))
           invalid('action', 'dryRun supports authoring only', ['scaffold', 'fork_dev', 'publish_dev']);
         if (action !== 'scaffold' && (args.files !== undefined || args.manifest !== undefined))
@@ -662,5 +735,5 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
         throw new Error(JSON.stringify(output), { cause: error });
       });
     },
-  );
+  ));
 };

@@ -85,6 +85,12 @@ describe('Composer Defaults & Appearance Wallpaper Service', () => {
     const sampleVideoBytes = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ');
     const videoPath = path.join(libraryDir, 'your-name.mp4');
     await writeFile(videoPath, sampleVideoBytes);
+    for (const [id, metadata] of [['1234567', '\uFEFF{"title":" 雨夜窗台 ","type":"Scene"}'], ['7654321', '{']]) {
+      const project = path.join(libraryDir, id);
+      await mkdir(project);
+      await writeFile(path.join(project, 'project.json'), metadata);
+      await writeFile(path.join(project, 'preview.jpg'), sampleVideoBytes);
+    }
 
     // Create persistent custom CSS in data/themes/
     const themesDir = path.join(dataDir, 'themes');
@@ -187,6 +193,10 @@ describe('Composer Defaults & Appearance Wallpaper Service', () => {
     const lib = (await libRes.json()) as { items: Array<{ name: string; source: string }> };
     expect(lib.items.some((i) => i.name === 'your-name.mp4' && i.source === 'library')).toBe(true);
     expect(lib.items.some((i) => i.name === 'tiny.png' && i.source === 'uploaded')).toBe(true);
+    expect(lib.items.filter(i => i.name === 'preview.jpg')).toHaveLength(2);
+    expect(lib.items).toContainEqual(expect.objectContaining({
+      name: 'preview.jpg', projectTitle: '雨夜窗台', projectType: 'scene',
+    }));
 
     // Verify custom CSS endpoint
     const cssRes = await app1.app.request('/api/v2/appearance/custom-css', { headers: authHeaders });

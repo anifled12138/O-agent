@@ -99,7 +99,22 @@ export abstract class ServerBootstrap {
       this.kernel,
       this.getDefaultWorkspacesRoot(),
       {
-        listSessions: () => this.store.listSessions(),
+        listSessions: () => this.store.listSessions().filter(s => s.executionNodeId === this.config.runtimeId)
+          .map(({ id, title, updatedAt, status, messageCount, planSteps }) =>
+            ({ id, title, updatedAt, status, messageCount, planSteps: planSteps.map(({ id }) => ({ id })) })),
+        sessionContext: sid => this.runManager.withIdleSession(sid, async () => {
+          const session = this.store.getSession(sid);
+          if (!session || session.executionNodeId !== this.config.runtimeId || session.activeBranchId ||
+              this.store.runtime.getActiveLease(sid) || this.store.async.listRunningTasks(sid).length)
+            throw new Error('源设备会话不可用或仍在运行');
+          this.store.runtime.assertReconciled(sid);
+          this.store.workspace.assertNoRewrite(sid);
+          return {
+            id: sid, title: session.title, workspaceDir: session.workspaceDir, summary: session.compactedSummary,
+            messages: this.store.listMessages(sid).filter(m => m.role === 'user' || m.role === 'assistant')
+              .map(({ role, content, createdAt }) => ({ role, content, createdAt })),
+          };
+        }),
         exportSession: (sid) => this.exportSessionBundle(sid),
       },
     );
@@ -191,7 +206,7 @@ export abstract class ServerBootstrap {
       this.store,
       this.runManager,
     );
-    this.crystallizer = new TraceCrystallizerManager(this.store, this.asyncCoordinator);
+    this.crystallizer = new TraceCrystallizerManager(this.store, this.asyncCoordinator, this.kernel);
     this.acceptanceContract = new AcceptanceContractManager(this.store);
     const pluginsRootDir =
       this.config.dataDir === ':memory:'
@@ -371,6 +386,11 @@ export abstract class ServerBootstrap {
   }
 
   getDefaultWorkspacesRoot(): string {
+    const configured = process.env.HARNESS_WORKSPACES_DIR?.trim();
+    if (configured && this.config.dataDir !== ':memory:') {
+      if (!path.isAbsolute(configured)) throw new Error('HARNESS_WORKSPACES_DIR 需要绝对路径');
+      return path.resolve(configured);
+    }
     return this.config.dataDir === ':memory:'
       ? path.join(os.tmpdir(), 'o-agent-workspaces')
       : path.join(this.config.dataDir, 'workspaces');

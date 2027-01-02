@@ -20,6 +20,7 @@ export function registerTrack8UiPlugins(ctx: TrackPluginExtensionContext): void 
       id,
       name: '动态 UI 插件宿主',
       setup(kernel, scope) {
+        kernel.getService<(owner: typeof scope) => void>('extensions.registerTool')?.(scope);
         const files = {
           type: 'object' as const,
           description: '相对 POSIX 路径到 UTF-8 字符串的映射。单文件最大 512 KiB，含清单总计最大 2 MiB。',

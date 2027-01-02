@@ -4,7 +4,7 @@ import type { ReasoningStage, ReasoningStageDecision, RunBudgetUsage } from '@ha
 
 // Token estimates are approximate. Do not assume a cache hit on the next request.
 export function requestBudget(config: ProviderConfig, usage: RunBudgetUsage, input: number, taskLimit?: number,
-  task?: { prompt: string; retry: boolean; stage?: ReasoningStage }) {
+  task?: { prompt: string; retry: boolean; depth?: "low" | "medium" | "high"; stage?: ReasoningStage }) {
   const remaining = config.contextWindow - input;
   const taskRemaining = taskLimit === undefined ? Infinity : taskLimit - usage.totalTokens - input;
   if (taskRemaining < 1) {
@@ -28,7 +28,7 @@ export function requestBudget(config: ProviderConfig, usage: RunBudgetUsage, inp
   return { maxTokens, needsCompaction, decision } as const;
 }
 
-function chooseReasoning(config: ProviderConfig, task: {prompt: string; retry: boolean; stage?: ReasoningStage},
+function chooseReasoning(config: ProviderConfig, task: {prompt: string; retry: boolean; depth?: "low" | "medium" | "high"; stage?: ReasoningStage},
   usage: RunBudgetUsage, tight: boolean): ReasoningStageDecision | undefined {
   const recommendation = recommendReasoningEffort({
     ...task, limits: config.limits, tight, steps: usage.steps, consecutiveFailures: usage.consecutiveFailures,
@@ -46,9 +46,15 @@ export function recommendReasoningEffort(params: {
   steps?: number;
   tight?: boolean;
   limits?: ModelLimits;
+  depth?: "low" | "medium" | "high";
   stage?: ReasoningStage;
 }) {
   const { retry, consecutiveFailures, steps, tight, limits } = params;
+  if (params.depth && !tight && !retry && !consecutiveFailures) {
+    const effort = resolveAutoEffort(limits, params.depth);
+    const stage: ReasoningStage = params.stage ?? (params.depth === 'low' ? 'trivial' : 'plan');
+    return effort ? { stage, level: params.depth, effort, reason: 'AI ' + params.depth } : undefined;
+  }
   const text = params.prompt.trim();
   const complex = text.length >= 600 || /重构|架构|多步|证明|迁移|\b(refactor|architecture|prove|migration)\b/i.test(text);
   const stage: ReasoningStage = retry ? 'verify' :

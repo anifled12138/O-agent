@@ -155,7 +155,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: ServerRouteContext): voi
     } catch {
       // Project discovery is also available before the first provider is configured.
     }
-    const workspaceCtx = await loadWorkspaceProjectContext(session.workspaceDir, ctx.config.dataDir, { contextWindow });
+    const workspaceCtx = await loadWorkspaceProjectContext(session.workspaceDir, ctx.config.dataDir, { contextWindow, bundles: ctx.pluginBundleManager.listBundles() });
     return c.json(workspaceCtx);
   });
 }

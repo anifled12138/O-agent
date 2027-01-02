@@ -26,13 +26,13 @@ async function samePath(a: string, b: string): Promise<boolean> {
   return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
-async function files(root: string, rel = '', skipManifest = false): Promise<FileInfo[]> {
+export async function files(root: string, rel = '', skipManifest = false, omit?: ReadonlySet<string>): Promise<FileInfo[]> {
   const dir = path.join(root, rel);
   if (!(await fs.lstat(dir)).isDirectory()) throw new Error('Expected directory');
   const result: FileInfo[] = [];
   for (const name of (await fs.readdir(dir)).sort()) {
     const leaf = rel ? rel + '/' + name : name;
-    if (skipManifest && leaf === 'manifest.json') continue;
+    if ((skipManifest && leaf === 'manifest.json') || omit?.has(leaf)) continue;
     const abs = path.join(root, leaf);
     const stat = await fs.lstat(abs);
     if (stat.isDirectory()) result.push(...await files(root, leaf));

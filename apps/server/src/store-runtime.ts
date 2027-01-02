@@ -1,3 +1,6 @@
+import type { LearnedMethod } from '@harness/runtime';
+import { placeTools } from './message-timeline.js';
+import type { StoredMessage } from './store-sessions.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { DagStore } from './store-dag.js';
 import { BUDGET_EXHAUSTION_REASONS } from '@harness/protocol';
@@ -70,7 +73,16 @@ export class RuntimeStore implements RuntimePersistencePort {
         completed_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_runs_session_created ON runs(session_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_runs_workspace_completed ON runs(workspace_dir, completed_at);
       CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
+
+      CREATE TABLE IF NOT EXISTS reflection_methods (
+        workspace TEXT NOT NULL, family TEXT NOT NULL, source TEXT NOT NULL, revision TEXT NOT NULL,
+        method TEXT NOT NULL, PRIMARY KEY(workspace,family)
+      );
+      CREATE TRIGGER IF NOT EXISTS reflection_cleanup AFTER DELETE ON runs BEGIN
+        DELETE FROM reflection_methods WHERE source=OLD.id OR revision=OLD.id;
+      END;
 
       CREATE TABLE IF NOT EXISTS turns (
         id TEXT PRIMARY KEY,
@@ -152,6 +164,10 @@ export class RuntimeStore implements RuntimePersistencePort {
     this.ensureColumn('turns', 'step_id', 'TEXT');
     this.ensureColumn('turns', 'branch_id', 'TEXT');
     this.ensureColumn('turns', 'superseded_by', 'TEXT');
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS reflection_forget_turn AFTER UPDATE OF superseded_by ON turns
+      WHEN NEW.superseded_by IS NOT NULL BEGIN
+        DELETE FROM reflection_methods WHERE source=NEW.run_id OR revision=NEW.run_id;
+      END`);
     // SQLite implicitly appends rowid to secondary indexes. A reverse range scan
     // supplies rowid DESC within a session (implicit rowid cannot be named in DDL).
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_turns_visible_checkpoint ON turns(session_id)
@@ -223,6 +239,56 @@ export class RuntimeStore implements RuntimePersistencePort {
       .prepare('SELECT * FROM runs WHERE session_id = ? ORDER BY rowid DESC LIMIT ?')
       .all(sessionId, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapRun(r));
+  }
+
+  // A single predecessor is the unit of comparison. Do not replay the whole project history.
+  reflectionMethods(workspace: string) {
+    return this.db.prepare(`SELECT m.* FROM reflection_methods m
+      JOIN runs r ON r.id=m.source JOIN runs v ON v.id=m.revision
+      JOIN sessions s ON r.session_id=s.id JOIN sessions t ON v.session_id=t.id
+      WHERE m.workspace=? AND s.workspace_dir=m.workspace AND t.workspace_dir=m.workspace
+        AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id IN (m.source,m.revision) AND superseded_by IS NOT NULL)
+      ORDER BY v.completed_at DESC, m.family`).all(workspace)
+      .map(row => ({ source: String(row.source), revision: String(row.revision), family: String(row.family),
+        method: JSON.parse(String(row.method)) as LearnedMethod }));
+  }
+
+  // Compare-and-swap so an older parallel turn cannot retire a newer observation.
+  recordMethod(workspace: string, runId: string, learned?: LearnedMethod,
+    previous?: { revision: string; family: string; method: LearnedMethod }) {
+    if (!learned && !previous) return;
+    const family = previous?.family ?? JSON.stringify([learned!.skill, learned!.tools.at(-1)]);
+    if (previous && !learned) {
+      return this.db.prepare('DELETE FROM reflection_methods WHERE workspace=? AND family=? AND revision=? RETURNING revision')
+        .get(workspace, family, previous.revision) ? 'dropped' : 'stale';
+    }
+    const method = JSON.stringify(previous ? { ...previous.method, reuse: learned!.sample } : learned);
+    const row = previous
+      ? this.db.prepare(`UPDATE reflection_methods SET revision=?,method=?
+          WHERE workspace=? AND family=? AND revision=? RETURNING method`)
+        .get(runId, method, workspace, family, previous.revision)
+      : this.db.prepare(`INSERT INTO reflection_methods VALUES(?,?,?,?,?)
+          ON CONFLICT(workspace,family) DO NOTHING RETURNING method`).get(workspace, family, runId, runId, method);
+    if (!row) return previous ? 'stale' : 'unchanged';
+    if (row.method !== method) throw new Error('Reflection readback mismatch');
+    return previous ? 'kept' : 'candidate';
+  }
+
+  reflectionCalls(runId: string) {
+    return this.db.prepare(`SELECT tool_name AS toolName, status, args_digest AS argsDigest, turn_id AS turnId,
+      CASE WHEN json_valid(args_json) THEN json_extract(args_json, '$.name') END AS resourceName
+      FROM tool_invocations WHERE run_id=? AND (branch_id IS NULL OR branch_id='main') ORDER BY rowid`)
+      .all(runId) as unknown as (Pick<ToolInvocationRecord, 'toolName' | 'status' | 'argsDigest' | 'turnId'> & { resourceName?: unknown })[];
+  }
+
+  previousExecution(workspaceDir: string, sessionId: string, privacySince: string) {
+    const row = this.db.prepare(`SELECT r.id, r.status FROM runs r JOIN sessions s ON s.id=r.session_id
+      WHERE r.workspace_dir=? AND s.workspace_dir=? AND r.created_at>=? AND r.parent_run_id IS NULL
+      AND r.completed_at IS NOT NULL AND r.status IN ('completed','failed','budget_exhausted')
+      AND EXISTS (SELECT 1 FROM tool_invocations t WHERE t.run_id=r.id)
+      ORDER BY (r.session_id=?) DESC, r.completed_at DESC, r.rowid DESC LIMIT 1`)
+      .get(workspaceDir, workspaceDir, privacySince, sessionId);
+    return row && { id: String(row.id), status: String(row.status) };
   }
 
   getLatestRun(sessionId: string): RunRecord | undefined {
@@ -330,6 +396,30 @@ export class RuntimeStore implements RuntimePersistencePort {
       )
       .run(markerId, sessionId, branchId);
     return Number(res.changes ?? 0);
+  }
+
+  placeMessageTools(message: StoredMessage, runId: string) {
+    placeTools(this.db, message, runId);
+  }
+
+  restoreMessageTools(sessionId: string, messages: StoredMessage[]) {
+    const legacy = new Map(messages.filter(m => m.role === 'assistant' && m.toolCalls.length &&
+      !m.toolCalls[0].position).map(m => [m.id, m]));
+    const byId = new Map(messages.map(m => [m.id, m]));
+    for (const row of this.db.prepare(`SELECT DISTINCT r.final_message_id FROM turns t
+        JOIN runs r ON r.id=t.run_id WHERE t.session_id=? AND t.role='steering' AND r.session_id=?`)
+      .iterate(sessionId, sessionId)) {
+      const answer = byId.get(String(row.final_message_id));
+      if (answer?.role === 'assistant') legacy.set(answer.id, answer);
+    }
+    for (const row of this.db.prepare('SELECT id, status, final_message_id FROM runs WHERE session_id=? AND final_message_id IS NOT NULL')
+      .iterate(sessionId)) {
+      const answer = byId.get(String(row.final_message_id));
+      if (answer?.role === 'assistant' && ['interrupted', 'budget_exhausted', 'failed'].includes(String(row.status)))
+        answer.runStatus = String(row.status);
+      const message = legacy.get(String(row.final_message_id));
+      if (message) this.placeMessageTools(message, String(row.id));
+    }
   }
 
   listTurnsByRun(runId: string): TurnRecord[] {

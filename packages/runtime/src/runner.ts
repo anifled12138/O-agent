@@ -66,6 +66,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
     journal.hasMutations = journal.mutatedPaths.length > 0;
   }
   const textSegments: string[] = [];
+  let hasFinalReply = false;
   let planNudges = 0;
   let continuing = false;
   const fragments = new Set<string>();
@@ -256,6 +257,7 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
             budgetTracker.recordStep({ allToolsFailed: false, madeProgress: false });
             continue;
           }
+          hasFinalReply = Boolean(answer?.trim());
           await verification.verify(stepIndex, currentStepId, conversation.messages, response, answer);
           continue;
         }
@@ -276,9 +278,10 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
         await reviewBatch(step, journal, conversation.messages, assistantTurn.id, batchHooks, batch);
         injectSteering(ctx, stepIndex, conversation);
         // Crash recovery can mark a running row interrupted without re-entering this loop.
-        if (params.persistence && taskState.plan?.length) {
+        if (params.persistence) {
           runRecord.updatedAt = new Date().toISOString();
-          persistState(true);
+          runRecord.usage = { ...budgetTracker.usage };
+          persistState(Boolean(taskState.plan?.length || taskState.unverifiedModifiedFiles?.length));
         }
       } finally {
         try {
@@ -322,15 +325,21 @@ export async function runAgentRuntime(params: RunAgentParams): Promise<RunAgentR
   } else if (runRecord.status === 'interrupted') {
     finalText = [combinedText, '任务已中断：' + runRecord.stopReason].filter(Boolean).join('\n\n');
   } else if (runRecord.status === 'needs_reconciliation') {
-    finalText = '任务已暂停。' + runRecord.stopReason;
+    finalText = [combinedText, '任务已暂停。' + runRecord.stopReason].filter(Boolean).join('\n\n');
   } else if (runRecord.status === 'cancelled') {
     finalText = `${combinedText ? `${combinedText}\n\n` : ''}_（已由用户手动停止生成）_`;
   } else if (runRecord.status === 'failed') {
     finalText = `${combinedText ? `${combinedText}\n\n` : ''}> ❌ 任务未通过完成检查（状态：\`failed\`）：${
       runRecord.stopReason ?? '执行或验证失败'
     }`;
-  } else if (!finalText) {
-    finalText = '已完成上述操作。';
+  } else if (runRecord.status === 'completed' && !hasFinalReply) {
+    // Never promote a progress paragraph or an empty provider response into a delivery claim.
+    const report = verification.lastReport;
+    const done = invocations.filter(call => call.status === 'done').length;
+    const counts = invocations.length ? `工具执行成功 ${done}/${invocations.length} 次。` : '';
+    const evidence = report?.status === 'passed' && report.checks.length
+      ? `验收检查通过 ${report.checks.length} 项。` : '没有可确认交付的验收结果。';
+    finalText = [combinedText, '本轮未生成最终答复。' + counts + evidence].filter(Boolean).join('\n\n');
   }
 
   const usage: ModelUsage = {

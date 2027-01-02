@@ -20,6 +20,7 @@ export type RuntimeEvent =
   | { type: 'context_usage'; runId: string; promptTokens: number; contextWindow: number }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
+  | { type: 'stream_rewind'; text: number; reasoning: number }
   | { type: 'tool_output_delta'; toolCallId: string; toolName: string; stream: 'stdout' | 'stderr'; chunk: string }
   | { type: 'tool_start'; invocation: ToolInvocationRecord }
   | { type: 'tool_result'; invocation: ToolInvocationRecord; output?: unknown }
@@ -69,8 +70,9 @@ export interface RunAgentParams {
   onSteeringConsumed?: (item: SteeringMessage) => unknown;
   steeringQueue?: SteeringQueue;
   hooks?: RuntimeHookRegistry;
+  conversationScope?: import('../conversation-scope.js').ConversationScope;
   verifiers?: VerificationSpec[];
-  additionalChecks?: () => VerificationSpec[];
+  additionalChecks?: (paths: readonly string[]) => VerificationSpec[];
   // A transient observation is included in the next request only, never in durable turns.
   observeTools?: (tools: ReadonlySet<string>) => Promise<ChatMessage | undefined>;
   maxVerificationAttempts?: number;
@@ -95,6 +97,7 @@ export interface RunAgentParams {
     },
   ) => Promise<RuntimeToolExecResult>;
   isWorkspaceLocal?: boolean;
+  verifyRemoteFiles?: typeof import('../consumer-verifier.js').runConsumerAcceptanceChecks;
   allowOutsideWorkspace?: boolean | (() => boolean);
   signal?: AbortSignal;
   emit?: (event: RuntimeEvent) => void;

@@ -4,6 +4,7 @@ import type { EventEnvelope } from './events.js';
 
 export interface RuntimeNodeInfo {
   sessionTransfer?: boolean;
+  sessionContext?: boolean;
   nodeId: string;
   name: string;
   kind: 'cloud' | 'local';
@@ -72,6 +73,19 @@ export type WsControlMessage =
   | {
       type: 'remote.list_sessions';
       requestId: string;
+    }
+  | {
+      type: 'remote.verify_files';
+      requestId: string;
+      workspaceDir: string;
+      modifiedFiles: string[];
+      deletedFiles: string[];
+      expectedDigests: [string, string][];
+    }
+  | {
+      type: 'remote.session_context';
+      requestId: string;
+      sessionId: string;
     }
   | {
       type: 'remote.export_session';

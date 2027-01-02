@@ -141,6 +141,8 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             type: 'object',
             properties: {
               command: { type: 'string', description: '要执行的命令字符串' },
+              purpose: { type: 'string', enum: ['explore', 'verify'],
+                description: '仅可选的只读信息探查标 explore。任务交付、修改和验证命令均按 verify 处理。' },
               runInBackground: { type: 'boolean' },
               isDaemon: { type: 'boolean' },
               timeoutMs: {

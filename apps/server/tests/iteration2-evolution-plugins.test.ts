@@ -427,28 +427,6 @@ describe('Iteration 2: Pluggable MVCC Branch Staging & Zero-Resident-Token Failu
     const cardAfter3 = server.store.evolution.getImmunityCard(cards1[0].id)!;
     expect(cardAfter3.hits).toBeGreaterThanOrEqual(1);
 
-    // Counterexample decay: repeated failures right after immunity hint injection degrade card to `deprecated`
-    const decayModel = new MockModelClient((_req, idx) => {
-      if (idx < 3) {
-        return {
-          content: '继续撞错测试反例衰减',
-          toolCalls: [{ id: `tc_decay_${idx}`, name: 'read_file', arguments: { path: 'missing_target.txt' } }],
-          usage,
-          finishReason: 'tool_calls',
-          model: 'mock',
-          latencyMs: 1,
-        };
-      }
-      return {
-        content: '停止尝试',
-        toolCalls: [],
-        usage,
-        finishReason: 'stop',
-        model: 'mock',
-        latencyMs: 1,
-      };
-    });
-
     // Two distinct post-injection counterexample runs confirm recurrence and suspend the card.
     for (const promptText of ['触发反例验证免疫卡片衰减 1', '触发反例验证免疫卡片衰减 2']) {
       const turnDecayModel = new MockModelClient((_req, idx) => {

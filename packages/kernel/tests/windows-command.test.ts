@@ -1,4 +1,23 @@
 import { expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildWindowsShellCommand } from '../src/windows-command.js';
+
+it.runIf(process.platform === 'win32')('round-trips UTF-8 through the agent shell without overriding explicit byte reads', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'oa-encoding-'));
+  try {
+    const text = '// 工坊壁纸\nconst title = "星河 🌌";\n';
+    writeFileSync(join(cwd, 'source.mjs'), text);
+    const { file, args } = buildWindowsShellCommand(
+      '$src=Get-Content source.mjs -Raw; [IO.File]::WriteAllText("copy.mjs",$src); ' +
+      '(Get-Content source.mjs -Encoding Byte -Raw).Length');
+    const output = execFileSync(file, args, { cwd, windowsHide: true, encoding: 'utf8' });
+    expect(Number(output.trim())).toBe(Buffer.byteLength(text));
+    expect(readFileSync(join(cwd, 'copy.mjs'), 'utf8')).toBe(text);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
 import { commandRecoveryHint, createCommandOutputDecoder, decodeCommandOutput, normalizeExitCode } from '../src/windows-command.js';
 
 it.each(['&&', '||'])('requires parser evidence for %s', operator => {

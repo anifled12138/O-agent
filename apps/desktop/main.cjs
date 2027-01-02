@@ -61,6 +61,12 @@ function openWorkbench() {
 }
 
 function getDataDir() {
+  const configured = process.env.HARNESS_DATA_DIR?.trim();
+  if (!smoke && configured) {
+    if (!path.isAbsolute(configured)) throw new Error('HARNESS_DATA_DIR 需要绝对路径');
+    if (fs.existsSync(path.join(configured, '.copy-incomplete'))) throw Error('数据复制未完成，请使用原目录');
+    return path.resolve(configured);
+  }
   return path.join(app.getPath('userData'), 'data');
 }
 

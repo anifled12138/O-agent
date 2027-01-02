@@ -237,6 +237,22 @@ describe('OpenAI Responses', () => {
     expect(requests.at(-1)?.body).not.toHaveProperty('prompt_cache_key');
   });
 
+  it('learns only the rejected proxy effort after a successful retry', async () => {
+    const { client, requests } = await serve((res, req) => {
+      if (req.body.reasoning_effort !== 'medium') return json(res, chat);
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'invalid_request',
+        message: 'The model provider rejected the request', param: null } }));
+    });
+    for (const effort of ['medium', 'medium', 'high'] as const) {
+      await client({ kind: 'openai-compatible', model: 'opaque-proxy',
+        limits: { reasoning: true, efforts: ['medium', 'high'] }, effort }).complete(input);
+    }
+    expect(requests.map(r => r.body.reasoning_effort)).toEqual(['medium', undefined, undefined, 'high']);
+    const { reasoning_effort, ...rest } = requests[0].body;
+    expect(requests[1].body).toEqual(rest);
+  });
+
   it('omits prompt_cache_key on openai-compatible/deepseek and strips rejected optional fields on HTTP 400', async () => {
     const { client, requests } = await serve((res, req) => {
       if ('prompt_cache_key' in req.body) {
@@ -739,7 +755,7 @@ describe('Capability probes', () => {
 describe('optional hint negotiation', () => {
   it.each(['prompt_cache_key', 'reasoning_effort', 'reasoning', 'thinking', 'stream_options',
     'parallel_tool_calls', 'verbosity'])('removes only %s and isolates all cache dimensions', async field => {
-    const { requests, client } = await serve((res, req, count) => count === 1
+    const { requests, client } = await serve((res, _req, count) => count === 1
       ? json(res, { error: { message: "Unsupported parameter: '" + field + "'" } }, 400)
       : json(res, chat));
     const config = client().config;
@@ -768,7 +784,7 @@ describe('optional hint negotiation', () => {
     { message: 'Invalid schema', param: 'tools' },
     { param: 'temperature' },
   ])('does not retry or poison capabilities for %j', async error => {
-    const { requests, client } = await serve((res, req, count) => count === 1
+    const { requests, client } = await serve((res, _req, count) => count === 1
       ? json(res, { error }, 400) : json(res, chat));
     const request = { ...input, promptCacheKey: 'test' };
     await expect(client().complete(request)).rejects.toThrow('HTTP 400');

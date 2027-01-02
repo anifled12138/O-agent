@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { applies, policyTags, probe, type Policy } from './interaction-policy.js';
 import { newId, type EvolutionInboxItem, type MemoryRecord, type MemoryCard, type MemoryLink,
   type MemoryDetail, type RecallMemoryRequest, type RecallMemoryResult } from '@harness/protocol';
 import { decayReason, memoryQueryTerms, parseRecallRequest, redactMemory,
@@ -12,6 +13,7 @@ import type { ExperienceNote } from './store.js';
 
 export type StoredMemory = MemoryRecord & MemoryCard & {
   version: number;
+  inference?: { model: string; messageIds: string[]; quoteDigests: string[]; policy?: Policy };
   needsReverification?: boolean;
   evidenceFiles?: string[];
   lastHitAt?: string;
@@ -116,6 +118,11 @@ export class MemoryStore {
       CREATE TABLE IF NOT EXISTS memory_versions (
         memory_id TEXT REFERENCES memories(id) ON DELETE CASCADE,
         version INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(memory_id,version)
+      );
+      CREATE TABLE IF NOT EXISTS interaction_feedback (
+        memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL, version INTEGER NOT NULL,
+        PRIMARY KEY(memory_id,run_id)
       );
       CREATE TABLE IF NOT EXISTS evolution_inbox (
         id TEXT PRIMARY KEY, data TEXT NOT NULL,
@@ -439,12 +446,69 @@ export class MemoryStore {
     return this.insert(draft, approved);
   }
 
-  private insert(draft: Draft, approved?: EvolutionInboxItem, legacy?: ExperienceNote) {
+  learnInteraction(topic: string, advice: string, sourceSessionId: string, sourceRunId: string,
+    inference: NonNullable<StoredMemory['inference']>) {
+    return this.insert({ scope: 'user', kind: 'preference', subject: 'user', predicate: 'inferred.' + topic,
+      title: '推测 / ' + topic, content: advice, sourceSessionId, sourceRunId, pinned: false,
+      tags: policyTags(inference.policy) }, undefined, undefined, inference);
+  }
+
+  // Read-only candidate generation. Retrieval alone does not prove usefulness.
+  interactionCandidates(query: string) {
+    const words = memoryQueryTerms(query);
+    if (!words.length) return [];
+    const now = Date.now();
+    const active = effectiveAt(new Date(now).toISOString());
+    return candidates(this.db, query, words, {
+      sql: "scope='user' AND kind='preference' AND json_extract(data,'$.inference') IS NOT NULL AND " + active.sql,
+      args: active.args,
+    }).map(row => row.card).filter(card => {
+      const policy = card.inference?.policy;
+      return policy && this.effective(card, now).enabled && applies(policy.active, query) &&
+        !this.interactionNegatives(card.id).some(text => text.trim() === query.trim());
+    });
+  }
+
+  interactionTopic(topic: string) {
+    return this.db.prepare(`SELECT data,needs_reverification FROM memories WHERE scope='user'
+      AND kind='preference' AND subject='user' AND predicate=? AND status='active'`)
+      .all('inferred.' + topic).map(decodeCard);
+  }
+
+  interactionNegatives(id: string) {
+    return this.db.prepare(`SELECT r.user_prompt FROM interaction_feedback f JOIN runs r ON r.id=f.run_id
+      WHERE f.memory_id=?`).all(id).map(row => String(row.user_prompt));
+  }
+
+  rejectInteraction(card: StoredMemory, runId: string, query: string) {
+    const policy = card.inference?.policy;
+    if (!policy || !applies(policy.active, query)) return;
+    this.transaction(() => {
+      const result = this.db.prepare('INSERT OR IGNORE INTO interaction_feedback VALUES(?,?,?)')
+        .run(card.id, runId, card.version);
+      if (!result.changes) return;
+      const next = probe(policy, [], [query]);
+      if (next !== policy) this.updateInteractionPolicy(card, next);
+      else this.counterexample(card);
+    });
+  }
+
+  updateInteractionPolicy(card: StoredMemory, policy: Policy) {
+    if (!card.inference || card.source !== 'auto_distilled' || card.status !== 'active')
+      throw new MemoryInputError('只能调整生效中的推测');
+    return this.revise({ ...card, pinned: false, tags: policyTags(policy),
+      inference: { ...card.inference, policy }, version: card.version + 1, updatedAt: new Date().toISOString() });
+  }
+
+  private insert(draft: Draft, approved?: EvolutionInboxItem, legacy?: ExperienceNote,
+    inference?: StoredMemory['inference']) {
     const now = new Date().toISOString();
     const record = normalize({
-      ...draft, id: draft.id ?? newId('mem'), source: approved ? 'auto_distilled' : 'manual',
+      ...draft, ...(inference && { inference }), id: draft.id ?? newId('mem'),
+      source: approved || inference ? 'auto_distilled' : 'manual',
       tags: draft.tags ?? [], enabled: draft.enabled ?? true,
-      confidence: draft.confidence ?? (approved ? Math.max(0.8, approved.confidence) : 1),
+      // A repeated signal is still a hypothesis. Do not assign manual certainty.
+      confidence: draft.confidence ?? (inference ? 0.5 : approved ? Math.max(0.8, approved.confidence) : 1),
       version: 1, hits: 0, createdAt: legacy ? timestamp(legacy.createdAt) : now,
       updatedAt: legacy ? timestamp(legacy.updatedAt) : now,
     });
@@ -455,6 +519,16 @@ export class MemoryStore {
 
   edit(record: StoredMemory, changes: Changes) {
     const revised = { ...record, ...changes };
+    // A user edit takes ownership. It must no longer be retired by model feedback.
+    if (record.inference && ((changes.pinned === true && !record.pinned) ||
+        (changes.content !== undefined && changes.content !== record.content) ||
+        (changes.title !== undefined && changes.title !== record.title))) {
+      revised.source = 'manual';
+      revised.pinned = changes.pinned ?? true;
+      delete revised.inference;
+      revised.tags = changes.tags ?? [];
+      revised.title = revised.title.replace(/^推测 \/ /, '');
+    }
     if (record.supersededBy && revised.status !== 'archived') throw new MemoryInputError('已替代的记忆不能重新激活');
     if (changes.title && record.subject === record.title && changes.subject === undefined) revised.subject = changes.title;
     if (changes.content && changes.summary === undefined) revised.summary = redactMemory(changes.content);
@@ -542,6 +616,29 @@ export class MemoryStore {
     });
   }
 
+  personalPreferences(predicate: string) {
+    return this.db.prepare(`SELECT data,needs_reverification FROM memories
+      WHERE scope='user' AND kind='preference' AND subject='user' AND predicate=?
+        AND EXISTS (SELECT 1 FROM json_each(data,'$.tags') WHERE value='direct-chat')`)
+      .all(predicate).map(decodeCard);
+  }
+
+  forgetPersonalPreferences(predicate: string) {
+    this.transaction(() => {
+      const ids = this.personalPreferences(predicate).map(c => c.id);
+      if (!ids.length) return;
+      this.purge(ids);
+      // One content-free deletion marker per topic, even after repeated forget/relearn cycles.
+      const key = 'forgotten:' + predicate;
+      const marker = JSON.stringify({ revision: newId('forget') });
+      this.db.prepare(`INSERT OR REPLACE INTO memory_settings(key,value_json,updated_at)
+        VALUES(?,?,?)`).run(key, marker, new Date().toISOString());
+      if (this.personalPreferences(predicate).length ||
+          this.db.prepare('SELECT value_json FROM memory_settings WHERE key=?').get(key)?.value_json !== marker)
+        throw new Error('偏好遗忘回读失败');
+    });
+  }
+
   history(id: string) {
     return this.db.prepare('SELECT data FROM memory_versions WHERE memory_id=? ORDER BY version DESC')
       .all(id).map(decodeCard);
@@ -561,6 +658,12 @@ export class MemoryStore {
       this.syncImmunityCards();
       const derived = "source_session_id=? AND json_extract(data,'$.source')='auto_distilled'";
       const ids = this.db.prepare(`SELECT id FROM memories WHERE ${derived}`).all(sessionId).map(r => String(r.id));
+      if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").get())
+        this.db.prepare('DELETE FROM interaction_feedback WHERE run_id IN (SELECT id FROM runs WHERE session_id=?)')
+          .run(sessionId);
+      if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reflection_methods'").get())
+        this.db.prepare(`DELETE FROM reflection_methods WHERE source IN (SELECT id FROM runs WHERE session_id=?)
+          OR revision IN (SELECT id FROM runs WHERE session_id=?)`).run(sessionId, sessionId);
       const result = this.purge(ids, sessionId);
       if (result.deletedMemories !== ids.length ||
           this.db.prepare(`SELECT 1 FROM memories WHERE ${derived}`).get(sessionId))
@@ -577,6 +680,10 @@ export class MemoryStore {
   private purge(ids: string[], sessionId?: string) {
     const targets = 'IN (SELECT value FROM json_each(?))';
     const json = JSON.stringify(ids);
+    if (ids.length && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_settings'").get())
+      this.db.prepare(`DELETE FROM app_settings WHERE key GLOB 'prompt-prefix:*'
+        AND EXISTS (SELECT 1 FROM json_each(value_json,'$.knowledge') k
+          WHERE json_extract(k.value,'$.id') IN (SELECT value FROM json_each(?)))`).run(json);
     const links = `from_id ${targets} OR to_id ${targets}`;
     const inbox = `json_extract(data,'$.payload.memoryId') ${targets}
       OR json_extract(data,'$.payload.conflictsWith') ${targets} OR json_extract(data,'$.sourceSessionId')=?`;

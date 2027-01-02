@@ -71,6 +71,7 @@ export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): vo
         const session = ctx.store.getSession(id);
         if (!session) return c.json({ error: '会话不存在' }, 404);
         if (session.executionNodeId !== ctx.config.runtimeId) return c.json({ error: '仅支持本地工作区' }, 409);
+        if (session.executionNodeId !== ctx.config.runtimeId) return c.json({ error: '请在原设备恢复' }, 409);
         ctx.store.runtime.assertReconciled(id);
         ctx.store.workspace.assertNoRewrite(id);
         if (session.activeBranchId || ctx.store.runtime.getActiveLease(id))

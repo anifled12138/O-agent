@@ -2,7 +2,7 @@ import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync,
 import path from 'node:path';
 import { safeResolve, safeResolveReal } from '@harness/kernel';
 import { newId, sha256Hex, type EvolutionInboxItem } from '@harness/protocol';
-import { classifyEvolutionProposal, isPermissionAdjacentInstruction, MemoryInputError, redactMemory } from '@harness/wiki';
+import { learningAllowed, isPermissionAdjacentInstruction, MemoryInputError, redactMemory } from '@harness/wiki';
 import { readMemoryFile, rollbackEntry, validateWorkspaceDir, writeMemoryFile } from './memory-files.js';
 import { computeWorkspaceHash, resolveProjectIdentity } from './plugins/project-identity.js';
 import type { HarnessStore } from './store.js';
@@ -33,20 +33,8 @@ function atomic<T>(store: HarnessStore, work: (rollback: Rollback[]) => T) {
   }
 }
 
-function decide(w: Workspace, target: string, action: 'pruned_stale' | 'crystallized_skill', details: object,
-  kind = action === 'pruned_stale' ? 'memory' : 'skill') {
-  const db = w.store.getRawDb();
-  const id = newId('decision');
-  const reason = JSON.stringify(details);
-  db.prepare('UPDATE evolution_decisions SET reversible=0 WHERE target_id=? AND target_kind=? AND workspace_hash=? AND reversible=1')
-    .run(target, kind, w.workspaceHash);
-  db.prepare(`INSERT INTO evolution_decisions
-    (id,workspace_hash,target_id,target_kind,action,reason,automated,reversible,created_at)
-    VALUES(?,?,?,?,?,?,1,1,?)`).run(id, w.workspaceHash, target, kind, action, reason, new Date().toISOString());
-  if (!db.prepare(`SELECT id FROM evolution_decisions WHERE id=? AND target_id=? AND action=? AND reason=?
-      AND workspace_hash=? AND reversible=1 AND automated=1`).get(id, target, action, reason, w.workspaceHash))
-    throw new Error('Dream decision missing');
-  return id;
+function recordPruning(w: Workspace, target: string, details: object, kind: 'memory' | 'skill' = 'memory') {
+  return w.store.evolution.recordDecision(w.workspaceHash, target, kind, 'pruned_stale', JSON.stringify(details));
 }
 
 // Only standalone relative file references. Never interpret the tail of a URL,
@@ -87,7 +75,7 @@ function prune(w: Workspace) {
     } else memory.edit(original, { status: 'archived', enabled: false });
     const saved = memory.get(card.id);
     if (saved?.status !== 'archived' || saved.enabled) throw new Error('Archive verification failed');
-    decide(w, card.id, 'pruned_stale', { version: saved.version, immunityId: source ? source.id : undefined });
+    recordPruning(w, card.id, { version: saved.version, immunityId: source ? source.id : undefined });
     count++;
   }
   return count;
@@ -191,14 +179,14 @@ function proposal(w: Workspace, item: EvolutionInboxItem) {
       w.workspaceDir, JSON.stringify(['seq', ...sequence]));
   if (new Set(rows.map(row => row.session_id)).size < 2) return;
   const content = [item.title, item.summary, JSON.stringify(p), body].join('\n');
-  if (classifyEvolutionProposal({ kind: 'advisory_sop', content, toolSequence: sequence,
-    runIds: rows.map(row => String(row.id)) }) !== 'auto_activate') return;
+  const evidenceIds = rows.map(row => String(row.id));
+  const advisory = { kind: 'advisory_sop', content, toolSequence: sequence };
   const title = redactMemory(item.title).replace(/\s+/g, ' ').trim();
   const slug = 'dream-' + (title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || sha256Hex(body));
   const rel = `.oagent/skills/${slug}/SKILL.md`;
   const markdown = redactMemory(`---\nname: ${slug}\ndescription: ${JSON.stringify(title)}\n---\n\n${body.trim()}\n`);
   const trigger = typeof p.trigger === 'string' ? stepKey(redactMemory(p.trigger)).toLowerCase() : undefined;
-  return { item, candidate, rel, markdown, trigger };
+  return { item, candidate, rel, markdown, trigger, evidenceIds, advisory };
 }
 
 function skillPath(root: string, rel: string) {
@@ -332,7 +320,7 @@ function managedSkills(w: Workspace, report: Report, rollback: Rollback[]) {
       : stale(w.root, skill.steps.join('\n')))) {
       if (!stat(w.root)?.isDirectory()) throw new Error('Workspace disconnected');
       removeSkill(file, content, rollback);
-      const undoId = decide(w, rel, 'pruned_stale', { rel, digest, content, steps: skill.steps }, 'skill');
+      const undoId = recordPruning(w, rel, { rel, digest, content, steps: skill.steps }, 'skill');
       report.withdrawnSkills.push({ rel, undoId });
     } else skill.content = content;
   }
@@ -359,21 +347,34 @@ function crystallize(w: Workspace, report: Report, rollback: Rollback[]) {
     const previous = existing?.content;
     const markdown = previous ? mergeSkill(previous, incoming) : plan.markdown;
     if (previous === markdown) continue;
-    if (previous) removeSkill(file, previous, rollback);
-    publish(file, markdown, rollback);
     const merged = steps(markdown);
     const record = { rel, digest: sha256Hex(markdown), steps: merged,
       trigger: existing?.trigger || trigger, refs: fileReferences(w.root, merged.join('\n')) };
+    // The outer atomic() owns filesystem compensation, including a later receipt failure.
+    const result = evolution.adopt({
+      projectId: w.projectId, workspace: w.workspaceHash, kind: 'skill', action: 'crystallized_skill',
+      subject: item.id, evidenceIds: plan.evidenceIds, proposal: plan.advisory,
+      reason: JSON.stringify({ ...record, previous, prior: item.status }),
+      expectedRevision: previous ? sha256Hex(previous) : 'absent',
+      revision: () => stat(file) ? sha256Hex(readFileSync(file, 'utf8')) : 'absent',
+      apply: () => {
+        if (previous) removeSkill(file, previous, rollback);
+        publish(file, markdown, rollback);
+        if (candidate) {
+          evolution.saveCrystallizationCandidate({ ...candidate, status: 'materialized',
+            materializedTarget: rel, updatedAt: new Date().toISOString() });
+          const saved = evolution.getCrystallizationCandidate(item.id);
+          if (saved?.status !== 'materialized' || saved.materializedTarget !== rel) throw new Error('Candidate write failed');
+        }
+        if (item.status === 'pending') memory.resolve(item, 'accepted');
+        if (memory.item(item.id)?.status !== 'accepted') throw new Error('Skill acceptance failed');
+        return { targetId: item.id, version: record.digest };
+      },
+      readVersion: () => sha256Hex(readFileSync(skillPath(w.root, rel), 'utf8')),
+    });
+    if (result === 'stale') throw Error('Skill changed during publication');
+    if (result !== 'applied') continue;
     skills.set(rel, { ...record, content: markdown, restored: false });
-    if (candidate) {
-      evolution.saveCrystallizationCandidate({ ...candidate, status: 'materialized',
-        materializedTarget: rel, updatedAt: new Date().toISOString() });
-      const saved = evolution.getCrystallizationCandidate(item.id);
-      if (saved?.status !== 'materialized' || saved.materializedTarget !== rel) throw new Error('Candidate write failed');
-    }
-    if (item.status === 'pending') memory.resolve(item, 'accepted');
-    if (memory.item(item.id)?.status !== 'accepted') throw new Error('Skill acceptance failed');
-    decide(w, item.id, 'crystallized_skill', { ...record, previous, prior: item.status });
     report.crystallizedSkills.push(rel);
   }
 }
@@ -391,7 +392,7 @@ export async function runSleepTimeDream({ store, dataDir, workspaceDir }: Option
   }
   validateWorkspaceDir(workspaceDir);
   const identity = resolveProjectIdentity(workspaceDir);
-  if (privacy.isolatedProjectIds.includes(identity.projectId)) return skip('privacy_paused');
+  if (!learningAllowed(privacy, identity.projectId)) return skip('privacy_paused');
   if (!statSync(workspaceDir, { throwIfNoEntry: false })?.isDirectory()) return skip('workspace_unavailable');
   const root = realpathSync.native(workspaceDir);
   const w = { store, dataDir, workspaceDir, root, ...identity, workspaceHash: computeWorkspaceHash(workspaceDir) };
@@ -399,7 +400,7 @@ export async function runSleepTimeDream({ store, dataDir, workspaceDir }: Option
   if (path.relative(safeResolve(root, '.oagent/skills'), skills)) throw new Error('Linked skills directory');
   return atomic(store, rollback => {
     const current = store.memory.getPrivacySettings();
-    if (current.autoLearnPaused || current.isolatedProjectIds.includes(w.projectId)) return skip('privacy_paused');
+    if (!learningAllowed(current, w.projectId)) return skip('privacy_paused');
     if (realpathSync.native(workspaceDir) !== root) throw new Error('Workspace changed');
     store.memory.consolidate(identity);
     // Reconciliation dismisses even eligible advisory proposals. Consume them first

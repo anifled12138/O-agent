@@ -170,6 +170,7 @@ export function registerTrack10OpsPlugins(ctx: TrackPluginExtensionContext): voi
           effectClass: 'compensatable', tags: ['run-bound', 'goals', '持续承诺'],
           description: 'Manage ongoing promises in this session. Register only on explicit ongoing intent. ' +
             'Supply goalSummary, checkKind and checkTarget (workspace relative file, capability name or client extension ID). ' +
+            'For extension_active, healthy requires a current renderer report. Active with awaiting renderer verification is pending. ' +
             'file_contains requires literal expectedValue. Verify checks all ongoing promises, optionally skipping healthy ' +
             'ones on the same build. Cancel by id stops checks without undoing files. undoHint is descriptive only.',
           inputSchema: { type: 'object', additionalProperties: false, required: ['action'], properties: {

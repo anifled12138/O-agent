@@ -25,7 +25,7 @@ const help = [
   '  pass --standalone to force isolated local headless mode.',
   '',
   '  o-agent update [--check-only] [--json]',
-  '  o-agent status [--json]',
+  '  o-agent status [--session <id>] [--json]',
   '  o-agent sessions [list|show <id>|new|delete <id>] [--json]',
   '  o-agent run [--prompt "<task>"] [--session <id>|--resume <id>] [--json|--jsonl] [--allow-all]',
   '  o-agent resume <sessionId> [--prompt "<task>"] [--json|--jsonl] [--allow-all]',

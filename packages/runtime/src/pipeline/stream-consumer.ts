@@ -17,11 +17,14 @@ export async function consumeStream(
 ): Promise<StreamedTurn> {
   let text = '';
   let reasoning = '';
+  let closed = false;
   const onTextDelta = (delta: string) => {
+    if (closed || request.signal?.aborted) return;
     text += delta;
     emit?.({ type: 'text_delta', delta });
   };
   const onReasoningDelta = (delta: string) => {
+    if (closed || request.signal?.aborted) return;
     reasoning += delta;
     emit?.({ type: 'reasoning_delta', delta });
   };
@@ -29,16 +32,33 @@ export async function consumeStream(
   try {
     request.signal?.throwIfAborted();
     // Provider adapters assemble tool-call fragments, including provider-specific metadata.
-    response = client.streamComplete
-      ? await client.streamComplete(request, { onTextDelta, onReasoningDelta })
-      : await client.complete(request);
+    const signal = request.signal;
+    let abort: (() => void) | undefined;
+    const cancellation = signal && new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+    try {
+      const completion = client.streamComplete
+        ? client.streamComplete(request, { onTextDelta, onReasoningDelta })
+        : client.complete(request);
+      response = await (cancellation ? Promise.race([completion, cancellation]) : completion);
+    } finally {
+      if (abort) signal?.removeEventListener('abort', abort);
+    }
   } catch (error) {
-    if (!request.signal?.aborted || (error !== request.signal.reason &&
-        !(error instanceof Error && error.name === 'AbortError'))) throw error;
+    closed = true;
+    if (!request.signal?.aborted) {
+      if (text || reasoning) emit?.({ type: 'stream_rewind', text: text.length, reasoning: reasoning.length });
+      throw error;
+    }
     return { text, reasoning };
   }
   if (!reasoning && response.reasoning) onReasoningDelta(response.reasoning);
   if (!text && response.content) onTextDelta(response.content);
+  closed = true;
+  if (String(response.finishReason) === 'context_overflow' && (text || reasoning))
+    emit?.({ type: 'stream_rewind', text: text.length, reasoning: reasoning.length });
   return request.signal?.aborted ? { text, reasoning } : { text, reasoning, response };
 }
 

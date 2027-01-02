@@ -238,6 +238,9 @@ it('accepts a verified correction once and drops a queued hint revoked before de
   } });
   const { evolution } = server.store;
   expect(evolution.listImmunityCards({ status: 'active' })).toHaveLength(1);
+  expect(evolution.activity().decisions[0]).toMatchObject({
+    targetKind: 'immunity_card', action: 'auto_activated', evidenceCount: 1,
+  });
   ctx.runId = 'next';
   await call(failed, false);
   evolution.undoDecision(String(evolution.activity().decisions[0].undoId));

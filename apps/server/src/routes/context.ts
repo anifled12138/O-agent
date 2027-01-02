@@ -35,6 +35,7 @@ export interface ConnectedLocalNode {
 }
 
 export type LocalNodeDispatchPayload =
+  | Omit<Extract<import('@harness/protocol').WsControlMessage, { type: 'remote.verify_files' }>, 'requestId'>
   | {
       type: 'remote.exec_tool';
       sessionId: string;
@@ -53,6 +54,10 @@ export type LocalNodeDispatchPayload =
     }
   | {
       type: 'remote.list_sessions';
+    }
+  | {
+      type: 'remote.session_context';
+      sessionId: string;
     }
   | {
       type: 'remote.export_session';
@@ -87,7 +92,7 @@ export interface ServerRouteContext {
   dispatchToLocalNode<T>(nodeId: string, payload: LocalNodeDispatchPayload, timeoutMs?: number): Promise<T>;
   buildRemoteToolExecutor(
     session: ChatSession,
-  ): ((toolName: string, args: Record<string, unknown>) => Promise<{ output: unknown; summary?: string }>) | undefined;
+  ): ReturnType<import('../app-local-nodes.js').LocalNodeConnections['buildRemoteToolExecutor']>;
   exportSessionBundle(sessionId: string): Promise<SessionTransferBundle>;
   importSessionBundle(
     bundle: SessionTransferBundle,

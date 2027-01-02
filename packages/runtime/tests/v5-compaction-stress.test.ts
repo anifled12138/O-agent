@@ -27,6 +27,16 @@ function transcript(stream: boolean) {
 
 const estimateInput = (messages: ChatMessage[]) => messages.reduce((n, m) => n + m.content.length, 0);
 
+it('produces a durable summary when transient masking alone would have been sufficient', async () => {
+  const result = await compactInTurnMessages({ force: true, localOnly: true, requireSummary: true,
+    keepRecentCount: 0, estimateInput, contextWindow: config.contextWindow, modelClient: { config, complete: vi.fn() },
+    messages: [{ role: 'user', content: 'check' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'call', name: 'read_file', arguments: { path: 'a' } }] },
+      { role: 'tool', toolCallId: 'call', content: 'long output'.repeat(4000) }] });
+  expect(result).toMatchObject({ compacted: true, method: 'local', summary: expect.stringContaining('read_file') });
+  expect(result.afterTokens).toBeLessThan(result.beforeTokens);
+});
+
 async function maskObservation(name: string, args: Record<string, unknown>, content: string,
   options: { remote?: boolean; history?: ChatMessage[] } = {}) {
   const id = 'call-' + (options.history?.length ?? 0);

@@ -286,7 +286,7 @@ export function createAcceptanceContractPlugin(params: {
           },
           beforeRunComplete: async (ctx) => {
             const contract = manager.getContract(ctx.sessionId);
-            if (!contract) return;
+            if (!contract || (!ctx.verification && contract.status === 'satisfied')) return;
 
             if (contract.browserCheck && !ctx.verification?.checks.some(c =>
               c.id === browserCheckId(contract.browserCheck!) && c.passed)) {

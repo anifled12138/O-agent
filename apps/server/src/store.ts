@@ -68,6 +68,7 @@ export class HarnessStore {
       this.git = new GitStore(this.db);
       this.agents = new AgentsStore(this.db);
       this.memory = new MemoryStore(this.db);
+      this.evolution.bindMemory(this.memory);
       this.a2a = new A2AStore(this.db);
       this.plugins = new PluginsStore(this.db);
       this.ops = new OpsStore(this.db);

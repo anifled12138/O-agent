@@ -101,6 +101,9 @@ it('reports bad JSON, missing fields, regions, actions and slots without writes'
     expect(out).toMatchObject({ ok: false, valid: false, error: { field: 'plugin.json' } });
   }
   await expect(invoke(extension, { action: 'unknown' })).rejects.toThrow(/fork_dev.*scaffold.*publish_dev/);
+  await expect(invoke(extension, { action: 'publish_dev', id,
+    maintenance: { region: 'topbar-actions', className: 'clock', repair: 'observe' } }))
+    .rejects.toThrow(/Only scaffold accepts maintenance/);
   await expect(invoke(extension, { ...scaffold, maintenance: { region: 'nowhere', className: 'clock', repair: 'observe' } }))
     .rejects.toThrow(/maintenance.region.*background.*topbar-actions/);
   await expect(invoke(ui, { manifest: { ...manifest, name: '' }, files })).rejects.toThrow(/manifest.name/);

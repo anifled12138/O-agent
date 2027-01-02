@@ -163,7 +163,10 @@ export function injectSteering(ctx: RunContext, stepIndex: number, conversation:
     for (const s of steered) {
       if (!applySteering(params, runId, stepIndex, taskState, s, conversation.completedTools)) continue;
       monitor.resetSequence();
-      if (s.source !== 'async') conversation.effortPrompt = s.content;
+      if (s.source !== 'async') {
+        params.conversationScope?.steer(conversation.effortPrompt);
+        conversation.effortPrompt = s.content;
+      }
       conversation.messages.push({
         role: 'user',
         content: steeringContent(s),
@@ -171,6 +174,14 @@ export function injectSteering(ctx: RunContext, stepIndex: number, conversation:
     }
     taskState.updatedAt = new Date().toISOString();
   }
+}
+
+function visibleTools(tools: CapabilityContract[], plan: import('../turn-policy.js').TurnPolicy | undefined) {
+  if (plan?.tools === 'none' && plan.authority === 'read' && plan.acceptance === 'answer') return [];
+  return tools.filter(tool => {
+    if (plan?.authority === 'read' && tool.effectClass !== 'read_only' && tool.id !== 'core.browser.control') return false;
+    return plan?.tools !== 'external' || !tool.tags.some(tag => tag.startsWith('core:workspace-') || tag === 'core:terminal');
+  });
 }
 
 export function prepareTools(ctx: RunContext, lease: TurnLease, externalWorker?: boolean) {
@@ -193,14 +204,30 @@ export function prepareTools(ctx: RunContext, lease: TurnLease, externalWorker?:
   }
   const deferred = !externalWorker && available.has('tool_search');
   const core = coldStartTools(available);
-  const coreNames = new Set(core.map(t => t.name));
-  const exposedTools = policy.limits?.tools === false ? []
-    : selectTools(available, extras, activatedTools, core);
+  // Resolve after routing. Discovery must see the same subset as the model so it can
+  // activate even normally-core tools that were deferred for this verified workflow.
+  function currentCore() {
+    const method = deferred && params.conversationScope?.method;
+    if (!method) return core;
+    return core.filter(t => t.name === 'tool_search' || t.name === 'ask_user' || method.tools.includes(t.name));
+  }
+  const coreNames = () => new Set(currentCore().map(t => t.name));
+  function exposedTools() {
+    if (policy.limits?.tools === false) return [];
+    const scope = params.conversationScope;
+    const selected = new Set(activatedTools);
+    if (deferred) for (const name of scope?.method?.tools ?? []) selected.add(name);
+    if (scope?.skill || scope?.explicitSkills) {
+      for (const tool of kernelTools) if (tool.tags.includes('skill')) selected.add(tool.name);
+    }
+    return visibleTools(selectTools(available, extras, selected, currentCore()), scope?.plan);
+  }
   const activate = (names: unknown[]) => {
     const next = new Set(activatedTools);
+    const exposed = coreNames();
     for (const name of names) {
       const tool = typeof name === 'string' && available.get(name);
-      if (tool && !coreNames.has(tool.name)) next.add(tool.name);
+      if (tool && !exposed.has(tool.name)) next.add(tool.name);
     }
     if (next.size === activatedTools.size) return;
     const updatedAt = new Date().toISOString();
@@ -217,8 +244,8 @@ export function prepareTools(ctx: RunContext, lease: TurnLease, externalWorker?:
     runRecord.updatedAt = updatedAt;
   };
   const discover = <T>(invoke: () => T) =>
-    discovery.run({ tools: kernelTools, activated: activatedTools, coreNames }, invoke);
-  return { exposedTools, deferred, activate, discover };
+    discovery.run({ tools: visibleTools(kernelTools, params.conversationScope?.plan), activated: activatedTools, coreNames: coreNames() }, invoke);
+  return { get exposedTools() { return exposedTools(); }, deferred, activate, discover };
 }
 
 export type ToolSelection = ReturnType<typeof prepareTools>;
@@ -228,6 +255,8 @@ export async function assemblePrompt(
 ) {
   const { params, runRecord: { id: runId }, branchId, stepIndex, currentStepId } = ctx;
   const { completedTools } = conversation;
+  const plan = params.conversationScope?.plan;
+  tools = visibleTools(tools, plan);
   const hookContext = () => ({
     runId, branchId, stepIndex, stepId: currentStepId, sessionId: params.sessionId,
     workspaceDir: params.workspaceDir, messages: conversation.messages, tools,
@@ -246,12 +275,28 @@ export async function assemblePrompt(
 
 export function measurePrompt(ctx: StepContext, conversation: Conversation, retry: boolean) {
   const { params, budgetTracker } = ctx;
-  const { messages, tools = [], observation, calibration, anchor, effortPrompt } = conversation;
+  const { messages, tools: availableTools = [], observation, calibration, anchor, effortPrompt } = conversation;
+  const remaining = (budgetTracker.budget.maxModelRequests ?? Infinity) - budgetTracker.usage.modelRequests;
+  const closing = params.conversationScope && ctx.stepIndex > 1 && remaining === 1;
+  const tools = closing ? [] : availableTools;
   const requestMessages = observation ? [...messages, observation] : messages.slice();
+  const scope = params.conversationScope;
+  // Keep phase guidance out of persisted history and the cached system prefix.
+  const instruction = [scope?.instruction, closing
+    ? '本轮仅剩这一次模型请求。根据已取得的证据直接反馈，明确说明未完成或未验证的部分，不能继续操作。'
+    : undefined].filter(Boolean).join('\n');
+  if (instruction) {
+    // Keep the latest tool result last. A synthetic user turn here can replay the original task.
+    const index = requestMessages.findLastIndex(m => m.role === 'user');
+    if (index >= 0) {
+      const message = requestMessages[index];
+      requestMessages[index] = { ...message, content: message.content + '\n\n[Runtime] ' + instruction };
+    }
+  }
   const units = estimateChatMessagesTokens(requestMessages) + schemaTokens(tools);
   const inputEstimate = calibration.estimate(units);
   const allowance = requestBudget(params.modelClient.config, budgetTracker.usage, inputEstimate,
-    budgetTracker.budget.maxTotalTokens, { prompt: effortPrompt, retry });
+    budgetTracker.budget.maxTotalTokens, { prompt: effortPrompt, retry, depth: scope?.plan?.depth });
   conversation.effort = allowance.decision?.effort;
   const promptCacheKey = cacheKey(params.sessionId, anchor);
   return { requestMessages, tools, omitOutputLimit: false, units, calibration, promptCacheKey, inputEstimate, allowance,

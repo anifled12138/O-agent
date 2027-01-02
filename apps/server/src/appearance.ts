@@ -20,6 +20,8 @@ export interface AppearanceSettings {
 }
 
 export interface AppearanceLibraryItem {
+  projectTitle?: string;
+  projectType?: 'scene' | 'video' | 'web';
   name: string;
   path: string;
   mediaKind: 'image' | 'video';
@@ -55,6 +57,21 @@ const MEDIA_EXTENSION_MAP: Record<string, { kind: 'image' | 'video'; mime: strin
   '.avif': { kind: 'image', mime: 'image/avif' },
   '.bmp': { kind: 'image', mime: 'image/bmp' },
 };
+
+// Read display metadata once per folder. Never execute a manifest or follow its file references.
+async function workshopMetadata(dir: string, entries: fs.Dirent[]): Promise<
+  Pick<AppearanceLibraryItem, 'projectTitle' | 'projectType'>
+> {
+  if (!entries.some(e => e.isFile() && e.name === 'project.json')) return {};
+  try {
+    const raw = await readFile(path.join(dir, 'project.json'));
+    const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+    const projectType = typeof manifest.type === 'string' ? manifest.type.trim().toLowerCase() : undefined;
+    if (projectType !== 'scene' && projectType !== 'video' && projectType !== 'web') return {};
+    const title = typeof manifest.title === 'string' ? manifest.title.trim() : '';
+    return { projectType, projectTitle: title || undefined };
+  } catch { return {}; }
+}
 
 function isUncPath(raw: string): boolean {
   return raw.startsWith('\\\\') || raw.startsWith('//');
@@ -371,6 +388,7 @@ export function registerAppearanceRoutes(app: Hono, ctx: ServerRouteContext): vo
         } catch {
           return;
         }
+        const metadata = source === 'library' ? await workshopMetadata(currentDir, entries) : {};
         for (const entry of entries) {
           const full = path.join(currentDir, entry.name);
           if (entry.isDirectory()) {
@@ -391,6 +409,7 @@ export function registerAppearanceRoutes(app: Hono, ctx: ServerRouteContext): vo
             const ticket = registerMediaFile(full);
             if (!ticket) continue;
             items.push({
+              ...metadata,
               name: entry.name,
               path: full,
               mediaKind: classified.kind,

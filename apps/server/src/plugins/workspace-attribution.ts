@@ -70,9 +70,8 @@ export const withSessionLock = async <T>(sessionId: string, fn: () => Promise<T>
 export function createWorkspaceAttributionPlugin(params: {
   store: HarnessStore;
   hooks: RuntimeHookRegistry;
-  runtimeId: string;
 }): KernelPlugin {
-  const { store, hooks, runtimeId } = params;
+  const { store, hooks } = params;
   return {
     id: 'core:workspace-attribution',
     name: '工作区真实读写归因与联合恢复',

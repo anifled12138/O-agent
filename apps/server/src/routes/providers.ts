@@ -332,7 +332,7 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
   app.post('/api/v2/providers/test', async (c) => {
     try {
       const body = await readJsonObject<Partial<ProviderConfig> & {
-        providerId?: string; probe?: boolean; probeVision?: boolean; apply?: boolean;
+        providerId?: string; probe?: boolean; probeVision?: boolean; apply?: boolean; streamProbe?: boolean;
       }>(c);
       if (body instanceof Response) return body;
       if (body.kind !== undefined && !isProviderKind(body.kind)) {
@@ -342,7 +342,7 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
       if (body.providerId && !existing) return c.json({ error: '供应商配置不存在' }, 404);
       let client;
       if (existing && (!body.kind || body.kind === existing.kind) && !body.apiKey?.trim() && !body.baseUrl?.trim()) {
-        client = ctx.resolveModelClient(body.providerId, body.model);
+        client = ctx.resolveModelClient(body.providerId, body.model, body.effort);
       } else {
         const kind = body.kind ?? existing?.kind;
         const baseUrl = body.baseUrl?.trim() || existing?.baseUrl || 'https://api.deepseek.com/v1';
@@ -367,7 +367,11 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
         });
       }
       if (body.probe === true) {
-        const probe = await probeCapabilities(client, { probeVision: Boolean(body.probeVision) });
+        const stream = client.streamComplete?.bind(client);
+        if (body.streamProbe && !stream) return c.json({ error: '该模型不支持流式测试' }, 400);
+        const probe = await probeCapabilities(body.streamProbe && stream ? {
+          config: client.config, complete: input => stream({ ...input, maxTokens: 512 }, {}),
+        } : client, { probeVision: Boolean(body.probeVision), signal: c.req.raw.signal });
         if (body.apply !== true) return c.json({ probe });
         // Recheck after both network calls. Never overwrite edits made while the probe was in flight.
         const { model, kind, baseUrl, apiKey } = client.config;

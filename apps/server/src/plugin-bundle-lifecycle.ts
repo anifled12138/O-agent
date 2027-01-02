@@ -333,7 +333,7 @@ export class BundleLifecycle {
     const out: WorkspacePresetScript[] = [];
     for (const rec of this.bundles.values()) {
       if (this.kernel.getPluginState(rec.manifest.id) === 'mounted') {
-        out.push(...rec.presets);
+        out.push(...rec.presets.map(p => ({ ...p, sourceRevision: rec.manifest.id + '@' + rec.manifest.version })));
       }
     }
     return out;

@@ -1,6 +1,6 @@
 import { newId, sha256Hex, type EvolutionInboxItem } from '@harness/protocol';
 import { resolveProjectIdentity } from './plugins/project-identity.js';
-import { classifyEvolutionProposal, commandFamily, normalizeErrorSignature, isPermissionAdjacentInstruction } from '@harness/wiki';
+import { learningAllowed, commitEvolution, type EvolutionChange, classifyEvolutionProposal, commandFamily, normalizeErrorSignature, isPermissionAdjacentInstruction } from '@harness/wiki';
 import { pitfallId, type MemoryStore } from './store-memory.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { BrowserCheckProposal, PermissionManifest, RuntimeFailureClass } from '@harness/protocol';
@@ -138,8 +138,8 @@ export interface AbortIntent {
   issue?: string;
 }
 
-type DecisionAction = 'auto_activated' | 'suspended' | 'reconciled';
-type DecisionKind = 'immunity_card' | 'advisory_sop' | 'inbox';
+type DecisionAction = 'auto_activated' | 'suspended' | 'reconciled' | 'pruned_stale' | 'crystallized_skill' | 'refined' | 'retired';
+type DecisionKind = 'immunity_card' | 'advisory_sop' | 'inbox' | 'preference' | 'memory' | 'skill';
 
 function fingerprint(card: ImmunityCard) {
   return sha256Hex(JSON.stringify([card.workspaceHash, card.toolName, card.commandPrefix,
@@ -161,6 +161,10 @@ export class EvolutionStore {
         id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, target_id TEXT NOT NULL,
         target_kind TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
         automated INTEGER NOT NULL, reversible INTEGER NOT NULL, reverted_at TEXT, created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS evolution_receipts (
+        evidence_key TEXT PRIMARY KEY, decision_id TEXT UNIQUE NOT NULL REFERENCES evolution_decisions(id) ON DELETE CASCADE,
+        target_version TEXT NOT NULL, evidence_count INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS evolution_by_target ON evolution_decisions(target_id, target_kind);
       CREATE TABLE IF NOT EXISTS immunity_recoveries (
@@ -619,33 +623,61 @@ export class EvolutionStore {
 
   activateWorkflow(candidate: CrystallizationCandidate, workspace: string, projectId: string) {
     const item = this.memory.item(candidate.id);
-    const privacy = this.memory.getPrivacySettings();
-    if (!item || item.status !== 'pending' || candidate.recommendedForm !== 'skill' ||
-        privacy.autoLearnPaused || privacy.isolatedProjectIds.includes(projectId)) return;
+    if (!item || item.status !== 'pending' || candidate.recommendedForm !== 'skill') return;
     const runIds = this.db.prepare('SELECT run_id FROM mining_facts WHERE workspace=? AND pattern=?')
       .all(workspace, JSON.stringify(['seq', ...candidate.toolSequence])).map(r => String(r.run_id));
     const content = candidate.toolSequence.map((tool, i) => `${i + 1}. 调用 ${tool} 并核验结果。`).join('\n');
-    if (classifyEvolutionProposal({ kind: 'advisory_sop', toolSequence: candidate.toolSequence,
-      content, runIds }) !== 'auto_activate') return;
-    const sop = this.memory.create({
-      kind: 'sop', scope: 'workspace', workspaceHash: candidate.workspaceHash, workspaceId: candidate.workspaceHash,
-      projectId, title: candidate.title, content, pinned: false, enabled: true, tags: candidate.toolSequence,
-      sourceSessionId: item.sourceSessionId, sourceRunId: item.sourceRunId,
-    }, item);
-    if (!this.memory.get(sop.id)?.enabled || sop.pinned) throw new Error('Workflow was not activated');
-    this.memory.resolve({ ...item, payload: { ...item.payload, memoryId: sop.id } }, 'accepted');
-    this.decide(candidate.workspaceHash, sop.id, 'advisory_sop', 'auto_activated', 'Repeated read-only workflow');
+    return this.adopt({
+      projectId, workspace: candidate.workspaceHash, subject: candidate.id, kind: 'advisory_sop',
+      evidenceIds: runIds, reason: 'Repeated read-only workflow',
+      expectedRevision: JSON.stringify(item), revision: () => JSON.stringify(this.memory.item(candidate.id)),
+      proposal: { kind: 'advisory_sop', toolSequence: candidate.toolSequence, content },
+      apply: () => {
+        const sop = this.memory.create({
+          kind: 'sop', scope: 'workspace', workspaceHash: candidate.workspaceHash, workspaceId: candidate.workspaceHash,
+          projectId, title: candidate.title, content, pinned: false, enabled: true, tags: candidate.toolSequence,
+          sourceSessionId: item.sourceSessionId, sourceRunId: item.sourceRunId,
+        }, item);
+        this.memory.resolve({ ...item, payload: { ...item.payload, memoryId: sop.id } }, 'accepted');
+        return { targetId: sop.id, version: String(sop.version) };
+      },
+      readVersion: id => {
+        const saved = this.memory.get(id);
+        const accepted = this.memory.item(candidate.id);
+        if (saved?.enabled && !saved.pinned && saved.content === content && accepted?.status === 'accepted' &&
+            accepted.payload.memoryId === id) return String(saved.version);
+      },
+    });
   }
 
-  private decide(workspace: string, targetId: string, kind: DecisionKind, action: DecisionAction, reason: string) {
+  adopt(change: EvolutionChange & { kind: DecisionKind; reason: string; action?: 'refined' | 'retired' | 'crystallized_skill' }) {
+    const receipt = this.db.prepare('SELECT * FROM evolution_receipts WHERE evidence_key=?');
+    return commitEvolution({
+      transaction: work => this.memory.transaction(work),
+      privacy: () => this.memory.getPrivacySettings(),
+      recorded: key => !!receipt.get(key),
+      record: (key, target, version, count) => {
+        const id = this.recordDecision(change.workspace, target, change.kind, change.action ?? 'auto_activated', change.reason);
+        this.db.prepare('INSERT INTO evolution_receipts VALUES(?,?,?,?)').run(key, id, version, count);
+        const saved = receipt.get(key);
+        if (saved?.decision_id !== id || saved.target_version !== version || saved.evidence_count !== count)
+          throw Error('Evolution receipt readback failed');
+      },
+    }, change);
+  }
+
+  recordDecision(workspace: string, targetId: string, kind: DecisionKind, action: DecisionAction, reason: string) {
     const id = newId('decision');
-    const reversible = action !== 'reconciled';
-    if (reversible) this.db.prepare('UPDATE evolution_decisions SET reversible=0 WHERE target_id=? AND target_kind=?')
-      .run(targetId, kind);
+    const reversible = !['reconciled','refined','retired'].includes(action);
+    this.db.prepare(`UPDATE evolution_decisions SET reversible=0 WHERE target_id=? AND target_kind=?
+      AND (workspace_hash=? OR target_kind='preference') AND reversible=1`).run(targetId, kind, workspace);
     this.db.prepare('INSERT INTO evolution_decisions VALUES(?,?,?,?,?,?,1,?,NULL,?)')
       .run(id, workspace, targetId, kind, action, reason, Number(reversible), new Date().toISOString());
-    if (!this.db.prepare('SELECT id FROM evolution_decisions WHERE id=? AND target_id=? AND action=?').get(id, targetId, action))
+    if (!this.db.prepare(`SELECT id FROM evolution_decisions WHERE id=? AND target_id=? AND action=? AND reason=?
+        AND target_kind=? AND workspace_hash=? AND reversible=? AND automated=1`)
+      .get(id, targetId, action, reason, kind, workspace, Number(reversible)))
       throw new Error('Evolution decision was not recorded');
+    return id;
   }
 
   private pending(workspace?: string): EvolutionInboxItem[] {
@@ -656,6 +688,7 @@ export class EvolutionStore {
 
   activity(workspace?: string) {
     const decisions = this.db.prepare(`SELECT id, target_id AS targetId, target_kind AS targetKind,
+      (SELECT evidence_count FROM evolution_receipts WHERE decision_id=evolution_decisions.id) AS evidenceCount,
       action, reason, automated, reversible, reverted_at AS revertedAt, created_at AS createdAt
       FROM evolution_decisions WHERE (? IS NULL OR workspace_hash=?) ORDER BY rowid DESC`)
       .all(workspace ?? null, workspace ?? null).map(row => ({
@@ -677,18 +710,22 @@ export class EvolutionStore {
       if (!row) throw new Error('No reversible decision');
       const target = String(row.target_id);
       const now = new Date().toISOString();
+      const receipt = this.db.prepare('SELECT target_version FROM evolution_receipts WHERE decision_id=?').get(id);
       if (row.target_kind === 'immunity_card') {
         const card = this.getImmunityCard(target);
-        if (!card || card.status !== (row.action === 'suspended' ? 'deprecated' : 'active'))
+        if (!card || (receipt && receipt.target_version !== fingerprint(card)) || card.status !== (row.action === 'suspended' ? 'deprecated' : 'active'))
           throw new Error('Card has changed');
         // Undo never restores a contradicted instruction to active use.
         this.saveVerifiedCard({ ...card, status: 'deprecated', updatedAt: now });
       } else {
-        const sop = this.memory.get(target);
-        if (sop?.kind !== 'sop' || sop.status !== 'active') throw new Error('SOP has changed');
-        this.memory.edit(sop, { enabled: false, status: 'archived' });
+        const savedKind = { advisory_sop: 'sop', preference: 'preference' }[String(row.target_kind)];
+        const entry = this.memory.get(target);
+        if (!savedKind || !entry || entry.kind !== savedKind || entry.status !== 'active' || entry.pinned ||
+            entry.source !== 'auto_distilled' || String(entry.version) !== (receipt?.target_version ?? '1'))
+          throw new Error('Learning target has changed');
+        this.memory.edit(entry, { enabled: false, status: 'archived' });
         const saved = this.memory.get(target);
-        if (saved?.status !== 'archived' || saved.enabled) throw new Error('SOP archive failed');
+        if (saved?.status !== 'archived' || saved.enabled) throw new Error('Memory archive failed');
       }
       this.db.prepare('UPDATE evolution_decisions SET reverted_at=?, reversible=0 WHERE id=?').run(now, id);
       if (!this.db.prepare('SELECT id FROM evolution_decisions WHERE id=? AND reverted_at=? AND reversible=0').get(id, now))
@@ -708,7 +745,7 @@ export class EvolutionStore {
       throw new Error('Immunity card or pitfall readback failed');
   }
 
-  suspend(card: ImmunityCard) {
+  suspend(card: ImmunityCard, reason = 'Failure after delivered advisory') {
     this.memory.transaction(() => {
       const memory = this.memory.get(pitfallId(card.id));
       if (!memory) throw new Error('Missing pitfall');
@@ -717,30 +754,50 @@ export class EvolutionStore {
         updatedAt: new Date().toISOString() });
       if (this.memory.get(memory.id)?.counterexamples !== memory.counterexamples + 1)
         throw new Error('Counterexample readback failed');
-      this.decide(card.workspaceHash, card.id, 'immunity_card', 'suspended', 'Failure after delivered advisory');
+      this.recordDecision(card.workspaceHash, card.id, 'immunity_card', 'suspended', reason);
     });
   }
 
-  private classifyCard(card: ImmunityCard) {
-    const rows = this.db.prepare('SELECT run_id, verified FROM immunity_recoveries WHERE card_id=? AND fingerprint=?')
+  private recoveryEvidence(card: ImmunityCard) {
+    return this.db.prepare('SELECT run_id, verified FROM immunity_recoveries WHERE card_id=? AND fingerprint=?')
       .all(card.id, fingerprint(card));
-    return classifyEvolutionProposal({
+  }
+
+  private recoveryProposal(card: ImmunityCard) {
+    const rows = this.recoveryEvidence(card);
+    return {
       kind: 'execution_pitfall', toolName: card.toolName,
       content: [card.avoidAction, card.recommendedFix, card.errorPattern, card.commandPrefix, card.failureClass].join('\n'),
       failedCommand: card.commandPrefix, correction: card.recommendedFix,
       verifiedFailure: !!rows.length, verifiedRecovery: !!rows.length, changedInput: !!rows.length,
       verificationPassed: rows.some(r => r.verified), runIds: rows.map(r => String(r.run_id)),
-    });
+    };
+  }
+
+  private classifyCard(card: ImmunityCard) {
+    return classifyEvolutionProposal(this.recoveryProposal(card));
   }
 
   private promote(card: ImmunityCard) {
-    const privacy = this.memory.getPrivacySettings();
-    if (privacy.autoLearnPaused || privacy.isolatedProjectIds.includes(card.workspaceHash) ||
-        card.status !== 'candidate' || card.falsePositives || (card.expiresAt && Date.parse(card.expiresAt) <= Date.now()) ||
-        this.classifyCard(card) !== 'auto_activate') return false;
-    this.saveVerifiedCard({ ...card, status: 'active', updatedAt: new Date().toISOString() });
-    this.decide(card.workspaceHash, card.id, 'immunity_card', 'auto_activated', 'Corroborated changed-input recovery');
-    return true;
+    if (card.status !== 'candidate' || card.falsePositives || (card.expiresAt && Date.parse(card.expiresAt) <= Date.now())) return false;
+    const revision = (value?: ImmunityCard) => value ? JSON.stringify([fingerprint(value), value.status,
+      value.confirmations, value.falsePositives, value.expiresAt, value.updatedAt]) : '';
+    const { runIds, ...proposal } = this.recoveryProposal(card);
+    return this.adopt({
+      kind: 'immunity_card', workspace: card.workspaceHash, projectId: card.workspaceHash, subject: fingerprint(card),
+      reason: 'Corroborated changed-input recovery',
+      evidenceIds: runIds, proposal,
+      expectedRevision: revision(card), revision: () => revision(this.getImmunityCard(card.id)),
+      apply: () => {
+        const active = { ...card, status: 'active' as const, updatedAt: new Date().toISOString() };
+        this.saveVerifiedCard(active);
+        return { targetId: active.id, version: fingerprint(active) };
+      },
+      readVersion: id => {
+        const saved = this.getImmunityCard(id);
+        return saved?.status === 'active' ? fingerprint(saved) : undefined;
+      },
+    }) === 'applied';
   }
 
   recordRecovery(card: ImmunityCard, runId: string, passed: boolean) {
@@ -768,7 +825,7 @@ export class EvolutionStore {
         this.classifyCard(card) !== 'insufficient_evidence') return;
     const workspace = this.db.prepare('SELECT workspace_dir FROM sessions WHERE id=?').get(item.sourceSessionId)?.workspace_dir;
     const privacy = this.memory.getPrivacySettings();
-    if (privacy.autoLearnPaused || privacy.isolatedProjectIds.includes(card.workspaceHash)) return;
+    if (!learningAllowed(privacy, card.workspaceHash)) return;
     if (typeof workspace !== 'string' || resolveProjectIdentity(workspace).projectId !== card.workspaceHash) return;
     const rows = this.db.prepare(`SELECT i.run_id,i.status,i.args_json,i.failure_class,i.error
       FROM runs r JOIN tool_invocations i ON i.run_id=r.id AND i.session_id=r.session_id
@@ -851,7 +908,7 @@ export class EvolutionStore {
         this.memory.resolve({ ...item, payload: { ...item.payload, reconciliationReason: reason } },
           activated || card?.status === 'active' ? 'accepted' : 'dismissed');
         if (!activated && card?.status !== 'active') archivedCount++;
-        this.decide(item.workspaceHash, item.id, 'inbox', 'reconciled', reason);
+        this.recordDecision(item.workspaceHash, item.id, 'inbox', 'reconciled', reason);
       }
       const remaining = this.pending(workspaceHash);
       if (remaining.some(item => !this.needsApproval(item))) throw new Error('Unresolved advisory');

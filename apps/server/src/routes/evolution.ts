@@ -13,7 +13,6 @@ import type { ServerRouteContext } from './context.js';
  */
 export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): void {
   const evolution = ctx.store.evolution;
-  evolution.bindMemory(ctx.store.memory);
   app.get('/api/v2/evolution/activity', c => {
     c.header('Cache-Control', 'no-store');
     return c.json(evolution.activity(c.req.query('workspaceHash')));
@@ -131,13 +130,7 @@ export function registerEvolutionRoutes(app: Hono, ctx: ServerRouteContext): voi
   app.get('/api/v2/sessions/:id/presets', async (c) => {
     const session = ctx.store.getSession(c.req.param('id'));
     if (!session) return c.json({ error: '会话不存在' }, 404);
-    const wsPresets = await ctx.crystallizer.listPresets(session.workspaceDir);
-    const bundlePresets = ctx.pluginBundleManager.listActiveBundlePresets();
-    const merged = [...wsPresets];
-    for (const bp of bundlePresets) {
-      if (!merged.some((p) => p.name === bp.name)) merged.push(bp);
-    }
-    return c.json({ presets: merged });
+    return c.json({ presets: await ctx.crystallizer.listPresets(session.workspaceDir) });
   });
 
   app.post('/api/v2/sessions/:id/presets/:name/run', async (c) => {

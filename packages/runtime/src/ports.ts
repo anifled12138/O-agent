@@ -89,6 +89,8 @@ export interface CompactionRequest extends CompactionOptions {
   onUsage?: (usage: ModelUsage) => void;
   /** Only an exact match with this closed prefix can advance a session cursor. */
   closedHistory?: ChatMessage[];
+  /** Persistent session cursors require a summary, not a transient tool-output mask. */
+  requireSummary?: boolean;
   onSummaryProgress?: (characters: number) => void;
   onRequestFailed?: () => void;
   workspaceDir?: string;

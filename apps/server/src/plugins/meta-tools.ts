@@ -1,4 +1,7 @@
 import type { PluginOperationInput } from '@harness/protocol';
+import { findProjects } from '../project-references.js';
+import { selectedSkills, skillFiles, stageSkill } from '../skill-resources.js';
+import { loadWorkspaceProjectContext, readSkill } from '../workspace-context.js';
 import type { PluginLifecycleCoordinator } from '../plugin-registry/index.js';
 
 import { makeCoreContract, type CapabilityExecutionContext, type CapabilityExecutionResult,
@@ -127,6 +130,7 @@ export function registerUiAuthoring(ctx: ServerRouteContext) {
 type TurnParams = Parameters<typeof runRealAgentTurn>[0];
 
 export interface RunExecutionContext extends TurnParams {
+  interactionSignal?: import('./interaction-learning.js').InteractionSignal;
   priorMessages: StoredMessage[];
   subagentExtraUsage: ModelUsage;
   compactLive?: Parameters<NonNullable<RunAgentParams['onContextReady']>>[0];
@@ -192,12 +196,18 @@ export function registerRunTool(kernel: Microkernel, scope: Scope, contract: Cap
 export function excludedRunTools(params: TurnParams) {
   const excluded = new Set(['fs_write', 'cap_search', 'cap_forge_l1']);
   if (!params.interactionBroker || params.interactionEnabled === false) excluded.add('ask_user');
+  if (!params.directChat || params.remoteToolExecutor || params.parentRunId || params.initialGuidance ||
+      params.inboxIds?.length) excluded.add('find_project');
   if (params.uiArtifactsEnabled === false) excluded.add('render_ui');
   if (params.subagentEnabled === false) {
     excluded.add('spawn_subagent');
     excluded.add('message_subagent');
   }
   if (!params.kernel.services.has('async.coordinator') && !params.asyncCoordinator) excluded.add('message_subagent');
+  if (params.bootstrapEnabled === false || params.remoteToolExecutor) {
+    excluded.add('load_skill');
+    excluded.add('stage_skill');
+  }
   if (params.bootstrapEnabled === false) {
     for (const name of BOOTSTRAP_META_TOOL_NAMES) excluded.add(name);
     excluded.add('manage_plugin');
@@ -726,6 +736,43 @@ async function managePlugin(manager: PluginBundleManager, registry: PluginLifecy
 export const bootstrapPlugin = (): KernelPlugin => ({
   id: 'core:bootstrap', name: '能力自举引擎',
   setup(kernel, scope) {
+    registerRunTool(kernel, scope, makeCoreContract({
+      pluginId: 'core:bootstrap', id: 'core.find_project', name: 'find_project', exposure: 'deferred',
+      effectClass: 'read_only', tags: ['project', 'workspace'],
+      description: '根据项目名或路径片段查找本机已有项目和交付目录。仅返回位置，不授予读写权限。多项匹配时先核对项目，避免在错误目录写入。',
+      inputSchema: { type: 'object', required: ['query'], properties: { query: { type: 'string' } } },
+    }), async ({ store }, args) => {
+      const matches = await findProjects(store, kernel.runtimeId, String(args.query ?? ''), kernel);
+      return { output: { matches }, summary: '找到 ' + matches.length + ' 个项目目录' };
+    });
+    async function resolveSkill(run: RunExecutionContext, name: string) {
+      const bundles = kernel.getService<PluginBundleManager>(BUNDLE_MANAGER_SERVICE)?.listBundles();
+      const { skills } = await loadWorkspaceProjectContext(run.session.workspaceDir, run.globalDataDir, { bundles });
+      const skill = skills.find(s => s.name === name);
+      if (!skill || (skill.manualOnly && !selectedSkills(run.userContent, skills).includes(skill))) throw Error('未发现指定技能或需要用户显式选择');
+      return { skill, bundles };
+    }
+    registerRunTool(kernel, scope, makeCoreContract({
+      pluginId: 'core:bootstrap', id: 'core.load_skill', name: 'load_skill', exposure: 'deferred',
+      effectClass: 'read_only', tags: ['skill'],
+      description: '读取技能与资源目录，path 可指定相对路径读取参考文件、脚本或模板。不会自动执行。',
+      inputSchema: { type: 'object', required: ['name'], properties: { name: { type: 'string' }, path: { type: 'string' } } },
+    }), async (run, args) => {
+      const { skill, bundles } = await resolveSkill(run, String(args.name));
+      const content = await readSkill([skill], skill.name, run.session.workspaceDir, run.globalDataDir, bundles, String(args.path ?? ''));
+      return { output: { content }, summary: '读取技能 ' + args.name };
+    });
+    registerRunTool(kernel, scope, makeCoreContract({
+      pluginId: 'core:bootstrap', id: 'core.stage_skill', name: 'stage_skill', exposure: 'deferred',
+      effectClass: 'compensatable', tags: ['skill'],
+      description: '将技能脚本、模板等复制到当前工作区，返回相对目录。不会执行脚本，按需另用 run_command。',
+      inputSchema: { type: 'object', required: ['name'], properties: { name: { type: 'string' } } },
+    }), async (run, args) => {
+      const { skill, bundles } = await resolveSkill(run, String(args.name));
+      const files = await skillFiles(skill, run.session.workspaceDir, run.globalDataDir, bundles);
+      const directory = await stageSkill(files, run.session.workspaceDir);
+      return { output: { directory, digest: files.digest }, summary: '已暂存技能 ' + skill.name };
+    });
     for (const contract of buildBootstrapMetaContracts())
       registerRunTool(kernel, scope, { ...contract, exposure: 'deferred' }, bootstrapTool);
     kernel.registerScopedCapability(scope, managePluginContract(), async (args, ctx) => {

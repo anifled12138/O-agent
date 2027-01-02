@@ -117,7 +117,8 @@ export class LocalNodeConnections {
     }
     if (
       entry.info.sessionTransfer !== true &&
-      (payload.type === 'remote.list_sessions' || payload.type === 'remote.export_session')
+      (payload.type === 'remote.list_sessions' || payload.type === 'remote.export_session' ||
+        payload.type === 'remote.session_context')
     ) {
       return Promise.reject(new Error('该节点不支持会话复制，请连接新版桌面端'));
     }
@@ -143,7 +144,7 @@ export class LocalNodeConnections {
 
   buildRemoteToolExecutor(session: ChatSession) {
     if (session.executionNodeId === this.config.runtimeId) return undefined;
-    return async (toolName: string, args: Record<string, unknown>) => {
+    const execute = async (toolName: string, args: Record<string, unknown>) => {
       return this.dispatchToLocalNode<{ output: unknown; summary?: string }>(
         session.executionNodeId,
         {
@@ -156,5 +157,16 @@ export class LocalNodeConnections {
         60_000,
       );
     };
+    return Object.assign(execute, {
+      verifyFiles: async (input: import('@harness/runtime').ConsumerAcceptanceInput) => {
+        if (!this.localNodes.get(session.executionNodeId)?.info.sessionContext)
+          throw new Error('请更新执行设备以支持远程文件验收');
+        return this.dispatchToLocalNode<import('@harness/runtime').DeliveryEvidence>(session.executionNodeId, {
+          type: 'remote.verify_files', workspaceDir: session.workspaceDir,
+          modifiedFiles: [...input.modifiedFiles], deletedFiles: [...input.deletedFiles ?? []],
+          expectedDigests: [...input.expectedDigests ?? []],
+        });
+      },
+    });
   }
 }

@@ -51,7 +51,7 @@ function setup(withModel = true) {
   const client: ModelClient = { complete,
     config: { id: 'test', name: 'test', kind: 'mock', baseUrl: '', model: 'test', contextWindow: Infinity } };
   const notify = vi.fn();
-  const engine = new HeartbeatEngine({ store: server.store, dataDir: dir, notify,
+  const engine = new HeartbeatEngine({ store: server.store, kernel: server.kernel, dataDir: dir, notify,
     resolveModelClient: withModel ? () => client : undefined });
   return { engine, complete, notify };
 }
@@ -120,6 +120,20 @@ it('observes scheduler and session checks, groups new failures and uses live reg
   const capability = register('capability_active', 'read_file');
   const extension = register('extension_active', 'oa.wallpaper');
   const missing = register('extension_active', 'not-installed');
+  const base = '/api/v2/client-extensions';
+  const { extensions } = await (await server.app.request(base)).json() as {
+    extensions: { id: string; revision: string }[];
+  };
+  const revision = extensions.find(e => e.id === 'oa.wallpaper')!.revision;
+  const report = async (phase: string, generation: number) => {
+    const res = await server.app.request(base + '/oa.wallpaper/report', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'real-view', bootId: 'first', source: 'builtin', generation,
+        phase, attemptedRevision: revision, appliedRevision: revision }),
+    });
+    expect(res.status).toBe(200);
+  };
+  await report('active', 1);
   await verifyActivePromises(server);
   const file = register();
   const notify = vi.spyOn(server.kernel.getService<DeliveryQueue>('ops.notifier')!, 'notify');
@@ -134,6 +148,20 @@ it('observes scheduler and session checks, groups new failures and uses live reg
   await server.scheduler.tick(new Date('2030-01-01T01:00Z'));
   expect(engine.status().runs[0].outcome).toBe('ok_skipped');
   expect(notify).toHaveBeenCalledExactlyOnceWith({ event: 'cron_failed', summary: expect.stringContaining(run.summary) });
+  await report('degraded', 2);
+  await server.scheduler.tick(new Date('2030-01-01T02:00Z'));
+  expect(server.store.ops.getPromise(extension.id)?.status).toBe('degraded');
+  expect(engine.status().runs[0].summary).toContain(extension.id);
+  await report('active', 3);
+  await server.scheduler.tick(new Date('2030-01-01T03:00Z'));
+  expect(server.store.ops.getPromise(extension.id)?.status).toBe('healthy');
+  await server.shutdown();
+  await start();
+  const first = await setup(false).engine.runNow(manual);
+  expect(first.error).toBeFalsy();
+  expect(server.store.ops.getPromise(extension.id)).toMatchObject({
+    status: 'active', lastResult: expect.stringContaining('awaiting renderer'),
+  });
 });
 
 it('reports an unchanged failure once more when rechecked under a new build', async () => {

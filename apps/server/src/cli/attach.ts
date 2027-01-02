@@ -204,6 +204,7 @@ async function resolvePrompt(args: Args): Promise<string> {
   const fromFlag = args.flags.prompt;
   const fromStdin = await readStdin();
   const prompt = [fromFlag, fromStdin].filter((s) => s && s.trim()).join('\n\n').trim();
+  if (!prompt && (args.command === 'resume' || (args.command === 'run' && args.flags.resume))) return '继续';
   if (!prompt) throw new Error('Expected --prompt "<text>" or piped stdin');
   return prompt;
 }
@@ -323,6 +324,23 @@ export async function dispatchLiveCommand(client: LiveDesktopClient, args: Args)
       return 1;
     }
     case 'status': {
+      if (flags.session) {
+        const { runs, latestInvocations, latestVerifications, activeLease } = await client.request<{
+          runs: { id: string; status: string; updatedAt: string }[];
+          latestInvocations: { toolName: string; status: string; startedAt: string; finishedAt?: string }[];
+          latestVerifications: { status: string; attempt: number }[];
+          activeLease: unknown;
+        }>('GET', '/api/v2/sessions/' + encodeURIComponent(flags.session) + '/runs?limit=1');
+        const run = runs[0], last = latestInvocations.at(-1), gate = latestVerifications.at(-1);
+        const out = { sessionId: flags.session, runId: run?.id, status: run?.status ?? 'idle',
+          leased: !!activeLease, tools: latestInvocations.length,
+          lastTool: last && { name: last.toolName, status: last.status, at: last.finishedAt ?? last.startedAt },
+          verification: gate && { attempt: gate.attempt, status: gate.status } };
+        display(args, out, [out.status + ' / ' + out.tools + ' tools',
+          ...(last ? [last.toolName + ' ' + last.status + ' ' + out.lastTool?.at] : []),
+          ...(gate ? ['verification ' + gate.attempt + ' ' + gate.status] : [])]);
+        return 0;
+      }
       const [health, sessionsRes, extRes] = await Promise.all([
         client.request<Record<string, unknown>>('GET', '/api/v2/health'),
         client.request<{ sessions: ChatSession[] }>('GET', '/api/v2/sessions'),
@@ -430,6 +448,7 @@ export async function dispatchLiveCommand(client: LiveDesktopClient, args: Args)
           sessionId,
           {
             content: prompt,
+            taskMode: command === 'resume' || flags.resume ? 'continue' : undefined,
             providerId: flags.provider || undefined,
             model: flags.model || undefined,
             effort: flags.effort || undefined,
@@ -470,13 +489,15 @@ export async function dispatchLiveCommand(client: LiveDesktopClient, args: Args)
         writeJson({
           ok: finalRunStatus === 'completed',
           sessionId,
-          runStatus: finalRunStatus ?? 'completed',
+          runStatus: finalRunStatus ?? 'interrupted',
           message: finalMessage,
         });
       } else if (!args.jsonl) {
         process.stdout.write('\n');
       }
-      return exitCodeForRunStatus(finalRunStatus ?? 'completed');
+      if (!finalRunStatus && !args.json && !args.jsonl)
+        console.error('连接已结束，尚未确认最终状态。请运行 o-agent status --session ' + sessionId);
+      return exitCodeForRunStatus(finalRunStatus);
     }
 
     case 'steer': {

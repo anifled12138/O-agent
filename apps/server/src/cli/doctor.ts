@@ -19,7 +19,6 @@ function formatStorageSize(bytes: number) {
 function reconcile(file: string) {
   const store = new HarnessStore(file);
   try {
-    store.evolution.bindMemory(store.memory);
     return store.memory.transaction(() => {
       const beforePending = Number(store.getRawDb().prepare(
         "SELECT count(*) AS n FROM evolution_inbox WHERE status='pending'").get()!.n);

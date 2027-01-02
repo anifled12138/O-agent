@@ -285,7 +285,7 @@ export async function runDagTurn(
         ...base, attempt: ++attempt, signal, mutatedPaths,
         onArtifact,
         hasMutations: mutatedPaths.length > 0, deletedFiles: taskState.deletedFiles,
-        specs: params.verifiers, additionalChecks: params.additionalChecks?.(),
+        specs: params.verifiers, additionalChecks: params.additionalChecks?.(mutatedPaths),
       });
       persistence.saveVerification(verification);
       emit?.({ type: 'verification_completed', report: verification });

@@ -367,4 +367,9 @@ it('allows delegated public web reads and full_auto worktree verification while 
   expect(check('echo "report on harness.db"')).toBe('allow');
   expect(check('type other/harness.db')).toBe('allow');
   expect(check('type private/harness.db')).toBe('ask');
+  const live = { workspaceDir, vaultDir, protectVaultFiles: false };
+  expect(evaluateToolApproval('full_auto', 'write_file', { path: 'private/harness.db' }, 'BUILTIN', live)
+    .decision).toBe('deny');
+  expect(evaluateToolApproval('full_auto', 'run_command',
+    { command: 'sqlite3 private/harness.db "UPDATE runs SET status=1"' }, 'BUILTIN', live).decision).toBe('deny');
 });

@@ -20,6 +20,8 @@ export interface PlanStep {
 }
 
 export interface ToolCallTrace {
+  position?: { text: number; reasoning: number };
+  startedAt?: string;
   id: string;
   name: string;
   args: Record<string, unknown>;
@@ -61,6 +63,8 @@ export interface ChatSession {
 }
 
 export interface StoredMessage {
+  runStatus?: string;
+  steeringCuts?: { id: string; text: number; reasoning: number; tools: number; progress?: string }[];
   id: string;
   sessionId: string;
   role: 'user' | 'assistant';

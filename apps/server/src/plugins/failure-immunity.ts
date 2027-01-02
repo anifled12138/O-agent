@@ -4,7 +4,7 @@ import type { KernelPlugin } from '@harness/kernel';
 import { withKnowledge, type RuntimeHookRegistry } from '@harness/runtime';
 import type { HarnessStore } from '../store.js';
 import type { ImmunityCard } from '../store-evolution.js';
-import { shouldSuspendImmunity, type ImmunityEvidence, commandFamily, editRecoveryAdvice, editRecoveryPaths, normalizeErrorSignature, redactMemory } from '@harness/wiki';
+import { learningAllowed, shouldSuspendImmunity, type ImmunityEvidence, commandFamily, editRecoveryAdvice, editRecoveryPaths, normalizeErrorSignature, redactMemory } from '@harness/wiki';
 import { pitfallId } from '../store-memory.js';
 
 export { computeWorkspaceHash } from './project-identity.js';
@@ -71,7 +71,6 @@ export function createFailureImmunityPlugin(params: {
 }): KernelPlugin {
   const { store, hooks } = params;
   const { memory, evolution } = store;
-  evolution.bindMemory(memory);
   const db = memory.db;
   db.exec(`CREATE TABLE IF NOT EXISTS immunity_deliveries(
       id TEXT PRIMARY KEY, card_id TEXT NOT NULL, run_id TEXT NOT NULL,
@@ -103,12 +102,7 @@ export function createFailureImmunityPlugin(params: {
       if (!evidence) return memory.recordVerifiedSuccess([pitfallId(card.id)]);
       const counts = immunityEvidence(store, card.id);
       if (!shouldSuspendImmunity(counts)) return;
-      evolution.suspend(card);
-      const reason = JSON.stringify({ ...counts, lastCounterexample: evidence });
-      const decision = db.prepare(`UPDATE evolution_decisions SET reason=?
-        WHERE target_id=? AND target_kind='immunity_card' AND action='suspended' AND reversible=1
-        RETURNING reason`).get(reason, card.id);
-      if (decision?.reason !== reason) throw Error('Suspension evidence readback failed');
+      evolution.suspend(card, JSON.stringify({ ...counts, lastCounterexample: evidence }));
     });
   }
 
@@ -290,7 +284,7 @@ export function createFailureImmunityPlugin(params: {
           if (privacy.autoLearnPaused) return;
           memory.transaction(() => {
             for (const card of pending) {
-              if (privacy.isolatedProjectIds.includes(card.workspaceHash)) continue;
+              if (!learningAllowed(privacy, card.workspaceHash)) continue;
               const existing = evolution.listImmunityCards({ workspaceHash: card.workspaceHash, toolName: card.toolName })
                 .find(c => c.errorPattern === card.errorPattern && c.commandPrefix === card.commandPrefix &&
                   c.recommendedFix === card.recommendedFix && c.avoidAction === card.avoidAction &&

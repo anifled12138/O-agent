@@ -205,7 +205,7 @@ export class OpsStore {
     });
   }
 
-  recordPromiseCheck(before: GoalPromise, status: 'healthy'|'degraded', lastResult: string, runtimeVersion: string) {
+  recordPromiseCheck(before: GoalPromise, status: 'active'|'healthy'|'degraded', lastResult: string, runtimeVersion: string) {
     return this.transaction(() => {
       const row = this.getPromise(before.id);
       if (!row || row.status === 'cancelled' || !isDeepStrictEqual(row, before)) return;

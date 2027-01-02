@@ -3,8 +3,11 @@ import { computeDigest, newId, type ChatMessage, type MessageAttachment, type Mo
 import type { Microkernel } from '@harness/kernel';
 import type { ModelClient } from '@harness/provider';
 import type { BootstrapEngine } from '@harness/bootstrap';
-import { captureWorkspaceSnapshot } from '@harness/dag';
-import { linearRuntimeStrategy, type RuntimeHookRegistry, type RuntimeStrategyRegistryPort,
+import { captureWorkspaceSnapshot, manifestHash } from '@harness/dag';
+import { lstat, mkdir } from 'node:fs/promises';
+import { basename, dirname, isAbsolute } from 'node:path';
+import { rememberProject } from './project-references.js';
+import { traceForReflection, ConversationScope, linearRuntimeStrategy, type RuntimeHookRegistry, type RuntimeStrategyRegistryPort,
   type SteeringQueue, type VerificationSpec } from '@harness/runtime';
 import { evaluateToolApproval, type ApprovalBroker } from './approval.js';
 import type { InteractionBroker } from './interaction.js';
@@ -42,10 +45,10 @@ export interface AgentTurnParams {
   branchManager?: BranchStagingManager;
   asyncCoordinator?: AsyncTaskCoordinator;
   scheduler?: CronScheduler;
-  remoteToolExecutor?: (
-    toolName: string,
-    args: Record<string, unknown>,
-  ) => Promise<{ output: unknown; summary?: string }>;
+  remoteToolExecutor?: ((toolName: string, args: Record<string, unknown>) =>
+    Promise<{ output: unknown; summary?: string }>) & {
+      verifyFiles?: typeof import('@harness/runtime').runConsumerAcceptanceChecks;
+    };
   approvalBroker: ApprovalBroker;
   interactionBroker?: InteractionBroker;
   interactionEnabled?: boolean;
@@ -58,6 +61,9 @@ export interface AgentTurnParams {
   steeringQueue?: SteeringQueue;
   hooks?: RuntimeHookRegistry;
   interactive?: boolean;
+  /** Set by the direct chat route only. Replays and delegated prompts are not personal evidence. */
+  directChat?: boolean;
+  adaptive?: boolean;
   budget?: Partial<RunBudget>;
   verifiers?: VerificationSpec[];
   maxVerificationAttempts?: number;
@@ -104,7 +110,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
     session.compactedUpToMessageId = persisted.compactedUpToMessageId;
   }
   const priorMessages = store.listMessages(session.id);
-  const { onEvent, onError, allToolTraces } = projectRuntimeEvents(params);
+  const { onEvent, onError, finalTraces } = projectRuntimeEvents(params);
   const subagentExtraUsage: ModelUsage = {
     promptTokens: 0,
     completionTokens: 0,
@@ -130,7 +136,8 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       dataUrl: a.kind === 'image' && a.size <= 350_000 ? a.dataUrl : undefined,
     }));
     const userMsg: StoredMessage = {
-      id: params.inboxIds?.[0] ?? newId('msg'),
+      id: params.inboxIds?.[0] ?? newId(params.taskMode === 'continue' && !storedAttachments.length &&
+        userContent === '请基于已有执行轨迹、工作区现状和检查点，从中断处继续完成剩余任务。' ? 'resume' : 'msg'),
       sessionId: session.id,
       role: 'user',
       content: userContent,
@@ -158,12 +165,34 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
     session.updatedAt = new Date().toISOString();
     store.saveRunSession(session);
 
+    let personalFeedback: string | undefined;
+    const personalTurn = params.directChat && !parentRunId && !params.initialGuidance && !params.inboxIds?.length &&
+      (!effectiveBranchId || effectiveBranchId === 'main');
+    if (personalTurn && !signal.aborted) {
+      const learn = kernel.getService<import('./plugins/personal-memory.js').LearnPreference>('memory.learnPreference');
+      try {
+        personalFeedback = learn?.(session, runId, userContent);
+      } catch (error) {
+        personalFeedback = '个人偏好更新失败，不得声称记忆已更新。';
+        kernel.events.append({ taskId: session.id, kind: 'run.guidance', payload: {
+          reason: 'preference_update_failed', level: 'warning', message: personalFeedback, runId,
+        } });
+      }
+    }
+
+    // A reserved directory has an empty preimage. Never recreate a missing user project here.
+    const reserved = !remoteToolExecutor && basename(session.workspaceDir) === session.id &&
+      !session.lastWorkspaceManifest && await lstat(session.workspaceDir).then(() => false,
+        (e: NodeJS.ErrnoException) => e.code === 'ENOENT');
     // 2. Sync any legitimate between-turn user edits into WorkspaceStore & capture pre-turn checkpoint
-    if (!remoteToolExecutor) {
+    const prepareWorkspace = async () => {
+      if (remoteToolExecutor) return;
       await syncExternalUserEditsBeforeTurn(store, session.id, session.workspaceDir).catch(error => {
         reportDegraded('工作区同步失败', error);
       });
-      const snap = await captureWorkspaceSnapshot(session.workspaceDir).catch(error => {
+      const snap = await captureWorkspaceSnapshot(session.workspaceDir, false, reserved ? {
+        files: {}, skipped: [], workspaceTreeHash: manifestHash({}), captureStatus: 'complete',
+      } : undefined).catch(error => {
         reportDegraded('工作区快照失败', error);
       });
       if (snap && snap.captureStatus !== 'complete') reportDegraded('工作区快照不完整', snap.captureStatus);
@@ -178,15 +207,47 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
         });
         emit({ type: 'checkpoint', checkpointId });
       }
-    }
+    };
+    const contract = store.evolution.getAcceptanceContract(session.id);
+    const conversationScope = personalTurn && runtimeStrategyId === linearRuntimeStrategy.descriptor.id &&
+      !verifiers?.length && (!contract || contract.status === 'satisfied')
+      ? new ConversationScope(prepareWorkspace) : undefined;
+    if (!conversationScope) await prepareWorkspace();
 
     const { latestRun, previousState, supportsVision, vision, hydratedCurrentUser, durableUserContent, priorChatMessages,
-      contractMgr, notes, systemPrompt, userPrompt, knowledge } = await prepareTurnPrompt(params, priorMessages, userMsg, excluded, effectiveBranchId);
+      contractMgr, notes, systemPrompt, userPrompt, knowledge } = await prepareTurnPrompt(
+        params, priorMessages, userMsg, excluded, effectiveBranchId, personalFeedback, conversationScope);
+    if (previousState) await conversationScope?.requireDelivery();
     const browser = () => kernel.getService<BrowserSessions>('browser.sessions');
-    const additionalChecks = (): VerificationSpec[] => {
-      const check = store.evolution.getAcceptanceContract(session.id)?.browserCheck;
-      if (!check) return [];
-      return [{
+    const releases = new Map<string, { version: string; revision: string }>();
+    const lastGate = previousState && latestRun && latestRun.status !== 'completed'
+      ? store.runtime.listVerificationsByRun(latestRun.id).at(-1) : undefined;
+    let failedGate = lastGate?.status === 'failed';
+    for (const check of lastGate?.checks ?? []) {
+      const [kind, id, version, revision] = check.id.split('|');
+      if (kind === 'extension_release' && id && version && revision)
+        releases.set(id, { version, revision });
+    }
+    const additionalChecks = (paths: readonly string[]): VerificationSpec[] => {
+      const published: VerificationSpec[] = [...releases].map(([id, { version, revision }]) => ({
+        id: ['extension_release', id, version, revision].join('|'), kind: 'custom',
+        pauseOnUnchangedFailure: true, name: '客户端发布验收 ' + id,
+        run: async () => {
+          const verify = kernel.getService<(id: string, version: string, revision: string) =>
+            Promise<{ passed: boolean; summary: string }>>('ops.verifyRelease');
+          return verify ? verify(id, version, revision) : { passed: false, summary: '扩展验收服务不可用' };
+        },
+      }));
+      if (!remoteToolExecutor && paths.length) {
+        const inspect = kernel.getService<(paths: readonly string[]) => VerificationSpec[]>('ops.extensionChecks');
+        if (inspect) published.push(...inspect(paths));
+      }
+      const current = store.evolution.getAcceptanceContract(session.id);
+      if (conversationScope && conversationScope.stage !== 'delivery' && current?.status === 'satisfied') return published;
+      if (conversationScope && current && contractMgr) published.push(...contractMgr.buildVerificationSpecs(session.id));
+      const check = current?.browserCheck;
+      if (!check) return published;
+      return [...published, {
         id:browserCheckId(check), kind:'custom', name:'浏览器页面验收',
         run:async ({ signal }) => {
           const service = browser();
@@ -202,7 +263,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
         },
       }];
     };
-    const contractVerifiers = contractMgr ? contractMgr.buildVerificationSpecs(session.id) : [];
+    const contractVerifiers = contractMgr && !conversationScope ? contractMgr.buildVerificationSpecs(session.id) : [];
     const effectiveVerifiers = [...(verifiers ?? []), ...contractVerifiers];
 
     const turnFallbackStepId = `turn_${userMsg.id}`;
@@ -211,11 +272,20 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       throw new Error(`Runtime strategy changed before dispatch: ${runtimeStrategyId}`);
     }
     const evaluateSessionToolCall = (tc: ToolCallRequest) => {
+      if (failedGate && tc.name === 'set_acceptance_contract')
+        return { decision: 'deny' as const, reason: '本轮验收已失败，保留原验收条件。请修复交付物或报告阻塞原因。' };
       const existingTargetTool =
         (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
           ? store.getCustomTool(String(tc.arguments.nameOrId))
           : undefined;
       const mountedCap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
+      const policy = conversationScope?.plan;
+      if (policy?.authority === 'read' && mountedCap?.effectClass !== 'read_only') {
+        // Browser consent and action approval remain mandatory. The router cannot grant access.
+        const inspect = mountedCap?.id === 'core.browser.control' &&
+          ['request_open', 'open', 'inspect', 'wait_for_text', 'assert_visible'].includes(String(tc.arguments.action));
+        if (!inspect) return { decision: 'deny' as const, reason: '当前请求仅限查证，禁止修改，请使用只读工具。' };
+      }
       const sessionAllowed = approvalBroker.listSessionAllowedTools(session.id);
       const baseRules = mountedCap?.id === 'core.compact_context' && mountedCap.tier === 'BUILTIN'
         ? [{ tool: 'compact_context', effect: 'read_only', decision: 'allow' as const }] : [];
@@ -288,7 +358,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       steeringQueue,
       hooks,
       verifiers: effectiveVerifiers.length > 0 ? effectiveVerifiers : undefined,
-      additionalChecks,
+      additionalChecks, conversationScope,
       observeTools: async names => {
         if (!names.has('browser_control')) return;
         const recognize = kernel.getService<(bytes:Buffer, signal?:AbortSignal)=>Promise<string>>('vision.bytes');
@@ -298,10 +368,11 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       excludeKernelTools: excluded,
       parallelReadOnlyTools: PARALLEL_SAFE_TOOLS,
       isWorkspaceLocal: !remoteToolExecutor,
+      verifyRemoteFiles: remoteToolExecutor?.verifyFiles,
       allowOutsideWorkspace: () => !remoteToolExecutor,
       canRunToolWithoutApproval: tc => tc.name !== 'run_preset' && evaluateSessionToolCall(tc).decision === 'allow',
       approvalGate: async (tc) => {
-        if (tc.name === 'run_preset' && (remoteToolExecutor || !await bindPresetForApproval(session.workspaceDir, tc.arguments)))
+        if (tc.name === 'run_preset' && (remoteToolExecutor || !await bindPresetForApproval(session.workspaceDir, tc.arguments, kernel)))
           return { allowed: false, reason: '无法核实预设命令' };
         const check = evaluateSessionToolCall(tc);
         if (check.decision === 'allow') {
@@ -333,14 +404,25 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
         if (ctx.contract?.tags.includes('run-bound')) return ctx.invokeKernel(tc.name, tc.arguments);
         const result = await remoteToolExecutor(tc.name, tc.arguments);
         return { output: result.output, summary: result.summary ?? `远程执行 ${tc.name}` };
+      } : reserved ? async (tc, ctx) => {
+        if (tc.name === 'list_files' || tc.name === 'run_command' || tc.name === 'run_async_command')
+          await mkdir(session.workspaceDir, { recursive: true });
+        return ctx.invokeKernel(tc.name, tc.arguments);
       } : undefined,
       signal,
       emit(event) {
+        if (event.type === 'verification_completed' && event.report.status === 'failed') failedGate = true;
+        if (!remoteToolExecutor && event.type === 'tool_result' && event.invocation.status === 'done' &&
+            event.invocation.toolName === 'manage_client_extension') {
+          const result = event.output as { version?: string; extension?: { id: string; revision: string } };
+          if (result?.version && result.extension?.revision)
+            releases.set(result.extension.id, { version: result.version, revision: result.extension.revision });
+        }
         // The runtime emits this event only after releasing inbox_accept.
         if (event.type === 'steering_injected') {
           for (const item of event.messages) {
             const message = bubbles.get(item.id);
-            if (message) emit({ type: 'user_message', message });
+            if (message) emit({ type: 'user_message', message, steering: true });
             bubbles.delete(item.id);
           }
           if (steeringQueue) emit({ type: 'steering_queue_updated', pending: steeringQueue.listUserPending(session.id) });
@@ -371,7 +453,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       role: 'assistant',
       content: result.finalText,
       reasoning: result.reasoning,
-      toolCalls: allToolTraces,
+      toolCalls: finalTraces(result.finalText, result.reasoning),
       checkpointId,
       usage: combinedUsage.totalTokens > 0 ? combinedUsage : undefined,
       createdAt: new Date().toISOString(),
@@ -379,7 +461,8 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       verification: result.verification,
     };
 
-    if (!remoteToolExecutor) {
+    if ((!conversationScope || conversationScope.stage === 'delivery') && !remoteToolExecutor && (!reserved || await lstat(session.workspaceDir).then(() => true,
+      (e: NodeJS.ErrnoException) => e.code !== 'ENOENT'))) {
       try {
         const postSnap = await captureWorkspaceSnapshot(session.workspaceDir);
         if (postSnap.captureStatus === 'complete') {
@@ -390,6 +473,17 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       }
     }
 
+    if (personalTurn && !remoteToolExecutor && result.run.status === 'completed' &&
+        result.verification?.status === 'passed') {
+      const directories = new Set<string>();
+      for (const assertion of result.verification.deliveryEvidence?.verifiedAssertions ?? []) {
+        if (assertion.kind === 'file_exists' && assertion.ok)
+          directories.add(isAbsolute(assertion.target) ? dirname(assertion.target) : session.workspaceDir);
+      }
+      try {
+        for (const directory of directories) rememberProject(store, session, directory);
+      } catch (error) { reportDegraded('交付目录索引失败', error); }
+    }
     if (degraded.length) assistantMsg.content += '\n\n工作区恢复能力降级\n' + degraded.join('\n');
     saveAssistantMessage(store, assistantMsg, result.run);
     const mappedStatus = mapRunStatusToSessionStatus(result.run.status);
@@ -400,6 +494,39 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
     session.updatedAt = new Date().toISOString();
     store.saveRunSession(session);
 
+    const proposal = conversationScope?.reflection;
+    const baseline = conversationScope?.router?.prior?.[0];
+    try {
+      const router = conversationScope?.router;
+      if (!signal.aborted && result.run.status === 'completed' && result.verification?.status === 'passed' &&
+          result.verification.checks.some(c => c.passed) && router?.eligible?.() && conversationScope?.plan?.tools &&
+          conversationScope.plan.tools !== 'none') {
+        const decision = router.observe?.(runId, combinedUsage.totalTokens, conversationScope.review, conversationScope.plan.skill);
+        if (decision) kernel.events.append({ taskId: session.id, kind: 'run.guidance',
+          payload: { reason: 'method_review', runId, decision, tokens: combinedUsage.totalTokens } });
+      }
+      if (proposal && baseline && conversationScope?.router?.permit?.(proposal)) {
+        // Different tasks are observational only. Never infer causality or promote a rule from this event.
+        const evidence = new Set(proposal.evidence);
+        const observed = traceForReflection(result.run.status, store.runtime.reflectionCalls(runId), evidence);
+        kernel.events.append({ taskId: session.id, kind: 'run.guidance', payload: {
+          reason: 'reflection_observed', runId, verification: result.verification?.status,
+          before: baseline.tools.filter(t => evidence.has(t.tool)),
+          after: observed.tools.filter(t => evidence.has(t.tool)), outcome: observed.outcome,
+        } });
+      }
+    } catch (error) { reportDegraded('反思观测失败', error); }
+
+    if (personalTurn && run.interactionSignal && !remoteToolExecutor && !signal.aborted && result.run.status === 'completed' &&
+        result.verification?.status !== 'failed' && !budget?.maxTotalTokens && !budget?.maxModelRequests && !budget?.maxWallClockMs) {
+      try {
+        kernel.getService<import('./plugins/interaction-learning.js').ObserveInteraction>('memory.observeInteraction')
+          ?.(session, userMsg, runId, modelClient, run.interactionSignal, latestRun?.id);
+      } catch {
+        kernel.events.append({ taskId: session.id, kind: 'run.guidance',
+          payload: { reason: 'personal_review_failed', runId, level: 'warning', message: '已跳过本次偏好学习' } });
+      }
+    }
     emit({
       type: 'done',
       message: assistantMsg,

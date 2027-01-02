@@ -389,7 +389,7 @@ export async function compactInTurnMessages(
     }
   };
   // Hysteresis: rebuild the cache only for a low-water crossing or a quarter-window saving.
-  if (plan.count && masked < contextWindow && masked < beforeTokens &&
+  if (!params.requireSummary && plan.count && masked < contextWindow && masked < beforeTokens &&
       (masked <= contextWindow * 0.6 || beforeTokens - masked >= contextWindow * 0.25)) {
     await commitMask();
     return { compacted: true, method: 'mask', audit: maskRecovery?.audit, maskedCount: plan.count,

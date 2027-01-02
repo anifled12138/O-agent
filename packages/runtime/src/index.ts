@@ -1,4 +1,6 @@
 export * from './state-machine.js';
+export * from './conversation-scope.js';
+export * from './reflection.js';
 export * from './steering.js';
 export * from './steering-intent.js';
 export * from './hooks.js';

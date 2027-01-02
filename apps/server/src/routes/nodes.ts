@@ -1,4 +1,5 @@
 import type { Hono } from 'hono';
+import { DEFAULT_PERMISSION_PROFILE, newId } from '@harness/protocol';
 import { normalizeCloudHttpUrl } from '../cloud-link.js';
 import { browserRelay, type RelayDispatch } from '../plugins/browser-relay.js';
 import type { ChatSession } from '../store.js';
@@ -87,28 +88,39 @@ export function registerNodeRoutes(app: Hono, ctx: ServerRouteContext): void {
     };
     if (!body.remoteSessionId) return c.json({ error: '缺少 remoteSessionId' }, 400);
     try {
-      const remoteList = await ctx.dispatchToLocalNode<{ sessions: ChatSession[] }>(nodeId, {
-        type: 'remote.list_sessions',
-      });
-      const origMeta = remoteList.sessions.find((s) => s.id === body.remoteSessionId);
-      const exported = await ctx.dispatchToLocalNode<{ bundle: SessionTransferBundle }>(
-        nodeId,
-        { type: 'remote.export_session', sessionId: body.remoteSessionId },
-        60_000,
-      );
-      const isRemoteCtrl = body.mode === 'remote_control';
-      const imported = await ctx.importSessionBundle(
-        exported.bundle,
-        isRemoteCtrl ? '（远程续聊）' : '（来自桌面端）',
-      );
-      if (isRemoteCtrl) {
-        imported.session.executionNodeId = nodeId;
-        if (origMeta?.workspaceDir) {
-          imported.session.workspaceDir = origMeta.workspaceDir;
-        }
-        ctx.store.saveSession(imported.session);
+      if (body.mode === 'cloud_copy') {
+        const exported = await ctx.dispatchToLocalNode<{ bundle: SessionTransferBundle }>(
+          nodeId, { type: 'remote.export_session', sessionId: body.remoteSessionId }, 60_000);
+        const imported = await ctx.importSessionBundle(exported.bundle, '（来自桌面端）');
+        return c.json({ ok: true, mode: body.mode, ...imported });
       }
-      return c.json({ ok: true, mode: body.mode ?? 'cloud_copy', ...imported });
+      // Separate wire operation: an older peer must never fall back to sending the workspace.
+      if (!ctx.localNodes.get(nodeId)?.info.sessionContext)
+        return c.json({ error: '请更新桌面端以支持不复制文件的远程续聊' }, 409);
+      const { bundle } = await ctx.dispatchToLocalNode<{ bundle: {
+        id: string; title: string; workspaceDir: string; summary?: string;
+        messages: { role: 'user' | 'assistant'; content: string; createdAt: string }[];
+      } }>(nodeId, { type: 'remote.session_context', sessionId: body.remoteSessionId });
+      if (bundle.id !== body.remoteSessionId || !bundle.workspaceDir || !Array.isArray(bundle.messages))
+        throw new Error('远程会话引用无效');
+      const now = new Date().toISOString();
+      const provider = ctx.store.listProviders()[0];
+      const session: ChatSession = {
+        id: newId('sess'), title: bundle.title + '（远程续聊）', providerId: provider?.id ?? null,
+        model: provider?.model ?? null, executionNodeId: nodeId, workspaceDir: bundle.workspaceDir,
+        permissionProfile: DEFAULT_PERMISSION_PROFILE, compactedSummary: bundle.summary,
+        status: 'idle', planSteps: [], createdAt: now, updatedAt: now,
+      };
+      ctx.store.withSessionWrite(() => {
+        ctx.store.saveSession(session);
+        for (const { role, content, createdAt } of bundle.messages) {
+          if ((role !== 'user' && role !== 'assistant') || typeof content !== 'string')
+            throw new Error('远程会话消息无效');
+          ctx.store.saveMessage({ id: newId('msg'), sessionId: session.id, role, content, createdAt, toolCalls: [] });
+        }
+      });
+      return c.json({ ok: true, mode: 'remote_control', session, fileCount: 0,
+        messageCount: bundle.messages.length, importedToolCount: 0 });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }

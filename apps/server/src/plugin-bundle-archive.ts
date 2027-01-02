@@ -1,3 +1,4 @@
+import { parseSkillFrontmatter } from './workspace-context.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { canonicalJSON, sha256Hex } from '@harness/protocol';
@@ -145,7 +146,10 @@ export function prepare(files: Files, sourceDir: string): InternalBundleRecord {
   });
   const skills = (manifest.skills ?? []).map(raw => {
     const relPath = relativeFile(raw);
-    return { relPath, content: file(raw), name: path.posix.basename(relPath, path.posix.extname(relPath)) };
+    const content = file(raw);
+    const base = path.posix.parse(relPath);
+    const fallback = base.name === 'SKILL' ? path.posix.basename(base.dir) || 'SKILL' : base.name;
+    return { relPath, content, name: parseSkillFrontmatter(content, fallback).name };
   });
   for (const panel of manifest.uiPanels ?? []) {
     if (panel.entry || panel.renderMode === 'sandbox_html') file(panel.entry!);

@@ -33,7 +33,7 @@ it('mounts on demand and rejects unauthenticated cloud operation', async () => {
 });
 
 it.runIf(process.env.HARNESS_BROWSER_E2E === '1')('controls an isolated Chromium page with explicit handoff and cleanup', async () => {
-  const server = createServer((req,res) => {
+  const server = createServer((_req,res) => {
     res.setHeader('Content-Type','text/html');
     res.end('<input placeholder="name"><button onclick="document.querySelector(\'p\').textContent=document.querySelector(\'input\').value">Save</button><p>Ready</p>');
   });

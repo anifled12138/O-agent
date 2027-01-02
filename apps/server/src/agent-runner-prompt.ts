@@ -1,6 +1,7 @@
-import { selectMemory } from '@harness/wiki';
+import { canLearn } from './plugins/personal-memory.js';
+import { memoryQueryTerms, selectMemory } from '@harness/wiki';
 import type { CompletionRequest, ModelClient } from '@harness/provider';
-import { estimateTextTokens } from '@harness/runtime';
+import { attachReflection } from './agent-reflection.js';
 import { L1_CORE_MEMORY_TOKEN_LIMIT } from './plugins/memory.js';
 import { resolveProjectIdentity } from './plugins/project-identity.js';
 import type { VisionTurn } from './plugins/vision-model.js';
@@ -9,13 +10,15 @@ import { promises as fs } from 'node:fs';
 import { computeDigest, type KnowledgeUse, type ChatMessage, type MessageAttachment } from '@harness/protocol';
 import { safeResolveReal, type Microkernel, type Scope } from '@harness/kernel';
 import {
-  needsLocalCompaction, type ContextCompactorService, formatTaskStateBlock, hydrateTurnsToMessages,
+  estimateTextTokens, needsLocalCompaction, type ContextCompactorService, formatTaskStateBlock, hydrateTurnsToMessages,
 } from '@harness/runtime';
 import type { AgentTurnParams } from './agent-runner.js';
 import type { ChatSession, ExperienceNote, StoredMessage } from './store.js';
 import type { AcceptanceContractManager } from './plugins/acceptance-contract.js';
 import { compactSessionContext, estimateSessionContextTokens, systemPromptFor } from './compaction.js';
-import { formatProjectContextForPrompt, loadWorkspaceProjectContext } from './workspace-context.js';
+import { selectedSkills } from './skill-resources.js';
+import { BUNDLE_MANAGER_SERVICE, type PluginBundleManager } from './plugin-bundle.js';
+import { formatProjectContextForPrompt, loadWorkspaceProjectContext, formatSkillIndex, readSkill } from './workspace-context.js';
 
 export type PromptContributor = (ctx: {
   session: ChatSession;
@@ -60,14 +63,15 @@ export function registerPromptContributor(kernel: Microkernel, scope: Scope, id:
   registry.set(key, fn);
 }
 
-async function promptBlocks(kernel: Microkernel, tools: ReadonlySet<string>, ctx: Parameters<PromptContributor>[0]) {
+async function promptBlocks(kernel: Microkernel, tools: ReadonlySet<string> | undefined, ctx: Parameters<PromptContributor>[0]) {
   let memory: string | undefined;
   const registry = kernel.getService<PromptContributors>('prompt.contributors');
   // Keep legacy ordering and let a migrated plugin supply the same ID only once.
-  const ids = new Set(['memory', 'code_intel', 'agents', 'a2a', ...registry?.keys() ?? []]);
+  const ids = tools ? new Set(['code_intel', 'agents', 'a2a', ...registry?.keys() ?? []]) : new Set(['memory']);
   const blocks: string[] = [];
   for (const id of ids) {
-    if (id === 'agents' && !tools.has('spawn_subagent')) continue;
+    if (tools && id === 'memory') continue;
+    if (id === 'agents' && !tools?.has('spawn_subagent')) continue;
     const dynamic = registry?.get(id);
     const fn = dynamic ?? kernel.getService<PromptContributor>('prompt.contributor.' + id);
     if (!fn) continue;
@@ -184,6 +188,8 @@ export async function prepareTurnPrompt(
   userMsg: StoredMessage,
   excluded: ReadonlySet<string>,
   effectiveBranchId?: string,
+  personalFeedback?: string,
+  scope?: import('@harness/runtime').ConversationScope,
 ) {
   const { session, store, kernel, userContent, modelClient, signal, attachments, budget, parentRunId,
     priorMessagesOverride, remoteToolExecutor, globalDataDir, emit } = params;
@@ -194,8 +200,17 @@ export async function prepareTurnPrompt(
   const hasAuditHistory = hasHiddenTurns || !!lastTurn;
   const continuing = params.taskMode === 'continue' ||
     (!params.taskMode && (parentRunId || /^(继续|接着|续上|continue\b|resume\b)/i.test(userContent.trim())));
-  const previousState = continuing && latestRun && lastTurn?.runId === latestRun.id
+  // A provider rejection before the first action creates no workspace task to resume.
+  const retryInput = userMsg.id.startsWith('resume_') && !effectiveBranchId && !hasHiddenTurns &&
+    latestRun && ['failed', 'interrupted'].includes(latestRun.status) &&
+    latestRun.usage.steps === 0 && !store.runtime.listToolInvocationsByRun(latestRun.id).length
+    ? priorMessages.findLast(m => m.role === 'user' && !m.id.startsWith('resume_')) : undefined;
+  const previousState = !retryInput && continuing && latestRun && lastTurn?.runId === latestRun.id
     ? latestRun.taskState : undefined;
+  // Compaction also consumes the durable system prefix. Refresh personal
+  // revisions first so it cannot see a preference revoked this turn.
+  const promptContext = { session, userContent, isRemote: !!remoteToolExecutor };
+  const { memory } = await promptBlocks(kernel, undefined, promptContext);
   session.compressAt = store.getSessionCompressAt(session.id);
   const compactor = kernel.getService<ContextCompactorService>('context.compactor');
   if (compactor && !hasHiddenTurns && !effectiveBranchId && priorMessagesOverride === undefined) {
@@ -232,7 +247,9 @@ export async function prepareTurnPrompt(
         users.set(m.id, { ...hydrated, content: turn.content });
       }
     }
-    priorChatMessages = hydrateTurnsToMessages(activePersistedTurns, users);
+    const retryIndex = retryInput ? activePersistedTurns.findIndex(t => t.id === retryInput.id) : -1;
+    const retryTail = retryIndex >= 0 && activePersistedTurns.slice(retryIndex).every(t => t.role === 'user');
+    priorChatMessages = hydrateTurnsToMessages(retryTail ? activePersistedTurns.slice(0, retryIndex) : activePersistedTurns, users);
   } else {
     priorChatMessages = [];
     for (const m of messagesToSend) {
@@ -242,17 +259,31 @@ export async function prepareTurnPrompt(
 
   // Hydrate current user message attachments if present
   const hydratedCurrentUser = await hydrateMessageForModel(
-    { ...userMsg, attachments: attachments ?? userMsg.attachments }, session.workspaceDir, supportsVision, ocr, signal, vision,
+    retryInput ?? { ...userMsg, attachments: attachments ?? userMsg.attachments }, session.workspaceDir, supportsVision, ocr, signal, vision,
   );
 
-  const projectCtxBlock = !remoteToolExecutor
-    ? formatProjectContextForPrompt(
-        await loadWorkspaceProjectContext(session.workspaceDir, globalDataDir, { contextWindow: modelClient.config.contextWindow }),
-      )
-    : '';
+  const oldLoads = new Set(priorChatMessages.flatMap(m => m.toolCalls?.filter(t => t.name === 'load_skill').map(t => t.id) ?? []));
+  priorChatMessages = priorChatMessages.map(m => m.role === 'tool' && (m.toolName === 'load_skill' || oldLoads.has(m.toolCallId ?? ''))
+    ? { ...m, content: '历史技能引用已过期，如仍需要请重读当前版本。' } : m);
+  const bundles = kernel.getService<PluginBundleManager>(BUNDLE_MANAGER_SERVICE)?.listBundles();
+  const project = remoteToolExecutor ? undefined : await loadWorkspaceProjectContext(
+    session.workspaceDir, globalDataDir, { contextWindow: modelClient.config.contextWindow, bundles });
+  const projectCtxBlock = project ? formatProjectContextForPrompt(project) : '';
+  const skills = !excluded.has('load_skill') && kernel.listActiveCapabilities(effectiveBranchId).some(c => c.id === 'core.load_skill')
+    ? project?.skills ?? [] : [];
+  const explicit = selectedSkills(retryInput?.content ?? userContent, skills);
+  const load = (name: string) => readSkill(skills, name, session.workspaceDir, globalDataDir, bundles);
+  if (scope) scope.explicitSkills = explicit.length > 0;
+  const index = explicit.length ? (await Promise.all(explicit.map(s => load(s.name)))).join('\n') : formatSkillIndex(skills);
+  if (scope && params.adaptive && !previousState) {
+    scope.router = { skills: explicit.length ? [] : skills.filter(s => !s.manualOnly), load,
+      context: messagesToSend.findLast(m => m.role === 'user' && m.id !== retryInput?.id && !m.id.startsWith('resume_'))?.content };
+    try { attachReflection(params, effectiveBranchId, scope.router); }
+    catch { /* Optional history must never block the primary request. */ }
+  }
   const contractMgr = kernel.getService<AcceptanceContractManager>('acceptance.contract');
   const activeContract = contractMgr?.getContract(session.id);
-  const contractBlock = activeContract
+  const contractBlock = activeContract && (!scope || activeContract.status !== 'satisfied' || previousState)
     ? [
         '## 当前任务验收契约（强约束）',
         `- 交付目标：${activeContract.goal}`,
@@ -285,7 +316,8 @@ export async function prepareTurnPrompt(
   const capabilities = kernel.listActiveCapabilities(effectiveBranchId).filter(c => !excluded.has(c.name));
   const tools = new Set(capabilities.map(c => c.name));
   const notes = lookup ? await lookup(userContent, capabilities, !!remoteToolExecutor) : [];
-  const { blocks: extensionBlocks, memory } = await promptBlocks(kernel, tools, { session, userContent, isRemote: !!remoteToolExecutor });
+  const { blocks: extensionBlocks } = await promptBlocks(kernel, tools, promptContext);
+  if (personalFeedback) extensionBlocks.push(personalFeedback);
   // Only the initial, explicitly pinned L1 selection is session-scoped. Never
   // freeze a plugin's arbitrary contribution, query result or later revision.
   const prefixKey = 'prompt-prefix:' + session.id;
@@ -315,17 +347,36 @@ export async function prepareTurnPrompt(
     if (memory) extensionBlocks.push(memory);
     knowledge.push(...revisions);
   }
-  extensionBlocks.unshift('当前工作区目录：' + session.workspaceDir);
+  const turnGuidance = scope && !previousState ? scope.guidance
+    : params.directChat && !parentRunId ? '围绕用户目标交付。按改动范围核实结果，明确哪些已验证、哪些仍不确定。' : '';
+  if (!scope || previousState || remoteToolExecutor) extensionBlocks.unshift('当前工作区目录：' + session.workspaceDir +
+    (remoteToolExecutor ? '（在原设备执行）' : excluded.has('find_project') ? '' :
+      '。延续其他项目可用 find_project 定位，优先在原目录操作并验收，遵守授权。不得改写运行记录或降低验收条件。'));
   const summaryInCheckpoint = session.compactedSummary && priorChatMessages.some(
     m => m.content === '[上下文动态压缩摘要]\n' + session.compactedSummary,
   );
   const tail = turnContext(session, notes, projectCtxBlock, combinedStateBlock, extensionBlocks, !summaryInCheckpoint);
   // Keep compactedSummary out of persisted user turns so it is never cloned across future turns.
   const durableTail = turnContext(session, notes, projectCtxBlock, combinedStateBlock, extensionBlocks, false);
+  // A contextual suggestion belongs only to this model request, never to a
+  // persisted user message, future session prefix, or delegated task payload.
+  const decision = params.directChat && !params.initialGuidance && !parentRunId && !remoteToolExecutor &&
+    (!effectiveBranchId || effectiveBranchId === 'main')
+    ? kernel.getService<import('./plugins/memory.js').DecisionMemory>('memory.forDecision')?.(
+      session, userContent, L1_CORE_MEMORY_TOKEN_LIMIT - (selection?.block ? estimateTextTokens(selection.block) : 0))
+    : undefined;
+  for (const record of decision?.selected ?? []) knowledge.push({ kind: 'note', id: record.id,
+    version: record.updatedAt, digest: computeDigest([record.title, record.content]) });
   const userPrompt = hydratedCurrentUser.content;
   if (params.initialGuidance) hydratedCurrentUser.content = params.initialGuidance;
   const durableUserContent = durableTail ? userPrompt + contextMarker + durableTail : userPrompt;
-  if (tail) hydratedCurrentUser.content += contextMarker + tail;
+  const suggest = params.directChat && !personalFeedback && !remoteToolExecutor && !parentRunId &&
+    !params.initialGuidance && !params.attachments?.length && !budget?.maxModelRequests && !budget?.maxTotalTokens &&
+    !budget?.maxWallClockMs && (!effectiveBranchId || effectiveBranchId === 'main') && kernel.services.has('memory.observeInteraction') &&
+    memoryQueryTerms(userContent).length && canLearn(store.memory, session);
+  const hint = suggest ? '仅当用户明确改选或纠偏，可用 tool_search 找 save_memory 提名 observation，沿用同类主题，区分决策对象；普通任务、继续、重复催促跳过。' : '';
+  const currentTail = [tail, index, decision?.block, hint, turnGuidance].filter(Boolean).join('\n\n');
+  if (currentTail) hydratedCurrentUser.content += contextMarker + currentTail;
   return {
     latestRun, previousState, supportsVision, vision, hydratedCurrentUser, durableUserContent, priorChatMessages,
     contractMgr, notes, systemPrompt, userPrompt, knowledge,

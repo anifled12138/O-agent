@@ -106,6 +106,8 @@ describe('O-Agent CLI live Desktop/Cloud attach & open capability surface', () =
       ).toBe(0);
       const created = JSON.parse(outputs.pop()!) as { session: { id: string; title: string } };
       expect(created.session.title).toBe('CLI Live Session');
+      expect(await dispatchLiveCommand(client, parseCli(['status', '--session', created.session.id, '--json']))).toBe(0);
+      expect(JSON.parse(outputs.pop()!)).toMatchObject({ status: 'idle', tools: 0, leased: false });
 
       expect(await dispatchLiveCommand(client, parseCli(['sessions', 'list', '--json']))).toBe(0);
       const listed = JSON.parse(outputs.pop()!) as { sessions: Array<{ id: string }> };

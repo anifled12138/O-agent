@@ -88,7 +88,8 @@ it('uses live registries and rechecks healthy rows on version changes', async ()
   await register('extension_active', 'unknown');
   await register('file_exists', 'absent');
   const result = await verifyActivePromises(server, { runtimeVersion: 'before' });
-  expect(result.checked.map(p => p.status)).toEqual(['healthy','healthy','degraded','degraded']);
+  expect(result.checked.map(p => p.status)).toEqual(['healthy','active','degraded','degraded']);
+  expect(result.checked[1].lastResult).toContain('awaiting renderer');
   const next = await verifyActivePromises(server, { runtimeVersion: 'after', onlyOnVersionChange: true });
   expect(next.checked.every(p => p.runtimeVersion === 'after')).toBe(true);
   expect(next.changes).toEqual([]);

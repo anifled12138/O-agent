@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MockModelClient } from '@harness/provider';
-import { estimateChatMessagesTokens, runAgentRuntime } from '@harness/runtime';
+import { estimateChatMessagesTokens } from '@harness/runtime';
 import { HarnessServerApp } from '../src/app.js';
 import type { ChatSession } from '../src/store.js';
 import { runRealAgentTurn, type StreamEvent } from '../src/agent-runner.js';

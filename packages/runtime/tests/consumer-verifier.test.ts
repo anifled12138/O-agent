@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createWorkspaceFsPlugin, Microkernel } from '@harness/kernel';
 import { MockModelClient } from '@harness/provider';
@@ -17,6 +18,59 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await rm(root, { recursive: true, force: true });
+});
+
+async function externalRun(content: string, afterWrite?: (file: string) => void) {
+  const kernel = new Microkernel('desktop');
+  const file = join(root, 'plugins', '.dev', 'example', 'settings.json');
+  try {
+    await kernel.mountPlugin(createWorkspaceFsPlugin());
+    return await runAgentRuntime({
+      kernel, workspaceDir, sessionId: 'delivery', userPrompt: 'write settings', systemPrompt: 'test',
+      interactive: true, allowOutsideWorkspace: true, budget: { maxSteps: 5 },
+      modelClient: new MockModelClient((_, index) => {
+        if (index === 1) afterWrite?.(file);
+        return {
+          content: index ? 'done' : '',
+          toolCalls: index ? [] : [{ id: 'write', name: 'write_file', arguments: { path: file, content } }],
+          finishReason: index ? 'stop' : 'tool_calls', model: 'mock', latencyMs: 1,
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2, cachedPromptTokens: 0 },
+        };
+      }),
+    });
+  } finally { await kernel.shutdown(); }
+}
+
+it('accepts only the actual external write and grants no access to subsequent checks', async () => {
+  const result = await externalRun('{}');
+  expect(result.verification?.deliveryEvidence?.honestStatus).toBe('verified');
+  const file = join(root, 'plugins', '.dev', 'example', 'settings.json');
+  expect((await runVerificationGate(gate([file]))).status).toBe('failed');
+});
+
+it('suspends unchanged delivery failures without discarding the receipt', async () => {
+  const result = await externalRun('{}', file => writeFileSync(file, '{"changed":true}'));
+  expect(result.verification?.summary).toContain('File digest changed');
+  expect(result.run.status).toBe('interrupted');
+  expect(result.verification?.attempt).toBe(2);
+  expect(result.run.taskState).toMatchObject({ unverifiedModifiedFiles: [expect.any(String)] });
+  const resume = async (nodeId: string) => {
+    const kernel = new Microkernel(nodeId);
+    try {
+      return await runAgentRuntime({
+        kernel, workspaceDir, sessionId: 'delivery', userPrompt: 'continue', systemPrompt: 'test',
+        initialTaskState: structuredClone(result.run.taskState), maxVerificationAttempts: 1,
+        modelClient: new MockModelClient(() => ({
+          content: 'done', toolCalls: [], finishReason: 'stop', model: 'mock', latencyMs: 1,
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2, cachedPromptTokens: 0 },
+        })),
+      });
+    } finally { await kernel.shutdown(); }
+  };
+  expect((await resume('desktop')).verification?.summary).toContain('File digest changed');
+  await writeFile(join(root, 'plugins', '.dev', 'example', 'settings.json'), '{}');
+  expect((await resume('other-device')).verification?.status).toBe('failed');
+  expect((await resume('desktop')).verification?.status).toBe('passed');
 });
 
 function gate(mutatedPaths: string[], deletedFiles: string[] = []) {
