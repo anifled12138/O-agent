@@ -148,10 +148,9 @@ describe('Plugin version lifecycle governance, retention policy and atomic GC', 
         undefined,
         200,
       );
-      expect(restored.data.summary.versions.find((v) => v.version === '1.0.0')).toMatchObject({
-        status: 'archived',
-        deleteAfter: undefined,
-      });
+      const restoredVer = restored.data.summary.versions.find((v) => v.version === '1.0.0');
+      expect(restoredVer?.status).toBe('archived');
+      expect(restoredVer?.deleteAfter).toBeUndefined();
 
       const versionDir = join(dir, 'plugins', id, 'versions', '1.0.0');
       expect(existsSync(versionDir)).toBe(true);

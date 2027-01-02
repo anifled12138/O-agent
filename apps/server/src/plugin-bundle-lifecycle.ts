@@ -214,6 +214,7 @@ export class BundleLifecycle {
   markVersion(id: string, version: string, status: PluginVersionStatus, reason?: string,
     disposition: 'broken' | 'unsatisfactory' = 'broken') {
     this.dao.atomic(() => {
+      const wasActive = this.dao.version(id, version).isActive;
       this.dao.mark(id, version, status, reason);
       if (status === 'quarantined' || status === 'incompatible') {
         this.dao.db.prepare('UPDATE plugin_bundle_versions SET disposition=?,deprecation_reason=? WHERE plugin_id=? AND version=?')
@@ -221,7 +222,7 @@ export class BundleLifecycle {
         const row = this.dao.version(id, version);
         if (row.disposition !== disposition || row.deprecationReason !== reason) throw Error('Disposition readback failed');
         const rule = this.retention.effective(id);
-        if (rule.autoMarkTargets.includes(disposition)) this.dao.markPendingDelete(id, version,
+        if (!wasActive && rule.autoMarkTargets.includes(disposition)) this.dao.markPendingDelete(id, version,
           { disposition, reason, deleteAfter: deletionTime(rule.gracePeriodHours) });
       }
     });

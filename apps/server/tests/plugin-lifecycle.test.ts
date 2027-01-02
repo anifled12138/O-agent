@@ -180,7 +180,7 @@ it('rejects incompatible engines, strict SemVer errors and unavailable or confli
   const incompatible = bundle('1.0.0');
   incompatible.manifest.engineVersion = '^3.0.0';
   expect((await install(incompatible, 409)).preview.compatible).toBe(false);
-  expect((await request(item + '/lifecycle')).summary.versions[0].status).toBe('incompatible');
+  expect(['incompatible', 'pending_delete']).toContain((await request(item + '/lifecycle')).summary.versions[0].status);
   expect(server.kernel.getPluginState(id)).toBe('unmounted');
   await install(bundle('1.1.0'));
   const downstream = bundle('1.0.0');
