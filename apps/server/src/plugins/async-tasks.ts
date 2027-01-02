@@ -139,7 +139,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
 
   private snapshot(t: AsyncTaskRecord): BackgroundCommandSnapshot {
     return {
-      id: t.id, command: t.command ?? '', startedAt: t.createdAt, endedAt: t.endedAt,
+      wakePolicy: t.wakePolicy, id: t.id, command: t.command ?? '', startedAt: t.createdAt, endedAt: t.endedAt,
       pid: t.pid, logRelPath: t.logRelPath!, sandboxBackend: t.sandboxBackend, error: t.error,
       exitCode: t.exitCode ?? null, status: t.status === 'running' ? 'running' : 'exited',
     };
@@ -326,7 +326,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
     const mergedPrompt = [
       `[系统异步唤醒通知：收到 ${pending.length} 条后台任务事件]`,
       ...notificationBatch(pending, this.budget),
-      '请基于以上后台任务最新结果继续处理当前目标；如仍有其他后台任务未结束，可继续等待或做其他并行工作。',
+      '只处理尚未完成的目标。若结果已验证成功，简短报告并结束，不要重复执行或再派生收尾验证。确需后台收尾时传 wakeOnCompletion=false。',
     ].join('\n');
 
     if (this.wakeupDispatcher) {
@@ -338,26 +338,28 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
   }
 
   async adoptCommand(command: BackgroundCommandHandle, options: {
-    isDaemon: boolean; notificationTimeoutSec?: number; title?: string; foreground?: boolean;
+    isDaemon: boolean; notificationTimeoutSec?: number; title?: string; foreground?: boolean; wakeOnCompletion?: boolean;
   }) {
     if (this.disposed) throw new Error('Coordinator unavailable');
     const { id, sessionId, startedAt } = command;
     const session = this.store.getSession(sessionId);
     const watch = options.notificationTimeoutSec;
+    const wakePolicy = options.wakeOnCompletion === false ? 'notify'
+      : options.wakeOnCompletion === true || !this.store.async.wakeDepth(sessionId) ? 'wake' : 'failure';
     if (watch !== undefined && (!Number.isFinite(watch * 1000) || watch < 0))
       throw new RangeError('Invalid notificationTimeoutSec');
     const record: AsyncTaskRecord = {
       id, sessionId, branchId: command.branchId ?? session?.activeBranchId ?? null, kind: 'command',
       title: options.title?.trim() || command.command, command: command.command, cwd: command.cwd,
       sandboxBackend: command.sandboxBackend, isDaemon: options.isDaemon, status: 'running',
-      pid: command.pid, logRelPath: command.logRelPath, notificationTimeoutSec: watch,
+      wakePolicy, pid: command.pid, logRelPath: command.logRelPath, notificationTimeoutSec: watch,
       ownerRuntimeId: this.runtimeId, ownerPid: process.pid, createdAt: startedAt, updatedAt: startedAt,
     };
     this.store.withSessionWrite(() => {
       if (this.store.async.getTask(id)) throw new Error('Duplicate command ' + id);
       this.store.async.saveTask(record);
       const saved = this.commandRecord(sessionId, id);
-      if (saved.status !== 'running' || saved.pid !== command.pid || saved.logRelPath !== command.logRelPath)
+      if (saved.status !== 'running' || saved.wakePolicy !== wakePolicy || saved.pid !== command.pid || saved.logRelPath !== command.logRelPath)
         throw new Error('Command adoption verification failed');
     });
     const h: LiveTaskHandle = { record, command };
@@ -370,11 +372,12 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
       catch (err) { error = 'Log unavailable: ' + String(err); }
       const status = h.killReason ? 'killed' : result.exitCode === 0 && !error && !result.timedOut ? 'completed' : 'failed';
       this.finish(h, status, tail?.output || error || '', h.killReason ?? error ?? (result.timedOut ? 'Timeout' : undefined),
-        !options.foreground && (status === 'failed' || (status === 'completed' && !record.isDaemon)),
+        !options.foreground && wakePolicy !== 'notify' &&
+          (status === 'failed' || (status === 'completed' && !record.isDaemon && wakePolicy === 'wake')),
         tail?.truncated, normalizeExitCode(result.exitCode) ?? undefined);
     });
     void h.finalized.catch(error => console.error('Command finalization failed', id, error));
-    if (watch && !record.isDaemon && !options.foreground) {
+    if (watch && wakePolicy === 'wake' && !record.isDaemon && !options.foreground) {
       h.cancelTimer = scheduleDeadline(watch * 1000, () => {
         void command.readTail(this.budget.chars).then(tail => {
           if (this.liveHandles.get(id) !== h || command.settled || h.killReason) return;
@@ -403,6 +406,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
     signal?: AbortSignal;
     title?: string;
     waitMsBeforeAsync?: number;
+    wakeOnCompletion?: boolean;
     isDaemon?: boolean;
     notificationTimeoutSec?: number;
   }): Promise<{
@@ -410,6 +414,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
     processId: string;
     status: 'completed' | 'failed' | 'running';
     backgrounded: boolean;
+    wakePolicy?: AsyncTaskRecord['wakePolicy'];
     isDaemon: boolean;
     exitCode?: number;
     output: string;
@@ -440,7 +445,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
       const done = await waitForCommand(cmd.handle, wait);
       signal.throwIfAborted();
       await this.adoptCommand(cmd.handle, { isDaemon, foreground: !!done, title: params.title,
-        notificationTimeoutSec: params.notificationTimeoutSec });
+        notificationTimeoutSec: params.notificationTimeoutSec, wakeOnCompletion: params.wakeOnCompletion });
       adopted = true;
       cmd.release();
       const tail = await cmd.handle.readTail(this.budget.chars);
@@ -451,7 +456,7 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
         taskId, processId: taskId, isDaemon, logRelPath, output, sandboxBackend: entry.sandboxBackend,
         truncated: tail.truncated || output !== tail.output,
         status: task.status === 'completed' ? 'completed' : task.status === 'running' ? 'running' : 'failed',
-        backgrounded: entry.status === 'running', exitCode: task.exitCode,
+        wakePolicy: task.wakePolicy, backgrounded: entry.status === 'running', exitCode: task.exitCode,
       };
     } catch (error) {
       if (!adopted) await cmd?.handle.stop();
@@ -664,12 +669,13 @@ export function createAsyncTasksPlugin(params: {
         makeContract(
           'core.async.run_command',
           'run_async_command',
-          '按当前终端沙箱策略执行，返回输出尾部预览和完整日志 logRelPath。在 waitMsBeforeAsync 内完成则同步返回，否则自动转入后台并在完成后主动唤醒主 Agent（无需轮询）。常驻开发服务器请设 isDaemon=true。',
+          '按当前终端沙箱策略执行，返回输出尾部预览和完整日志 logRelPath。在 waitMsBeforeAsync 内完成则同步返回，否则自动转入后台，按 wakeOnCompletion 策略通知（无需轮询）。常驻开发服务器请设 isDaemon=true。',
           'irreversible',
           {
             command: { type: 'string', description: '要执行的 Shell / PowerShell 命令（不能为空或仅含空白）' },
             cwd: { type: 'string', description: '可选相对工作区子目录' },
             title: { type: 'string', description: '简洁的任务标题（用于 UI 展示）' },
+            wakeOnCompletion: { type: 'boolean', description: '收尾检查传 false 仅更新任务记录。需继续处理传 true。自动续跑中默认仅失败时唤醒；失败和显式续跑不按次数截断。' },
             waitMsBeforeAsync: {
               type: 'integer',
               description: '同步等待毫秒数（非负整数，默认 5000，常驻默认 0；超时后自动转后台并立即返回 taskId）',
@@ -698,13 +704,14 @@ export function createAsyncTasksPlugin(params: {
             title: args.title ? String(args.title) : undefined,
             waitMsBeforeAsync: args.waitMsBeforeAsync !== undefined ? Number(args.waitMsBeforeAsync) : undefined,
             isDaemon: Boolean(args.isDaemon),
+            wakeOnCompletion: args.wakeOnCompletion as boolean | undefined,
             notificationTimeoutSec:
               args.notificationTimeoutSec !== undefined ? Number(args.notificationTimeoutSec) : undefined,
           });
           return {
             output: res,
             summary: res.backgrounded
-              ? `命令已自动转后台运行 (${res.taskId})，完成后将主动唤醒`
+              ? `命令已自动转后台运行 (${res.taskId})，通知策略 ${res.wakePolicy}`
               : `命令同步完成 (${res.taskId}, exitCode=${res.exitCode ?? 'unknown'})`,
           };
         },
@@ -715,7 +722,7 @@ export function createAsyncTasksPlugin(params: {
         makeContract(
           'core.async.manage_task',
           'manage_task',
-          '管理当前会话的后台异步任务（命令/子代理/定时器）：list 查看列表，status 读取尾部日志，send_input 向交互进程发送输入，kill 终止任务。请勿循环轮询，系统会在任务结束时自动唤醒你。',
+          '管理当前会话的后台异步任务（命令/子代理/定时器）：list 查看列表，status 读取尾部日志，send_input 向交互进程发送输入，kill 终止任务。请勿循环轮询，任务结束按通知策略处理。',
           'compensatable',
           {
             action: { type: 'string', enum: ['list', 'status', 'send_input', 'kill'] },

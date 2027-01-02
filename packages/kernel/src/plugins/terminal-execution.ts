@@ -182,6 +182,7 @@ export interface CommandTail {
   truncated: boolean;
 }
 export interface BackgroundCommandSnapshot {
+  wakePolicy?: 'wake' | 'notify' | 'failure';
   id: string;
   command: string;
   pid?: number;
@@ -212,7 +213,7 @@ export interface BackgroundCommandHandle {
 }
 export interface AsyncCommandAdoptionPort {
   adoptCommand(handle: BackgroundCommandHandle, options: {
-    isDaemon: boolean; notificationTimeoutSec?: number;
+    isDaemon: boolean; notificationTimeoutSec?: number; wakeOnCompletion?: boolean;
   }): Promise<BackgroundCommandSnapshot>;
   listCommands(sessionId: string): Promise<BackgroundCommandSnapshot[]>;
   getCommand(sessionId: string, id: string): Promise<BackgroundCommandSnapshot>;

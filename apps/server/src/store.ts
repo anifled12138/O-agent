@@ -115,8 +115,8 @@ export class HarnessStore {
     return this.sessions.allowWorkspaceAuto(id);
   }
 
-  saveRunSession(s: ChatSession) {
-    this.writeSession(s, true, () => this.sessions.saveRunSession(s));
+  saveRunSession(s: ChatSession, initializeTitle = false) {
+    this.writeSession(s, true, () => this.sessions.saveRunSession(s, initializeTitle));
   }
 
   saveSession(s: ChatSession, updateCompressAt?: boolean) {

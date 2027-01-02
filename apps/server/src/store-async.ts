@@ -26,6 +26,7 @@ export interface AsyncTaskRecord {
   resultSummary?: string;
   error?: string;
   notificationTimeoutSec?: number;
+  wakePolicy?: 'wake' | 'notify' | 'failure';
   ownerRuntimeId: string;
   ownerPid: number;
   createdAt: string;
@@ -111,7 +112,7 @@ export class AsyncTaskStore {
         this.db.exec(`ALTER TABLE session_inbox ADD COLUMN ${name} INTEGER NOT NULL DEFAULT ${initial}`);
     }
     const columns = this.db.prepare('PRAGMA table_info(async_tasks)').all();
-    for (const name of ['sandbox_backend', 'cwd']) {
+    for (const name of ['sandbox_backend', 'cwd', 'wake_policy']) {
       if (!columns.some(c => c.name === name)) this.db.exec('ALTER TABLE async_tasks ADD COLUMN ' + name + ' TEXT');
     }
   }
@@ -122,8 +123,8 @@ export class AsyncTaskStore {
         `INSERT INTO async_tasks (
            id, session_id, branch_id, kind, title, command, role, prompt,
            is_daemon, status, pid, exit_code, log_rel_path, result_summary, error,
-           notification_timeout_sec, owner_runtime_id, owner_pid, created_at, updated_at, ended_at, sandbox_backend, cwd
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           notification_timeout_sec, owner_runtime_id, owner_pid, created_at, updated_at, ended_at, sandbox_backend, cwd, wake_policy
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            status = excluded.status,
            owner_runtime_id = excluded.owner_runtime_id,
@@ -162,6 +163,7 @@ export class AsyncTaskStore {
         t.endedAt ?? null,
         t.sandboxBackend ?? null,
         t.cwd ?? null,
+        t.wakePolicy ?? null,
       );
   }
 
@@ -247,7 +249,7 @@ export class AsyncTaskStore {
       task.error = '服务重启或原执行进程异常退出，后台任务已中断';
       task.updatedAt = now;
       task.endedAt = now;
-      if (this.finalizeTaskAndEnqueueNotification(task, {
+      if (this.finalizeTaskAndEnqueueNotification(task, task.wakePolicy === 'notify' ? undefined : {
         kind: 'task_interrupted', message: taskNotification(task, 'task_interrupted', task.error, false, this.previewBudget),
       })) recovered.push(task);
     }
@@ -275,6 +277,17 @@ export class AsyncTaskStore {
       )
       .run(ev.id, ev.sessionId, ev.sourceTaskId, ev.kind, ev.message, ev.createdAt);
     return ev;
+  }
+
+  // A wake commits one step-zero guidance turn keyed by its first inbox ID.
+  // Count accepted batches, not notifications, retries or scheduler ticks.
+  wakeDepth(sessionId: string): number {
+    const row = this.db.prepare(`SELECT count(*) AS depth FROM turns t
+      JOIN session_inbox i ON i.id=t.id AND i.session_id=t.session_id
+      WHERE t.session_id=? AND t.role='guidance' AND t.step_index=0 AND i.delivered_at IS NOT NULL
+      AND t.rowid > COALESCE((SELECT max(rowid) FROM turns WHERE session_id=? AND role='user'), 0)`)
+      .get(sessionId, sessionId);
+    return Number(row?.depth ?? 0);
   }
 
   listPendingInbox(sessionId: string): InboxEventRecord[] {
@@ -460,6 +473,8 @@ export class AsyncTaskStore {
       role: r.role ? String(r.role) : undefined,
       prompt: r.prompt ? String(r.prompt) : undefined,
       isDaemon: Number(r.is_daemon) === 1,
+      wakePolicy: r.wake_policy === 'notify' || r.wake_policy === 'wake' || r.wake_policy === 'failure'
+        ? r.wake_policy : undefined,
       status: String(r.status) as AsyncTaskStatus,
       sandboxBackend: r.sandbox_backend === 'bwrap' || r.sandbox_backend === 'host' ? r.sandbox_backend : undefined,
       cwd: r.cwd ? String(r.cwd) : undefined,

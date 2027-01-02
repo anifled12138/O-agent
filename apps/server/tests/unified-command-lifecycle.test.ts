@@ -8,6 +8,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { MockModelClient } from '@harness/provider';
 import { buildBwrapArgs, createTerminalExecutor, detectBwrapAvailable, killProcessTree, terminalIsolation } from '@harness/kernel';
 import { HarnessServerApp } from '../src/app.js';
+import { HarnessStore } from '../src/store.js';
 import { runVerificationGate } from '@harness/runtime';
 import { notificationBatch, taskNotification } from '../src/task-notification.js';
 
@@ -341,4 +342,95 @@ it('settles foreground cancellation without adopting the aborted command', async
   controller.abort(new Error('foreground stopped'));
   await rejection;
   expect(db.listTasksBySession(id)).toEqual([]);
+});
+
+it('keeps the first title but never restores stale session settings after a concurrent PATCH', async () => {
+  const { app, id } = await fixture();
+  const session = app.store.getSession(id)!;
+  session.title = '新对话';
+  app.store.saveSession(session);
+  session.title = 'first message';
+  app.store.saveRunSession(session, true);
+  expect(app.store.getSession(id)?.title).toBe('first message');
+  const response = await app.app.request('/api/v2/sessions/' + id, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '01/02 插件生成的新标题', permissionProfile: 'ask_every_time',
+      model: 'new-model', providerId: 'new-provider', compressAt: 75 }),
+  });
+  expect(response.ok).toBe(true);
+  for (const status of ['running', 'idle'] as const) {
+    session.status = status;
+    session.title = 'stale';
+    app.store.saveRunSession(session);
+    expect(session.title).toBe('01/02 插件生成的新标题');
+    expect(app.store.getSession(id)).toMatchObject({ status, title: session.title, permissionProfile: 'ask_every_time',
+      model: 'new-model', providerId: 'new-provider', compressAt: 75 });
+  }
+  // Even a delayed first-title initialization cannot overwrite a concurrent rename.
+  session.title = 'stale first title';
+  app.store.saveRunSession(session, true);
+  const file = app.store.getRawDb().prepare('PRAGMA database_list').get()!.file;
+  const reopened = new HarnessStore(String(file));
+  try {
+    expect(reopened.getSession(id)).toMatchObject({ title: '01/02 插件生成的新标题',
+      permissionProfile: 'ask_every_time', model: 'new-model', providerId: 'new-provider', compressAt: 75 });
+  } finally { reopened.close(); }
+  app.store.deleteSession(id);
+  expect(() => app.store.saveRunSession(session)).toThrow('会话不存在');
+  expect(app.store.getSession(id)).toBeUndefined();
+});
+
+it('ends successful background checks after the first wake and keeps failures and explicit continuations', async () => {
+  const { app, id, invoke, db } = await fixture();
+  const prompts: string[] = [];
+  (app as unknown as { resolveModelClient: () => MockModelClient }).resolveModelClient = () =>
+    new MockModelClient(req => {
+      prompts.push(req.messages.at(-1)!.content);
+      return { content: 'done', toolCalls: [], finishReason: 'stop', model: 'mock', latencyMs: 1,
+        usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0, totalTokens: 2 } };
+    });
+  const waitTurns = (n: number) => vi.waitFor(() => {
+    expect(prompts).toHaveLength(n);
+    expect(app.runManager.isRunning(id)).toBe(false);
+    expect(db.wakeDepth(id)).toBe(n);
+  }, { timeout: 8000 });
+  const command = async (name: string, command: string, wakeOnCompletion?: boolean) => {
+    const result = await invoke(name, { command, runInBackground: true, waitMsBeforeAsync: 0,
+      ...(wakeOnCompletion === undefined ? {} : { wakeOnCompletion }) });
+    const taskId = String(result.taskId);
+    await vi.waitFor(() => expect(db.getTask(taskId)?.status).toBe(command.startsWith('exit') ? 'failed' : 'completed'),
+      { timeout: 8000 });
+    return db.getTask(taskId)!;
+  };
+  expect((await command('run_command', 'echo title')).wakePolicy).toBe('wake');
+  await waitTurns(1);
+  const check = await command('run_command', 'echo verified');
+  expect(check.wakePolicy).toBe('failure');
+  expect(check.resultSummary).toContain('verified');
+  expect((await command('run_async_command', 'exit 2', false)).wakePolicy).toBe('notify');
+  expect(db.listPendingInbox(id)).toEqual([]);
+  expect(prompts).toHaveLength(1);
+  await command('run_command', 'exit 4');
+  await waitTurns(2);
+  await command('run_command', 'echo requested', true);
+  await waitTurns(3);
+  await command('run_command', 'echo continue', true);
+  await waitTurns(4);
+  await command('run_async_command', 'exit 5');
+  await waitTurns(5);
+  expect(db.listPendingInbox(id)).toEqual([]);
+  app.runManager.steer(id, 'new user request', 'follow_up');
+  app.runManager.resumePending(id);
+  await vi.waitFor(() => {
+    expect(db.wakeDepth(id)).toBe(0);
+    expect(app.runManager.isRunning(id)).toBe(false);
+    expect(db.listPendingInbox(id)).toHaveLength(0);
+  }, {timeout: 6000});
+  expect(app.store.listMessages(id).filter(m => m.role === 'user').map(m => m.content)).toEqual(['new user request']);
+  expect((await command('run_async_command', 'echo new request')).wakePolicy).toBe('wake');
+  await vi.waitFor(() => {
+    expect(db.wakeDepth(id)).toBe(1);
+    expect(app.runManager.isRunning(id)).toBe(false);
+    expect(db.listPendingInbox(id)).toEqual([]);
+  }, {timeout: 6000});
 });

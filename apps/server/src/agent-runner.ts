@@ -158,12 +158,13 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       emit({ type: 'user_message', message: userMsg });
     }
 
-    if (!params.initialGuidance && priorMessages.length === 0 && (session.title === '新对话' || !session.title.trim())) {
-      session.title = userContent.replace(/\s+/g, ' ').trim().slice(0, 32) || '新对话';
+    const initializeTitle = !params.initialGuidance && priorMessages.length === 0 && (session.title === '新对话' || !session.title.trim());
+    if (initializeTitle) {
+      session.title = userContent.replace(/\s+/g, ' ').trim() || '新对话';
     }
     session.status = 'running';
     session.updatedAt = new Date().toISOString();
-    store.saveRunSession(session);
+    store.saveRunSession(session, initializeTitle);
 
     let personalFeedback: string | undefined;
     const personalTurn = params.directChat && !parentRunId && !params.initialGuidance && !params.inboxIds?.length &&

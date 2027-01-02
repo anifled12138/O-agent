@@ -11,6 +11,10 @@ import {
 const DEFAULT_WAIT_MS = 400;
 // Legacy manage_process.start schema (m1-coding-polish). Bounds acknowledgement only.
 const MAX_WAIT_MS = 10_000;
+const wakeSchema = {
+  type: 'boolean',
+  description: '后台收尾检查传 false，仅更新任务状态和日志。需根据结果继续时传 true。自动续跑中默认只在失败时唤醒；失败和显式续跑不按次数截断。',
+} as const;
 const waitMsSchema = {
   type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, default: DEFAULT_WAIT_MS,
   description: 'start 最多等待的毫秒数，进程关闭时提前返回',
@@ -96,6 +100,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
         ctx: Ctx,
         isDaemon: boolean,
         notificationTimeoutSec?: number,
+        wakeOnCompletion?: boolean,
       ) => {
         const h = cmd.handle;
         try {
@@ -103,7 +108,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           if (cmd.temporaryLog) throw new Error('Artifact directory unavailable. Capture retained at ' + cmd.temporaryLog);
           const coordinator = port();
           if (coordinator) {
-            const entry = await coordinator.adoptCommand(h, { isDaemon, notificationTimeoutSec });
+            const entry = await coordinator.adoptCommand(h, { isDaemon, notificationTimeoutSec, wakeOnCompletion });
             return h.settled && entry.status === 'running' ? await coordinator.getCommand(h.sessionId, h.id) : entry;
           }
           processes.set(h.id, h);
@@ -140,7 +145,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           effectClass: 'irreversible',
           description:
             '在工作区执行命令（同步优先、超时自动无缝转异步）。' +
-            '快命令在等待窗口内同步完成直接返回；超过等待窗口（默认 10s，可用 waitMsBeforeAsync 或 waitMs 调整；已知长耗时命令可传 500 或 runInBackground=true；常驻开发服务器/监听进程传 isDaemon=true）时不会强杀，而是自动转入后台任务并返回 taskId/processId 与当前输出，结束后系统会自动唤醒你，禁止循环轮询或 sleep。长耗时有限任务建议传 notificationTimeoutSec 作为停滞提醒看门狗。' +
+            '快命令在等待窗口内同步完成直接返回；超过等待窗口（默认 10s，可用 waitMsBeforeAsync 或 waitMs 调整；已知长耗时命令可传 500 或 runInBackground=true；常驻开发服务器/监听进程传 isDaemon=true）时不会强杀，而是自动转入后台任务并返回 taskId/processId 与当前输出，结束后按 wakeOnCompletion 策略通知，禁止循环轮询或 sleep。长耗时有限任务建议传 notificationTimeoutSec 作为停滞提醒看门狗。' +
             '前台非零退出时，已识别的命令错误提供 recoveryHint，长日志提供 diagnosticSummary（退出码、日志路径、首条错误和末尾行）；显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
           inputSchema: {
             type: 'object',
@@ -148,6 +153,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               command: { type: 'string', description: '要执行的命令字符串' },
               purpose: { type: 'string', enum: ['explore', 'verify'],
                 description: '仅可选的只读信息探查标 explore。任务交付、修改和验证命令均按 verify 处理。' },
+              wakeOnCompletion: wakeSchema,
               runInBackground: { type: 'boolean', description: '立即转后台运行并返回 taskId/processId' },
               isDaemon: { type: 'boolean', description: '是否为常驻后台服务（如 dev server / watcher），常驻服务不阻塞结束且正常退出时不触发唤醒' },
               timeoutMs: {
@@ -158,7 +164,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               },
               waitMsBeforeAsync: {
                 type: 'integer',
-                description: '可选同步等待毫秒数（>=0，默认 10000；超过后自动无缝转后台并在完成时主动唤醒）',
+                description: '可选同步等待毫秒数（>=0，默认 10000；超过后自动转后台）',
               },
               waitMs: {
                 type: 'integer',
@@ -197,12 +203,15 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             ? await waitForCommand(handle, rawWait ?? FOREGROUND_DEFAULT_WAIT_MS) : await handle.completion;
           if (!done) {
             const preview = cmd.preview;
-            const entry = await adopt(cmd, ctx, args.isDaemon === true, rawWatch);
+            const entry = await adopt(cmd, ctx, args.isDaemon === true, rawWatch, args.wakeOnCompletion as boolean | undefined);
             return {
               output: {
                 ...await stats(handle.sessionId, entry), ...preview, backgrounded: true,
                 platform: process.platform, handoffReason: immediate ? 'requested' : 'long_running',
-                hint: 'Task promoted to background (' + entry.id + '). Do NOT poll; you will be woken up automatically on completion. Use manage_process or manage_task to inspect/send_input/kill.',
+                hint: entry.wakePolicy === 'notify' || args.isDaemon === true
+                  ? '后台任务状态和日志可在任务列表查看，正常结束不唤醒。禁止轮询。'
+                  : entry.wakePolicy === 'failure' ? '仅在失败时请求唤醒。不要轮询或再次派发相同验证。'
+                  : '后台完成后请求唤醒。禁止轮询。',
               },
               summary: '后台命令 ' + entry.id + ' [' + entry.status + '] ' + command,
             };
@@ -255,7 +264,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
         const command = String(args.command ?? '');
         if (!command.trim()) throw new Error('command 不能为空');
         const cmd = await launch(ctx, command, false);
-        const entry = await adopt(cmd, ctx, args.isDaemon === true);
+        const entry = await adopt(cmd, ctx, args.isDaemon === true, undefined, args.wakeOnCompletion as boolean | undefined);
         const owner = cmd.handle.sessionId;
         if (waitMs) await waitForCommand(cmd.handle, waitMs);
         const { output: initialOutput, ...meta } = await stats(owner, await get(owner, entry.id), inlineBudget(ctx));
@@ -296,6 +305,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
               action: { type: 'string', enum: ['start', 'output', 'read', 'stop', 'list', 'input'] },
               input: { type: 'string' },
               isDaemon: { type: 'boolean' },
+              wakeOnCompletion: wakeSchema,
               waitMs: waitMsSchema,
               command: { type: 'string' },
               processId: { type: 'string' },
@@ -349,6 +359,7 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             type: 'object',
             properties: {
               command: { type: 'string', description: '要后台启动的命令' },
+              wakeOnCompletion: wakeSchema,
               waitMs: waitMsSchema,
             },
             required: ['command'],

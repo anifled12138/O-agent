@@ -114,11 +114,20 @@ export class SessionsStore {
     return profile;
   }
 
-  // A running turn holds an older session object while PATCH may change its permissions or compressAt.
-  saveRunSession(s: ChatSession): void {
-    const row = this.db.prepare('SELECT permission_profile FROM sessions WHERE id = ?').get(s.id);
-    if (row) s.permissionProfile = normalizePermissionProfile(row.permission_profile);
-    this.saveSession(s, false);
+  // A turn owns progress, not settings. Only the first user message may
+  // initialize an untouched title. A concurrent rename always wins.
+  saveRunSession(s: ChatSession, initializeTitle = false): void {
+    const row = this.db.prepare(`UPDATE sessions SET
+      title = CASE WHEN ? AND (title = '新对话' OR trim(title) = '') THEN ? ELSE title END,
+      compacted_summary = ?, compacted_up_to_msg_id = ?, status = ?, plan_steps_json = ?,
+      last_manifest_json = ?, updated_at = ?
+      WHERE id = ? RETURNING title, permission_profile`).get(
+      Number(initializeTitle), s.title, s.compactedSummary ?? null, s.compactedUpToMessageId ?? null,
+      s.status, JSON.stringify(s.planSteps), s.lastWorkspaceManifest ? JSON.stringify(s.lastWorkspaceManifest) : null,
+      s.updatedAt, s.id);
+    if (!row) throw new Error('会话不存在，无法保存运行状态');
+    s.title = String(row.title);
+    s.permissionProfile = normalizePermissionProfile(row.permission_profile);
   }
 
   saveSession(s: ChatSession, updateCompressAt = s.compressAt !== undefined): void {
