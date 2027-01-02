@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { computeDigest } from '@harness/protocol';
 import {
-  constrain, defaultWindow, inferModelDefaults,
+  constrain, inferModelDefaults,
   type ModelLimits, type ModelOption, type ProviderConfig, type SecretVault,
 } from '@harness/provider';
 
@@ -82,7 +82,7 @@ export class ProvidersStore {
         new Set([...(cfg.availableModels ?? []), ...enabledSet].map((s) => s.trim()).filter(Boolean)),
       );
       normalizedModels = allIds.map((id) => {
-        const defaults = inferModelDefaults(id);
+        const defaults = inferModelDefaults(id, cfg.kind);
         return {
           id,
           enabled: enabledSet.has(id),
@@ -96,7 +96,7 @@ export class ProvidersStore {
     const trusted = previous?.kind === cfg.kind && previous.baseUrl === cfg.baseUrl
       ? new Map(previous.models.map(m => [m.id, m.limits])) : undefined;
     normalizedModels = normalizedModels.map(m => this.modelPolicy(cfg.kind, cfg.baseUrl,
-      cfg.models?.length ? m : { ...m, contextWindow: cfg.contextWindow || defaultWindow(cfg.kind, cfg.baseUrl) },
+      cfg.models?.length ? m : { ...m, contextWindow: cfg.contextWindow || m.contextWindow },
       undefined, trusted?.get(m.id)));
     const enabledIds = normalizedModels.filter((m) => m.enabled).map((m) => m.id);
     if (enabledIds.length === 0 && normalizedModels.length > 0) {
@@ -204,7 +204,7 @@ export class ProvidersStore {
       models = allIds.map((id) => ({
         id,
         enabled: enabledSet.has(id),
-        ...inferModelDefaults(id),
+        ...inferModelDefaults(id, String(r.kind) as ProviderConfig['kind']),
       }));
     }
 

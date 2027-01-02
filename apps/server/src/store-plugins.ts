@@ -81,6 +81,12 @@ export class PluginsStore {
       );
       CREATE INDEX IF NOT EXISTS idx_plugin_kv_plugin ON plugin_kv_store(plugin_id);
     `);
+    const columns = new Set(db.prepare('PRAGMA table_info(plugin_bundle_versions)').all().map(row => row.name));
+    for (const [name, definition] of Object.entries({
+      disposition: "TEXT NOT NULL DEFAULT 'normal'", delete_after: 'TEXT', deprecation_reason: 'TEXT',
+    })) {
+      if (!columns.has(name)) db.exec(`ALTER TABLE plugin_bundle_versions ADD COLUMN ${name} ${definition}`);
+    }
   }
 
   // Never hold a SQLite transaction across asynchronous kernel or filesystem work.
@@ -195,6 +201,9 @@ export class PluginsStore {
         status: row.status as PluginVersionStatus, isActive: row.is_active === 1,
         installedAt: String(row.installed_at), changelog: manifest.changelog,
         incompatibleReason: row.incompatible_reason ? String(row.incompatible_reason) : undefined,
+        disposition: row.disposition as BundleVersion['disposition'],
+        deleteAfter: row.delete_after == null ? undefined : String(row.delete_after),
+        deprecationReason: row.deprecation_reason == null ? undefined : String(row.deprecation_reason),
       };
     });
   }
@@ -235,6 +244,38 @@ export class PluginsStore {
     this.db.prepare('DELETE FROM plugin_bundle_versions WHERE plugin_id=? AND version=? AND is_active=0')
       .run(id, version);
     if (this.versions(id).some(v => v.version === version)) throw new Error('清理归档失败');
+  }
+
+  markPendingDelete(id: string, version: string, options: {
+    disposition?: BundleVersion['disposition']; deleteAfter?: string; reason?: string;
+  }) {
+    return this.atomic(() => {
+      const prior = this.version(id, version);
+      if (prior.isActive) throw Error('不能标记删除当前版本');
+      const disposition = options.disposition ?? prior.disposition ?? 'normal';
+      if (!['normal', 'broken', 'unsatisfactory'].includes(disposition)) throw Error('Invalid disposition');
+      if (options.deleteAfter !== undefined && !Number.isFinite(Date.parse(options.deleteAfter))) throw Error('Invalid deleteAfter');
+      const reason = options.reason ?? prior.deprecationReason;
+      this.db.prepare(`UPDATE plugin_bundle_versions SET status='pending_delete', disposition=?,
+        delete_after=?, deprecation_reason=? WHERE plugin_id=? AND version=? AND is_active=0`)
+        .run(disposition, options.deleteAfter ?? null, reason ?? null, id, version);
+      const row = this.version(id, version);
+      if (row.isActive || row.status !== 'pending_delete' || row.disposition !== disposition ||
+          row.deleteAfter !== options.deleteAfter || row.deprecationReason !== reason) throw Error('待删除状态回读失败');
+      return row;
+    });
+  }
+
+  restoreArchived(id: string, version: string) {
+    return this.atomic(() => {
+      const prior = this.version(id, version);
+      if (prior.isActive || prior.status !== 'pending_delete') throw Error('只能恢复非当前的待删除版本');
+      this.db.prepare(`UPDATE plugin_bundle_versions SET status='archived', delete_after=NULL,
+        deprecation_reason=NULL WHERE plugin_id=? AND version=? AND is_active=0`).run(id, version);
+      const row = this.version(id, version);
+      if (row.isActive || row.status !== 'archived' || row.deleteAfter || row.deprecationReason) throw Error('恢复版本回读失败');
+      return row;
+    });
   }
 
   settings(id: string): BundleSettings {

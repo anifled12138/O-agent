@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Context, Hono } from 'hono';
 import { newId } from '@harness/protocol';
@@ -6,9 +7,11 @@ import {
   createModelClient,
   defaultWindow,
   fetchProviderModels,
+  getCatalogMetadata,
   inferModelDefaults,
   keyOptional,
   probeCapabilities,
+  refreshModelCatalog,
   type ModelLimits,
   type ModelOption,
   type ProviderConfig,
@@ -112,6 +115,47 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
     });
   });
 
+  app.get('/api/v2/models/lookup', (c) => {
+    const id = c.req.query('id')?.trim();
+    if (!id) return c.json({ error: '请提供模型 id' }, 400);
+    const kindParam = c.req.query('kind')?.trim();
+    const kind: ProviderConfig['kind'] =
+      kindParam && isProviderKind(kindParam) ? kindParam : 'openai-compatible';
+    const baseUrl = c.req.query('baseUrl')?.trim() ?? '';
+    const limits = catalog(kind, id);
+    const defaults = inferModelDefaults(id, kind);
+    return c.json({
+      id,
+      kind,
+      defaults: {
+        ...defaults,
+        contextWindow: limits.native ?? defaultWindow(kind, baseUrl),
+      },
+      limits,
+      catalog: getCatalogMetadata(),
+    });
+  });
+
+  app.post('/api/v2/models/catalog/refresh', async (c) => {
+    try {
+      const cacheFilePath =
+        ctx.config.dataDir !== ':memory:'
+          ? path.join(ctx.config.dataDir, 'model-catalog-cache.json')
+          : undefined;
+      const meta = await refreshModelCatalog({ cacheFilePath });
+      return c.json({ ok: true, catalog: meta });
+    } catch (err) {
+      return c.json(
+        {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          catalog: getCatalogMetadata(),
+        },
+        502,
+      );
+    }
+  });
+
   app.put('/api/v2/models/order', async (c) => {
     const body = await readJsonObject<{ order?: unknown }>(c);
     if (body instanceof Response) return body;
@@ -187,7 +231,7 @@ export function registerProviderRoutes(app: Hono, ctx: ServerRouteContext): void
       for (const id of fetchedIds) {
         if (seen.has(id)) continue;
         seen.add(id);
-        const defaults = inferModelDefaults(id);
+        const defaults = inferModelDefaults(id, kind);
         const limits = { ...catalog(kind, id), ...discovered.get(id) };
         mergedOptions.push(
           policy({

@@ -19,8 +19,11 @@ import type {
   MountedUiPanelView,
   PluginBundleLifecycleSummary,
   PluginUpgradePreview,
+  PluginVersionRetentionPolicy,
+  PluginVersionRetentionUpdate,
 } from '@harness/api-contracts';
 import { pluginLifecycleApi } from '../../services/platformApi';
+import { PluginCleanupReminder, PluginRetentionPanel } from './PluginRetention';
 import { VersionDiff } from './VersionDiff';
 import { canOverride, usePluginRegistry } from '../../services/usePluginRegistry';
 import { PermissionDiffModal } from './PermissionDiffModal';
@@ -32,6 +35,15 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatRemainingDelete(deleteAfter?: string): string {
+  if (!deleteAfter) return '待删除 · 仅手动';
+  const diffMs = Date.parse(deleteAfter) - Date.now();
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return '待删除 · 已到期';
+  const hours = Math.ceil(diffMs / (60 * 60 * 1000));
+  if (hours < 24) return `待删除 · 剩余 ${hours} 小时`;
+  return `待删除 · 剩余 ${Math.ceil(hours / 24)} 天`;
 }
 
 export function PluginBundlesPane({
@@ -51,6 +63,7 @@ export function PluginBundlesPane({
   const [importing, setImporting] = useState(false);
   const [importJson, setImportJson] = useState('');
   const [busyAction, setBusyAction] = useState(false);
+  const [retentionPolicy, setRetentionPolicy] = useState<PluginVersionRetentionPolicy | null>(null);
 
   const { registry, refreshRegistry, operate } = usePluginRegistry(onRefreshGlobal);
   const [compareFrom, setCompareFrom] = useState<string>();
@@ -69,10 +82,15 @@ export function PluginBundlesPane({
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [res] = await Promise.all([pluginLifecycleApi.listLifecycles(), refreshRegistry()]);
+      const [res, , policy] = await Promise.all([
+        pluginLifecycleApi.listLifecycles(),
+        refreshRegistry(),
+        pluginLifecycleApi.getRetentionPolicy().catch(() => null),
+      ]);
       setCompareFrom(undefined);
       setItems(res.data);
       setLoadState(res);
+      if (policy) setRetentionPolicy(policy);
       setSelectedId((prev) => (prev && res.data.some((b) => b.id === prev) ? prev : (res.data[0]?.id ?? null)));
       return res;
     } finally {
@@ -86,6 +104,88 @@ export function PluginBundlesPane({
 
   const selected = items.find((b) => b.id === selectedId) ?? null;
   const selectedPanels = selected ? mountedPanels.filter((p) => p.pluginId === selected.id) : [];
+  const activeAlert = items.find((b) => b.retentionAlert)?.retentionAlert ?? null;
+  const alertRule = activeAlert && retentionPolicy
+    ? { ...retentionPolicy.global, ...(retentionPolicy.overrides[activeAlert.pluginId] ?? {}) }
+    : null;
+
+  async function handleSaveRetentionPolicy(patch: PluginVersionRetentionUpdate) {
+    setBusyAction(true);
+    try {
+      const updated = await pluginLifecycleApi.updateRetentionPolicy(patch);
+      setRetentionPolicy(updated);
+      await loadAll();
+      onToast(patch.reset ? '已恢复默认版本保留策略' : '版本保留策略已保存');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleImmediatePrune() {
+    if (!window.confirm('按当前已保存的策略立即永久删除符合条件的历史版本？此操作不可撤销。')) return;
+    setBusyAction(true);
+    try {
+      const rule = selected && retentionPolicy
+        ? { ...retentionPolicy.global, ...(retentionPolicy.overrides[selected.id] ?? {}) }
+        : retentionPolicy?.global;
+      const res = await pluginLifecycleApi.pruneVersions({
+        pluginId: selected?.id,
+        includeNormalArchived: rule?.autoMarkTargets.includes('excess_archived') ?? false,
+        keepArchivedCount: rule?.keepArchivedCount,
+        markOnly: false,
+      });
+      await loadAll();
+      onToast(res.deleted.length
+        ? `已清理 ${res.deleted.length} 个旧版本，释放 ${formatBytes(res.reclaimedBytes)}`
+        : '当前没有符合清理条件的历史版本');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleDeprecateVersion(pluginId: string, version: string) {
+    setBusyAction(true);
+    try {
+      await pluginLifecycleApi.deprecateVersion(pluginId, version, { disposition: 'unsatisfactory', reason: '用户手动标记待删除' });
+      await loadAll();
+      onToast(`已将 v${version} 标记为待删除`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleRestoreVersion(pluginId: string, version: string) {
+    setBusyAction(true);
+    try {
+      await pluginLifecycleApi.restoreVersion(pluginId, version);
+      await loadAll();
+      onToast(`已取消 v${version} 的待删除状态`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleDeleteVersion(pluginId: string, version: string) {
+    if (!window.confirm(`确定立即永久删除归档版本 v${version}？此操作不可撤销。`)) return;
+    setBusyAction(true);
+    try {
+      const res = await pluginLifecycleApi.deleteVersion(pluginId, version);
+      await loadAll();
+      onToast(`已删除版本 v${version}（释放 ${formatBytes(res.reclaimedBytes)}）`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyAction(false);
+    }
+  }
 
   const meta = registry?.data.find(item => item.id === selectedId);
   const system = meta?.forkOf ? registry?.data.find(item => item.id === meta.forkOf) : undefined;
@@ -510,6 +610,15 @@ export function PluginBundlesPane({
             {/* Tab 1: Versions & Atomic Rollback */}
             {detailTab === 'versions' && (
               <div className="space-y-2.5">
+                {retentionPolicy && (
+                  <PluginRetentionPanel
+                    policy={retentionPolicy}
+                    pluginId={selected.id}
+                    busy={busyAction}
+                    save={handleSaveRetentionPolicy}
+                    immediately={handleImmediatePrune}
+                  />
+                )}
                 {selected.versions.map((ver) => (
                   <div
                     key={ver.version}
@@ -517,13 +626,24 @@ export function PluginBundlesPane({
                   >
                     <div className="space-y-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-semibold text-sm text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
+                        <span className={`font-mono font-semibold text-sm whitespace-nowrap ${
+                          ver.status === 'pending_delete'
+                            ? 'line-through text-zinc-400 dark:text-zinc-500'
+                            : 'text-zinc-900 dark:text-zinc-100'
+                        }`}>
                           v{ver.version}
                         </span>
                         {ver.isActive ? (
                           <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium whitespace-nowrap shrink-0">
                             <CheckCircle2 className="w-3 h-3 shrink-0" />
                             当前版本
+                          </span>
+                        ) : ver.status === 'pending_delete' ? (
+                          <span
+                            title={ver.deleteAfter ? `计划删除时间：${new Date(ver.deleteAfter).toLocaleString()}` : '仅手动删除'}
+                            className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-600 dark:text-rose-300 font-medium whitespace-nowrap shrink-0"
+                          >
+                            {formatRemainingDelete(ver.deleteAfter)}
                           </span>
                         ) : ver.status === 'pending_approval' ? (
                           <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium whitespace-nowrap shrink-0">
@@ -534,9 +654,19 @@ export function PluginBundlesPane({
                             <AlertTriangle className="w-3 h-3 shrink-0" />
                             不兼容
                           </span>
+                        ) : ver.status === 'quarantined' ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 font-medium whitespace-nowrap shrink-0">
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            已隔离
+                          </span>
                         ) : (
                           <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 whitespace-nowrap shrink-0">
                             已归档
+                          </span>
+                        )}
+                        {ver.sizeBytes !== undefined && (
+                          <span className="font-mono text-[10px] text-zinc-400 whitespace-nowrap">
+                            {formatBytes(ver.sizeBytes)}
                           </span>
                         )}
                         <span className="font-mono text-[10px] text-zinc-400 whitespace-nowrap">
@@ -544,6 +674,9 @@ export function PluginBundlesPane({
                         </span>
                       </div>
                       {ver.changelog && <p className="text-zinc-600 dark:text-zinc-300">{ver.changelog}</p>}
+                      {ver.deprecationReason && (
+                        <p className="text-amber-700 dark:text-amber-300">退役原因：{ver.deprecationReason}</p>
+                      )}
                       {ver.incompatibleReason && (
                         <p className="text-rose-600 dark:text-rose-400">{ver.incompatibleReason}</p>
                       )}
@@ -552,25 +685,57 @@ export function PluginBundlesPane({
                       </div>
                     </div>
 
-                    {!ver.isActive && ver.status === 'archived' && (
+                    {!ver.isActive && (
                       <>
                         <div className="flex flex-wrap items-center gap-2">
-                          <button type="button" disabled={busyAction} aria-expanded={compareFrom === ver.version}
-                            className="rounded-lg px-3 py-1.5 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                            onClick={() => setCompareFrom(compareFrom === ver.version ? undefined : ver.version)}>
-                            对比当前版本
-                          </button>
+                          {ver.status === 'archived' && (
+                            <>
+                              <button type="button" disabled={busyAction} aria-expanded={compareFrom === ver.version}
+                                className="rounded-lg px-3 py-1.5 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                onClick={() => setCompareFrom(compareFrom === ver.version ? undefined : ver.version)}>
+                                对比当前版本
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyAction}
+                                onClick={() => void handleRollback(selected.id, ver.version)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 font-medium disabled:opacity-40"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                一键回滚至此版
+                              </button>
+                            </>
+                          )}
+                          {ver.status === 'pending_delete' ? (
+                            <button
+                              type="button"
+                              disabled={busyAction}
+                              onClick={() => void handleRestoreVersion(selected.id, ver.version)}
+                              className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                            >
+                              取消待删
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busyAction}
+                              onClick={() => void handleDeprecateVersion(selected.id, ver.version)}
+                              className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                            >
+                              标为待删
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={busyAction}
-                            onClick={() => void handleRollback(selected.id, ver.version)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 font-medium disabled:opacity-40"
+                            onClick={() => void handleDeleteVersion(selected.id, ver.version)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/80 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40"
                           >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            一键回滚至此版
+                            <Trash2 className="w-3 h-3" />
+                            立即删除
                           </button>
                         </div>
-                        {compareFrom === ver.version && (
+                        {ver.status === 'archived' && compareFrom === ver.version && (
                           <VersionDiff key={JSON.stringify([selected.id, ver.version, selected.activeVersion])}
                             id={selected.id} from={ver.version} to={selected.activeVersion} onClose={() => setCompareFrom(undefined)} />
                         )}
@@ -677,6 +842,17 @@ export function PluginBundlesPane({
           onApprove={() => void handleApproveModal()}
           onReject={() => void handleRejectModal()}
           onClose={() => setDiffModal(null)}
+        />
+      )}
+      {!diffModal && activeAlert && alertRule && (
+        <PluginCleanupReminder
+          alert={activeAlert}
+          rule={alertRule}
+          done={async () => {
+            await loadAll();
+            await onRefreshGlobal();
+          }}
+          onError={onToast}
         />
       )}
     </div>

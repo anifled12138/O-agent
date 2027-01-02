@@ -1,6 +1,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { PluginBundleLifecycleSummary, PluginUpgradePreview } from '@harness/protocol';
+import type { PluginVersionDeprecation, PluginVersionPruneOptions, PluginVersionPruneResult, PluginVersionStatus } from '@harness/protocol';
+import { VersionRetentionPolicyStore, deletionTime, nonnegative, object } from './plugin-version-retention.js';
 import type { Microkernel } from '@harness/kernel';
 import type { SecretVault } from '@harness/provider';
 import type { HarnessStore, StoredCustomTool } from './store.js';
@@ -21,6 +23,7 @@ export class BundleLifecycle {
   private readonly bundles = new Map<string, InternalBundleRecord>();
   readonly runtime: BundleRuntime;
   readonly archive: BundleArchive;
+  readonly retention: VersionRetentionPolicyStore;
 
   constructor(
     private readonly kernel: Microkernel,
@@ -40,6 +43,7 @@ export class BundleLifecycle {
       return result;
     });
     this.archive = new BundleArchive(pluginsRootDir, store.plugins);
+    this.retention = new VersionRetentionPolicyStore(store);
     this.runtime = new BundleRuntime(kernel, store, this.bundles, vault, drainTimeoutMs);
   }
 
@@ -69,6 +73,7 @@ export class BundleLifecycle {
 
   async restore() {
     await directory(this.pluginsRootDir, true);
+    await this.archive.recoverDeletions();
     for (const item of await fs.readdir(this.pluginsRootDir, { withFileTypes: true })) {
       if (!item.isDirectory() || item.name.toLowerCase() === '.dev') continue;
       const dir = path.join(this.pluginsRootDir, item.name);
@@ -87,7 +92,7 @@ export class BundleLifecycle {
         const { rec } = await this.archive.checked(row);
         remaining.set(id, rec);
       } catch (err) {
-        this.dao.mark(id, row.version, 'quarantined', String(err));
+        this.markVersion(id, row.version, 'quarantined', String(err));
       }
     }
     // Restore prerequisites first, independently of directory/installation order.
@@ -106,12 +111,12 @@ export class BundleLifecycle {
           this.bundles.set(id, rec);
           this.notifyChange({ kind: 'loaded', pluginId: id, version });
         } catch (err) {
-          this.dao.mark(id, version, 'quarantined', String(err));
+          this.markVersion(id, version, 'quarantined', String(err));
         }
       }
       if (!progressed) {
         for (const [id, rec] of remaining) {
-          this.dao.mark(id, rec.manifest.version, 'incompatible', this.incompatibility(rec.manifest));
+          this.markVersion(id, rec.manifest.version, 'incompatible', this.incompatibility(rec.manifest));
         }
         break;
       }
@@ -169,13 +174,26 @@ export class BundleLifecycle {
   }
 
   lifecycle(id: string): PluginBundleLifecycleSummary {
-    const rows = this.dao.versions(id);
+    const rows = this.dao.versions(id).map(row => ({ ...row, sizeBytes: this.archive.sizeBytes(id, row.version) }));
     const selected = rows.find(r => r.isActive);
     const item = selected ?? rows[0];
     if (!item) throw new Error('插件包不存在');
     const pending = rows.find(r => r.status === 'pending_approval');
     const incompatibleReason = item.incompatibleReason ?? this.incompatibility(item.manifest);
-    return { id, name: item.manifest.name, activeVersion: selected?.version ?? '',
+    const rule = this.retention.effective(id);
+    const inactive = rows.filter(row => !row.isActive);
+    const bad = inactive.filter(row => this.isUnwanted(row));
+    const retentionAlert = rule.promptWhenArchivedExceeds > 0 && inactive.length > rule.promptWhenArchivedExceeds &&
+      inactive.length > (this.retention.get().dismissedAtCount[id] ?? 0) ? {
+        pluginId: id, pluginName: item.manifest.name, archivedCount: inactive.length,
+        brokenOrUnsatisfactoryCount: bad.length,
+        normalArchivedCount: inactive.filter(row => row.status === 'archived' && !this.isUnwanted(row)).length,
+        pendingDeleteCount: inactive.filter(row => row.status === 'pending_delete').length,
+        totalReclaimableBytes: inactive.reduce((sum, row) => sum + row.sizeBytes, 0),
+        brokenOrUnsatisfactoryBytes: bad.reduce((sum, row) => sum + row.sizeBytes, 0),
+        threshold: rule.promptWhenArchivedExceeds,
+      } : undefined;
+    return { id, name: item.manifest.name, activeVersion: selected?.version ?? '', retentionAlert,
       engineVersion: item.engineVersion, compatible: !incompatibleReason && item.status !== 'quarantined',
       incompatibleReason, pendingUpgrade: pending && {
         version: pending.version, installedAt: pending.installedAt,
@@ -187,6 +205,110 @@ export class BundleLifecycle {
   }
 
   listLifecycle() { return this.dao.pluginIds().map(id => this.lifecycle(id)); }
+
+  private isUnwanted(row: BundleVersion) {
+    return row.disposition === 'broken' || row.disposition === 'unsatisfactory' ||
+      row.status === 'quarantined' || row.status === 'incompatible';
+  }
+
+  markVersion(id: string, version: string, status: PluginVersionStatus, reason?: string,
+    disposition: 'broken' | 'unsatisfactory' = 'broken') {
+    this.dao.atomic(() => {
+      this.dao.mark(id, version, status, reason);
+      if (status === 'quarantined' || status === 'incompatible') {
+        this.dao.db.prepare('UPDATE plugin_bundle_versions SET disposition=?,deprecation_reason=? WHERE plugin_id=? AND version=?')
+          .run(disposition, reason ?? null, id, version);
+        const row = this.dao.version(id, version);
+        if (row.disposition !== disposition || row.deprecationReason !== reason) throw Error('Disposition readback failed');
+        const rule = this.retention.effective(id);
+        if (rule.autoMarkTargets.includes(disposition)) this.dao.markPendingDelete(id, version,
+          { disposition, reason, deleteAfter: deletionTime(rule.gracePeriodHours) });
+      }
+    });
+  }
+
+  deprecateVersion(id: string, version: string, rawOptions: PluginVersionDeprecation = {}, now = new Date()) {
+    object(rawOptions);
+    const options = rawOptions as PluginVersionDeprecation;
+    for (const key of Object.keys(options)) if (!['disposition', 'reason', 'gracePeriodHours', 'deleteAfter'].includes(key)) throw Error('Unknown deprecation field: ' + key);
+    if (options.reason !== undefined && typeof options.reason !== 'string') throw Error('Invalid reason');
+    if (options.deleteAfter !== undefined && (typeof options.deleteAfter !== 'string' ||
+        !Number.isFinite(Date.parse(options.deleteAfter)))) throw Error('Invalid deleteAfter');
+    if (options.gracePeriodHours !== undefined && options.deleteAfter !== undefined) throw Error('Choose gracePeriodHours or deleteAfter');
+    const deleteAfter = options.deleteAfter === undefined
+      ? deletionTime(options.gracePeriodHours ?? this.retention.effective(id).gracePeriodHours, now)
+      : new Date(options.deleteAfter).toISOString();
+    this.dao.markPendingDelete(id, version, { disposition: options.disposition, reason: options.reason, deleteAfter });
+    return this.lifecycle(id);
+  }
+
+  restoreVersion(id: string, version: string) {
+    this.dao.restoreArchived(id, version);
+    return this.lifecycle(id);
+  }
+
+  async deleteVersion(id: string, version: string) {
+    if (this.dao.version(id, version).isActive) throw Error('不能删除当前版本');
+    const reclaimedBytes = await this.archive.removeVersion(id, version);
+    return { summary: this.dao.versions(id).length ? this.lifecycle(id) : null, reclaimedBytes };
+  }
+
+  async pruneVersions(rawOptions: PluginVersionPruneOptions & { now?: Date; respectAutoPurge?: boolean } = {}) {
+    object(rawOptions);
+    const options = rawOptions as PluginVersionPruneOptions & { now?: Date; respectAutoPurge?: boolean };
+    const keys = ['pluginId', 'expiredOnly', 'keepArchivedCount', 'includeNormalArchived', 'markOnly', 'gracePeriodHours', 'now', 'respectAutoPurge'];
+    for (const key of Object.keys(options)) if (!keys.includes(key)) throw Error('Unknown prune field: ' + key);
+    if (options.pluginId !== undefined && (typeof options.pluginId !== 'string' || !options.pluginId)) throw Error('Invalid pluginId');
+    for (const key of ['expiredOnly', 'includeNormalArchived', 'markOnly', 'respectAutoPurge'] as const)
+      if (options[key] !== undefined && typeof options[key] !== 'boolean') throw Error('Invalid ' + key);
+    if (options.keepArchivedCount !== undefined) nonnegative(options.keepArchivedCount, 'keepArchivedCount', true);
+    const now = options.now ?? new Date();
+    if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw Error('Invalid now');
+    if (options.gracePeriodHours !== undefined) deletionTime(options.gracePeriodHours, now);
+    if (options.expiredOnly && options.markOnly) throw Error('expiredOnly cannot be combined with markOnly');
+    const result: PluginVersionPruneResult = { deleted: [], marked: [], skipped: [], reclaimedBytes: 0 };
+    const ids = options.pluginId ? [options.pluginId] : this.dao.pluginIds();
+    for (const id of ids) {
+      const rule = this.retention.effective(id);
+      let normalCount = 0;
+      for (const row of this.dao.versions(id)) {
+        const label = id + '@' + row.version;
+        let eligible = !row.isActive;
+        if (options.expiredOnly) eligible &&= row.status === 'pending_delete' && !!row.deleteAfter &&
+          Date.parse(row.deleteAfter) <= now.getTime() && (!options.respectAutoPurge || rule.autoPurgeExpired);
+        else {
+          const excess = !row.isActive && row.status === 'archived' && !this.isUnwanted(row) &&
+            ++normalCount > (options.keepArchivedCount ?? rule.keepArchivedCount);
+          eligible &&= this.isUnwanted(row) || (!!options.includeNormalArchived && excess);
+        }
+        if (!eligible) { result.skipped.push(label); continue; }
+        if (options.markOnly) {
+          if (row.status === 'pending_delete') { result.skipped.push(label); continue; }
+          this.deprecateVersion(id, row.version, { gracePeriodHours: options.gracePeriodHours ?? rule.gracePeriodHours,
+            disposition: this.isUnwanted(row) ? row.disposition === 'unsatisfactory' ? 'unsatisfactory' : 'broken' : 'normal',
+            reason: row.deprecationReason ?? '版本保留策略清理' }, now);
+          result.marked.push({ pluginId: id, version: row.version, deleteAfter: this.dao.version(id, row.version).deleteAfter });
+        } else {
+          const { reclaimedBytes: sizeBytes } = await this.deleteVersion(id, row.version);
+          result.deleted.push({ pluginId: id, version: row.version, sizeBytes });
+          result.reclaimedBytes += sizeBytes;
+        }
+      }
+    }
+    return result;
+  }
+
+  private markExcessArchived(id: string) {
+    const rule = this.retention.effective(id);
+    if (!rule.autoMarkTargets.includes('excess_archived')) return;
+    let retained = 0;
+    for (const row of this.dao.versions(id)) {
+      if (row.isActive || row.status !== 'archived' || this.isUnwanted(row)) continue;
+      if (++retained <= rule.keepArchivedCount) continue;
+      this.dao.markPendingDelete(id, row.version, { disposition: 'normal',
+        deleteAfter: deletionTime(rule.gracePeriodHours), reason: '超出普通历史版本保留数' });
+    }
+  }
 
   async switchTo(row: BundleVersion, rollback = false, original?: StoredCustomTool, initialEnabled = true): Promise<LoadedPluginBundleView> {
     const { pluginId: id, version } = row;
@@ -207,6 +329,7 @@ export class BundleLifecycle {
       this.dao.atomic(() => {
         this.dao.mark(id, version, 'active');
         this.setEnabledOverride(id, enabled);
+        this.markExcessArchived(id);
         if (original) {
           const key = legacyBundleKey(original.id);
           const latest = this.store.getCustomTool(original.id);
@@ -245,7 +368,7 @@ export class BundleLifecycle {
     const preview = this.preview(manifest);
     const row = await this.archive.save(files, manifest);
     if (!preview.compatible) {
-      if (!row.isActive) this.dao.atomic(() => this.dao.mark(id, version, 'incompatible', preview.incompatibleReason));
+      if (!row.isActive) this.dao.atomic(() => this.markVersion(id, version, 'incompatible', preview.incompatibleReason));
       return { status: 'incompatible' as const, preview };
     }
     if (preview.requiresApproval && approveEscalation !== true) {
@@ -255,7 +378,7 @@ export class BundleLifecycle {
     let bundle: LoadedPluginBundleView;
     try { bundle = await this.switchTo(row, false, undefined, initialEnabled); }
     catch (err) {
-      if (row.status === 'quarantined') this.dao.mark(id, version, 'quarantined', String(err));
+      if (row.status === 'quarantined') this.markVersion(id, version, 'quarantined', String(err));
       throw err;
     }
     return { status: 'active' as const, bundle, summary: this.lifecycle(id) };

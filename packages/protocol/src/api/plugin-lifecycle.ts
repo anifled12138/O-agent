@@ -23,6 +23,7 @@ export interface PluginSettingFieldSchema {
 export type PluginVersionStatus =
   | 'active'
   | 'archived'
+  | 'pending_delete'
   | 'pending_approval'
   | 'incompatible'
   | 'quarantined';
@@ -37,6 +38,67 @@ export interface PluginVersionRecord {
   isActive: boolean;
   changelog?: string;
   incompatibleReason?: string;
+  disposition?: 'normal' | 'unsatisfactory' | 'broken';
+  deleteAfter?: string;
+  deprecationReason?: string;
+  sizeBytes?: number;
+}
+
+export type AutoMarkTarget = 'broken' | 'unsatisfactory' | 'excess_archived';
+export type PluginVersionRetentionSource = 'default' | 'settings' | 'modal' | 'chat_rule';
+export interface PluginVersionRetentionRule {
+  autoMarkTargets: AutoMarkTarget[];
+  /** Zero marks versions for manual deletion only. */
+  gracePeriodHours: number;
+  keepArchivedCount: number;
+  /** Zero disables reminders. */
+  promptWhenArchivedExceeds: number;
+  autoPurgeExpired: boolean;
+  source: PluginVersionRetentionSource;
+  updatedAt: string;
+  note?: string;
+}
+export interface PluginVersionRetentionPolicy {
+  global: PluginVersionRetentionRule;
+  overrides: Record<string, Partial<PluginVersionRetentionRule>>;
+  dismissedAtCount: Record<string, number>;
+}
+export interface PluginVersionRetentionUpdate {
+  reset?: boolean;
+  global?: Partial<PluginVersionRetentionRule>;
+  /** Null removes an override; objects replace that plugin's override. */
+  overrides?: Record<string, Partial<PluginVersionRetentionRule> | null>;
+}
+export interface PluginVersionRetentionAlert {
+  pluginId: string;
+  pluginName: string;
+  archivedCount: number;
+  brokenOrUnsatisfactoryCount: number;
+  normalArchivedCount: number;
+  pendingDeleteCount: number;
+  totalReclaimableBytes: number;
+  brokenOrUnsatisfactoryBytes: number;
+  threshold: number;
+}
+export interface PluginVersionPruneOptions {
+  pluginId?: string;
+  expiredOnly?: boolean;
+  keepArchivedCount?: number;
+  includeNormalArchived?: boolean;
+  markOnly?: boolean;
+  gracePeriodHours?: number;
+}
+export interface PluginVersionPruneResult {
+  deleted: Array<{ pluginId: string; version: string; sizeBytes: number }>;
+  marked: Array<{ pluginId: string; version: string; deleteAfter?: string }>;
+  skipped: string[];
+  reclaimedBytes: number;
+}
+export interface PluginVersionDeprecation {
+  disposition?: 'normal' | 'unsatisfactory' | 'broken';
+  reason?: string;
+  gracePeriodHours?: number;
+  deleteAfter?: string;
 }
 
 export interface PluginPermissionDiff {
@@ -78,6 +140,7 @@ export interface PluginKvItem {
 }
 
 export interface PluginBundleLifecycleSummary {
+  retentionAlert?: PluginVersionRetentionAlert;
   id: string;
   name: string;
   activeVersion: string;

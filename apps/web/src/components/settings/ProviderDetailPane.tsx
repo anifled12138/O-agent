@@ -227,19 +227,46 @@ export function ProviderDetailPane({
     void autoPersistModels(next, nextDef, [], '已清理所有接口下线的旧模型');
   }
 
-  function handleAddCustomModel() {
+  async function handleAddCustomModel() {
     const id = customModelId.trim();
     if (!id) return;
     if (models.some((m) => m.id === id)) {
       onToast(`模型 "${id}" 已在列表中`, true);
       return;
     }
+    const ctxKey = contextKeyRef.current;
+    let defaults: { contextWindow: number; supportsVision: boolean; supportsReasoning: boolean } = {
+      contextWindow: local ? 8192 : 128000,
+      supportsVision: false,
+      supportsReasoning: false,
+    };
+    let limits: ModelOption['limits'] | undefined;
+    try {
+      const qs = new URLSearchParams({ id, kind, baseUrl: baseUrl.trim() });
+      const lookedUp = await apiFetch<{
+        defaults?: { contextWindow?: number; supportsVision?: boolean; supportsReasoning?: boolean };
+        limits?: ModelOption['limits'];
+      }>(`/api/v2/models/lookup?${qs.toString()}`);
+      if (contextKeyRef.current !== ctxKey) return;
+      if (lookedUp.defaults) {
+        defaults = {
+          contextWindow: lookedUp.defaults.contextWindow || defaults.contextWindow,
+          supportsVision: Boolean(lookedUp.defaults.supportsVision),
+          supportsReasoning: Boolean(lookedUp.defaults.supportsReasoning),
+        };
+      }
+      if (lookedUp.limits && Object.keys(lookedUp.limits).length > 0) {
+        limits = lookedUp.limits;
+      }
+    } catch {
+      // Offline or lookup error: continue with safe fallback defaults.
+    }
+    if (contextKeyRef.current !== ctxKey) return;
     const newOpt: ModelOption = {
       id,
       enabled: true,
-      contextWindow: local ? 8192 : 65536,
-      supportsVision: false,
-      supportsReasoning: false,
+      ...defaults,
+      limits,
       origin: 'custom',
       missingUpstream: false,
     };

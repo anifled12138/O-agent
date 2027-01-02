@@ -6,7 +6,7 @@ import type { PluginLifecycleCoordinator } from '../plugin-registry/index.js';
 
 import { makeCoreContract, type CapabilityExecutionContext, type CapabilityExecutionResult,
   type KernelPlugin, type Microkernel, type Scope } from '@harness/kernel';
-import { newId, type CapabilityContract, type ChatMessage, type ModelUsage } from '@harness/protocol';
+import { newId, type CapabilityContract, type ChatMessage, type JsonSchema, type ModelUsage } from '@harness/protocol';
 import { captureWorkspaceSnapshot } from '@harness/dag';
 import type { ModelClient } from '@harness/provider';
 import { dispatchRoutedSubagents } from '../subagent-routing.js';
@@ -665,6 +665,22 @@ export function uiArtifactsPortableSource(): PortablePluginSource {
 export const subagentsPlugin = () => metaPlugin('core:subagents', '子代理工具', [
   [buildSpawnSubagentContract(), spawnSubagent], [buildMessageSubagentContract(), messageSubagent],
 ]);
+const gracePeriodHoursSchema: JsonSchema = {
+  type: 'number',
+  description: 'Nonnegative hours; 0 = manual-only, positive schedules deletion',
+};
+const retentionRuleSchema: JsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    autoMarkTargets: { type: 'array', items: { type: 'string', enum: ['broken', 'unsatisfactory', 'excess_archived'] } },
+    gracePeriodHours: gracePeriodHoursSchema,
+    keepArchivedCount: { type: 'integer', description: 'Nonnegative integer count of recent normal archives to keep' },
+    promptWhenArchivedExceeds: { type: 'integer', description: 'Nonnegative integer threshold; 0 disables reminder' },
+    autoPurgeExpired: { type: 'boolean' },
+    note: { type: 'string' },
+  },
+};
 function managePluginContract() {
   return makeCoreContract({
     pluginId: 'core:bootstrap', id: 'bootstrap.manage_plugin', name: 'manage_plugin',
@@ -672,13 +688,25 @@ function managePluginContract() {
     description: 'Manage system plugins, bundles and client extensions. Read generation before mutations. '
       + 'Fork copies editable files without host privileges. Override selects a verified bundle. '
       + 'Deprecate disables, uninstall retains history. No approval or trust grants. '
+      + 'Version actions deprecate_version, restore_version and delete_version affect only non-active archives. '
+      + 'prune_versions deletes broken/unsatisfactory versions by default; includeNormalArchived explicitly opts into excess normal archives. '
+      + 'markOnly schedules deletion using gracePeriodHours (0 means manual-only); expiredOnly deletes due pending versions. '
+      + 'get_retention_policy reads authoritative settings. When the user states a retention rule, persist it with set_retention_policy '
+      + '(rule plus optional pluginId for an override, note summarizing their rule); source is recorded as chat_rule. '
+      + 'clearOverride removes the plugin override; reset restores global defaults and removes overrides. '
       + '列出、检查、创建、更新、回滚或启停版本化插件。单脚本提供 name 和 sourceCode，多文件提供完整 manifest 和 files，更新也可只提供 files 补丁。'
       + '每个工具都要通过 AST 审计和 sampleInput 沙箱试跑，L3 试跑只使用临时目录，无网络和密钥。改写 L2 脚本默认按 L1 执行。升级新增权限需审批，pending_approval 表示尚未生效。',
     inputSchema: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
         action: { type: 'string', enum: ['list', 'inspect', 'create', 'update', 'rollback', 'toggle',
-          'health', 'history', 'diff', 'enable', 'disable', 'reload', 'fork', 'override', 'restore_system', 'deprecate', 'uninstall'] },
+          'health', 'history', 'diff', 'enable', 'disable', 'reload', 'fork', 'override', 'restore_system', 'deprecate', 'uninstall',
+          'deprecate_version', 'restore_version', 'delete_version', 'prune_versions', 'get_retention_policy', 'set_retention_policy'] },
+        disposition: { type: 'string', enum: ['normal', 'unsatisfactory', 'broken'] }, reason: { type: 'string' },
+        gracePeriodHours: gracePeriodHoursSchema,
+        expiredOnly: { type: 'boolean' }, keepArchivedCount: { type: 'integer' },
+        includeNormalArchived: { type: 'boolean' }, markOnly: { type: 'boolean' },
+        rule: retentionRuleSchema, note: { type: 'string' }, reset: { type: 'boolean' }, clearOverride: { type: 'boolean' },
         expectedGeneration: { type: 'integer' }, targetVersion: { type: 'string' },
         fromVersion: { type: 'string' }, toVersion: { type: 'string' },
         overrideBundleId: { type: 'string' }, forkName: { type: 'string' },
@@ -703,11 +731,30 @@ function managePluginContract() {
 async function managePlugin(manager: PluginBundleManager, registry: PluginLifecycleCoordinator,
   args: BundleDraft & Partial<Omit<PluginOperationInput, 'action'>> & {
     action?: string; enabled?: boolean; fromVersion?: string; toVersion?: string;
+    disposition?: 'normal' | 'unsatisfactory' | 'broken'; reason?: string; gracePeriodHours?: number;
+    expiredOnly?: boolean; keepArchivedCount?: number; includeNormalArchived?: boolean; markOnly?: boolean;
+    rule?: Partial<import('@harness/protocol').PluginVersionRetentionRule>; note?: string; reset?: boolean; clearOverride?: boolean;
   },
   signal?: AbortSignal) {
   const id = args.pluginId ?? args.id ?? '';
   if (['list', 'inspect', 'health', 'history', 'diff'].includes(args.action ?? '')) await registry.refresh();
   switch (args.action) {
+    case 'get_retention_policy': return { policy: manager.getRetentionPolicy() };
+    case 'set_retention_policy': {
+      if (args.reset && (args.rule || args.clearOverride || id)) throw Error('reset cannot be combined with a rule or plugin');
+      if (args.clearOverride && (!id || args.rule || args.reset)) throw Error('clearOverride requires only pluginId');
+      if (!args.reset && !args.clearOverride && !args.rule) throw Error('set_retention_policy requires rule');
+      const rule = { ...args.rule, source: 'chat_rule' as const, ...(args.note === undefined ? {} : { note: args.note }) };
+      const patch = args.reset ? { reset: true } : id ? { overrides: { [id]: args.clearOverride ? null : rule } } : { global: rule };
+      return { ok: true, policy: await manager.updateRetentionPolicy(patch) };
+    }
+    case 'deprecate_version': return { ok: true, summary: await manager.deprecateVersion(id, args.targetVersion ?? args.version ?? '',
+      { disposition: args.disposition, reason: args.reason, gracePeriodHours: args.gracePeriodHours }) };
+    case 'restore_version': return { ok: true, summary: await manager.restoreVersion(id, args.targetVersion ?? args.version ?? '') };
+    case 'delete_version': return { ok: true, ...await manager.deleteVersion(id, args.targetVersion ?? args.version ?? '') };
+    case 'prune_versions': return { ok: true, ...await manager.pruneVersions({ pluginId: id || undefined,
+      expiredOnly: args.expiredOnly, keepArchivedCount: args.keepArchivedCount, includeNormalArchived: args.includeNormalArchived,
+      markOnly: args.markOnly, gracePeriodHours: args.gracePeriodHours }), items: manager.listLifecycle() };
     case 'health': return { health: registry.require(id).health };
     case 'history': return { revisions: registry.history(id) };
     case 'diff': return registry.diff(id, args.fromVersion ?? '', args.toVersion ?? '');

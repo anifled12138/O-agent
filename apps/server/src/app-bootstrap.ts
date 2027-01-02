@@ -6,8 +6,8 @@ import { Microkernel } from '@harness/kernel';
 import {
   allowsEffort,
   createModelClient,
-  defaultWindow,
   inferModelDefaults,
+  initModelCatalogCache,
   keyOptional,
   SecretVault,
 } from '@harness/provider';
@@ -317,6 +317,11 @@ export abstract class ServerBootstrap {
       await this.store.workspace.resumeRewrites();
       this.store.runtime.recoverOrphanedRunsOnBoot(this.config.runtimeId);
       this.store.async.recoverOrphanedTasksOnBoot(this.config.runtimeId);
+      if (this.config.dataDir !== ':memory:') {
+        await initModelCatalogCache({
+          cacheFilePath: path.join(this.config.dataDir, 'model-catalog-cache.json'),
+        });
+      }
     }
     await this.pluginCenter.init();
     await this.pluginBundleManager.init();
@@ -410,10 +415,9 @@ export abstract class ServerBootstrap {
     const matchedOpt =
       picked.models.find((m) => m.id === activeModel) ??
       this.store.modelPolicy(picked.kind, picked.baseUrl, {
-        ...inferModelDefaults(activeModel),
+        ...inferModelDefaults(activeModel, picked.kind),
         id: activeModel,
         enabled: true,
-        contextWindow: defaultWindow(picked.kind, picked.baseUrl),
       });
     if (effort !== undefined && (!matchedOpt.supportsReasoning || !allowsEffort(matchedOpt.limits, effort))) {
       throw new Error('当前模型不支持该思考强度，请刷新模型列表后重试');

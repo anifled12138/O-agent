@@ -61,9 +61,12 @@ export function ModelRowEditor({
 
   const [policy, setPolicy] = useState(model);
   const limits = draftId.trim() === model.id ? model.limits : undefined;
-  const ceiling = Math.min(limits?.native ?? Infinity, limits?.deployed ?? Infinity);
+  const deployedCeiling = limits?.deployed;
+  const nativeRef = limits?.native;
+  const ceiling = Math.min(nativeRef ?? Infinity, deployedCeiling ?? Infinity);
   const parsedCtx = Number(draftCtx);
-  const ctxAboveCatalog = Number.isFinite(ceiling) && parsedCtx > ceiling;
+  const ctxAboveDeployed = deployedCeiling != null && parsedCtx > deployedCeiling;
+  const ctxAboveCatalog = !ctxAboveDeployed && nativeRef != null && parsedCtx > nativeRef;
   const output = policy.maxTokens;
   const ratio = policy.compressAt;
   const presets = [
@@ -329,9 +332,14 @@ export function ModelRowEditor({
 
           <div className="space-y-2 text-xs text-zinc-500 dark:text-zinc-400">
             <p>模型上限 {limits?.native ?? '未知'} | 服务上限 {limits?.deployed ?? '未知'} | 输出上限 {limits?.output ?? '未知'} | 工具调用 {limits?.tools == null ? '未确认' : limits.tools ? '支持' : '不支持'}</p>
+            {ctxAboveDeployed && (
+              <p className="text-amber-600 dark:text-amber-400">
+                提示：当前服务实测上下文上限为 {deployedCeiling}，保存后将以此部署上限为准。
+              </p>
+            )}
             {ctxAboveCatalog && (
               <p className="text-amber-600 dark:text-amber-400">
-                提示：当前填写的上下文窗口高于已知目录记录（{ceiling}），若使用升级模型或中转代理可继续保存。
+                提示：当前填写的上下文窗口高于已知目录记录（{nativeRef}），保存后将以手动填写值为准。
               </p>
             )}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">

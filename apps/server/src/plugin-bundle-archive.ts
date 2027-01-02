@@ -1,5 +1,6 @@
 import { parseSkillFrontmatter } from './workspace-context.js';
 import { promises as fs } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { canonicalJSON, sha256Hex } from '@harness/protocol';
 import { auditCapabilitySource } from '@harness/sandbox';
@@ -234,8 +235,70 @@ export class BundleArchive {
     }
   }
 
-  // Compatibility hook for PluginBundleManager. Only explicit deletion purges revisions.
-  async trim(_id: string): Promise<void> {}
+  sizeBytes(id: string, version: string): number {
+    const visit = (dir: string): number => {
+      try {
+        const stat = lstatSync(dir);
+        if (stat.isSymbolicLink()) return 0;
+        if (stat.isFile()) return stat.size;
+        return stat.isDirectory() ? readdirSync(dir).reduce((sum, name) => sum + visit(path.join(dir, name)), 0) : 0;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+        throw error;
+      }
+    };
+    // Never follow symlink ancestors into unrelated files.
+    const ancestors = [this.pluginsRootDir, this.root(id), path.join(this.root(id), 'versions')];
+    for (const dir of ancestors) {
+      const stat = lstatSync(dir, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return 0;
+    }
+    return visit(path.join(ancestors[ancestors.length - 1], relativeFile(version)));
+  }
+
+  async removeVersion(id: string, version: string) {
+    if (this.dao.version(id, version).isActive) throw Error('不能删除当前版本');
+    const sizeBytes = this.sizeBytes(id, version);
+    const base = await this.versionsDir(id);
+    const target = path.join(base, relativeFile(version));
+    const tomb = path.join(base, `.deleting-${version}-${Date.now()}`);
+    let moved = false;
+    try {
+      await fs.rename(target, tomb);
+      moved = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    try {
+      this.dao.atomic(() => this.dao.forgetVersion(id, version));
+    } catch (error) {
+      if (moved) await fs.rename(tomb, target);
+      throw error;
+    }
+    // A failed physical purge is an explicit error; the tomb is retried at startup.
+    if (moved) await fs.rm(tomb, { recursive: true, force: true });
+    if (this.dao.versions(id).some(row => row.version === version)) throw Error('Version deletion readback failed');
+    return sizeBytes;
+  }
+
+  async recoverDeletions() {
+    for (const entry of await fs.readdir(this.pluginsRootDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const base = path.join(this.pluginsRootDir, entry.name, 'versions');
+      let entries: string[];
+      try { await directory(base); entries = await fs.readdir(base); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+      for (const name of entries) {
+        const match = /^\.deleting-(.+)-(\d+)$/.exec(name);
+        if (!match) continue;
+        const version = relativeFile(match[1]);
+        const registered = this.dao.pluginIds().some(id => this.root(id) === path.dirname(base) &&
+          this.dao.versions(id).some(row => row.version === version));
+        if (registered) await fs.rename(path.join(base, name), path.join(base, version));
+        else await fs.rm(path.join(base, name), { recursive: true, force: true });
+      }
+    }
+  }
 
   // Preserve every file of a flat installation, including unknown assets.
   async migrateDirectory(dir: string, manifest: PluginBundleManifest, hash: string, select: () => void) {

@@ -3,6 +3,7 @@ import type { Hono } from 'hono';
 import type { WebSocket } from 'ws';
 import type { CapabilityContract, RuntimeNodeInfo } from '@harness/protocol';
 import type { ChatSession } from './store.js';
+import { stopModelCatalogRefresh } from '@harness/provider';
 import { ServerBootstrap, type ServerConfig } from './app-bootstrap.js';
 import { createHttpApp } from './app-middleware.js';
 import { LocalNodeConnections } from './app-local-nodes.js';
@@ -70,6 +71,7 @@ export class HarnessServerApp extends ServerBootstrap {
   }
 
   async shutdown(): Promise<void> {
+    stopModelCatalogRefresh();
     this.scheduler.stop();
     this.cloudLink.stop();
     this.nodes.close();

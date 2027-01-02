@@ -8,6 +8,8 @@ import type {
   NotificationEventKind,
   NotificationLogEntry,
   PluginBundleLifecycleSummary,
+  PluginVersionRetentionPolicy, PluginVersionRetentionUpdate, PluginVersionDeprecation,
+  PluginVersionPruneOptions, PluginVersionPruneResult,
   PluginKvItem,
   PluginPublicSettingsView,
   PluginUpgradePreview,
@@ -102,6 +104,33 @@ export const uiPluginsApi = {
  * ========================================================================== */
 
 export const pluginLifecycleApi = {
+  async getRetentionPolicy() {
+    return (await apiFetch<{ policy: PluginVersionRetentionPolicy }>('/api/v2/plugin-bundles/retention-policy')).policy;
+  },
+  async updateRetentionPolicy(patch: PluginVersionRetentionUpdate) {
+    return (await apiFetch<{ policy: PluginVersionRetentionPolicy }>('/api/v2/plugin-bundles/retention-policy',
+      { method: 'PUT', body: JSON.stringify(patch) })).policy;
+  },
+  async dismissRetentionAlert(id: string) {
+    return (await apiFetch<{ policy: PluginVersionRetentionPolicy }>(`/api/v2/plugin-bundles/${encodeURIComponent(id)}/retention-dismiss`,
+      { method: 'POST' })).policy;
+  },
+  async deprecateVersion(id: string, version: string, options: PluginVersionDeprecation = {}) {
+    return apiFetch<{ summary: PluginBundleLifecycleSummary }>(`/api/v2/plugin-bundles/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}/deprecate`,
+      { method: 'POST', body: JSON.stringify(options) });
+  },
+  async restoreVersion(id: string, version: string) {
+    return apiFetch<{ summary: PluginBundleLifecycleSummary }>(`/api/v2/plugin-bundles/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}/restore`,
+      { method: 'POST' });
+  },
+  async deleteVersion(id: string, version: string) {
+    return apiFetch<{ summary: PluginBundleLifecycleSummary | null; reclaimedBytes: number }>(`/api/v2/plugin-bundles/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`,
+      { method: 'DELETE' });
+  },
+  async pruneVersions(options: PluginVersionPruneOptions) {
+    return apiFetch<PluginVersionPruneResult & { items: PluginBundleLifecycleSummary[] }>('/api/v2/plugin-bundles/prune',
+      { method: 'POST', body: JSON.stringify(options) });
+  },
   async listLifecycles(): Promise<DomainResult<PluginBundleLifecycleSummary[]>> {
     return fetchDomain(
       async () => {

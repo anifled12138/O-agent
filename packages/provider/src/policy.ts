@@ -1,4 +1,5 @@
 import type { CompletionPurpose, ModelOption, ProviderConfig, ProviderKind } from './client.js';
+import { lookupExternalCatalog, normalizeCatalogCandidates } from './model-catalog.js';
 
 export interface ModelLimits {
   native?: number;
@@ -23,43 +24,84 @@ export function positive(n: unknown): number | undefined {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : undefined;
 }
 
-export function catalog(kind: ProviderKind, id: string): ModelLimits {
-  // Match vendor IDs and families from the start of the ID. Never match proxies by substring.
-  const name = id.replace(/-\d{4}-\d{2}-\d{2}$/, '');
-  if (kind === 'openai' && ['gpt-5.1','gpt-5.2','gpt-5.4'].includes(name))
-    return { native: name === 'gpt-5.4' ? 1050000 : 400000, output:128000, vision:true, reasoning:true,
-      efforts: ['none','low','medium','high', ...(name === 'gpt-5.1' ? [] : ['xhigh'])] };
-  if (kind === 'openai' && name === 'gpt-4o')
-    return { native:128000, output:16384, vision:true, reasoning:false };
-  if (kind === 'openai' && ['gpt-5','gpt-5-mini','gpt-5-nano'].includes(name))
-    return { native: 400000, output: 128000, vision: true, reasoning: true, efforts: ['minimal','low','medium','high'] };
-  if (kind === 'openai' && name === 'gpt-4.1')
+function matchVendorOverride(kind: ProviderKind, rawName: string): ModelLimits | undefined {
+  const name = rawName.replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  const allowOpenAI = kind === 'openai' || kind === 'openai-compatible';
+  const allowDeepSeek = kind === 'deepseek' || kind === 'openai-compatible';
+  const allowGemini = kind === 'gemini' || kind === 'openai-compatible';
+  const allowAnthropic = kind === 'anthropic' || kind === 'openai-compatible';
+
+  if (allowOpenAI && ['gpt-5.1', 'gpt-5.2', 'gpt-5.4'].includes(name))
+    return {
+      native: name === 'gpt-5.4' ? 1050000 : 400000, output: 128000, vision: true, reasoning: true,
+      efforts: ['none', 'low', 'medium', 'high', ...(name === 'gpt-5.1' ? [] : ['xhigh'])],
+    };
+  if (allowOpenAI && name === 'gpt-4o')
+    return { native: 128000, output: 16384, vision: true, reasoning: false };
+  if (allowOpenAI && ['gpt-5', 'gpt-5-mini', 'gpt-5-nano'].includes(name))
+    return { native: 400000, output: 128000, vision: true, reasoning: true, efforts: ['minimal', 'low', 'medium', 'high'] };
+  if (allowOpenAI && name === 'gpt-4.1')
     return { native: 1047576, output: 32768, vision: true, reasoning: false };
-  if (kind === 'deepseek' && (id === 'deepseek-chat' || id === 'deepseek-reasoner'))
-    return { native: 128000, output: id === 'deepseek-chat' ? 8192 : 65536,
-      reasoning: id === 'deepseek-reasoner', tools: true, vision: false };
-  if (kind === 'deepseek' && ['deepseek-flash','deepseek-v4-flash','deepseek-v4-flash-vision-exp','deepseek-v4-pro'].includes(id))
-    return { native: 1000000, output: 384000, reasoning: true, vision:id !== 'deepseek-v4-pro', tools:true, efforts: ['off','low','high','max'] };
-  if (kind === 'openai' && /^(o1|o3|o3-mini|o4-mini)$/.test(name))
-    return { native: 200000, output: 100000, vision: name !== 'o3-mini', reasoning: true, efforts: ['low','medium','high'] };
-  if (kind === 'gemini') {
-    const limits = { native: 1048576, output: 65536, vision: true, reasoning: true };
+  if (allowDeepSeek && (rawName === 'deepseek-chat' || rawName === 'deepseek-reasoner'))
+    return {
+      native: 128000, output: rawName === 'deepseek-chat' ? 8192 : 65536,
+      reasoning: rawName === 'deepseek-reasoner', tools: true, vision: false,
+    };
+  if (allowDeepSeek && ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-v4-pro'].includes(rawName))
+    return {
+      native: 1000000, output: 384000, reasoning: true, vision: rawName !== 'deepseek-v4-pro', tools: true,
+      efforts: ['off', 'low', 'high', 'max'],
+    };
+  if (allowOpenAI && /^(o1|o3|o3-mini|o4-mini)$/.test(name))
+    return { native: 200000, output: 100000, vision: name !== 'o3-mini', reasoning: true, efforts: ['low', 'medium', 'high'] };
+  if (allowGemini) {
+    const limits: ModelLimits = { native: 1048576, output: 65536, vision: true, reasoning: true };
     if (/^gemini-2\.5-[a-z0-9-]+$/.test(name))
-      return { ...limits, thinkingMode: 'budget', efforts: [...(name.includes('pro') ? [] : ['off']), 'low','medium','high'] };
+      return {
+        ...limits,
+        ...(kind === 'gemini' ? { thinkingMode: 'budget' as const } : {}),
+        efforts: [...(name.includes('pro') ? [] : ['off']), 'low', 'medium', 'high'],
+      };
     if (/^gemini-3(\.\d+)?(-[a-z0-9-]+)?$/.test(name))
-      return { ...limits, thinkingMode: 'level', efforts: [
-        ...(name.includes('flash') ? ['minimal'] : []), 'low', ...(name.startsWith('gemini-3-pro') ? [] : ['medium']), 'high',
-      ] };
+      return {
+        ...limits,
+        ...(kind === 'gemini' ? { thinkingMode: 'level' as const } : {}),
+        efforts: [
+          ...(name.includes('flash') ? ['minimal'] : []), 'low', ...(name.startsWith('gemini-3-pro') ? [] : ['medium']), 'high',
+        ],
+      };
   }
-  if (kind === 'anthropic') {
+  if (allowAnthropic) {
     const claude = name.replace(/-(\d{8}|latest)$/, '');
     if (/^claude-(3-7-sonnet|(sonnet|opus|haiku)-4(-[015])?)$/.test(claude))
-      return { native: 200000, output: 64000, vision: true, reasoning: true, thinkingMode: 'budget', efforts: ['off','low','medium','high'] };
+      return {
+        native: 200000, output: 64000, vision: true, reasoning: true,
+        ...(kind === 'anthropic' ? { thinkingMode: 'budget' as const } : {}),
+        efforts: ['off', 'low', 'medium', 'high'],
+      };
     if (/^claude-(sonnet|opus)-4-6$/.test(claude))
-      return { native: 200000, output: 64000, vision: true, reasoning: true, thinkingMode: 'adaptive',
-        efforts: ['low','medium','high', ...(claude.includes('opus') ? ['max'] : [])] };
+      return {
+        native: 200000, output: 64000, vision: true, reasoning: true,
+        ...(kind === 'anthropic' ? { thinkingMode: 'adaptive' as const } : {}),
+        efforts: ['low', 'medium', 'high', ...(claude.includes('opus') ? ['max'] : [])],
+      };
+  }
+  return undefined;
+}
+
+function vendorOverride(kind: ProviderKind, id: string): ModelLimits {
+  // Match exact IDs and slash-namespace-stripped IDs. Never match proxies by arbitrary hyphen substrings.
+  for (const candidate of normalizeCatalogCandidates(id)) {
+    const matched = matchVendorOverride(kind, candidate);
+    if (matched) return matched;
   }
   return {};
+}
+
+export function catalog(kind: ProviderKind, id: string): ModelLimits {
+  const external = lookupExternalCatalog(id);
+  const override = vendorOverride(kind, id);
+  return { ...external, ...override };
 }
 
 export function keyOptional(kind:ProviderKind, base:string) {
@@ -72,15 +114,16 @@ export function defaultWindow(kind: ProviderKind, _base: string) {
   return kind === 'ollama' ? 8192 : 128_000;
 }
 
-// Legacy callers know only the ID. Reuse exact catalog matches, never substring guesses.
-export function inferModelDefaults(modelId: string): Omit<ModelOption, 'id' | 'enabled'> {
-  const id = modelId.toLowerCase();
-  const kinds = ['openai', 'anthropic', 'gemini', 'deepseek'] as const;
-  const limits = kinds.map(kind => catalog(kind, id)).find(entry => entry.native);
+// Reuse catalog matches (models.dev + vendor overrides), never arbitrary substring guesses.
+export function inferModelDefaults(
+  modelId: string,
+  kind: ProviderKind = 'openai-compatible',
+): Omit<ModelOption, 'id' | 'enabled'> {
+  const limits = catalog(kind, modelId);
   return {
-    contextWindow: limits?.native ?? defaultWindow('openai-compatible', ''),
-    supportsVision: limits?.vision ?? false,
-    supportsReasoning: limits?.reasoning ?? false,
+    contextWindow: limits.native ?? defaultWindow(kind, ''),
+    supportsVision: limits.vision ?? false,
+    supportsReasoning: limits.reasoning ?? false,
   };
 }
 
@@ -104,7 +147,8 @@ export function resolveCompressAt(session?: number | null, model?: number): numb
   return Math.min(99, Math.max(10, positive(session) ?? positive(model) ?? 85));
 }
 
-// Only server observations and the built-in catalog determine ceilings. Never trust submitted limits.
+// Priority: user explicit contextWindow > observed server deployment > catalog native > fallback default.
+// Physical deployment ceilings (`deployed`, e.g. Ollama /api/ps or vLLM max_model_len) remain hard caps.
 export function constrain(m: ModelOption, kind: ProviderKind, base: string, remote: ModelLimits = {}): ModelOption {
   const known = catalog(kind, m.id);
   const limits = { ...known, ...remote };
@@ -118,11 +162,13 @@ export function constrain(m: ModelOption, kind: ProviderKind, base: string, remo
   if (known.output && remote.output) limits.output = Math.min(known.output, remote.output);
 
   const observed = positive(limits.deployed) ?? positive(limits.native);
-  const contextWindow = Math.min(positive(m.contextWindow) ?? observed ?? defaultWindow(kind, base),
-    positive(limits.native) ?? Infinity, positive(limits.deployed) ?? Infinity);
+  const contextWindow = Math.min(
+    positive(m.contextWindow) ?? observed ?? defaultWindow(kind, base),
+    positive(limits.deployed) ?? Infinity,
+  );
   const requested = positive(m.maxTokens);
-  // An explicit ceiling must fit the deployment and leave room for the input.
-  const maxTokens = requested && Math.min(requested, limits.output ?? Infinity, Math.max(1, contextWindow - 1));
+  // Respect observed remote output ceilings and leave room for input, while allowing user override over catalog defaults.
+  const maxTokens = requested && Math.min(requested, positive(remote.output) ?? Infinity, Math.max(1, contextWindow - 1));
   const supportsReasoning = limits.reasoning !== false && Boolean(m.supportsReasoning);
   // Expose standard effort tiers when the user explicitly enables reasoning on a model
   // whose provider/catalog did not advertise a fixed effort list (e.g. openai-compatible proxies).

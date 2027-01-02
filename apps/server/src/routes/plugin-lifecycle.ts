@@ -12,6 +12,21 @@ export function registerPluginLifecycleRoutes(app: Hono, ctx: ServerRouteContext
   }, err.message.includes('不存在') ? 404 : 400));
 
   routes.get('/lifecycle', c => c.json({ items: manager.listLifecycle() }));
+  routes.get('/retention-policy', c => c.json({ policy: manager.getRetentionPolicy() }));
+  routes.put('/retention-policy', async c => c.json({ ok: true, policy: await manager.updateRetentionPolicy(await c.req.json()) }));
+  routes.post('/:id/retention-dismiss', async c => c.json({ ok: true, policy: await manager.dismissRetentionAlert(c.req.param('id')) }));
+  routes.post('/:id/versions/:version/deprecate', async c => c.json({ ok: true,
+    summary: await manager.deprecateVersion(c.req.param('id'), c.req.param('version'), await c.req.json()) }));
+  routes.post('/:id/versions/:version/restore', async c => c.json({ ok: true,
+    summary: await manager.restoreVersion(c.req.param('id'), c.req.param('version')) }));
+  routes.delete('/:id/versions/:version', async c => c.json({ ok: true,
+    ...await manager.deleteVersion(c.req.param('id'), c.req.param('version')) }));
+  routes.post('/prune', async c => {
+    const body = await c.req.json();
+    if (body && ('now' in body || 'respectAutoPurge' in body)) throw Error('Internal prune options are not HTTP fields');
+    const result = await manager.pruneVersions(body);
+    return c.json({ ok: true, ...result, items: manager.listLifecycle() });
+  });
   routes.post('/migrate-legacy-tools', async c => {
     const counts = await manager.migrateLegacyCustomTools(ctx.store);
     return c.json({ ok: true, ...counts, bundles: manager.listBundles() });

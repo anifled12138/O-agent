@@ -61,10 +61,12 @@ it('retains Ollama deployment limits across restart and ignores submitted ceilin
   await second.shutdown();
 });
 
-it('applies only supported effort parameters and clamps per-request output', () => {
+it('applies only supported effort parameters, respects user window override over catalog, and clamps per-request output', () => {
   const m = {id:'gpt-5', enabled:true, contextWindow:1000000, supportsReasoning:true, supportsVision:true, effort:'high', maxTokens:2000};
   const option = constrain(m,'openai','');
-  expect(option.contextWindow).toBe(400000);
+  expect(option.contextWindow).toBe(1000000);
+  expect(option.limits?.native).toBe(400000);
+  expect(constrain({...m, contextWindow: 0},'openai','').contextWindow).toBe(400000);
   const body = {temperature:0.2};
   applyGeneration(body,{...option,kind:'openai',name:'test',baseUrl:'',model:m.id},5000);
   expect(body).toEqual({max_completion_tokens:2000,reasoning_effort:'high'});
@@ -75,6 +77,42 @@ it('applies only supported effort parameters and clamps per-request output', () 
   expect(constrain({...m,id:'unknown',supportsReasoning:false},'openai-compatible','').effort).toBeUndefined();
   expect(constrain({...m,id:'unknown',supportsReasoning:true,effort:'xhigh'},'openai-compatible','').effort).toBeUndefined();
   expect(constrain({...m,id:'unknown',supportsReasoning:true,effort:'high'},'openai-compatible','').effort).toBe('high');
+});
+
+it('hydrates openai-compatible relay models and lookup endpoint from models.dev catalog', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'o-lookup-'));
+  const app = new HarnessServerApp({ dataDir: dir, runtimeId: 'lookup', runtimeName: 'test', runtimeKind: 'local', masterSecret: 'test' });
+  await app.init();
+  try {
+    const lookupRes = await app.app.request('/api/v2/models/lookup?id=MiniMax%2FMiniMax-M1&kind=openai-compatible');
+    expect(lookupRes.status).toBe(200);
+    const lookupBody = await lookupRes.json() as { defaults: { contextWindow: number }; limits: { output?: number }; catalog: { modelCount: number } };
+    expect(lookupBody.defaults.contextWindow).toBe(1000000);
+    expect(lookupBody.limits.output).toBe(128000);
+    expect(lookupBody.catalog.modelCount).toBeGreaterThan(1000);
+
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({
+      data: [{ id: 'MiniMax/MiniMax-M1' }, { id: 'ZHIPU/glm-4.5' }],
+    }));
+    try {
+      const fetchRes = await app.app.request('/api/v2/providers/fetch-models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'openai-compatible', baseUrl: 'https://relay.example/v1', apiKey: 'sk-test' }),
+      });
+      const fetched = await fetchRes.json() as { ok: boolean; modelOptions: ModelOption[] };
+      expect(fetched.ok).toBe(true);
+      const mm = fetched.modelOptions.find((x) => x.id === 'MiniMax/MiniMax-M1');
+      const glm = fetched.modelOptions.find((x) => x.id === 'ZHIPU/glm-4.5');
+      expect(mm?.contextWindow).toBe(1000000);
+      expect(glm?.contextWindow).toBe(131072);
+      expect(glm?.supportsReasoning).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    await app.shutdown();
+  }
 });
 
 it('enforces task tokens before and after requests and counts cache hits within the input', async () => {

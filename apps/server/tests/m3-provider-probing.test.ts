@@ -306,7 +306,11 @@ it('keeps vendor ceilings and thinking modes scoped to catalog models', () => {
       native: 1048576, output: 65536, vision: true, thinkingMode: id.includes('2.5') ? 'budget' : 'level',
     });
   }
-  expect(catalog('openai-compatible', 'deepseek-reasoner')).toEqual({});
+  expect(catalog('openai-compatible', 'deepseek-reasoner')).toMatchObject({
+    native: 128000, output: 65536, reasoning: true, tools: true,
+  });
+  expect(catalog('openai-compatible', 'claude-sonnet-4-6').thinkingMode).toBeUndefined();
+  expect(catalog('openai-compatible', 'proxy-deepseek-reasoner')).toEqual({});
 });
 
 it('shares stage recommendations with auto budgeting and retains explicit effort on the wire', () => {

@@ -10,6 +10,7 @@ import type { HarnessStore } from './store.js';
 import { OpsError, redact, type HeartbeatRun } from './store-ops.js';
 import { collectV5Diagnostics } from './ops/v5-diagnostics.js';
 import { runSleepTimeDream } from './memory-dream.js';
+import { BUNDLE_MANAGER_SERVICE, type PluginBundleManager } from './plugin-bundle.js';
 
 export interface HeartbeatConfig {
   enabled: boolean;
@@ -196,6 +197,12 @@ export class HeartbeatEngine {
     };
     let checkedPromises = false;
     try {
+      const manager = this.options.kernel?.getService<PluginBundleManager>(BUNDLE_MANAGER_SERVICE);
+      if (manager) {
+        const result = await manager.pruneVersions({ expiredOnly: true, now, respectAutoPurge: true });
+        for (const row of result.deleted) this.store.ops.log('info', 'heartbeat',
+          `Purged plugin version ${row.pluginId}@${row.version}; reclaimed ${row.sizeBytes} bytes`);
+      }
       const config = this.getConfig();
       if (!manual && !active(config, now)) {
         run.outcome = 'outside_active_hours';

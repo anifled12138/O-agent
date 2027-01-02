@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Microkernel } from '@harness/kernel';
+import type { PluginVersionDeprecation, PluginVersionPruneOptions, PluginVersionRetentionUpdate } from '@harness/protocol';
 import { HostResourceBroker, runBrokeredCapability, runPureFragment } from '@harness/sandbox';
 import type { SecretVault } from '@harness/provider';
 import type { HarnessStore } from './store.js';
@@ -312,6 +313,31 @@ export class PluginBundleManager {
     return this.versions.listLifecycle();
   }
 
+  getRetentionPolicy() { return this.versions.retention.get(); }
+  effectiveRetentionRule(id: string) { return this.versions.retention.effective(id); }
+  updateRetentionPolicy(patch: PluginVersionRetentionUpdate) {
+    return this.exclusive(async () => this.versions.retention.update(patch));
+  }
+  dismissRetentionAlert(id: string, count?: number) {
+    return this.exclusive(async () => {
+      const actual = this.lifecycle(id).versions.filter(row => !row.isActive).length;
+      if (count !== undefined && count !== actual) throw Error('Version count changed; refresh before dismissing');
+      return this.versions.retention.dismiss(id, actual);
+    });
+  }
+  deprecateVersion(id: string, version: string, options: PluginVersionDeprecation = {}) {
+    return this.exclusive(async () => this.versions.deprecateVersion(id, version, options));
+  }
+  restoreVersion(id: string, version: string) {
+    return this.exclusive(async () => this.versions.restoreVersion(id, version));
+  }
+  deleteVersion(id: string, version: string) {
+    return this.exclusive(() => this.versions.deleteVersion(id, version));
+  }
+  pruneVersions(options: PluginVersionPruneOptions & { now?: Date; respectAutoPurge?: boolean } = {}) {
+    return this.exclusive(() => this.versions.pruneVersions(options));
+  }
+
   async installVersion(pkg: PortablePluginBundlePackage, approveEscalation = false) {
     const files = packageFiles(normalizePackage(pkg));
     const { manifest } = prepare(files, '');
@@ -378,7 +404,6 @@ export class PluginBundleManager {
       const row = this.dao.version(id, version);
       if (row.status !== 'pending_approval') throw new Error('版本未处于待审批状态');
       const bundle = await this.versions.switchTo(row);
-      await this.versions.archive.trim(id);
       return { bundle, summary: this.lifecycle(id) };
     });
   }
@@ -386,8 +411,7 @@ export class PluginBundleManager {
   async rejectUpgrade(id: string, version: string) {
     return this.exclusive(async () => {
       if (this.dao.version(id, version).status !== 'pending_approval') throw new Error('版本未处于待审批状态');
-      this.dao.atomic(() => this.dao.mark(id, version, 'quarantined', '升级已拒绝'));
-      await this.versions.archive.trim(id);
+      this.versions.markVersion(id, version, 'quarantined', '升级已拒绝', 'unsatisfactory');
       return this.lifecycle(id);
     });
   }

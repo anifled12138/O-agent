@@ -69,7 +69,7 @@ it('validates chat effort, sends it upstream and restores the saved model defaul
     expect(local.status).toBe(200);
     expect(app.resolveModelClientForCli('local').config.contextWindow).toBe(128000);
     const saved = await post('providers',{id:'cloud',kind:'openai',name:'OpenAI',apiKey:'fake',model:'gpt-5.2',baseUrl:'https://example.org/v1',
-      models:[{id:'gpt-5.2',enabled:true,contextWindow:1000000,supportsVision:true,supportsReasoning:true,effort:'auto'}]});
+      models:[{id:'gpt-5.2',enabled:true,contextWindow:0,supportsVision:true,supportsReasoning:true,effort:'auto'}]});
     expect(saved.status).toBe(200);
     expect(app.resolveModelClientForCli('cloud').config.contextWindow).toBe(400000);
     const probe = await post('providers/test',{providerId:'cloud',probe:true});
