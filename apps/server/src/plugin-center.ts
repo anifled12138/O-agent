@@ -1,3 +1,4 @@
+import { webFetchPortableSource } from './plugins/portable-web-fetch.js';
 import { contextCompactorPlugin } from './plugins/context-compactor.js';
 import { runtimeEnginePlugins, runtimeRegistry } from './plugins/runtime-engines.js';
 import { bootstrapPlugin, interactionPlugin, planPlugin, subagentsPlugin, uiArtifactsPlugin, uiArtifactsPortableSource } from './plugins/meta-tools.js';
@@ -10,6 +11,7 @@ import { visionBridgePlugin } from './plugins/vision-bridge.js';
 import {
   createTerminalPlugin,
   createWebFetchPlugin,
+  executeWebFetch,
   createWebSearchPlugin,
   createWorkspaceFsPlugin,
   createWorkspaceSearchPlugin,
@@ -153,6 +155,9 @@ export class PluginCenter {
       dataDir?: string;
     },
   ) {
+    kernel.provideService(kernel.rootScope, 'host.web_fetch',
+      (args: Parameters<typeof executeWebFetch>[0], ctx: Parameters<typeof executeWebFetch>[1]) =>
+        executeWebFetch(args, ctx, () => this.resolveWebFetchConfig()));
     runtimeRegistry(kernel, store);
     for (const spec of runtimeEnginePlugins()) this.registerSpec(spec);
 
@@ -219,6 +224,7 @@ export class PluginCenter {
       defaultEnabled: true,
       tools: ['web_fetch'],
       configurable: true,
+      portableSource: webFetchPortableSource(),
       factory: () => createWebFetchPlugin(() => this.resolveWebFetchConfig()),
     });
 
@@ -720,6 +726,7 @@ export class PluginCenter {
         : 'auto';
     return {
       mode,
+      runtimeKind: this.runtimeKind,
       deepseekApiKey: deepseekApiKey || undefined,
       deepseekBaseUrl: saved?.deepseekBaseUrl?.trim() || DEEPSEEK_FETCH_URL,
     };

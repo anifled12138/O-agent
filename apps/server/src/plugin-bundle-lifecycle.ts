@@ -191,9 +191,15 @@ export class BundleLifecycle {
   async switchTo(row: BundleVersion, rollback = false, original?: StoredCustomTool, initialEnabled = true): Promise<LoadedPluginBundleView> {
     const { pluginId: id, version } = row;
     const { rec } = await this.archive.checked(row);
+    this.runtime.assertHostBridgeGrant(rec);
     const reason = this.incompatibility(rec.manifest);
     if (reason) throw new Error(reason);
     const prior = this.bundles.get(id);
+    const addedBridge = rollback && prior && rec.manifest.tools?.some(t => {
+      const prev = prior.manifest.tools?.find(p => p.name === t.name);
+      return (t.permissions?.hostBridges ?? []).some(b => !(prev?.permissions?.hostBridges ?? []).includes(b));
+    });
+    if (addedBridge) throw new Error('Host bridge permission approval required for rollback');
     const state = this.kernel.getPluginState(id);
     if (!prior && state !== 'unmounted') throw new Error('插件 ID 已被占用');
     if (prior?.manifest.version === version && state === 'mounted') return this.toView(prior);
@@ -265,7 +271,8 @@ export class BundleLifecycle {
     const rec = this.runtime.requireBundle(id);
     const state = this.kernel.getPluginState(id);
     if (enabled) {
-      const reason = this.incompatibility(rec.manifest);
+      this.runtime.assertHostBridgeGrant(rec);
+    const reason = this.incompatibility(rec.manifest);
       if (reason) throw new Error(reason);
       await this.archive.checked(this.dao.version(id, rec.manifest.version));
     }
@@ -305,6 +312,7 @@ export class BundleLifecycle {
         delete overrides[id];
         this.store.setSetting('plugin_bundle_overrides', overrides);
         this.dao.removeBundle(id);
+        this.store.setSetting('plugin_host_bridge:' + id, []);
         this.dao.db.prepare('DELETE FROM plugin_bindings WHERE plugin_id=?').run(id);
         if (this.dao.bindings().some(b => b.id === id)) throw Error('Binding removal failed');
       });

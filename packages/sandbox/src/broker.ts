@@ -8,9 +8,13 @@ import path from 'node:path';
 import { scheduleDeadline, safeResolveReal } from '@harness/kernel';
 import type { PermissionManifest } from '@harness/protocol';
 
+export interface WebFetchHostBridge {
+  webFetch(args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+}
+
 export interface BrokerViolationEvent {
   capabilityId: string;
-  resource: 'fs.read' | 'fs.write' | 'http.fetch' | 'secret.get';
+  resource: 'host.web_fetch' | 'fs.read' | 'fs.write' | 'http.fetch' | 'secret.get';
   target: string;
   reason: string;
   timestamp: string;
@@ -49,7 +53,21 @@ export class HostResourceBroker {
     private readonly manifest: PermissionManifest,
     private readonly secrets: ReadonlyMap<string, string> = new Map(),
     private readonly onViolation?: (event: BrokerViolationEvent) => void,
+    private readonly hostBridge?: WebFetchHostBridge,
   ) {}
+
+  async webFetch(args: unknown, signal?: AbortSignal) {
+    if (!this.manifest.hostBridges?.includes('web_fetch') || !this.hostBridge)
+      return this.deny('host.web_fetch', 'web_fetch', 'Host bridge permission denied');
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+        !('url' in args) || typeof args.url !== 'string' ||
+        Object.keys(args).some(key => key !== 'url' && key !== 'maxChars'))
+      throw new Error('Invalid web_fetch bridge arguments');
+    const maxChars = 'maxChars' in args ? args.maxChars : undefined;
+    if (maxChars !== undefined && (typeof maxChars !== 'number' || !Number.isSafeInteger(maxChars) || maxChars < 0))
+      throw new Error('Invalid maxChars');
+    return this.hostBridge.webFetch({ url: args.url, ...(maxChars === undefined ? {} : { maxChars }) }, signal);
+  }
 
   private readonly secretReads: string[] = [];
 
@@ -83,7 +101,7 @@ export class HostResourceBroker {
   private async resolveContainedPath(
     relPath: string,
     allowedRoots: string[],
-    resource: 'fs.read' | 'fs.write',
+    resource: 'host.web_fetch' | 'fs.read' | 'fs.write',
   ): Promise<string> {
     if (allowedRoots.length === 0) {
       this.deny(resource, relPath, `Capability has no ${resource} grants in manifest`);
