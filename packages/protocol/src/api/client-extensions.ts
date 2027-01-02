@@ -42,6 +42,7 @@ export type ClientExtensionRegion =
 
 export interface ClientExtensionManifestSpec {
   /** Always-present mount to verify after activation. Never a free-form DOM selector. */
+  modelPurpose?: string;
   maintenance?: {
     region: ClientExtensionRegion;
     className: string;
@@ -99,6 +100,7 @@ export interface ClientExtensionView {
   enabled: boolean;
   /** Whether the active source is trusted to execute in the main renderer. */
   trusted: boolean;
+  modelAllowed?: boolean;
   trustReason?: string;
   client: ClientExtensionManifestSpec;
   /** Combined content revision across the active client file tree. */

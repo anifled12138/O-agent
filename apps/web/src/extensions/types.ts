@@ -119,6 +119,7 @@ export interface ExtensionMediaHost {
 
 export interface OAgentClientHostApi {
   readonly capabilities: ClientExtensionHostCapabilities;
+  complete: (input: { sessionId: string; messages: { role: 'system' | 'user' | 'assistant'; content: string }[] }) => Promise<{ content: string }>;
   apiFetch: <T = unknown>(url: string, init?: RequestInit) => Promise<T>;
   toast: (message: string, isError?: boolean) => void;
   openWorkspaceFile: (relPath: string) => void;

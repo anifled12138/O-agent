@@ -32,7 +32,7 @@ async function preflight(raw: Files, id: string) {
 }
 const base = '/api/v2/client-extensions';
 const builtin = wallpaper.manifest.id;
-type State = Partial<Pick<ClientExtensionView, 'enabled' | 'devEnabled' | 'trusted' | 'trustReason'>>;
+type State = Partial<Pick<ClientExtensionView, 'enabled' | 'devEnabled' | 'trusted' | 'trustReason'>> & { modelGrant?: string };
 type Active = { view: ClientExtensionView; files: ReadonlyMap<string, Buffer> };
 type Grant = { id: string; snapshot: Active; expires: number };
 const css = (name: string) => name.toLowerCase().endsWith('.css');
@@ -58,7 +58,9 @@ function capture(raw: Files, id: string) {
     files.set(name, bytes);
     if (name !== 'plugin.json') (css(name) ? styles : modules)[name] = bytes;
   }
-  const moduleRevision = short(client.maintenance
+  if (client.modelPurpose !== undefined && !nonempty(client.modelPurpose))
+    invalid('manifest.client.modelPurpose', 'Expected a non-empty description');
+  const moduleRevision = short(client.maintenance || client.modelPurpose
     ? sha256Hex(digest(modules) + ':' + canonicalJSON(client)) : digest(modules));
   const styleRevision = Object.keys(styles).length ? short(digest(styles)) : 'none';
   const revision = short(sha256Hex(moduleRevision + ':' + styleRevision));
@@ -229,6 +231,8 @@ class Extensions {
       id, name, description: description ?? '', version, author, activeSource, hasBuiltin: id === builtin,
       hasInstalled: !!installed, installedVersion: installed?.version, hasDev, devDir: hasDev ? devDir : undefined,
       devEnabled: !!state.devEnabled, enabled, trusted, trustReason: scope, ...info,
+      modelAllowed: !!info.client.modelPurpose && trusted && enabled &&
+        state.modelGrant === scope + ':' + info.moduleRevision,
       reports: [...(this.reports.get(id)?.values() ?? [])],
     };
     return { view, files };
@@ -292,6 +296,8 @@ class Extensions {
     if (!selected && !allowRemoval) throw Error('Extension not found');
     if (state.devEnabled && !selected?.view.hasDev) throw Error('Missing development source');
     if (patch.trusted !== undefined) state.trustReason = selected?.view.trustReason;
+    if (patch.trusted === false || patch.enabled === false || patch.devEnabled === false)
+      delete state.modelGrant;
     this.save(id, state);
     try {
       const next = await this.resolve(id, this.state()[id]);
@@ -307,6 +313,18 @@ class Extensions {
       this.save(id, prev);
       throw e;
     }
+  }
+
+  async allowModel(id: string, body: Record<string, unknown>) {
+    const view = this.active.get(validateId(id))?.view;
+    if (!view?.trusted || !view.enabled || view.error || !view.client.modelPurpose ||
+        body.source !== view.activeSource || body.moduleRevision !== view.moduleRevision ||
+        typeof body.allow !== 'boolean') throw Error('请刷新扩展状态后重新授权');
+    const extension = await this.commit(id, {
+      modelGrant: body.allow ? view.trustReason + ':' + view.moduleRevision : undefined,
+    });
+    if (extension?.modelAllowed !== body.allow) throw Error('扩展已变化，请刷新后重试');
+    return { extension };
   }
 
   async update(id: string, body: Record<string, unknown>) {
@@ -628,6 +646,38 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
         return result instanceof Response ? result : c.json(result as object);
       } catch (e) { return c.json({ error: String(e) }, 400); }
     };
+  app.put(base + '/:id/model-access', handle((id, body) => service.allowModel(id, body)));
+  app.post(base + '/:id/complete', async c => {
+    const body = await input(c).catch(() => null);
+    if (!body || !nonempty(body.sessionId) || !Array.isArray(body.messages) || !body.messages.length ||
+        Object.keys(body).some(k => !['sessionId', 'source', 'moduleRevision', 'messages'].includes(k)))
+      return c.json({ error: '需要 sessionId 和文本消息' }, 400);
+    const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [];
+    for (const m of body.messages) {
+      if (!object(m) || (m.role !== 'system' && m.role !== 'user' && m.role !== 'assistant') ||
+          !nonempty(m.content) || Object.keys(m).some(k => k !== 'role' && k !== 'content'))
+        return c.json({ error: '仅支持 system/user/assistant 文本消息' }, 400);
+      messages.push({ role: m.role, content: m.content });
+    }
+    const allowed = () => {
+      const view = service.list().extensions.find(v => v.id === c.req.param('id'));
+      return view?.modelAllowed && view.enabled && view.trusted && !view.error &&
+        view.moduleRevision === body.moduleRevision && view.activeSource === body.source;
+    };
+    if (!await service.run(allowed)) return c.json({ error: '请在设置的开放前端扩展中为当前版本允许调用模型' }, 403);
+    const session = ctx.store.getSession(body.sessionId);
+    if (!session) return c.json({ error: '会话不存在' }, 404);
+    try {
+      const result = await ctx.resolveModelClient(session.providerId, session.model)
+        .complete({ messages, signal: c.req.raw.signal });
+      if (!await service.run(allowed)) return c.json({ error: '扩展模型授权已失效' }, 403);
+      if (result.finishReason !== 'stop' || result.toolCalls.length || !result.content.trim())
+        return c.json({ error: '模型未返回完整文本，请调整输入后重试' }, 422);
+      return c.json({ content: result.content });
+    } catch {
+      return c.json({ error: '模型请求失败，请检查会话模型配置和服务商连接' }, 502);
+    }
+  });
   app.post(base + '/:id/report', handle((id, body, c) => service.report(c, id, body)));
   app.put(base + '/:id/dev', handle((id, body) => service.update(id, body)));
   app.post(base + '/:id/fork-dev', handle((id, body) => service.create(id, body, false)));
@@ -646,7 +696,7 @@ export const registerClientExtensions: RouteRegistrar = (app, ctx) => {
       name: 'manage_client_extension',
       effectClass: 'compensatable',
       description:
-        '管理 O-Agent 开放前端实时扩展（Open UI Runtime）：列出扩展与实机浏览器激活/报错状态（list/status）、派生内置或已安装扩展到可热重载的 .dev/ 目录（fork_dev）、新建实时扩展（scaffold）、开关或授权（set_dev）、发布正式版（publish_dev）或删除开发副本（delete_dev）。修改 .dev/<id>/client/ 下文件后会自动热重载，可用 status 回读实机生效结果与报错堆栈。',
+        '管理 O-Agent 开放前端实时扩展（Open UI Runtime）：列出扩展与实机浏览器激活/报错状态（list/status）、派生内置或已安装扩展到可热重载的 .dev/ 目录（fork_dev）、新建实时扩展（scaffold）、开关或授权（set_dev）、发布正式版（publish_dev）或删除开发副本（delete_dev）。修改 .dev/<id>/client/ 下文件后会自动热重载，可用 status 回读实机生效结果与报错堆栈。需要模型时在 manifest.client.modelPurpose 声明用途，引导用户在设置的开放前端扩展中允许调用模型，再 await ctx.host.complete({sessionId,messages:[{role:"user",content:"..."}]}) 获取 {content}。按会话模型计费，勿读取或索要 Key，拒绝时保留原数据。',
       tags: ['core', 'ui', 'extensions'],
       inputSchema: {
         type: 'object',

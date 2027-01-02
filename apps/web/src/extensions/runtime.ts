@@ -609,6 +609,11 @@ class OpenUiExtensionRuntime {
 
     const host: OAgentClientHostApi = {
       capabilities,
+      complete: ({ sessionId, messages }) => apiFetch<{ content: string }>(
+        '/api/v2/client-extensions/' + encodeURIComponent(ext.id) + '/complete', {
+          method: 'POST', signal: scope.signal,
+          body: JSON.stringify({ sessionId, messages, source: ext.activeSource, moduleRevision: ext.moduleRevision }),
+        }),
       apiFetch: <T = unknown>(url: string, init?: RequestInit) => apiFetch<T>(url, init),
       toast: (msg, isError) => this.hostAdapters.toast(msg, isError),
       openWorkspaceFile: (relPath) => this.hostAdapters.openWorkspaceFile(relPath),

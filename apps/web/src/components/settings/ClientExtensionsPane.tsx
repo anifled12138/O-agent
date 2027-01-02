@@ -238,6 +238,24 @@ export function ClientExtensionsPane({
                         {ext.enabled ? '停用' : '启用'}
                       </button>
 
+                      {ext.client.modelPurpose && ext.enabled && ext.trusted && (
+                        <button type="button" disabled={isBusy}
+                          className="px-2.5 py-1 rounded-lg border text-xs font-medium disabled:opacity-40"
+                          title={ext.client.modelPurpose}
+                          onClick={() => void runAction(ext.id, async () => {
+                            if (!ext.modelAllowed && !window.confirm(
+                              ext.name + ' (' + ext.id + ') 请求调用模型。用途由扩展声明：' + ext.client.modelPurpose +
+                              '\n允许后，该版本可自动向各会话的模型发送文本，可能产生费用。可在此撤销。'
+                            )) return;
+                            await apiFetch('/api/v2/client-extensions/' + encodeURIComponent(ext.id) + '/model-access', {
+                              method: 'PUT',
+                              body: JSON.stringify({ allow: !ext.modelAllowed, source: ext.activeSource, moduleRevision: ext.moduleRevision }),
+                            });
+                            onToast(ext.modelAllowed ? '已撤销模型授权' : '已允许当前版本调用模型');
+                          })}>
+                          {ext.modelAllowed ? '撤销模型授权' : '允许调用模型'}
+                        </button>
+                      )}
                       {!ext.trusted ? (
                         <button
                           type="button"

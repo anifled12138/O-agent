@@ -357,7 +357,7 @@ export class PluginBundleManager {
       const id = input.pluginId ?? input.id ?? manifest?.id ?? toolBundleId(input.name?.trim() ?? '');
       if (/^core:/i.test(id) || (manifest && manifest.id !== id)) throw new Error('保留或不匹配的插件 ID');
       const versions = this.dao.versions(id);
-      if (action === 'create' && (versions.some(v => v.status !== 'quarantined') ||
+      if (action === 'create' && (versions.some(v => v.status !== 'quarantined' && !(v.status === 'pending_delete' && v.disposition === 'broken')) ||
           Object.hasOwn(this.versions.getEnabledOverrides(), id))) throw new Error('插件已存在，请使用 update');
       const previous = action === 'update' ? await this.exportBundle(id) : undefined;
       const version = input.version ?? manifest?.version ??

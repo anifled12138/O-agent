@@ -300,3 +300,39 @@ it('keeps a standalone project discoverable but inactive after exiting dev mode'
   await json('/demo.local/dev', 'PUT', { devEnabled: true });
   expect((await ticket('/demo.local')).source).toBe('dev');
 });
+it('scopes model consent to the extension code and uses only the session model without writing messages', async () => {
+  const manifest = clientManifest('test.title', 'Title', '');
+  manifest.client!.modelPurpose = '标题';
+  const path = '/test.title';
+  const { extension } = await json<{ extension: ClientExtensionView }>('/scaffold', 'POST',
+    { id: manifest.id, manifest, entryCode: 'export function activate() {}', styleCss: '' });
+  const created = await server.app.request('/api/v2/sessions', { method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Original' }) });
+  const { session } = await created.json() as { session: { id: string } };
+  const identity = { source: extension.activeSource, moduleRevision: extension.moduleRevision };
+  const messages = [{ role: 'user', content: '生成标题' }];
+  const request = { ...identity, sessionId: session.id, messages };
+  const call = (extra = {}) => api(path + '/complete', 'POST', { ...request, ...extra });
+  const grant = (allow: boolean) => json(path + '/model-access', 'PUT', { ...identity, allow });
+  expect((await call()).status).toBe(403);
+  await grant(true);
+  await server.shutdown();
+  await start();
+  const complete = vi.fn().mockResolvedValue({ content: '标题', reasoning: 'private', finishReason: 'stop', toolCalls: [] });
+  const resolve = vi.spyOn(server as unknown as { resolveModelClient(): unknown }, 'resolveModelClient')
+    .mockReturnValue({ complete });
+  expect((await call({ baseUrl: 'https://invalid.example' })).status).toBe(400);
+  expect((await call({ moduleRevision: 'old' })).status).toBe(403);
+  expect(await (await call()).json()).toEqual({ content: '标题' });
+  const saved = server.store.getSession(session.id)!;
+  expect(resolve).toHaveBeenCalledWith(saved.providerId, saved.model, undefined);
+  expect(complete).toHaveBeenCalledExactlyOnceWith({ messages, signal: expect.any(AbortSignal) });
+  expect(saved.title).toBe('Original');
+  expect(server.store.listMessages(session.id)).toEqual([]);
+  complete.mockRejectedValueOnce(Error('private provider details'));
+  expect(await (await call()).text()).not.toContain('private');
+  await grant(false);
+  expect((await call()).status).toBe(403);
+  expect(complete).toHaveBeenCalledTimes(2);
+});
