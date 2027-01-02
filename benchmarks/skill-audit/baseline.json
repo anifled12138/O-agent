@@ -1,0 +1,138 @@
+{
+  "inventory": {
+    "registered": 36,
+    "mounted": 31,
+    "tools": 55,
+    "listed": 49,
+    "omitted": [
+      "manage_client_extension",
+      "find_project",
+      "load_skill",
+      "lsp_workspace_symbols",
+      "lsp_hover",
+      "save_memory"
+    ],
+    "missing": []
+  },
+  "summary": {
+    "checks": 25,
+    "passed": 10,
+    "unmet": 15
+  },
+  "reports": [
+    {
+      "name": "catalog: no body on ordinary prompt",
+      "ok": true
+    },
+    {
+      "name": "manual opt-out",
+      "ok": true
+    },
+    {
+      "name": "CRLF manual opt-out",
+      "ok": true
+    },
+    {
+      "name": "BOM manual opt-out",
+      "ok": false
+    },
+    {
+      "name": "folded description",
+      "ok": true,
+      "observed": "Trace input to output"
+    },
+    {
+      "name": "YAML quoted scalar with comment",
+      "ok": false,
+      "observed": "Read CSV\" # short hint"
+    },
+    {
+      "name": "slash invocation",
+      "ok": true
+    },
+    {
+      "name": "composer mention",
+      "ok": false
+    },
+    {
+      "name": "two composer mentions",
+      "ok": false
+    },
+    {
+      "name": "companion resource addressing",
+      "ok": false,
+      "observed": [
+        "name"
+      ]
+    },
+    {
+      "name": "deferred discovery and loader tool",
+      "ok": true
+    },
+    {
+      "name": "discovered tools match read-only request",
+      "ok": false,
+      "observed": {
+        "activated": true
+      }
+    },
+    {
+      "name": "external-only request omits workspace search",
+      "ok": false
+    },
+    {
+      "name": "unrelated file listing does not satisfy browser evidence reminder",
+      "ok": false,
+      "observed": 2
+    },
+    {
+      "name": "new invocation sees changed skill",
+      "ok": true
+    },
+    {
+      "name": "obsolete skill body absent from later unrelated turns",
+      "ok": false
+    },
+    {
+      "name": "bundle names unique",
+      "ok": false,
+      "observed": [
+        "packonly",
+        "SKILL",
+        "SKILL"
+      ]
+    },
+    {
+      "name": "mounted skill appears in workspace catalog",
+      "ok": false
+    },
+    {
+      "name": "mounted skill arrives in model request",
+      "ok": false
+    },
+    {
+      "name": "bundle preset reaches workspace preset list",
+      "ok": false
+    },
+    {
+      "name": "bundle tool reaches kernel",
+      "ok": true
+    },
+    {
+      "name": "disable removes tool and active preset",
+      "ok": true
+    },
+    {
+      "name": "re-enable restores tool and active preset",
+      "ok": true
+    },
+    {
+      "name": "same-name save requires explicit replacement",
+      "ok": false
+    },
+    {
+      "name": "no unavailable loader instructions after disabling bootstrap",
+      "ok": false
+    }
+  ]
+}

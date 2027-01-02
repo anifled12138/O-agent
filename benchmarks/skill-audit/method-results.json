@@ -1,0 +1,699 @@
+{
+  "model": "QQ deepseek-v4.1-flash-1017",
+  "review": [
+    {
+      "name": "regression",
+      "method": {
+        "tools": [
+          "run_command",
+          "manage_process",
+          "read_file",
+          "write_file"
+        ],
+        "sample": {
+          "tokens": 11000,
+          "calls": 3,
+          "errors": 0,
+          "denied": 0
+        },
+        "reuse": {
+          "tokens": 98000,
+          "calls": 32,
+          "errors": 20,
+          "denied": 6
+        }
+      },
+      "plan": {
+        "depth": "medium",
+        "tools": "workspace",
+        "authority": "change",
+        "acceptance": "outcome",
+        "proof": "run_command"
+      },
+      "review": {
+        "index": 0,
+        "action": "drop"
+      },
+      "tokens": 729
+    },
+    {
+      "name": "unrelated",
+      "method": {
+        "tools": [
+          "read_file",
+          "write_file"
+        ],
+        "sample": {
+          "tokens": 11000,
+          "calls": 3,
+          "errors": 0,
+          "denied": 0
+        }
+      },
+      "plan": {
+        "depth": "low",
+        "tools": "none",
+        "authority": "read",
+        "acceptance": "answer"
+      },
+      "review": null,
+      "tokens": 557
+    }
+  ],
+  "advice": {
+    "rows": [
+      {
+        "name": "billing",
+        "arm": "source",
+        "requests": 5,
+        "tokens": 11235,
+        "cached": 4352,
+        "router": 521,
+        "methods": 0,
+        "decision": null,
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11235,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "billing",
+        "arm": "control",
+        "requests": 5,
+        "tokens": 11245,
+        "cached": 9728,
+        "router": 518,
+        "methods": 0,
+        "decision": null,
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11245,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "billing",
+        "arm": "reuse",
+        "requests": 5,
+        "tokens": 11625,
+        "cached": 9600,
+        "router": 683,
+        "methods": 1,
+        "decision": "keep",
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11235,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            },
+            "reuse": {
+              "tokens": 11625,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "deploy",
+        "arm": "source",
+        "requests": 5,
+        "tokens": 11320,
+        "cached": 9088,
+        "router": 524,
+        "methods": 0,
+        "decision": null,
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11320,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "deploy",
+        "arm": "control",
+        "requests": 5,
+        "tokens": 11270,
+        "cached": 7168,
+        "router": 527,
+        "methods": 0,
+        "decision": null,
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11270,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "deploy",
+        "arm": "reuse",
+        "requests": 5,
+        "tokens": 11536,
+        "cached": 9472,
+        "router": 693,
+        "methods": 1,
+        "decision": "keep",
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11320,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            },
+            "reuse": {
+              "tokens": 11536,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "outage",
+        "arm": "source",
+        "requests": 6,
+        "tokens": 15056,
+        "cached": 12288,
+        "router": 554,
+        "methods": 0,
+        "decision": null,
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 15056,
+              "calls": 5,
+              "errors": 0,
+              "denied": 2
+            }
+          }
+        ]
+      },
+      {
+        "name": "outage",
+        "arm": "control",
+        "requests": 6,
+        "tokens": 14959,
+        "cached": 8448,
+        "router": 526,
+        "methods": 0,
+        "decision": null,
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 14959,
+              "calls": 5,
+              "errors": 0,
+              "denied": 2
+            }
+          }
+        ]
+      },
+      {
+        "name": "outage",
+        "arm": "reuse",
+        "requests": 6,
+        "tokens": 15244,
+        "cached": 11648,
+        "router": 720,
+        "methods": 1,
+        "decision": "keep",
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 15056,
+              "calls": 5,
+              "errors": 0,
+              "denied": 2
+            },
+            "reuse": {
+              "tokens": 15244,
+              "calls": 5,
+              "errors": 0,
+              "denied": 2
+            }
+          }
+        ]
+      }
+    ],
+    "totals": {
+      "source": {
+        "tokens": 37611,
+        "requests": 16,
+        "cached": 25728,
+        "router": 1599
+      },
+      "control": {
+        "tokens": 37474,
+        "requests": 16,
+        "cached": 25344,
+        "router": 1571
+      },
+      "reuse": {
+        "tokens": 38405,
+        "requests": 16,
+        "cached": 30720,
+        "router": 2096
+      }
+    }
+  },
+  "focused": {
+    "rows": [
+      {
+        "name": "billing",
+        "arm": "source",
+        "requests": 5,
+        "tokens": 11348,
+        "cached": 9856,
+        "router": 677,
+        "methods": 0,
+        "decision": null,
+        "schemas": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "glob_files",
+          "grep_search",
+          "run_command",
+          "manage_process",
+          "ask_user",
+          "tool_search"
+        ],
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11348,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "billing",
+        "arm": "control",
+        "requests": 5,
+        "tokens": 11340,
+        "cached": 7296,
+        "router": 610,
+        "methods": 0,
+        "decision": null,
+        "schemas": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "glob_files",
+          "grep_search",
+          "run_command",
+          "manage_process",
+          "ask_user",
+          "tool_search"
+        ],
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11340,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "billing",
+        "arm": "reuse",
+        "requests": 5,
+        "tokens": 7165,
+        "cached": 3456,
+        "router": 756,
+        "methods": 1,
+        "decision": "keep",
+        "schemas": [
+          "read_file",
+          "write_file",
+          "ask_user",
+          "tool_search"
+        ],
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11348,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            },
+            "reuse": {
+              "tokens": 7165,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "deploy",
+        "arm": "source",
+        "requests": 5,
+        "tokens": 11325,
+        "cached": 10112,
+        "router": 559,
+        "methods": 0,
+        "decision": null,
+        "schemas": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "glob_files",
+          "grep_search",
+          "run_command",
+          "manage_process",
+          "ask_user",
+          "tool_search"
+        ],
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11325,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "deploy",
+        "arm": "control",
+        "requests": 5,
+        "tokens": 11280,
+        "cached": 8960,
+        "router": 537,
+        "methods": 0,
+        "decision": null,
+        "schemas": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "glob_files",
+          "grep_search",
+          "run_command",
+          "manage_process",
+          "ask_user",
+          "tool_search"
+        ],
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11280,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "deploy",
+        "arm": "reuse",
+        "requests": 5,
+        "tokens": 7129,
+        "cached": 4352,
+        "router": 684,
+        "methods": 1,
+        "decision": "keep",
+        "schemas": [
+          "read_file",
+          "write_file",
+          "ask_user",
+          "tool_search"
+        ],
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11325,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            },
+            "reuse": {
+              "tokens": 7129,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "outage",
+        "arm": "source",
+        "requests": 6,
+        "tokens": 14738,
+        "cached": 12416,
+        "router": 549,
+        "methods": 0,
+        "decision": null,
+        "schemas": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "glob_files",
+          "grep_search",
+          "run_command",
+          "manage_process",
+          "ask_user",
+          "tool_search"
+        ],
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 14738,
+              "calls": 4,
+              "errors": 0,
+              "denied": 1
+            }
+          }
+        ]
+      },
+      {
+        "name": "outage",
+        "arm": "control",
+        "requests": 5,
+        "tokens": 11681,
+        "cached": 6528,
+        "router": 557,
+        "methods": 0,
+        "decision": null,
+        "schemas": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "glob_files",
+          "grep_search",
+          "run_command",
+          "manage_process",
+          "ask_user",
+          "tool_search"
+        ],
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 11681,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      },
+      {
+        "name": "outage",
+        "arm": "reuse",
+        "requests": 5,
+        "tokens": 7495,
+        "cached": 3968,
+        "router": 967,
+        "methods": 1,
+        "decision": "keep",
+        "schemas": [
+          "read_file",
+          "write_file",
+          "ask_user",
+          "tool_search"
+        ],
+        "complete": true,
+        "correct": true,
+        "saved": [
+          {
+            "tools": [
+              "read_file",
+              "write_file"
+            ],
+            "sample": {
+              "tokens": 14738,
+              "calls": 4,
+              "errors": 0,
+              "denied": 1
+            },
+            "reuse": {
+              "tokens": 7495,
+              "calls": 3,
+              "errors": 0,
+              "denied": 0
+            }
+          }
+        ]
+      }
+    ],
+    "totals": {
+      "source": {
+        "tokens": 37411,
+        "requests": 16,
+        "cached": 32384,
+        "router": 1785
+      },
+      "control": {
+        "tokens": 34301,
+        "requests": 15,
+        "cached": 22784,
+        "router": 1704
+      },
+      "reuse": {
+        "tokens": 21789,
+        "requests": 15,
+        "cached": 11776,
+        "router": 2407
+      }
+    }
+  }
+}
