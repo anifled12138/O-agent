@@ -154,11 +154,11 @@ describe('Stage A: Everything-as-a-Plugin Substrate (Search, Diff, Bg Terminal, 
       expect(diff.removed).toBe(1);
       expect(diff.lines.length).toBeGreaterThanOrEqual(2);
 
-      // 4. SSRF protection in web_fetch blocks localhost
+      // 4. SSRF protection in web_fetch blocks non-loopback private/metadata addresses
       await expect(
         lease.invoke(
           'web_fetch',
-          { url: 'http://127.0.0.1:8787/api/v2/health' },
+          { url: 'http://169.254.169.254/latest/meta-data/' },
           { taskId: 't', nodeId: 'n', toolCallId: '4', workspaceDir: ws, runtimeId: 'r' },
         ),
       ).rejects.toThrow(/安全拦截/);

@@ -56,7 +56,7 @@ export function PluginRetentionPanel({ policy, pluginId, busy, save, immediately
       }}>保存策略</button>
       {Object.entries(policy.overrides).length > 0 && <div className="space-y-2"><p className="font-medium">插件专属策略</p>
         {Object.entries(policy.overrides).map(([id, override]) => <details key={id} className="border-t border-zinc-200 dark:border-zinc-800 pt-2">
-          <summary className="cursor-pointer">{id} · {sources[override.source ?? policy.global.source]}</summary>
+          <summary className="cursor-pointer">{id} | {sources[override.source ?? policy.global.source]}</summary>
           <p>{override.note}</p><pre className="whitespace-pre-wrap break-all">{JSON.stringify(override, null, 2)}</pre>
           <button className={button} onClick={() => void save({ overrides: { [id]: null } })}>移除专属策略</button>
         </details>)}

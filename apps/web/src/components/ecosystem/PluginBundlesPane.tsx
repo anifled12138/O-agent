@@ -38,12 +38,12 @@ function formatBytes(bytes: number): string {
 }
 
 function formatRemainingDelete(deleteAfter?: string): string {
-  if (!deleteAfter) return '待删除 · 仅手动';
+  if (!deleteAfter) return '待删除 | 仅手动';
   const diffMs = Date.parse(deleteAfter) - Date.now();
-  if (!Number.isFinite(diffMs) || diffMs <= 0) return '待删除 · 已到期';
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return '待删除 | 已到期';
   const hours = Math.ceil(diffMs / (60 * 60 * 1000));
-  if (hours < 24) return `待删除 · 剩余 ${hours} 小时`;
-  return `待删除 · 剩余 ${Math.ceil(hours / 24)} 天`;
+  if (hours < 24) return `待删除 | 剩余 ${hours} 小时`;
+  return `待删除 | 剩余 ${Math.ceil(hours / 24)} 天`;
 }
 
 export function PluginBundlesPane({

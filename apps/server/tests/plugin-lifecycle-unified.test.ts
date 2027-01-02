@@ -112,6 +112,7 @@ it('uses the current boot of each renderer without hiding failures in other wind
 it('persists lifecycle, rejects stale generations and retains the uninstall tombstone', async () => {
   const { plugin } = await op(system, 'fork', { forkName: 'Copy' });
   expect(plugin).toMatchObject({ origin: 'custom', forkOf: system, lifecycle: 'installed' });
+  await op(system, 'disable');
   const { operation } = await op(plugin.id, 'enable', { expectedGeneration: plugin.generation });
   expect(server.kernel.getPluginState(plugin.id)).toBe('mounted');
   const conflict = await op(plugin.id, 'disable', { expectedGeneration: plugin.generation }, 409);

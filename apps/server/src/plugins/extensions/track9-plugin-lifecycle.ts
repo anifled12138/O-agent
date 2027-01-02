@@ -83,7 +83,7 @@ export function effectivePermissions(tool: PluginBundleToolSpec) {
   const bridges = tool.permissions?.hostBridges ?? [];
   if (!Array.isArray(bridges) || bridges.some(value => value !== 'web_fetch') || (!elevated && bridges.length))
     throw new Error('Invalid hostBridges permission');
-  return { ...permissions, hostBridges: bridges };
+  return bridges.length ? { ...permissions, hostBridges: bridges } : permissions;
 }
 
 export function permissionDiff(from: PluginBundleManifest | undefined, to: PluginBundleManifest): PluginPermissionDiff {
@@ -98,7 +98,7 @@ export function permissionDiff(from: PluginBundleManifest | undefined, to: Plugi
       const before = from.tools?.find(t => t.name === tool.name);
       const prior = before && effectivePermissions(before);
       const next = effectivePermissions(tool);
-      for (const bridge of next.hostBridges) if (!prior?.hostBridges.includes(bridge))
+      for (const bridge of next.hostBridges ?? []) if (!(prior?.hostBridges ?? []).includes(bridge))
         addedHostBridges.push(tool.name + ':' + bridge);
       if (tool.tier === 'L3_RELEASE' && before?.tier !== 'L3_RELEASE')
         tierUpgrades.push({ toolName: tool.name, from: before ? 'L1_FRAGMENT' : 'none', to: tool.tier });
