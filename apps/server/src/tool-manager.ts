@@ -57,6 +57,8 @@ export class ToolWorkshopManager {
 
   listPublishedTools() { return this.authoring.listPublishedTools(); }
 
+  getTool(id: string) { return this.authoring.getTool(id); }
+
   listAllTools(): WorkshopToolView[] {
     return this.authoring.listAllTools();
   }

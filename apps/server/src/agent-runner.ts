@@ -277,7 +277,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
         return { decision: 'deny' as const, reason: '本轮验收已失败，保留原验收条件。请修复交付物或报告阻塞原因。' };
       const existingTargetTool =
         (tc.name === 'update_tool' || tc.name === 'promote_tool') && tc.arguments.nameOrId
-          ? store.getCustomTool(String(tc.arguments.nameOrId))
+          ? toolManager?.getTool(String(tc.arguments.nameOrId))
           : undefined;
       const mountedCap = kernel.listActiveCapabilities(effectiveBranchId).find((c) => c.name === tc.name);
       const policy = conversationScope?.plan;

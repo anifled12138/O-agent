@@ -64,6 +64,7 @@ export abstract class ServerBootstrap {
   public readonly runManager: ActiveRunManager;
   public readonly store: HarnessStore;
   public readonly vault: SecretVault;
+  protected readonly ephemeralPluginsDir?: string;
 
   abstract getSelfNodeInfo(): RuntimeNodeInfo;
   abstract exportSessionBundle(sessionId: string): Promise<SessionTransferBundle>;
@@ -211,8 +212,11 @@ export abstract class ServerBootstrap {
     this.acceptanceContract = new AcceptanceContractManager(this.store);
     const pluginsRootDir =
       this.config.dataDir === ':memory:'
-        ? path.join(os.tmpdir(), `o-agent-plugins-${this.config.runtimeId}`)
+        ? path.join(os.tmpdir(), `o-agent-plugins-${this.config.runtimeId}-${newId('plug')}`)
         : path.join(this.config.dataDir, 'plugins');
+    if (this.config.dataDir === ':memory:') {
+      this.ephemeralPluginsDir = pluginsRootDir;
+    }
     this.pluginBundleManager = new PluginBundleManager(this.kernel, this.store, pluginsRootDir, this.vault);
     this.pluginCenter = new PluginCenter(
       this.kernel,

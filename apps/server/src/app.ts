@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { promises as fs } from 'node:fs';
 import type { Hono } from 'hono';
 import type { WebSocket } from 'ws';
 import type { CapabilityContract, RuntimeNodeInfo } from '@harness/protocol';
@@ -78,6 +79,9 @@ export class HarnessServerApp extends ServerBootstrap {
     await Promise.all([this.runManager.shutdown(), this.asyncCoordinator.disposeAll()]);
     await this.kernel.shutdown();
     this.store.close();
+    if (this.ephemeralPluginsDir) {
+      await fs.rm(this.ephemeralPluginsDir, { recursive: true, force: true });
+    }
   }
 
   handleLocalNodeSocket(ws: WebSocket): void {
