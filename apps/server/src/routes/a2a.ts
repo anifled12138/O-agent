@@ -76,7 +76,7 @@ function reserve(ctx: ServerRouteContext, prompt: string, messageId: string, tas
     executionNodeId: ctx.config.runtimeId, permissionProfile: 'workspace_auto', status: 'idle',
     planSteps: [], createdAt: now, updatedAt: now,
   };
-  ctx.store.saveSession(session);
+  ctx.store.createSession(session);
   const first = db.saveTask({ id: taskId ?? newId('task'), messageId, sessionId: id, direction: 'inbound',
     prompt, state: 'submitted', createdAt: now, updatedAt: now });
 

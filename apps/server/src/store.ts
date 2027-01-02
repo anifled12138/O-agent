@@ -21,9 +21,9 @@ import { RecordsStore, type ExperienceNote, type ScheduledJob, type StoredCustom
 import { ProvidersStore, type ProviderInput } from './store-providers.js';
 import { EventsStore } from './store-events.js';
 
-export type { ChatSession, PlanStep, ToolCallTrace, StoredMessage, StoredCheckpoint } from './store-sessions.js';
-export type { ExperienceNote, ScheduledJob, StoredCustomTool, ToolVersionSnapshot } from './store-records.js';
 export type { StoredProvider } from './store-providers.js';
+export type { ExperienceNote, ScheduledJob, StoredCustomTool, ToolVersionSnapshot } from './store-records.js';
+export type { ChatSession, PlanStep, StoredCheckpoint, StoredMessage, ToolCallTrace } from './store-sessions.js';
 
 export class HarnessStore {
   private readonly db: DatabaseSync;
@@ -61,7 +61,8 @@ export class HarnessStore {
         session.lastWorkspaceManifest = intent.target;
         session.updatedAt = new Date().toISOString();
         this.runtime.markStepsSuperseded(session.id, intent.invalid, intent.invocation);
-        this.saveSession(session);
+        this.updateSessionPlanSteps(session.id, session.planSteps);
+        this.updateSessionWorkspace(session.id, { lastWorkspaceManifest: intent.target });
       });
       this.evolution = new EvolutionStore(this.db);
       this.async = new AsyncTaskStore(this.db);
@@ -115,10 +116,27 @@ export class HarnessStore {
     return this.sessions.allowWorkspaceAuto(id);
   }
 
-  saveRunSession(s: ChatSession, initializeTitle = false) {
-    this.writeSession(s, true, () => this.sessions.saveRunSession(s, initializeTitle));
+  createSession(s: ChatSession) { this.sessions.createSession(s); }
+
+  saveRunSession(...args: Parameters<SessionsStore['saveRunSession']>) {
+    this.sessions.saveRunSession(...args);
   }
 
+  updateSessionSettings(...args: Parameters<SessionsStore['updateSessionSettings']>) { this.sessions.updateSessionSettings(...args); }
+  updateSessionTitle(...args: Parameters<SessionsStore['updateSessionTitle']>) { this.sessions.updateSessionTitle(...args); }
+  updateSessionStatus(...args: Parameters<SessionsStore['updateSessionStatus']>) { this.sessions.updateSessionStatus(...args); }
+  updateSessionBranch(...args: Parameters<SessionsStore['updateSessionBranch']>) { this.sessions.updateSessionBranch(...args); }
+  updateSessionWorkspace(...args: Parameters<SessionsStore['updateSessionWorkspace']>) { this.sessions.updateSessionWorkspace(...args); }
+  clearCompaction(id: string) { this.sessions.clearCompaction(id); }
+
+  updateSessionPlanSteps(id: string, steps: ChatSession['planSteps'], fromTurn = false) {
+    const session = this.getSession(id);
+    if (!session) throw new Error('Session does not exist');
+    session.planSteps = steps;
+    this.writeSession(session, fromTurn, () => this.sessions.updateSessionPlanSteps(id, session.planSteps));
+  }
+
+  /** @deprecated Test fixtures only; production uses focused mutations. */
   saveSession(s: ChatSession, updateCompressAt?: boolean) {
     this.writeSession(s, false, () => this.sessions.saveSession(s, updateCompressAt));
   }

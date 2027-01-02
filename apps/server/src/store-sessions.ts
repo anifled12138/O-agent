@@ -1,81 +1,11 @@
-import type { DatabaseSync } from 'node:sqlite';
-import type { MessageAttachment, ModelUsage } from '@harness/protocol';
 import type { WorkspaceManifest } from '@harness/dag';
+import type { ChatSession, MessageAttachment, ModelUsage, PlanStep, StoredMessage, ToolCallTrace } from '@harness/protocol';
+import type { DatabaseSync } from 'node:sqlite';
 import { normalizePermissionProfile, type PermissionProfile } from './approval.js';
-import type { RuntimeStore } from './store-runtime.js';
-import type { EvolutionStore } from './store-evolution.js';
 import type { AsyncTaskStore } from './store-async.js';
-
-export interface PlanStep {
-  id: string;
-  title: string;
-  goal?: string;
-  status: 'pending' | 'in_progress' | 'done' | 'failed' | 'invalidated';
-  dependsOn?: string[];
-  revision?: number;
-  summary?: string;
-  checkpointId?: string;
-  failureReason?: string;
-  updatedAt?: string;
-}
-
-export interface ToolCallTrace {
-  position?: { text: number; reasoning: number };
-  startedAt?: string;
-  id: string;
-  name: string;
-  args: Record<string, unknown>;
-  status: 'running' | 'done' | 'error';
-  summary?: string;
-  output?: unknown;
-  error?: string;
-  durationMs?: number;
-}
-
-export interface ChatSession {
-  id: string;
-  title: string;
-  providerId: string | null;
-  model: string | null;
-  executionNodeId: string;
-  workspaceDir: string;
-  permissionProfile: PermissionProfile;
-  compressAt?: number | null;
-  compactedSummary?: string;
-  compactedUpToMessageId?: string;
-  status:
-    | 'idle'
-    | 'running'
-    | 'waiting_approval'
-    | 'waiting_user'
-    | 'waiting_async'
-    | 'verifying'
-    | 'budget_exhausted'
-    | 'interrupted'
-    | 'needs_reconciliation'
-    | 'error';
-  planSteps: PlanStep[];
-  activeBranchId?: string | null;
-  lastWorkspaceManifest?: WorkspaceManifest;
-  messageCount?: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface StoredMessage {
-  runStatus?: string;
-  steeringCuts?: { id: string; text: number; reasoning: number; tools: number; progress?: string }[];
-  id: string;
-  sessionId: string;
-  role: 'user' | 'assistant';
-  content: string;
-  attachments?: MessageAttachment[];
-  reasoning?: string;
-  toolCalls: ToolCallTrace[];
-  checkpointId?: string;
-  usage?: ModelUsage;
-  createdAt: string;
-}
+import type { EvolutionStore } from './store-evolution.js';
+import type { RuntimeStore } from './store-runtime.js';
+export type { ChatSession, PlanStep, StoredMessage, ToolCallTrace } from '@harness/protocol';
 
 export interface StoredCheckpoint {
   id: string;
@@ -114,42 +44,72 @@ export class SessionsStore {
     return profile;
   }
 
-  // A turn owns progress, not settings. Only the first user message may
-  // initialize an untouched title. A concurrent rename always wins.
-  saveRunSession(s: ChatSession, initializeTitle = false): void {
+  // A turn projects status only. Plans, snapshots and compaction have separate owners.
+  saveRunSession(s: Pick<ChatSession, 'id' | 'status' | 'title'> & Partial<Pick<ChatSession, 'permissionProfile'>>, initializeTitle = false): void {
     const row = this.db.prepare(`UPDATE sessions SET
-      title = CASE WHEN ? AND (title = '新对话' OR trim(title) = '') THEN ? ELSE title END,
-      compacted_summary = ?, compacted_up_to_msg_id = ?, status = ?, plan_steps_json = ?,
-      last_manifest_json = ?, updated_at = ?
-      WHERE id = ? RETURNING title, permission_profile`).get(
-      Number(initializeTitle), s.title, s.compactedSummary ?? null, s.compactedUpToMessageId ?? null,
-      s.status, JSON.stringify(s.planSteps), s.lastWorkspaceManifest ? JSON.stringify(s.lastWorkspaceManifest) : null,
-      s.updatedAt, s.id);
-    if (!row) throw new Error('会话不存在，无法保存运行状态');
+      title = CASE WHEN ? AND title_owner IS NULL AND (title = '新对话' OR trim(title) = '') THEN ? ELSE title END,
+      title_owner = CASE WHEN ? AND title_owner IS NULL AND (title = '新对话' OR trim(title) = '') THEN 'turn' ELSE title_owner END,
+      status = ?, updated_at = ? WHERE id = ? RETURNING title, permission_profile`).get(
+      Number(initializeTitle), s.title, Number(initializeTitle), s.status, new Date().toISOString(), s.id);
+    if (!row) throw new Error('会话不存在');
     s.title = String(row.title);
     s.permissionProfile = normalizePermissionProfile(row.permission_profile);
   }
 
-  saveSession(s: ChatSession, updateCompressAt = s.compressAt !== undefined): void {
-    this.db
+  private updateFields(id: string, fields: Record<string, string | number | null>): void {
+    const entries = Object.entries(fields);
+    const result = this.db.prepare(`UPDATE sessions SET ${entries.map(([key]) => `${key} = ?`).join(', ')},
+      updated_at = ? WHERE id = ?`).run(...entries.map(([,value]) => value), new Date().toISOString(), id);
+    if (!result.changes) throw new Error('会话不存在');
+  }
+
+  updateSessionSettings(id: string, settings: Partial<Pick<ChatSession,
+    'providerId' | 'model' | 'permissionProfile' | 'compressAt'>>): void {
+    const fields: Record<string, string | number | null> = {};
+    if (settings.providerId !== undefined) fields.provider_id = settings.providerId;
+    if (settings.model !== undefined) fields.model = settings.model;
+    if (settings.permissionProfile !== undefined) fields.permission_profile = normalizePermissionProfile(settings.permissionProfile);
+    if (settings.compressAt !== undefined) fields.compress_at = settings.compressAt;
+    if (Object.keys(fields).length) this.updateFields(id, fields);
+    else if (!this.getSession(id)) throw new Error('会话不存在');
+  }
+
+  updateSessionTitle(id: string, title: string): void {
+    this.updateFields(id, { title, title_owner: 'user' });
+  }
+
+  updateSessionStatus(id: string, status: ChatSession['status']): void {
+    this.updateFields(id, { status });
+  }
+
+  updateSessionPlanSteps(id: string, steps: ChatSession['planSteps']): void {
+    this.updateFields(id, { plan_steps_json: JSON.stringify(steps) });
+  }
+
+  updateSessionBranch(id: string, branchId: string | null): void {
+    this.updateFields(id, { active_branch_id: branchId });
+  }
+
+  updateSessionWorkspace(id: string, workspace: Partial<Pick<ChatSession,
+    'workspaceDir' | 'executionNodeId' | 'lastWorkspaceManifest'>>): void {
+    const fields: Record<string, string | number | null> = {};
+    if (workspace.workspaceDir !== undefined) fields.workspace_dir = workspace.workspaceDir;
+    if (workspace.executionNodeId !== undefined) fields.execution_node_id = workspace.executionNodeId;
+    if ('lastWorkspaceManifest' in workspace) fields.last_manifest_json = workspace.lastWorkspaceManifest
+      ? JSON.stringify(workspace.lastWorkspaceManifest) : null;
+    if (Object.keys(fields).length) this.updateFields(id, fields);
+    else if (!this.getSession(id)) throw new Error('会话不存在');
+  }
+
+  clearCompaction(id: string): void {
+    this.updateFields(id, { compacted_summary: null, compacted_up_to_msg_id: null });
+  }
+
+  createSession(s: ChatSession): void {
+    const result = this.db
       .prepare(
         `INSERT INTO sessions (id, title, provider_id, model, execution_node_id, workspace_dir, permission_profile, compress_at, compacted_summary, compacted_up_to_msg_id, status, plan_steps_json, active_branch_id, last_manifest_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           title = excluded.title,
-           provider_id = excluded.provider_id,
-           model = excluded.model,
-           execution_node_id = excluded.execution_node_id,
-           workspace_dir = excluded.workspace_dir,
-           permission_profile = excluded.permission_profile,
-           ${updateCompressAt ? 'compress_at = excluded.compress_at,' : ''}
-           compacted_summary = excluded.compacted_summary,
-           compacted_up_to_msg_id = excluded.compacted_up_to_msg_id,
-           status = excluded.status,
-           plan_steps_json = excluded.plan_steps_json,
-           active_branch_id = excluded.active_branch_id,
-           last_manifest_json = excluded.last_manifest_json,
-           updated_at = excluded.updated_at`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         s.id,
@@ -169,6 +129,21 @@ export class SessionsStore {
         s.createdAt,
         s.updatedAt,
       );
+    if (!result.changes) throw new Error('Session creation failed');
+  }
+
+  /** @deprecated Test fixtures only. Production must use createSession or field-specific mutations. */
+  saveSession(s: ChatSession, updateCompressAt = s.compressAt !== undefined): void {
+    if (!this.getSession(s.id)) return this.createSession(s);
+    this.updateFields(s.id, { title: s.title });
+    this.updateSessionSettings(s.id, { ...s, compressAt: updateCompressAt ? s.compressAt ?? null : undefined });
+    this.updateSessionStatus(s.id, s.status);
+    this.updateSessionPlanSteps(s.id, s.planSteps);
+    this.updateSessionBranch(s.id, s.activeBranchId ?? null);
+    this.updateSessionWorkspace(s.id, { workspaceDir: s.workspaceDir, executionNodeId: s.executionNodeId,
+      lastWorkspaceManifest: s.lastWorkspaceManifest });
+    this.updateFields(s.id, { compacted_summary: s.compactedSummary ?? null,
+      compacted_up_to_msg_id: s.compactedUpToMessageId ?? null });
   }
 
   getSession(id: string): ChatSession | undefined {

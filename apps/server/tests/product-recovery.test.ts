@@ -214,7 +214,7 @@ it('recovers an applied rewrite after a failed plan commit without reapplying fi
   ws.begin(id,'edit','a',await ws.cas.capture(root,true),root);
   await fs.writeFile(path.join(root,'a.txt'),'changed');
   ws.finish(id,'edit',await ws.cas.capture(root,true),[]);
-  vi.spyOn(server.store,'saveSession').mockImplementationOnce(() => { throw Error('power loss'); });
+  vi.spyOn(server.store,'updateSessionPlanSteps').mockImplementationOnce(() => { throw Error('power loss'); });
   await expect(ws.rewrite(id,'op',root,steps,'a','redo')).rejects.toThrow('power loss');
   expect(await fs.readdir(root)).not.toContain('a.txt');
   expect(() => ws.assertNoRewrite(id)).toThrow(/pending/);

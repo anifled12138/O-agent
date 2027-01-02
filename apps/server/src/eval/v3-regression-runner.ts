@@ -173,7 +173,7 @@ async function cachePrefix(server: HarnessServerApp, workspaceDir: string) {
   const { store, kernel, bootstrap, approvalBroker, interactionBroker, runtimeHooks } = server;
   const now = new Date().toISOString();
   const id = 'prefix';
-  store.saveSession({ id, title: id, workspaceDir, executionNodeId: 'local', providerId: null, model: null,
+  store.createSession({ id, title: id, workspaceDir, executionNodeId: 'local', providerId: null, model: null,
     status: 'idle', planSteps: [], permissionProfile: DEFAULT_PERMISSION_PROFILE, createdAt: now, updatedAt: now });
   const pin = store.memory.create({ scope: 'user', pinned: true, kind: 'preference',
     title: '输出格式', content: '使用中文编写摘要' });

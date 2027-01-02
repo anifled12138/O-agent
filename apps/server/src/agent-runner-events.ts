@@ -1,42 +1,14 @@
-import { newId, type CapabilityContract, type ContextRecoveryReport, type RunArtifactRecord,
-  type RunRecord, type RunStatus, type SteeringMessage, type ToolInvocationRecord,
-  type VerificationReport } from '@harness/protocol';
+import {
+    newId,
+    type RunRecord, type RunStatus,
+    type ToolInvocationRecord,
+    type VerificationReport
+} from '@harness/protocol';
 import type { RuntimeEvent } from '@harness/runtime';
-import type { PendingApproval } from './approval.js';
-import type { PendingQuestion } from './interaction.js';
 import type { AgentTurnParams } from './agent-runner.js';
-import type { ChatSession, HarnessStore, PlanStep, StoredMessage, ToolCallTrace } from './store.js';
-import type { AsyncTaskRecord } from './store-async.js';
+import type { ChatSession, HarnessStore, StoredMessage, ToolCallTrace } from './store.js';
 
-export type StreamEvent =
-  | Extract<RuntimeEvent, { type: 'tool_output_delta' }>
-  | { type: 'user_message'; message: StoredMessage; steering?: boolean }
-  | { type: 'checkpoint'; checkpointId: string }
-  | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
-  | { type: 'run_guidance'; runId: string; stepIndex: number; reason: string; message: string }
-  | { type: 'steering_queue_updated'; pending: SteeringMessage[] }
-  | { type: 'steering_injected'; runId: string; messages: SteeringMessage[] }
-  | { type: 'context_compacted'; beforeTokens: number; afterTokens: number; summary: string }
-  | { type: 'context_usage'; promptTokens: number; contextWindow: number }
-  | { type: 'reasoning_delta'; delta: string }
-  | { type: 'text_delta'; delta: string }
-  | { type: 'stream_rewind'; text: number; reasoning: number }
-  | { type: 'plan_update'; steps: PlanStep[] }
-  | { type: 'approval_required'; approval: PendingApproval }
-  | { type: 'approval_resolved'; approvalId: string; decision: string; permissionProfile?: ChatSession['permissionProfile'] }
-  | { type: 'question_required'; question: PendingQuestion }
-  | { type: 'question_resolved'; questionId: string; answer: string }
-  | { type: 'tool_start'; tool: ToolCallTrace }
-  | { type: 'tool_result'; tool: ToolCallTrace }
-  | { type: 'artifact_created'; artifact: RunArtifactRecord }
-  | { type: 'verification_completed'; report: VerificationReport }
-  | { type: 'recovery_applied'; report: ContextRecoveryReport }
-  | { type: 'async_task_started'; task: AsyncTaskRecord }
-  | { type: 'async_task_completed'; task: AsyncTaskRecord }
-  | { type: 'wakeup_triggered'; sessionId: string; summary: string }
-  | { type: 'capability_created'; capability: CapabilityContract }
-  | { type: 'done'; message: StoredMessage; runStatus?: RunStatus; runId?: string; runtimeStrategyId?: string }
-  | { type: 'error'; error: string };
+export type StreamEvent = import('@harness/protocol').ChatStreamEvent;
 
 export interface AgentTurnOutput extends StoredMessage {
   runtimeStrategyId?: string;

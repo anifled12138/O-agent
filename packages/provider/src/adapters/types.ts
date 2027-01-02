@@ -1,5 +1,6 @@
-import type { ModelPolicy } from '../policy.js';
 import type { CapabilityContract, ChatMessage, ModelUsage, ToolCallRequest } from '@harness/protocol';
+import type { ModelPolicy } from '../policy.js';
+export type { ModelOption } from '@harness/protocol';
 
 export type ProviderKind =
   | 'deepseek'
@@ -9,25 +10,6 @@ export type ProviderKind =
   | 'gemini'
   | 'openai-compatible'
   | 'mock';
-
-export interface ModelOption extends ModelPolicy {
-  /** Exact API model ID sent to the upstream endpoint (can be renamed anytime) */
-  id: string;
-  /** Optional custom display alias shown in the UI */
-  displayName?: string;
-  /** Whether this model is shown in the chat model selector */
-  enabled: boolean;
-  /** Context window size in tokens */
-  contextWindow: number;
-  /** Whether this model supports image/vision input */
-  supportsVision: boolean;
-  /** Whether this model emits reasoning/thinking traces */
-  supportsReasoning?: boolean;
-  /** Tracks whether this model came from remote /models, was manually added, or disappeared upstream */
-  origin?: 'remote' | 'custom';
-  /** True if previously pulled from remote /models but absent in the latest fetch */
-  missingUpstream?: boolean;
-}
 
 export { inferModelDefaults } from '../policy.js';
 

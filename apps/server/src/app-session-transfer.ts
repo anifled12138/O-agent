@@ -124,7 +124,7 @@ export async function importSessionBundle(
     createdAt: now,
     updatedAt: now,
   };
-  ctx.store.saveSession(handedSession);
+  ctx.store.createSession(handedSession);
 
   const msgs = Array.isArray(bundle.messages) ? bundle.messages : [];
   for (const m of msgs) {

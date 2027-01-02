@@ -58,9 +58,8 @@ export function registerSessionChat(app: Hono, ctx: ServerRouteContext): void {
     ) {
       if (body.providerId) session.providerId = body.providerId;
       if (body.model) session.model = body.model;
-      ctx.store.saveSession(session);
+      ctx.store.updateSessionSettings(session.id, { providerId: body.providerId || undefined, model: body.model || undefined });
     }
-
 
     try {
       ctx.runManager.startRun(session.id, async ({ signal, emit, runId }) => {

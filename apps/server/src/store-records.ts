@@ -1,29 +1,6 @@
+import type { CapabilityTier, ExperienceNote, JsonSchema, PermissionManifest, ScheduledJob, ToolVersionSnapshot } from '@harness/protocol';
 import type { DatabaseSync } from 'node:sqlite';
-import type { CapabilityTier, JsonSchema, PermissionManifest } from '@harness/protocol';
-
-export interface ExperienceNote {
-  version?: number;
-  envConstraints?: import('@harness/protocol').WikiEntry['envConstraints'];
-  id: string;
-  title: string;
-  tags: string[];
-  content: string;
-  sourceSessionId?: string;
-  enabled: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ToolVersionSnapshot {
-  version: string;
-  digest: string;
-  tier: Exclude<CapabilityTier, 'BUILTIN'>;
-  sourceCode: string;
-  permissions: PermissionManifest;
-  sampleInput: Record<string, unknown>;
-  note?: string;
-  savedAt: string;
-}
+export type { ExperienceNote, ScheduledJob, ToolVersionSnapshot } from '@harness/protocol';
 
 export interface StoredCustomTool {
   id: string;
@@ -40,24 +17,6 @@ export interface StoredCustomTool {
   enabled: boolean;
   evidenceCount: number;
   versions: ToolVersionSnapshot[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ScheduledJob {
-  id: string;
-  name: string;
-  cronExpression: string;
-  prompt: string;
-  sessionId?: string;
-  workspaceDir?: string;
-  providerId?: string;
-  model?: string;
-  enabled: boolean;
-  lastRunAt?: string;
-  lastStatus: 'idle' | 'running' | 'ok' | 'budget_exhausted' | 'interrupted' | 'error';
-  lastOutput?: string;
-  runCount: number;
   createdAt: string;
   updatedAt: string;
 }

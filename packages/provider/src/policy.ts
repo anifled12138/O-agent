@@ -1,24 +1,7 @@
+import type { ModelLimits } from '@harness/protocol';
 import type { CompletionPurpose, ModelOption, ProviderConfig, ProviderKind } from './client.js';
 import { lookupExternalCatalog, normalizeCatalogCandidates } from './model-catalog.js';
-
-export interface ModelLimits {
-  native?: number;
-  deployed?: number;
-  output?: number;
-  vision?: boolean;
-  reasoning?: boolean;
-  thinkingMode?: 'adaptive' | 'budget' | 'level' | 'boolean';
-  efforts?: string[];
-  tools?: boolean;
-}
-
-export interface ModelPolicy {
-  limits?: ModelLimits;
-  maxTokens?: number;
-  effort?: string;
-  compressAt?: number;
-  taskTokens?: number;
-}
+export type { ModelLimits, ModelPolicy } from '@harness/protocol';
 
 export function positive(n: unknown): number | undefined {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : undefined;

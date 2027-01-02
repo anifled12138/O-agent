@@ -1,34 +1,13 @@
-import type { McpResourceView, McpPromptView } from '@harness/protocol';
 import type { Microkernel, Scope } from '@harness/kernel';
+import type { McpServerStatusView } from '@harness/protocol';
 import type { SecretVault } from '@harness/provider';
-import type { HarnessStore } from './store.js';
-import { McpConfig, type McpServerConfigInput, type StoredMcpServer, type OAuthConfig } from './mcp-config.js';
 import { McpCatalog, type McpDiscoveredTool } from './mcp-catalog.js';
+import { McpConfig, type McpServerConfigInput, type OAuthConfig, type StoredMcpServer } from './mcp-config.js';
 import type { McpTransportKind } from './mcp-transports.js';
+import type { HarnessStore } from './store.js';
+export type { McpServerStatusView } from '@harness/protocol';
 
-export type { McpTransportKind, McpServerConfigInput, McpDiscoveredTool };
-
-export interface McpServerStatusView {
-  id: string;
-  name: string;
-  transport: McpTransportKind;
-  command?: string;
-  args?: string[];
-  url?: string;
-  hasSecrets: boolean;
-  oauth: boolean;
-  resources: McpResourceView[];
-  prompts: McpPromptView[];
-  enabled: boolean;
-  status: 'connected' | 'disconnected' | 'error';
-  error?: string;
-  health: 'healthy' | 'reconnecting' | 'error' | 'disabled';
-  reconnectCount: number;
-  lastDisconnectedAt?: string;
-  lastError?: string;
-  tools: McpDiscoveredTool[];
-  updatedAt: string;
-}
+export type { McpDiscoveredTool, McpServerConfigInput, McpTransportKind };
 
 // One owner per enabled configuration, including between connection attempts.
 class Connection {

@@ -56,7 +56,7 @@ export function registerSessionRoutes(app: Hono, ctx: ServerRouteContext): void 
       const now = new Date().toISOString();
       const { providerId, model, executionNodeId, workspaceDir, permissionProfile, compressAt } = source;
       // No cursor, branch, checkpoints or executable DAG belong to the new history.
-      store.saveSession({
+      store.createSession({
         id, title, providerId, model, executionNodeId, workspaceDir, permissionProfile, compressAt,
         compactedSummary, status: 'idle', planSteps: [], createdAt: now, updatedAt: now,
       });

@@ -208,6 +208,13 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX dag_running_sessions ON dag_node_runs(session_id) WHERE status = 'running';`);
     },
   },
+  {
+    version: 5,
+    name: 'session_title_ownership',
+    up(db) {
+      ensureColumn(db, 'sessions', 'title_owner', 'TEXT');
+    },
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync, steps: readonly Migration[] = migrations): void {

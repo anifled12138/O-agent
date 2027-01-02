@@ -97,7 +97,7 @@ export function registerSessionSteps(app: Hono, ctx: ServerRouteContext): void {
         : s,
     );
     session.updatedAt = new Date().toISOString();
-    ctx.store.saveSession(session);
+    ctx.store.updateSessionPlanSteps(session.id, session.planSteps);
 
     return c.json({
       ok: true,
@@ -240,12 +240,11 @@ export function registerSessionSteps(app: Hono, ctx: ServerRouteContext): void {
 
         session.planSteps = prepared.updatedSteps.map((s, i) => ({ ...s, dependsOn: session.planSteps[i].dependsOn }));
         session.updatedAt = new Date().toISOString();
-        ctx.store.saveSession(session);
+        ctx.store.updateSessionPlanSteps(session.id, session.planSteps);
       } else {
         Object.assign(session, ctx.store.getSession(session.id)!);
       }
       release();
-
 
       try {
         ctx.runManager.startRun(session.id, async ({ signal, emit, runId }) => {

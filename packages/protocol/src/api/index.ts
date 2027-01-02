@@ -10,3 +10,4 @@ export * from './client-extensions.js';
 export * from './plugin-lifecycle.js';
 export * from './plugin-registry.js';
 export * from './ops.js';
+export * from './workbench.js';

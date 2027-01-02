@@ -16,5 +16,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@noble/hashes": "^1.8.2"
   }
 }

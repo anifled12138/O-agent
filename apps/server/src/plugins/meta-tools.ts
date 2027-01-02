@@ -392,7 +392,6 @@ function buildAskUserContract(): CapabilityContract {
   });
 }
 
-
 const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor, signal }, args) => {
   type StepInput = Pick<PlanStep, 'id'> & Partial<Pick<PlanStep,
     'title' | 'goal' | 'status' | 'dependsOn' | 'summary' | 'failureReason'>>;
@@ -467,10 +466,8 @@ const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor
     if (!current || JSON.stringify(current.planSteps) !== JSON.stringify(previous))
       throw new Error('计划已发生变化，请读取最新计划后再更新');
     if (checkpoint) store.saveCheckpoint(checkpoint);
-    const next = { ...current, planSteps: nextSteps, updatedAt: stepNow };
     // Keep the store's lease checks when a DAG owns persisted node state.
-    if (store.dag.listDagNodes(session.id).length) store.saveRunSession(next);
-    else store.saveSession(next);
+    store.updateSessionPlanSteps(session.id, nextSteps, true);
     const verified = store.getSession(session.id);
     if (!verified || JSON.stringify(verified.planSteps) !== JSON.stringify(nextSteps) ||
         (checkpoint && store.getCheckpoint(checkpoint.id)?.workspaceTreeHash !== checkpoint.workspaceTreeHash)) {

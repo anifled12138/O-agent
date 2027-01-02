@@ -28,7 +28,7 @@ function prefix(memory: MemoryStore, ctx: MemoryContext) {
 
 function session(store: HarnessStore, workspaceDir: string, id: string) {
   const now = new Date().toISOString();
-  store.saveSession({
+  store.createSession({
     id, title: id, workspaceDir, providerId: null, model: null, executionNodeId: 'local',
     permissionProfile: DEFAULT_PERMISSION_PROFILE, status: 'idle', planSteps: [], createdAt: now, updatedAt: now,
   });

@@ -39,7 +39,7 @@ export function registerResources(ctx: ServerRouteContext, notify: (message: str
       const result = store.withSessionWrite(() => {
         const current = store.getSession(session.id);
         if (!current || current.title !== input.expected) throw new CapabilityError('会话标题已被修改', 409);
-        store.saveSession({ ...current, title, updatedAt: new Date().toISOString() });
+        store.updateSessionTitle(current.id, title);
         if (store.getSession(session.id)?.title !== title) throw new CapabilityError('标题回读失败', 422);
         return { title };
       });

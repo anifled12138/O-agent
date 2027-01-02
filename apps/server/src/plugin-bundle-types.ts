@@ -1,7 +1,6 @@
 import type { CapabilityContract, ClientExtensionManifestSpec, PermissionManifest, PluginSettingFieldSchema, PluginUiPanelSpec } from '@harness/protocol';
-import type { PluginLifecycleState } from '@harness/kernel';
-import type { StoredCustomTool } from './store.js';
 import type { WorkspacePresetScript } from './plugins/trace-crystallizer.js';
+import type { StoredCustomTool } from './store.js';
 
 export interface PluginBundleToolSpec {
   name: string;
@@ -42,26 +41,7 @@ export interface PortablePluginBundlePackage {
   files: Record<string, string>;
 }
 
-export interface LoadedPluginBundleView {
-  id: string;
-  name: string;
-  version: string;
-  apiVersion: 1 | 2;
-  engineVersion?: string;
-  description: string;
-  author?: string;
-  sourceDir: string;
-  requires: string[];
-  enabled: boolean;
-  lifecycleState: PluginLifecycleState;
-  tools: string[];
-  skills: Array<{ name: string; content: string; relPath: string }>;
-  presets: WorkspacePresetScript[];
-  client?: ClientExtensionManifestSpec;
-  uiPanels: PluginUiPanelSpec[];
-  settingsSchema: PluginSettingFieldSchema[];
-  error?: string;
-}
+export type { LoadedPluginBundleView } from '@harness/protocol';
 
 export type PluginBundleChangeEvent = {
   kind: 'loaded' | 'toggled' | 'deleted' | 'upgraded' | 'rolled_back';

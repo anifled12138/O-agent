@@ -61,8 +61,8 @@ it('rejects unknown sources and invalid titles without writing', async () => {
 
 it('rolls back the insert if the stored summary differs', async () => {
   const { app, store } = server;
-  const save = store.saveSession.bind(store);
-  vi.spyOn(store, 'saveSession').mockImplementation(session => save({ ...session, compactedSummary: 'corrupt' }));
+  const save = store.createSession.bind(store);
+  vi.spyOn(store, 'createSession').mockImplementation(session => save({ ...session, compactedSummary: 'corrupt' }));
   const before = store.listSessions();
   expect((await app.request(path + '/handoff-fork', { method: 'POST' })).status).toBe(500);
   expect(store.listSessions()).toEqual(before);

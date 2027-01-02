@@ -119,7 +119,7 @@ it('uses the persisted baseline after restart to rewind a second time', async ()
 it('rolls back history and files when the saved baseline fails readback', async () => {
   await checkpoint('first');
   const latest = await recordLatest();
-  vi.spyOn(server.store, 'saveSession').mockImplementationOnce(() => undefined);
+  vi.spyOn(server.store, 'updateSessionWorkspace').mockImplementationOnce(() => undefined);
   const response = await post('rewind', JSON.stringify({ messageId: 'msg-first' }));
   expect(response.status).toBe(500);
   expect(await response.json()).toMatchObject({ error: expect.stringContaining('基线回读不一致') });

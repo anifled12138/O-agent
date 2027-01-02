@@ -1,18 +1,12 @@
+import { IGNORED_DIRS, replaceWorkspaceFile, safeResolveReal } from '@harness/kernel';
+import type { WorkspaceManifest } from '@harness/protocol';
+import { computeDigest, sha256Hex } from '@harness/protocol';
+import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { availableParallelism, homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { availableParallelism } from 'node:os';
-import { randomUUID } from 'node:crypto';
-import { tmpdir, homedir } from 'node:os';
-import { computeDigest, sha256Hex } from '@harness/protocol';
-import { replaceWorkspaceFile, safeResolveReal, IGNORED_DIRS } from '@harness/kernel';
-
-export interface WorkspaceManifest {
-  files: Record<string, string>;
-  captureStatus: 'complete' | 'partial';
-  skipped: { path: string; reason: string }[];
-  workspaceTreeHash: string;
-}
+export type { WorkspaceManifest } from '@harness/protocol';
 
 export function manifestHash(files: Record<string, string>) {
   return computeDigest(files);

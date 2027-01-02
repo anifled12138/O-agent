@@ -1,4 +1,5 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 
 /**
  * Deterministic canonical JSON serialization with sorted object keys.
@@ -42,7 +43,7 @@ export function canonicalJSON(value: unknown): string {
 }
 
 export function sha256Hex(input: string | Uint8Array): string {
-  return createHash('sha256').update(input).digest('hex');
+  return bytesToHex(sha256(input));
 }
 
 export function computeDigest(value: unknown): string {
@@ -59,6 +60,7 @@ export function computePrefixHash(parentPrefixHash: string | null, eventPayload:
 
 export function newId(prefix: string): string {
   const ts = Date.now().toString(36);
-  const rand = randomBytes(5).toString('hex');
+  // Preserve the existing ID wire format: five random bytes encoded as ten hex digits.
+  const rand = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(5)));
   return `${prefix}_${ts}_${rand}`;
 }

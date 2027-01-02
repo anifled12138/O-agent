@@ -112,7 +112,7 @@ export function registerNodeRoutes(app: Hono, ctx: ServerRouteContext): void {
         status: 'idle', planSteps: [], createdAt: now, updatedAt: now,
       };
       ctx.store.withSessionWrite(() => {
-        ctx.store.saveSession(session);
+        ctx.store.createSession(session);
         for (const { role, content, createdAt } of bundle.messages) {
           if ((role !== 'user' && role !== 'assistant') || typeof content !== 'string')
             throw new Error('远程会话消息无效');
@@ -294,7 +294,7 @@ export function registerNodeRoutes(app: Hono, ctx: ServerRouteContext): void {
     const cloned = await ctx.importSessionBundle(bundle, '（已接管）');
     if (body.targetNodeId && body.targetNodeId !== ctx.config.runtimeId) {
       cloned.session.executionNodeId = body.targetNodeId;
-      ctx.store.saveSession(cloned.session);
+      ctx.store.updateSessionWorkspace(cloned.session.id, { executionNodeId: body.targetNodeId });
     }
     return c.json({
       ok: true,

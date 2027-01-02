@@ -94,7 +94,7 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
       createdAt: now,
       updatedAt: now,
     };
-    ctx.store.saveSession(session);
+    ctx.store.createSession(session);
     if (local && selected) rememberProject(ctx.store, session, wsDir);
     const saved = ctx.store.getSession(session.id);
     if (saved?.permissionProfile !== session.permissionProfile) return c.json({ error: '权限保存验证失败' }, 500);
@@ -194,11 +194,21 @@ export function registerSessionCrud(app: Hono, ctx: ServerRouteContext): void {
     }
     session.updatedAt = new Date().toISOString();
     const saved = ctx.store.withSessionWrite(() => {
-      ctx.store.saveSession(session, body.compressAt !== undefined);
+      ctx.store.updateSessionSettings(session.id, {
+        providerId: body.providerId, model: body.model,
+        permissionProfile: body.permissionProfile, compressAt: body.compressAt,
+      });
+      if (body.title?.trim()) ctx.store.updateSessionTitle(session.id, session.title);
+      if (body.workspaceDir?.trim() || body.executionNodeId?.trim()) {
+        ctx.store.updateSessionWorkspace(session.id, {
+          workspaceDir: session.workspaceDir,
+          executionNodeId: body.executionNodeId?.trim() ? session.executionNodeId : undefined,
+        });
+      }
       const verified = ctx.store.getSession(session.id);
       if (
         !verified ||
-        verified.permissionProfile !== session.permissionProfile ||
+        (body.permissionProfile !== undefined && verified.permissionProfile !== body.permissionProfile) ||
         (body.compressAt !== undefined && verified.compressAt !== body.compressAt)
       ) {
         throw new Error('会话设置回读不一致');

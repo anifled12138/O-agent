@@ -1,28 +1,30 @@
-import { BUNDLE_MANAGER_SERVICE, type PluginBundleManager } from '../plugin-bundle.js';
-import { realpathSync } from 'node:fs';
 import { manifestHash, recordStep, restoreWorkspaceSnapshot, type WorkspaceManifest } from '@harness/dag';
-import {
-  computeDigest,
-  newId,
-  type CapabilityContract,
-  type PermissionManifest,
-} from '@harness/protocol';
 import type { KernelPlugin, Microkernel, Scope } from '@harness/kernel';
+import type { BranchDetailView } from '@harness/protocol';
 import {
-  auditCapabilitySource,
-  HostResourceBroker,
-  runBrokeredCapability,
-  runPureFragment,
+    computeDigest,
+    newId,
+    type CapabilityContract,
+    type PermissionManifest,
+} from '@harness/protocol';
+import {
+    auditCapabilitySource,
+    HostResourceBroker,
+    runBrokeredCapability,
+    runPureFragment,
 } from '@harness/sandbox';
-import type { ChatSession, HarnessStore } from '../store.js';
-import type {
-  ExplorationBranch,
-  StagedBranchAutomation,
-  StagedBranchNote,
-  StagedBranchTool,
-} from '../store-evolution.js';
-import { DEFAULT_L1_PERMS, DEFAULT_L3_PERMS, type ToolWorkshopManager } from '../tool-manager.js';
+import { realpathSync } from 'node:fs';
+import { BUNDLE_MANAGER_SERVICE, type PluginBundleManager } from '../plugin-bundle.js';
 import { parseCronExpression, type CronScheduler } from '../scheduler.js';
+import type {
+    ExplorationBranch,
+    StagedBranchAutomation,
+    StagedBranchNote,
+    StagedBranchTool,
+} from '../store-evolution.js';
+import type { ChatSession, HarnessStore } from '../store.js';
+import { DEFAULT_L1_PERMS, DEFAULT_L3_PERMS, type ToolWorkshopManager } from '../tool-manager.js';
+export type { BranchDetailView } from '@harness/protocol';
 
 type History = ReturnType<HarnessStore['workspace']['history']>;
 type Checkpoints = ReturnType<HarnessStore['evolution']['branchCheckpoints']>;
@@ -64,13 +66,6 @@ function abortTarget(current: WorkspaceManifest, rows: History) {
     }
   }
   return { ...current, files, workspaceTreeHash: manifestHash(files) };
-}
-
-export interface BranchDetailView extends ExplorationBranch {
-  recoveryIssue?: string;
-  stagedTools: StagedBranchTool[];
-  stagedAutomations: StagedBranchAutomation[];
-  stagedNotes: StagedBranchNote[];
 }
 
 /**
@@ -320,9 +315,10 @@ export class BranchStagingManager {
         this.store.evolution.markRewound(branchId, later);
         current.planSteps = current.planSteps.map(step => step.checkpointId && later.includes(step.checkpointId)
           ? { ...step, status: 'invalidated', checkpointId: undefined, summary: undefined } : step);
+        this.store.updateSessionPlanSteps(current.id, current.planSteps);
         current.lastWorkspaceManifest = previous.target;
         current.updatedAt = new Date().toISOString();
-        this.store.saveSession(current);
+        this.store.updateSessionWorkspace(current.id, { lastWorkspaceManifest: current.lastWorkspaceManifest });
         const readBack = this.store.getSession(sessionId);
         if (readBack?.activeBranchId !== branchId || readBack.lastWorkspaceManifest?.workspaceTreeHash !== result.actualTreeHash ||
             ws.history(sessionId).at(-1)?.after?.workspaceTreeHash !== result.actualTreeHash) {
@@ -377,7 +373,8 @@ export class BranchStagingManager {
       session.activeBranchId = branch.id;
       session.lastWorkspaceManifest = baseManifest;
       session.updatedAt = now;
-      this.store.saveSession(session);
+      this.store.updateSessionBranch(session.id, session.activeBranchId ?? null);
+      this.store.updateSessionWorkspace(session.id, { lastWorkspaceManifest: session.lastWorkspaceManifest });
     });
     this.ensureBranchScope(branch.id);
 
@@ -659,9 +656,10 @@ export class BranchStagingManager {
         session.activeBranchId = null;
         if (postManifest.captureStatus === 'complete') {
           session.lastWorkspaceManifest = postManifest;
+          this.store.updateSessionWorkspace(session.id, { lastWorkspaceManifest: postManifest });
         }
         session.updatedAt = now;
-        this.store.saveSession(session);
+        this.store.updateSessionBranch(session.id, session.activeBranchId ?? null);
 
         return {
           branch,
@@ -796,10 +794,11 @@ export class BranchStagingManager {
       const current = this.store.getSession(sessionId);
       if (!current || current.activeBranchId !== branchId || current.workspaceDir !== root ||
           current.executionNodeId !== this.kernel.runtimeId) throw new Error('撤销期间会话或工作区已变化');
+      this.store.updateSessionBranch(current.id, null);
       current.activeBranchId = null;
       current.lastWorkspaceManifest = target;
       current.updatedAt = now;
-      this.store.saveSession(current);
+      this.store.updateSessionWorkspace(current.id, { lastWorkspaceManifest: current.lastWorkspaceManifest });
 
       return {
         branch,

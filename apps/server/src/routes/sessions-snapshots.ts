@@ -102,7 +102,7 @@ export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): vo
         session.lastWorkspaceManifest = postSnap.manifest;
         session.updatedAt = new Date().toISOString();
         ctx.store.withSessionWrite(() => {
-          ctx.store.saveSession(session);
+          ctx.store.updateSessionWorkspace(session.id, { lastWorkspaceManifest: session.lastWorkspaceManifest });
           if (ctx.store.getSession(id)?.lastWorkspaceManifest?.workspaceTreeHash !== postSnap.manifest.workspaceTreeHash)
             throw new Error('所选文件已回滚，但工作区基线回读不一致');
         });
@@ -174,7 +174,7 @@ export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): vo
       updatedAt: now,
     };
     const saved = ctx.store.withSessionWrite(() => {
-      ctx.store.saveSession(forked);
+      ctx.store.createSession(forked);
       for (const m of copies) ctx.store.saveMessage(m);
       const verified = ctx.store.getSession(newSessionId);
       if (!verified || verified.messageCount !== copies.length || verified.compactedUpToMessageId !== cutoff?.id) {
@@ -250,11 +250,12 @@ export function registerSessionSnapshots(app: Hono, ctx: ServerRouteContext): vo
             if (kept.length !== idx || kept.some((m, i) => m.id !== messages[i].id))
               throw new Error('撤回后消息历史回读不一致');
             if (session.compactedUpToMessageId && !kept.some(m => m.id === session.compactedUpToMessageId)) {
+              ctx.store.clearCompaction(id);
               session.compactedSummary = undefined;
               session.compactedUpToMessageId = undefined;
             }
             session.updatedAt = new Date().toISOString();
-            ctx.store.saveSession(session);
+            ctx.store.updateSessionWorkspace(session.id, { lastWorkspaceManifest: session.lastWorkspaceManifest });
             const saved = ctx.store.getSession(id);
             if (!saved || saved.lastWorkspaceManifest?.workspaceTreeHash !== session.lastWorkspaceManifest?.workspaceTreeHash)
               throw new Error('撤回后工作区基线回读不一致');

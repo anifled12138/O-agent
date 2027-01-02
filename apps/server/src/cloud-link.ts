@@ -1,32 +1,19 @@
-import path from 'node:path';
+import { safeResolveReal, type Microkernel } from '@harness/kernel';
+import type { CloudLinkStatus, RuntimeNodeInfo, WsControlMessage } from '@harness/protocol';
 import { runConsumerAcceptanceChecks } from '@harness/runtime';
 import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import WebSocket from 'ws';
 import { browserPanel, browserRelay, type BrowserCommand } from './plugins/browser-relay.js';
 import { runRelayedAgent, type BrowserSessions } from './plugins/browser.js';
-import { promises as fs } from 'node:fs';
-import WebSocket from 'ws';
-import type { RuntimeNodeInfo, WsControlMessage } from '@harness/protocol';
-import { safeResolveReal, type Microkernel } from '@harness/kernel';
+export type { CloudLinkStatus } from '@harness/protocol';
 
 export interface CloudLinkConfig {
   enabled: boolean;
   cloudUrl: string;
   token: string;
   deviceName?: string;
-}
-
-export interface CloudLinkStatus {
-  enabled: boolean;
-  cloudUrl: string;
-  hasToken: boolean;
-  deviceName: string;
-  state: 'disconnected' | 'connecting' | 'connected' | 'error';
-  cloudNodeName?: string;
-  lastConnectedAt?: string;
-  lastDisconnectedAt?: string;
-  /** Retry attempts since the last configuration change, excluding the initial connection. */
-  reconnectCount: number;
-  lastError?: string;
 }
 
 const IGNORED_FS = new Set(['.git', 'node_modules', 'dist', '.cache']);

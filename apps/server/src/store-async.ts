@@ -1,38 +1,10 @@
 import { normalizeExitCode } from '@harness/kernel';
-import { defaultPreview, notificationBatch, taskNotification } from './task-notification.js';
-import type { DatabaseSync } from 'node:sqlite';
-import { SteeringError, type SteeringPatch, type InterruptInput } from '@harness/runtime';
+import type { AsyncTaskKind, AsyncTaskRecord, AsyncTaskStatus } from '@harness/protocol';
 import { newId, type SteeringMessage } from '@harness/protocol';
-
-export type AsyncTaskKind = 'command' | 'subagent' | 'timer';
-export type AsyncTaskStatus = 'running' | 'completed' | 'failed' | 'killed' | 'interrupted';
-
-export interface AsyncTaskRecord {
-  id: string;
-  sessionId: string;
-  branchId?: string | null;
-  kind: AsyncTaskKind;
-  title: string;
-  command?: string;
-  role?: string;
-  prompt?: string;
-  isDaemon: boolean;
-  status: AsyncTaskStatus;
-  pid?: number;
-  sandboxBackend?: 'host' | 'bwrap';
-  cwd?: string;
-  exitCode?: number;
-  logRelPath?: string;
-  resultSummary?: string;
-  error?: string;
-  notificationTimeoutSec?: number;
-  wakePolicy?: 'wake' | 'notify' | 'failure';
-  ownerRuntimeId: string;
-  ownerPid: number;
-  createdAt: string;
-  updatedAt: string;
-  endedAt?: string;
-}
+import { SteeringError, type InterruptInput, type SteeringPatch } from '@harness/runtime';
+import type { DatabaseSync } from 'node:sqlite';
+import { defaultPreview, notificationBatch, taskNotification } from './task-notification.js';
+export type { AsyncTaskKind, AsyncTaskRecord, AsyncTaskStatus } from '@harness/protocol';
 
 export type InboxEventKind =
   | 'steer'
@@ -455,7 +427,6 @@ export class AsyncTaskStore {
     return this.db.prepare("SELECT DISTINCT session_id FROM session_inbox WHERE delivered_at IS NULL AND kind <> 'steer'")
       .all().map(row => String(row.session_id));
   }
-
 
   deleteSessionData(sessionId: string): void {
     this.db.prepare('DELETE FROM session_inbox WHERE session_id = ?').run(sessionId);

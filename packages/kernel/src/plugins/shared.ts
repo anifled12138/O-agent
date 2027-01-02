@@ -1,8 +1,9 @@
+import type { DiffLine, StructuredDiff } from '@harness/protocol';
+import { computeDigest, sha256Hex, type CapabilityContract } from '@harness/protocol';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, promises as fs } from 'node:fs';
-import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
-import { computeDigest, sha256Hex, type CapabilityContract } from '@harness/protocol';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { CapabilityExecutionContext } from '../microkernel.js';
 
 // Mirrors the runtime's toolInlineChars() fallback when invoked without model metadata.
@@ -299,20 +300,9 @@ export function makeCoreContract(params: {
   return { ...base, digest: computeDigest({ id: params.id, name: params.name, version: base.version }) };
 }
 
-export interface DiffLine {
-  type: 'context' | 'add' | 'remove';
-  oldLine?: number;
-  newLine?: number;
-  text: string;
-}
+export type { DiffLine } from '@harness/protocol';
 
-export interface StructuredDiff {
-  path: string;
-  added: number;
-  removed: number;
-  truncated: boolean;
-  lines: DiffLine[];
-}
+export type { StructuredDiff } from '@harness/protocol';
 
 /**
  * Lightweight, zero-dependency line diff generator (LCS for small/medium files, prefix/suffix fallback for huge files).

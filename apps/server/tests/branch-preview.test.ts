@@ -185,7 +185,7 @@ it('restores the previous distinct in-branch checkpoint, compensates failed publ
   })));
   expect(view.previousCheckpointId).toBe('first');
   expect((await post('checkpoints/earlier/restore', view.revision)).status).toBe(409);
-  vi.spyOn(server.store, 'saveSession').mockImplementationOnce(() => { throw new Error('write failed'); });
+  vi.spyOn(server.store, 'updateSessionPlanSteps').mockImplementationOnce(() => { throw new Error('write failed'); });
   expect((await post('checkpoints/first/restore', view.revision)).status).toBe(409);
   expect(await fs.readFile(file('main.txt'), 'utf8')).toBe('mistake');
   expect(server.store.workspace.history(id).at(-1)?.state).toBe('recorded');

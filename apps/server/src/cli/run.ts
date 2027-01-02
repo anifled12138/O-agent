@@ -60,7 +60,7 @@ export async function openSession(app: CliApp, args: Args, title: string) {
   await mkdir(workspaceDir, { recursive: true });
   if (!prior || prior.providerId !== session.providerId || prior.model !== session.model) {
     app.store.withSessionWrite(() => {
-      app.store.saveSession(session);
+      app.store.createSession(session);
       const saved = app.store.getSession(session.id);
       if (!saved || saved.workspaceDir !== session.workspaceDir || saved.providerId !== session.providerId ||
           saved.model !== session.model) throw Error('Session readback failed');

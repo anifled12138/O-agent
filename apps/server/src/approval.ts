@@ -1,10 +1,12 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
-import path from 'node:path';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import type { PendingApproval } from '@harness/protocol';
 import {
-  DEFAULT_PERMISSION_PROFILE, isPermissionProfile, newId,
-  type ApprovalPolicyOptions, type CapabilityContract, type PermissionProfile,
+    DEFAULT_PERMISSION_PROFILE, isPermissionProfile, newId,
+    type ApprovalPolicyOptions, type CapabilityContract, type PermissionProfile,
 } from '@harness/protocol';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import path from 'node:path';
+export type { PendingApproval } from '@harness/protocol';
 
 export type { PermissionProfile };
 
@@ -31,16 +33,6 @@ export function normalizePermissionProfile(raw: unknown): PermissionProfile {
 }
 
 export type ApprovalDecision = 'allow' | 'allow_auto' | 'allow_tool' | 'deny';
-
-export interface PendingApproval {
-  id: string;
-  sessionId: string;
-  toolCallId: string;
-  toolName: string;
-  args: Record<string, unknown>;
-  reason: string;
-  createdAt: string;
-}
 
 // Compatibility for callers without a mounted contract. A supplied effect always wins.
 const legacyEffects: Readonly<Record<string, CapabilityContract['effectClass']>> = {

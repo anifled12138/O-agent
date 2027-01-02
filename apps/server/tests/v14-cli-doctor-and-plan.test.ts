@@ -92,7 +92,7 @@ it('persists plan defaults and partial edits, preserving checkpoints and rejecti
     await update([{ id: 'a', title: 'Build' }, { id: 'b', title: 'Test', goal: 'Verify', dependsOn: ['a'] }]);
     expect(read().map(step => step.status)).toEqual(['pending', 'pending']);
     const checkpoint = vi.spyOn(store, 'saveCheckpoint');
-    const save = vi.spyOn(store, 'saveSession').mockImplementationOnce(() => { throw Error('write failed'); });
+    const save = vi.spyOn(store, 'updateSessionPlanSteps').mockImplementationOnce(() => { throw Error('write failed'); });
     try {
       await expect(update([{ id: 'b', status: 'done' }])).rejects.toThrow('write failed');
       expect(store.getCheckpoint(checkpoint.mock.calls[0][0].id)).toBeFalsy();

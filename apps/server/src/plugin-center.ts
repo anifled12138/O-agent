@@ -1,77 +1,56 @@
-import { webFetchPortableSource } from './plugins/portable-web-fetch.js';
-import { contextCompactorPlugin } from './plugins/context-compactor.js';
-import { runtimeEnginePlugins, runtimeRegistry } from './plugins/runtime-engines.js';
-import { bootstrapPlugin, interactionPlugin, planPlugin, subagentsPlugin, uiArtifactsPlugin, uiArtifactsPortableSource } from './plugins/meta-tools.js';
-import type { VisionModels } from './plugins/vision-model.js';
+import {
+    createTerminalPlugin,
+    createWebFetchPlugin,
+    createWebSearchPlugin,
+    createWorkspaceFsPlugin,
+    createWorkspaceSearchPlugin,
+    DEEPSEEK_FETCH_URL,
+    DEEPSEEK_SEARCH_URL,
+    detectBwrapAvailable,
+    EXA_SEARCH_URL,
+    executeWebFetch,
+    executeWebSearch,
+    TAVILY_SEARCH_URL,
+    type KernelPlugin,
+    type Microkernel,
+    type TerminalSandboxConfig,
+    type TerminalSandboxMode,
+    type WebFetchConfig,
+    type WebFetchMode,
+    type WebSearchConfig,
+    type WebSearchProviderKind,
+} from '@harness/kernel';
+import type { SubstratePluginInfo, TerminalPublicSettings, WebFetchPublicSettings, WebSearchPublicSettings } from '@harness/protocol';
+import type { SecretVault } from '@harness/provider';
+import { createProgressAdvisor, type RuntimeHookRegistry } from '@harness/runtime';
 import type { ApprovalBroker } from './approval.js';
 import type { InteractionBroker } from './interaction.js';
 import type { PluginBundleManager } from './plugin-bundle.js';
-import { browserPlugin } from './plugins/browser.js';
-import { visionBridgePlugin } from './plugins/vision-bridge.js';
+import type { PortablePluginSource } from './plugin-registry/portable-source.js';
 import {
-  createTerminalPlugin,
-  createWebFetchPlugin,
-  executeWebFetch,
-  createWebSearchPlugin,
-  createWorkspaceFsPlugin,
-  createWorkspaceSearchPlugin,
-  DEEPSEEK_FETCH_URL,
-  DEEPSEEK_SEARCH_URL,
-  detectBwrapAvailable,
-  EXA_SEARCH_URL,
-  executeWebSearch,
-  TAVILY_SEARCH_URL,
-  type KernelPlugin,
-  type Microkernel,
-  type TerminalSandboxConfig,
-  type TerminalSandboxMode,
-  type WebFetchConfig,
-  type WebFetchMode,
-  type WebSearchConfig,
-  type WebSearchProviderKind,
-} from '@harness/kernel';
-import type { SecretVault } from '@harness/provider';
-import { createProgressAdvisor, type RuntimeHookRegistry } from '@harness/runtime';
-import type { HarnessStore } from './store.js';
-import { createWorkspaceAttributionPlugin } from './plugins/workspace-attribution.js';
-import { createBranchStagingPlugin, type BranchStagingManager } from './plugins/branch-staging.js';
-import { wikiPlugin } from './plugins/domain-wiki.js';
-import { recoveryPlugin } from './plugins/recovery-planner.js';
-import { createFailureImmunityPlugin } from './plugins/failure-immunity.js';
-import { createAsyncTasksPlugin, type AsyncTaskCoordinator } from './plugins/async-tasks.js';
-import { createTraceCrystallizerPlugin, type TraceCrystallizerManager } from './plugins/trace-crystallizer.js';
-import {
-  createAcceptanceContractPlugin,
-  type AcceptanceContractManager,
+    createAcceptanceContractPlugin,
+    type AcceptanceContractManager,
 } from './plugins/acceptance-contract.js';
+import { createAsyncTasksPlugin, type AsyncTaskCoordinator } from './plugins/async-tasks.js';
+import { createBranchStagingPlugin, type BranchStagingManager } from './plugins/branch-staging.js';
+import { browserPlugin } from './plugins/browser.js';
+import { contextCompactorPlugin } from './plugins/context-compactor.js';
+import { wikiPlugin } from './plugins/domain-wiki.js';
 import { TRACK_PLUGIN_REGISTRARS } from './plugins/extensions/index.js';
 import { withDeferredTools } from './plugins/extensions/track2-code-intel.js';
-import { createToolSearchPlugin } from './plugins/tool-search.js';
-import type { PortablePluginSource } from './plugin-registry/portable-source.js';
 import { satisfiesVersion } from './plugins/extensions/track9-plugin-lifecycle.js';
-
-export interface WebSearchPublicSettings {
-  provider: WebSearchProviderKind;
-  baseUrl: string;
-  configured: boolean;
-  hasDedicatedKey: boolean;
-  usingSharedDeepSeekKey: boolean;
-  keyHint?: string;
-}
-
-export interface WebFetchPublicSettings {
-  mode: WebFetchMode;
-  deepseekAvailable: boolean;
-  deepseekBaseUrl: string;
-}
-
-export interface TerminalPublicSettings {
-  sandboxMode: TerminalSandboxMode;
-  networkIsolated: boolean;
-  failClosed: boolean;
-  bwrapAvailable: boolean;
-  platform: string;
-}
+import { createFailureImmunityPlugin } from './plugins/failure-immunity.js';
+import { bootstrapPlugin, interactionPlugin, planPlugin, subagentsPlugin, uiArtifactsPlugin, uiArtifactsPortableSource } from './plugins/meta-tools.js';
+import { webFetchPortableSource } from './plugins/portable-web-fetch.js';
+import { recoveryPlugin } from './plugins/recovery-planner.js';
+import { runtimeEnginePlugins, runtimeRegistry } from './plugins/runtime-engines.js';
+import { createToolSearchPlugin } from './plugins/tool-search.js';
+import { createTraceCrystallizerPlugin, type TraceCrystallizerManager } from './plugins/trace-crystallizer.js';
+import { visionBridgePlugin } from './plugins/vision-bridge.js';
+import type { VisionModels } from './plugins/vision-model.js';
+import { createWorkspaceAttributionPlugin } from './plugins/workspace-attribution.js';
+import type { HarnessStore } from './store.js';
+export type { SubstratePluginInfo, TerminalPublicSettings, WebFetchPublicSettings, WebSearchPublicSettings } from '@harness/protocol';
 
 interface StoredWebSearchConfig {
   provider: WebSearchProviderKind;
@@ -82,26 +61,6 @@ interface StoredWebSearchConfig {
 interface StoredWebFetchConfig {
   mode: WebFetchMode;
   deepseekBaseUrl?: string;
-}
-
-export interface SubstratePluginInfo {
-  origin: 'system';
-  version: string;
-  id: string;
-  name: string;
-  description: string;
-  category: 'workspace' | 'terminal' | 'web' | 'interaction' | 'runtime';
-  enabled: boolean;
-  lifecycleState?: 'mounted' | 'suspended' | 'unmounted';
-  requires?: string[];
-  replaceable: true;
-  tools: string[];
-  configurable?: boolean;
-  requiresConfig?: boolean;
-  configured?: boolean;
-  webSearchSettings?: WebSearchPublicSettings;
-  webFetchSettings?: WebFetchPublicSettings;
-  terminalSettings?: TerminalPublicSettings;
 }
 
 export interface RegisteredPluginSpec {

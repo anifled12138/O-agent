@@ -28,8 +28,8 @@ import type { AsyncTaskCoordinator } from './plugins/async-tasks.js';
 import type { BrowserSessions } from './plugins/browser.js';
 import { browserCheckId } from './plugins/acceptance-contract.js';
 
-export { registerPromptContributor, hydrateMessageForModel, type PromptContributor } from './agent-runner-prompt.js';
 export type { AgentTurnOutput, StreamEvent } from './agent-runner-events.js';
+export { hydrateMessageForModel, registerPromptContributor, type PromptContributor } from './agent-runner-prompt.js';
 export { runIsolatedSubagentTurn, type CustomSubagentDispatcher } from './plugins/meta-tools.js';
 
 export interface AgentTurnParams {
@@ -467,6 +467,7 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
       try {
         const postSnap = await captureWorkspaceSnapshot(session.workspaceDir);
         if (postSnap.captureStatus === 'complete') {
+          store.updateSessionWorkspace(session.id, { lastWorkspaceManifest: postSnap.manifest });
           session.lastWorkspaceManifest = postSnap.manifest;
         } else reportDegraded('工作区结束快照不完整', postSnap.captureStatus);
       } catch (error) {

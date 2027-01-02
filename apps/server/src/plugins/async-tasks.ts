@@ -291,11 +291,11 @@ export class AsyncTaskCoordinator implements AsyncCommandAdoptionPort {
     if (hasPending && sess.status === 'idle') {
       sess.status = 'waiting_async';
       sess.updatedAt = new Date().toISOString();
-      this.store.saveSession(sess);
+      this.store.updateSessionStatus(sess.id, sess.status);
     } else if (!hasPending && sess.status === 'waiting_async') {
       sess.status = 'idle';
       sess.updatedAt = new Date().toISOString();
-      this.store.saveSession(sess);
+      this.store.updateSessionStatus(sess.id, sess.status);
     }
   }
 

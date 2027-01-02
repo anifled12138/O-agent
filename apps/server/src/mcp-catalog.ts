@@ -1,14 +1,9 @@
-import { computeDigest, type CapabilityContract, type JsonSchema, type McpPromptView, type McpResourceView } from '@harness/protocol';
 import type { CapabilityHandler, Microkernel, Scope } from '@harness/kernel';
+import type { McpDiscoveredTool } from '@harness/protocol';
+import { computeDigest, type CapabilityContract, type JsonSchema, type McpPromptView, type McpResourceView } from '@harness/protocol';
 import type { StoredMcpServer } from './mcp-config.js';
 import type { McpRpcClient } from './mcp-transports.js';
-
-export interface McpDiscoveredTool {
-  name: string;
-  registeredName: string;
-  description: string;
-  inputSchema: JsonSchema;
-}
+export type { McpDiscoveredTool } from '@harness/protocol';
 
 async function pages<T>(client: McpRpcClient, key: 'resources' | 'prompts' | 'tools') {
   const rows: T[] = [];

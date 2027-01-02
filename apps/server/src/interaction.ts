@@ -1,14 +1,6 @@
+import type { PendingQuestion } from '@harness/protocol';
 import { newId } from '@harness/protocol';
-
-export interface PendingQuestion {
-  id: string;
-  sessionId: string;
-  toolCallId: string;
-  question: string;
-  options: string[];
-  allowCustom: boolean;
-  createdAt: string;
-}
+export type { PendingQuestion } from '@harness/protocol';
 
 interface PendingEntry {
   question: PendingQuestion;

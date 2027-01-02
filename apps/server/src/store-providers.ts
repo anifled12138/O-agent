@@ -1,9 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { ProviderItem } from '@harness/protocol';
 import { computeDigest } from '@harness/protocol';
 import {
-  constrain, inferModelDefaults,
-  type ModelLimits, type ModelOption, type ProviderConfig, type SecretVault,
+    constrain, inferModelDefaults,
+    type ModelLimits, type ModelOption, type ProviderConfig, type SecretVault,
 } from '@harness/provider';
+import type { DatabaseSync } from 'node:sqlite';
 
 export type ProviderInput = ProviderConfig & {
   models?: ModelOption[];
@@ -11,12 +12,7 @@ export type ProviderInput = ProviderConfig & {
   availableModels?: string[];
 };
 
-export interface StoredProvider extends ProviderConfig {
-  models: ModelOption[];
-  enabledModels: string[];
-  availableModels: string[];
-  hasApiKey: boolean;
-  isDefault: boolean;
+export interface StoredProvider extends ProviderConfig, ProviderItem {
   encryptedApiKey?: string;
 }
 

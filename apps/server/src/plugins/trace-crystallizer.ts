@@ -1,36 +1,26 @@
-import { learningAllowed } from '@harness/wiki';
-import { promises as fs, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
+import { safeResolveReal, type KernelPlugin, type Microkernel } from '@harness/kernel';
+import type { WorkspacePresetScript } from '@harness/protocol';
 import {
-  computeDigest,
-  newId,
-  sha256Hex,
-  type CapabilityContract,
-  type JsonSchema,
+    computeDigest,
+    newId,
+    sha256Hex,
+    type CapabilityContract,
+    type JsonSchema,
 } from '@harness/protocol';
+import { learningAllowed, redactMemory } from '@harness/wiki';
+import { existsSync, promises as fs, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import type { PluginBundleManager } from '../plugin-bundle.js';
-import { safeResolveReal, type Microkernel, type KernelPlugin } from '@harness/kernel';
-import type { HarnessStore } from '../store.js';
 import type {
-  CrystallizationCandidate,
-  CrystallizationForm,
-  CrystallizationRoiBreakdown,
+    CrystallizationCandidate,
+    CrystallizationForm,
+    CrystallizationRoiBreakdown,
 } from '../store-evolution.js';
-import { computeWorkspaceHash, resolveProjectIdentity } from './project-identity.js';
-import { redactMemory } from '@harness/wiki';
+import type { HarnessStore } from '../store.js';
 import type { AsyncTaskCoordinator } from './async-tasks.js';
+import { computeWorkspaceHash, resolveProjectIdentity } from './project-identity.js';
 
-export interface WorkspacePresetScript {
-  name: string;
-  description: string;
-  command: string;
-  cwd?: string;
-  sourceRevision?: string;
-  category?: 'verify' | 'build' | 'package' | 'test' | 'custom';
-  async?: boolean;
-  waitMsBeforeAsync?: number;
-  isDaemon?: boolean;
-}
+export type { WorkspacePresetScript } from '@harness/protocol';
 
 const PRESETS_REL_PATH = '.o-agent/presets.json';
 

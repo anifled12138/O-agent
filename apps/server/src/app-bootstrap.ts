@@ -146,7 +146,7 @@ export abstract class ServerBootstrap {
           createdAt: now,
           updatedAt: now,
         };
-        this.store.saveSession(session);
+        this.store.createSession(session);
       }
       const modelClient = this.resolveModelClient(session.providerId, session.model);
       let finalReply = '';

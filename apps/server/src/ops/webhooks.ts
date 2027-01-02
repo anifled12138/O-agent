@@ -308,7 +308,7 @@ export class TriggerService {
         session = { id: newId('sess'), title: '[触发] ' + view.name, workspaceDir: view.workspaceDir!,
           providerId: provider?.id ?? null, model: provider?.model ?? null, permissionProfile: 'ask_every_time',
           executionNodeId: config.runtimeId, status: 'idle', planSteps: [], createdAt: now, updatedAt: now };
-        store.saveSession(session);
+        store.createSession(session);
       }
       if (!session || session.executionNodeId !== config.runtimeId || !view.workspaceDir ||
           !sameWorkspaceDir(session.workspaceDir, view.workspaceDir))
