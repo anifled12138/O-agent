@@ -69,7 +69,7 @@ export function CheckpointFileUndoPopover({ sessionId, checkpointId, onClose, on
     }} className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 text-xs p-3 space-y-2">
       <div className="flex items-center justify-between">
         <strong className="font-medium">按文件撤回</strong>
-        <button ref={closeButton} autoFocus type="button" aria-label="关闭按文件撤回" onClick={onClose}
+        <button data-oa-tip="" ref={closeButton} autoFocus type="button" aria-label="关闭按文件撤回" onClick={onClose}
           className="rounded-md p-1 hover:bg-zinc-100 dark:hover:bg-zinc-800"><X size={16} /></button>
       </div>
       {error && <div role="alert" className="break-all">

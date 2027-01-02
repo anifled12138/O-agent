@@ -226,7 +226,7 @@ export function DiffReviewPane({
               void loadWorkspaceFiles();
             }}
             className="p-1 rounded-md text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100"
-            title="刷新"
+            aria-label="刷新" data-oa-tip=""
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
@@ -278,7 +278,7 @@ export function DiffReviewPane({
                         type="button"
                         onClick={() => stepDiffFile(-1)}
                         className="p-0.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
-                        title="上一个变更文件"
+                        aria-label="上一个变更文件" data-oa-tip=""
                       >
                         <ChevronLeft className="w-3.5 h-3.5" />
                       </button>
@@ -289,7 +289,7 @@ export function DiffReviewPane({
                         type="button"
                         onClick={() => stepDiffFile(1)}
                         className="p-0.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
-                        title="下一个变更文件"
+                        aria-label="下一个变更文件" data-oa-tip=""
                       >
                         <ChevronRight className="w-3.5 h-3.5" />
                       </button>
@@ -305,7 +305,7 @@ export function DiffReviewPane({
                       });
                     }}
                     className="p-1 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                    title="复制文件路径"
+                    aria-label="复制文件路径" data-oa-tip=""
                   >
                     {copiedPath ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
                   </button>
@@ -316,7 +316,7 @@ export function DiffReviewPane({
                       void openFile(selectedDiffPath);
                     }}
                     className="p-1 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                    title="在工作区文件中查看完整内容"
+                    aria-label="在工作区文件中查看完整内容" data-oa-tip=""
                   >
                     <FileText className="w-3 h-3" />
                   </button>

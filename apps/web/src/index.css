@@ -44,11 +44,44 @@ html.dark {
 }
 
 /* Reserve the same space for the conversation rail in history and composer. */
+html body [data-role="user"] .oa-user-bubble {
+  border-radius: 18px 5px 18px 18px !important;
+}
 .oa-chat-gutter {
   @apply px-4 md:pl-11;
 }
+.oa-chat-column {
+  /* Size against the pane after rail and scrollbar gutters. Keep the original
+     reading width on laptops, expand on desktops, cap long prose on ultrawide. */
+  max-width: clamp(48rem, 70%, 72rem);
+  margin-inline: auto;
+}
 .oa-chat-footer {
   margin-right: var(--oa-chat-scrollbar, 0px);
+}
+/* Keep the rails clear even when a wallpaper extension decorates panels. */
+html body .oa-chat-gutter.oa-chat-footer,
+html body .oa-chat-footer > .oa-chat-column:has([data-oa-region="composer"]) {
+  background: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+html body .oa-chat-footer [data-oa-region="composer"] {
+  box-shadow: none !important;
+}
+
+/* The history viewport clips the wallpaper card's shadow at the composer.
+   Fade the scrollport bottom edge on a single stable layer so folding
+   execution traces never triggers per-card compositor re-rasterization flashes. */
+html.oa-wp2-on .oa-chat-gutter .prose-chat {
+  box-shadow: none !important;
+}
+html.oa-wp2-on .oa-chat-scrollport {
+  mask-image: linear-gradient(to bottom, black calc(100% - 1.5rem), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 1.5rem), transparent 100%);
+}
+[data-oa-region="chat-message"] {
+  contain: layout style;
 }
 
 /* Clean Markdown Typography */
@@ -91,6 +124,13 @@ html.dark {
 }
 .oa-header-surface {
   background-color: var(--oa-bg-header);
+}
+/* Blur once on the drawer so the header shares its continuous wallpaper. */
+html:is(.oa-has-wallpaper, .oa-wp2-on) .oa-drawer-surface > :first-child {
+  background-color: transparent !important;
+}
+html.oa-wp2-on .oa-shell-root .oa-drawer-surface {
+  border-right: 0;
 }
 
 /* Custom frameless desktop titlebar drag regions */
@@ -141,4 +181,52 @@ html.oa-wp2-on .oa-shell-root :is(.oa-header-surface, .oa-sidebar-surface) {
 }
 html.dark.oa-wp2-on .oa-shell-root :is(.oa-header-surface, .oa-sidebar-surface) {
   background-color: rgb(17 18 23 / var(--oa-wp-side-a, 0.63)) !important;
+}
+
+/* Icon controls inherit the local color and retain explicit danger and selected states. */
+@layer components {
+  button[data-oa-tip] {
+    border-radius: .5rem;
+    transition: background-color 120ms, color 120ms, opacity 120ms, scale 120ms;
+  }
+  button[data-oa-tip]:enabled:hover { background-color: color-mix(in srgb, currentColor 9%, transparent); }
+  button[data-oa-tip]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  button[data-oa-tip]:enabled:active { scale: .95; }
+  button[data-oa-tip]:disabled { opacity: .5; cursor: not-allowed; }
+}
+
+.oa-icon-tip {
+  position: fixed;
+  z-index: 10000;
+  inset: 0 auto auto 0;
+  margin: 0;
+  border: 0;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--oa-fg-primary);
+  color: var(--oa-bg-app);
+  box-shadow: 0 2px 8px rgb(0 0 0 / .16);
+  width: max-content;
+  max-width: min(32ch, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 500;
+  opacity: 0;
+  transition: opacity 100ms, display 100ms allow-discrete, overlay 100ms allow-discrete;
+}
+.oa-icon-tip.is-open {
+  opacity: 1;
+  transition: transform 120ms ease-out, opacity 100ms;
+  @starting-style { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .oa-icon-tip, .oa-icon-tip.is-open, button[data-oa-tip] { transition: none; }
+  button[data-oa-tip]:enabled:active { scale: none; }
+}
+
+@media (hover: hover) and (min-width: 40rem) {
+  .group:not(:hover) .oa-hover-actions:not(:focus-within) { opacity: 0; }
 }

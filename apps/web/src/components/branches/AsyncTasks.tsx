@@ -86,7 +86,7 @@ export function AsyncTasks({
                       type="button"
                       onClick={() => void handleKillAsyncTask(t.id)}
                       className="p-1 rounded hover:bg-rose-100 dark:hover:bg-rose-950/40 text-zinc-400 hover:text-rose-600"
-                      title="终止该后台任务"
+                      aria-label="终止该后台任务" data-oa-tip=""
                     >
                       <Square className="w-2.5 h-2.5 fill-current" />
                     </button>

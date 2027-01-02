@@ -95,7 +95,7 @@ export function RightDrawer({
   const activeTitle = activePluginPanel?.title ?? currentBuiltin?.label ?? '文件变更';
 
   return (
-    <aside className="w-[380px] xl:w-[440px] max-w-full shrink-0 border-l border-zinc-200/90 dark:border-zinc-800/90 bg-[#fafafa] dark:bg-[#0e0e11] flex flex-col min-h-0">
+    <aside className="oa-sidebar-surface oa-drawer-surface w-[380px] xl:w-[440px] max-w-full shrink-0 border-l border-zinc-200/90 dark:border-zinc-800/90 flex flex-col min-h-0">
       {/* Single Clean Contextual Panel Header (No Duplicated Tab Bar) */}
       <div className="h-11 px-3 border-b border-zinc-200/80 dark:border-zinc-800/90 flex items-center justify-between gap-2 shrink-0 bg-white dark:bg-[#131317]">
         <div ref={switcherRef} className="relative min-w-0">
@@ -180,7 +180,7 @@ export function RightDrawer({
           )}
         </div>
 
-        <button
+        <button data-oa-tip=""
           type="button"
           onClick={onClose}
           aria-label="收起右侧工作台"

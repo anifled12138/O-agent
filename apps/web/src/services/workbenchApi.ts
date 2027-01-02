@@ -92,10 +92,6 @@ export interface SessionHandoff {
   nextAction?: string;
 }
 
-export function getSessionHandoff(sessionId: string) {
-  return apiFetch<{ handoff: SessionHandoff }>(`/api/v2/sessions/${encodeURIComponent(sessionId)}/handoff`);
-}
-
 export async function forkSessionWithHandoff(sessionId: string, title?: string) {
   const result = await apiFetch<{ ok: true; session: ChatSession; handoff: SessionHandoff }>(
     `/api/v2/sessions/${encodeURIComponent(sessionId)}/handoff-fork`,
@@ -278,7 +274,7 @@ export const agentsApi = {
   },
 };
 
-export type MemorySlot = 'user' | 'project' | 'daily';
+export type MemorySlot = 'soul' | 'user' | 'project' | 'daily';
 
 interface MarkdownFile {
   filePath: string;

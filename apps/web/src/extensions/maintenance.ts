@@ -112,7 +112,8 @@ export async function checkExtension(ext: ClientExtensionView, link: HTMLLinkEle
   let verified = false;
   try {
     await frame();
-    if (!valid()) return;
+    if (!current()) return;
+    if (!valid()) throw Error('扩展验收目标已变化，已撤销修复');
     if (!visible(node)) throw Error('扩展修复未通过可见性验收，已撤销');
     verified = true;
     try { localStorage.setItem(key, JSON.stringify({ signature, property })); } catch { /* Optional cache. */ }

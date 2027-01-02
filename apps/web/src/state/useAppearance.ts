@@ -24,6 +24,8 @@ export interface AppearanceStateResponse {
 }
 
 export interface AppearanceLibraryItem {
+  projectTitle?: string;
+  projectType?: 'scene' | 'video' | 'web';
   name: string;
   path: string;
   mediaKind: 'image' | 'video';

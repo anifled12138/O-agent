@@ -168,7 +168,7 @@ export function PluginSettingsForm({
                         setSecretDrafts((prev) => ({ ...prev, [field.key]: '' }));
                       }}
                       className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 border border-zinc-200 dark:border-zinc-700"
-                      title="清除已保存密钥"
+                      aria-label="清除已保存密钥" data-oa-tip=""
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>

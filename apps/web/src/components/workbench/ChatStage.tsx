@@ -1,8 +1,10 @@
 /// <reference types="vite/client" />
+import { isResumeAction, noticeText, splitNotice } from '../runNotice';
+import { steeringHistory, steeringStream } from '../steeringTimeline';
 import { MessageHistory } from './MessageHistory';
 import { ConversationRail } from './ConversationRail';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, Compass, KeyRound, Play, Sparkles } from 'lucide-react';
+import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { AlertTriangle, ChevronDown, ChevronRight, Compass, KeyRound, Play, Sparkles, X } from 'lucide-react';
 import type {
   ChatMessageItem,
   ChatSession,
@@ -125,7 +127,7 @@ export function ChatStage({
   onInputChange: (val: string) => void;
   attachments: MessageAttachment[];
   uploadingFiles: boolean;
-  onAddFiles: (files: File[]) => void;
+  onAddFiles: (files: File[], replaceId?: string) => Promise<boolean>;
   onRemoveAttachment: (id: string) => void;
   selectedProviderId: string;
   selectedModel: string;
@@ -270,8 +272,12 @@ export function ChatStage({
   useLayoutEffect(() => {
     const history = scrollRef.current!;
     const stage = stageRef.current!;
+    let lastWidth = -1;
     const syncWidth = () => {
-      stage.style.setProperty('--oa-chat-scrollbar', `${history.offsetWidth - history.clientWidth}px`);
+      const next = history.offsetWidth - history.clientWidth;
+      if (next === lastWidth) return;
+      lastWidth = next;
+      stage.style.setProperty('--oa-chat-scrollbar', `${next}px`);
     };
     syncWidth();
     const observer = new ResizeObserver(syncWidth);
@@ -304,11 +310,24 @@ export function ChatStage({
     streaming,
   ]);
 
+  const [dismissed, setDismissed] = useState<string>();
+  const settledHistory = useMemo(() => steeringHistory(messages).flatMap((item, index, ordered) => {
+    if (isResumeAction(item, ordered[index - 1])) return [];
+    const { message } = splitNotice(item);
+    return message ? [message] : [];
+  }), [messages]);
+  const last = messages.at(-1);
+  const noticeKey = activeSession?.id + '/' + last?.id;
+  const paused = activeSession && !streaming && dismissed !== noticeKey &&
+    ['interrupted', 'budget_exhausted', 'error'].includes(activeSession.status);
+  const reason = activeSession?.lastPauseReason || (last && splitNotice(last).reason);
+  const display = useMemo(() => steeringStream(settledHistory, streamingMsg), [settledHistory, streamingMsg]);
+
   return (
     <div ref={stageRef} className="flex-1 flex flex-col min-h-0">
       <div className="relative flex-1 min-h-0 flex flex-col">
         <ConversationRail
-          messages={messages}
+          messages={display.history}
           scrollRef={scrollRef}
           onJumpToMessage={handleJumpToMessage}
         />
@@ -318,9 +337,9 @@ export function ChatStage({
             const el = e.currentTarget;
             stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
           }}
-          className="oa-chat-gutter flex-1 overflow-y-auto pt-6"
+          className="oa-chat-gutter oa-chat-scrollport flex-1 overflow-y-auto [scrollbar-gutter:stable] pt-6"
         >
-        <div className="max-w-3xl mx-auto space-y-6">
+        <div className="oa-chat-column space-y-6">
           {activeSession?.compactedSummary && (
             <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/60 text-xs text-zinc-500 dark:text-zinc-400 overflow-hidden">
               <button
@@ -432,18 +451,19 @@ export function ChatStage({
               <MessageHistory
                 key={activeSession?.id}
                 scrollRef={scrollRef}
-                messages={messages}
+                messages={display.history}
                 jumpTarget={jumpTarget}
                 onArtifactAction={onArtifactAction}
                 pluginCtx={pluginCtx}
+                onAddFiles={onAddFiles}
                 onEditResend={onEditResend}
                 onRewind={onRewind}
                 onFork={onFork}
                 onSaveNote={onSaveNote}
               />
-              {streamingMsg && (
+              {display.draft && (
                 <ChatMessageCard
-                  message={streamingMsg}
+                  message={display.draft}
                   isStreaming={streaming}
                   steeringGuard={streaming && hasSteeringGuard(pendingSteering, messages)}
                   pluginCtx={pluginCtx}
@@ -465,22 +485,15 @@ export function ChatStage({
             </>
           )}
         </div>
-          <div ref={bottomRef} className="h-2" />
+          <div ref={bottomRef} className={paused ? 'h-20' : 'h-2'} />
         </div>
-      </div>
-
-      {/* Budget / Interrupted Resume Strip */}
-      {activeSession &&
-        !streaming &&
-        (activeSession.status === 'budget_exhausted' || activeSession.status === 'interrupted') && (
-          <div className="oa-chat-gutter oa-chat-footer pb-2 shrink-0">
-            <div className="max-w-3xl mx-auto rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 px-3.5 py-2 flex items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-2 text-zinc-700 dark:text-zinc-300 min-w-0">
+      {paused && (
+          <div className="oa-chat-gutter oa-chat-footer absolute inset-x-0 bottom-2 z-10 pointer-events-none">
+            <div role="alert" className="oa-chat-column pointer-events-auto rounded-xl shadow-lg backdrop-blur-xl border border-amber-400/40 bg-amber-50/95 dark:bg-zinc-900/95 px-3.5 py-2 flex items-center gap-2 text-xs">
+              <div className="flex flex-1 items-center gap-2 text-zinc-700 dark:text-zinc-300 min-w-0">
                 <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                <span className="truncate">
-                  {activeSession.status === 'budget_exhausted'
-                    ? activeSession.lastPauseReason || '执行已暂停，检查点已保存'
-                    : '上次执行已中断，可从断点继续'}
+                <span className="line-clamp-2">
+                  {noticeText(reason)}
                 </span>
               </div>
               <button
@@ -495,12 +508,15 @@ export function ChatStage({
                 <Play className="w-3 h-3 fill-current" />
                 继续
               </button>
+              <button data-oa-tip="" type="button" aria-label="关闭提示" className="shrink-0 p-1" onClick={() => setDismissed(noticeKey)}><X size={15} /></button>
             </div>
           </div>
         )}
+      </div>
 
       {/* Composer always stays accessible — never hide the chat box behind an internal tool form */}
       <MinimalComposer
+          sessionId={activeSession?.id}
           input={input}
           onInputChange={onInputChange}
           attachments={attachments}

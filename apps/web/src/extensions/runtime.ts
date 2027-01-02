@@ -70,6 +70,7 @@ interface ActiveExtensionRecord {
   id: string;
   view: ClientExtensionView;
   scope: ExtensionScope;
+  runtimeError?: string;
   bucket: ExtensionContributionBucket;
   revision: string;
   moduleRevision: string;
@@ -475,6 +476,26 @@ class OpenUiExtensionRuntime {
         styleRevision: ext.styleRevision,
         styleLinkEl: stagingStyleLink,
       });
+      // Activation may succeed while the first interaction throws. Attribute only frames from
+      // this exact ticket and module revision. Never send capability URLs or stack traces.
+      const moduleRoot = new URL('/ext-client/' + ticket.ticket + '/' + ticket.moduleRevision + '/', location.href).href;
+      const fault = (url: string, reason: unknown, line?: number) => {
+        const record = this.activeRecords.get(ext.id);
+        if (!record || record.scope !== stagingScope || record.runtimeError || !url.startsWith(moduleRoot)) return;
+        const file = url.slice(moduleRoot.length).split(/[?#:]/)[0];
+        const name = reason instanceof ReferenceError ? 'ReferenceError' :
+          reason instanceof TypeError ? 'TypeError' : 'Error';
+        record.runtimeError = name + ' in ' + file + (line ? ' L' + line : '');
+        void this.verifyActivation(record.view, this.generations.get(ext.id)!);
+      };
+      stagingScope.listen(window, 'error', e => {
+        if (e instanceof ErrorEvent) fault(e.filename, e.error, e.lineno);
+      });
+      stagingScope.listen(window, 'unhandledrejection', e => {
+        if (!(e.reason instanceof Error)) return;
+        const frame = e.reason.stack?.split('\n').slice(1).find(row => row.includes(moduleRoot));
+        if (frame) fault(frame.slice(frame.indexOf(moduleRoot)), e.reason);
+      });
       this.registry.commitBucket(ext.id, stagingBucket);
       if (previous) {
         previous.scope.dispose();
@@ -522,6 +543,7 @@ class OpenUiExtensionRuntime {
     const identity = { clientId: this.clientId, bootId: this.bootId, generation: gen, source: ext.activeSource };
     const report = async (message?: string, repair?: string) => {
       if (!current()) return;
+      message = this.activeRecords.get(ext.id)?.runtimeError ?? message;
       const phase = message ? 'degraded' : 'active';
       const lastError = message ? { message } : undefined;
       this.registry.setStatus({
@@ -533,6 +555,8 @@ class OpenUiExtensionRuntime {
       });
     };
     try {
+      const fault = this.activeRecords.get(ext.id)?.runtimeError;
+      if (fault) return report(fault);
       const verify = !!ext.client.maintenance || ext.id === 'oa.wallpaper';
       if (verify) this.registry.setStatus({
         id: ext.id, view: ext, phase: 'activating', desiredRevision: ext.revision,

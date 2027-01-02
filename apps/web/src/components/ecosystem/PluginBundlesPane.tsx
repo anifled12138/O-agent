@@ -266,7 +266,7 @@ export function PluginBundlesPane({
               type="button"
               onClick={() => void loadAll()}
               className="p-1.5 rounded-lg text-zinc-500 hover:bg-zinc-200/50 dark:hover:bg-zinc-800"
-              title="刷新"
+              aria-label="刷新" data-oa-tip=""
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             </button>
@@ -347,7 +347,7 @@ export function PluginBundlesPane({
                   安装前自动执行 SemVer 引擎兼容校验与权限 Diff 扫描；存在权限扩张时必须经你确认。
                 </p>
               </div>
-              <button type="button" onClick={() => setImporting(false)} className="text-zinc-400 hover:text-zinc-800">
+              <button data-oa-tip="" aria-label="取消导入插件" type="button" onClick={() => setImporting(false)} className="text-zinc-400 hover:text-zinc-800">
                 <X className="w-4 h-4" />
               </button>
             </div>

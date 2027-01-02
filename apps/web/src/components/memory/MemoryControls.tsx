@@ -116,6 +116,7 @@ export function MemoryControls({
               type="button"
               disabled={updating}
               onClick={() => void handleToggleAutoLearn()}
+              title="模型可提名用户的选择与纠偏。同一主题有独立证据时才会后台归纳，可能产生费用。暂停后停止学习，已有记忆保留。"
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-medium transition ${
                 privacy.autoLearnPaused
                   ? 'border-zinc-300 dark:border-zinc-600 bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300'

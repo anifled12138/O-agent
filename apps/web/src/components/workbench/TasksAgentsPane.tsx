@@ -190,7 +190,7 @@ export function TasksAgentsPane({
           type="button"
           onClick={() => void loadAll()}
           className="p-1 rounded-md text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100"
-          title="刷新任务状态"
+          aria-label="刷新任务状态" data-oa-tip=""
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
         </button>
@@ -413,7 +413,7 @@ export function TasksAgentsPane({
                         type="button"
                         onClick={() => void handleKillTask(task.id)}
                         className="p-1 rounded text-rose-500 hover:bg-rose-500/10"
-                        title="终止任务"
+                        aria-label="终止任务" data-oa-tip=""
                       >
                         <Square className="w-3 h-3 fill-current" />
                       </button>

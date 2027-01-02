@@ -9,6 +9,7 @@ import { ChatStage } from './components/workbench/ChatStage';
 import { WallpaperLayer } from './components/workbench/WallpaperLayer';
 import { CommandPalette } from './components/workbench/CommandPalette';
 import { OnboardingModal } from './components/workbench/OnboardingModal';
+import { ErrorBanner } from './components/ErrorBanner';
 import { PluginSlotHost } from './components/plugins/PluginSlotHost';
 import { useWorkbenchUI } from './state/useWorkbenchUI';
 import { useGlobalData } from './state/useGlobalData';
@@ -56,6 +57,7 @@ export default function App() {
     providers: data.providers,
     modelOrder: data.modelOrder,
     sessions: data.sessions,
+    sessionsLoaded: data.sessionsLoaded,
     setSessions: data.setSessions,
     refreshGlobal: data.refreshGlobal,
     setPage: ui.setPage,
@@ -403,7 +405,7 @@ export default function App() {
                 onInputChange={sess.setInput}
                 attachments={sess.attachments}
                 uploadingFiles={sess.uploadingFiles}
-                onAddFiles={(fs) => void sess.handleAddFiles(fs)}
+                onAddFiles={sess.handleAddFiles}
                 onRemoveAttachment={(id) =>
                   sess.setAttachments((prev) => prev.filter((a) => a.id !== id))
                 }
@@ -556,13 +558,11 @@ export default function App() {
         </div>
       )}
 
+      <ErrorBanner error={ui.errorBanner} onDismiss={ui.dismissErrorBanner} />
+
       {ui.toast && (
         <div
-          className={`fixed bottom-5 right-5 z-50 rounded-xl px-4 py-2.5 text-xs font-medium shadow-lg border ${
-            ui.toast.err
-              ? 'bg-rose-50 dark:bg-rose-950 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200'
-              : 'bg-zinc-900 dark:bg-zinc-100 border-zinc-800 dark:border-zinc-200 text-white dark:text-zinc-900'
-          }`}
+          className="fixed bottom-5 right-5 z-50 rounded-xl px-4 py-2.5 text-xs font-medium shadow-lg border bg-zinc-900 dark:bg-zinc-100 border-zinc-800 dark:border-zinc-200 text-white dark:text-zinc-900"
         >
           {ui.toast.msg}
         </div>

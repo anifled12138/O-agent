@@ -179,8 +179,11 @@ export function ModelRowEditor({
             </div>
             {testState && testState.status !== 'testing' && (
               <div
-                className={`text-[11px] mt-0.5 truncate ${
-                  testState.status === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'
+                title={testState.detail}
+                className={`text-[11px] mt-0.5 ${
+                  testState.status === 'ok'
+                    ? 'truncate text-emerald-600 dark:text-emerald-400'
+                    : 'break-words line-clamp-2 text-rose-500'
                 }`}
               >
                 {testState.detail}
@@ -195,7 +198,7 @@ export function ModelRowEditor({
             type="button"
             onClick={onTest}
             disabled={testState?.status === 'testing'}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
             title="测试此模型连通性"
           >
             {testState?.status === 'testing' ? (
@@ -210,8 +213,8 @@ export function ModelRowEditor({
             <button
               type="button"
               onClick={onSetDefault}
-              className="p-1.5 rounded-lg text-zinc-400 hover:text-amber-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-              title="设为该供应商默认模型"
+              className="p-1.5 rounded-lg text-zinc-500 dark:text-zinc-300 hover:text-amber-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+              aria-label="设为该供应商默认模型" data-oa-tip=""
             >
               <Star className="w-3.5 h-3.5" />
             </button>
@@ -223,7 +226,7 @@ export function ModelRowEditor({
             className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition ${
               expanded
                 ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium'
-                : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
             }`}
             title="修改模型 ID、别名、上下文窗口与能力"
           >
@@ -234,8 +237,8 @@ export function ModelRowEditor({
           <button
             type="button"
             onClick={onDelete}
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition"
-            title="移除该模型"
+            className="p-1.5 rounded-lg text-zinc-500 dark:text-zinc-300 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition"
+            aria-label="移除该模型" data-oa-tip=""
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>

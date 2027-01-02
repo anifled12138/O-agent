@@ -58,7 +58,7 @@ export function EvalHealthPane({
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold">环境体检与评测</span>
         </div>
-        <button
+        <button data-oa-tip="" aria-label="刷新评测状态"
           type="button"
           onClick={() => void load()}
           className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-500"

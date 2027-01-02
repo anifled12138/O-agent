@@ -168,7 +168,7 @@ export function NotesPage({
           <div className="rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#16161a] p-5 space-y-3 text-xs shadow-sm">
             <div className="flex items-center justify-between font-semibold text-sm">
               <span>新增记忆</span>
-              <button type="button" onClick={() => setCreatingMem(false)} className="text-zinc-400">
+              <button data-oa-tip="" aria-label="取消创建记忆" type="button" onClick={() => setCreatingMem(false)} className="text-zinc-400">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -255,7 +255,7 @@ export function NotesPage({
               <span className="font-semibold text-amber-800 dark:text-amber-200">
                 检测到同主题同属性（Subject + Predicate）既有生效记忆，建议对旧卡片执行「替代升级」以保持双时间轴一致
               </span>
-              <button type="button" onClick={() => setConflictHint(null)} className="text-amber-600">
+              <button data-oa-tip="" aria-label="关闭冲突提示" type="button" onClick={() => setConflictHint(null)} className="text-amber-600">
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>

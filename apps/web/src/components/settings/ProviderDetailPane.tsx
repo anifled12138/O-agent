@@ -411,10 +411,12 @@ export function ProviderDetailPane({
         },
       }));
     } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
       setTestStates((prev) => ({
         ...prev,
-        [modelId]: { status: 'error', detail: err instanceof Error ? err.message : String(err) },
+        [modelId]: { status: 'error', detail },
       }));
+      onToast(detail, true);
     }
   }
 
@@ -628,7 +630,7 @@ export function ProviderDetailPane({
               }
               className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 pl-3 pr-9 py-2 text-sm font-mono"
             />
-            <button
+            <button data-oa-tip="" aria-label={showKey ? '隐藏密钥' : '显示密钥'}
               type="button"
               onClick={() => setShowKey((v) => !v)}
               className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"

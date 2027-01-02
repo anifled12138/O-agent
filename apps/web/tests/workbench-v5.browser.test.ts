@@ -85,7 +85,7 @@ live('clears the Windows caption controls on all three desktop overlays', async 
   const palette = await checkSurface('command-palette');
   await page.keyboard.press('Escape');
   await palette.waitFor({ state: 'detached' });
-  await page.getByTitle('快速上手引导').click();
+  await page.getByRole('button', { name: '快速上手引导' }).click();
   await checkSurface('onboarding');
 });
 

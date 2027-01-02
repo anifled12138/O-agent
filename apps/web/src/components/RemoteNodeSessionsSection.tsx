@@ -80,7 +80,7 @@ export function RemoteNodeSessionsSection({
           type="button"
           onClick={() => void loadSessions()}
           className="p-1 rounded hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
-          title="刷新桌面端已有会话"
+          aria-label="刷新桌面端已有会话" data-oa-tip=""
         >
           <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
         </button>

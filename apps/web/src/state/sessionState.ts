@@ -1,3 +1,4 @@
+import { useSessionDrafts } from './useSessionDrafts';
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   apiFetch,
@@ -11,7 +12,6 @@ import {
   type ContextRecoveryReport,
   type ContextStats,
   type HealthInfo,
-  type MessageAttachment,
   type PendingApproval,
   type PendingQuestion,
   type PermissionProfile,
@@ -46,6 +46,7 @@ export interface SessionParams {
   providers: ProviderItem[];
   modelOrder: string[];
   sessions: ChatSession[];
+  sessionsLoaded: boolean;
   setSessions: Dispatch<SetStateAction<ChatSession[]>>;
   refreshGlobal: () => Promise<void>;
   setPage: (page: PageKey) => void;
@@ -56,8 +57,10 @@ export interface SessionParams {
 
 export type SessionState = ReturnType<typeof useSessionState>;
 
-export function useSessionState({ sessions, providers, modelOrder }: SessionParams) {
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+export function useSessionState(params: SessionParams) {
+  const { sessions, providers, modelOrder } = params;
+  const composer = useSessionDrafts(params);
+  const { activeSessionId } = composer;
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [contextStats, setContextStats] = useState<ContextStats | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
@@ -65,9 +68,6 @@ export function useSessionState({ sessions, providers, modelOrder }: SessionPara
   const [effects, setEffects] = useState<{ session: string; rows: PendingEffect[] }>();
   const [resolvingEffect, setResolvingEffect] = useState(false);
 
-  const [input, setInput] = useState('');
-  const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
-  const [uploadingFiles, setUploadingFiles] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
   const [selectedModel, setSelectedModel] = useState<string>('');
@@ -165,12 +165,12 @@ export function useSessionState({ sessions, providers, modelOrder }: SessionPara
     (provId: string, modelId: string, overrideDefaults?: ComposerDefaults): string => {
       const ordered = buildOrderedEnabledModels(providers, modelOrder);
       const entry = ordered.find((e) => e.key === `${provId}::${modelId}`);
-      if (!entry?.model.supportsReasoning) return '';
+      if (!entry) return '';
       const valid = effortChoices(entry.model.limits?.efforts) ?? [];
-      if (valid.length === 0) return '';
+
       const prefs = overrideDefaults ?? composerDefaultsRef.current;
       const saved = prefs.effortByModel[entry.key] || (prefs.providerId === provId && prefs.model === modelId ? prefs.effort : '');
-      if (saved && saved !== 'auto' && valid.includes(saved)) return saved;
+      if (saved === 'adaptive' || (saved && valid.includes(saved))) return saved;
       return recommendedEffortForModel(entry.model);
     },
     [providers, modelOrder],
@@ -200,10 +200,10 @@ export function useSessionState({ sessions, providers, modelOrder }: SessionPara
     } else if (defaultsLoaded) {
       // Ensure concrete effort is populated for the active reasoning model
       const entry = ordered.find((e) => e.key === currentKey);
-      if (entry?.model.supportsReasoning) {
+      if (entry) {
         const valid = effortChoices(entry.model.limits?.efforts) ?? [];
         setTurnEffort((prev) =>
-          prev && valid.includes(prev) ? prev : resolveEffortForModel(entry.providerId, entry.model.id),
+          prev === 'adaptive' || (prev && valid.includes(prev)) ? prev : resolveEffortForModel(entry.providerId, entry.model.id),
         );
       } else {
         setTurnEffort('');
@@ -214,10 +214,9 @@ export function useSessionState({ sessions, providers, modelOrder }: SessionPara
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
   return {
-    activeSessionId, setActiveSessionId, messages, setMessages, contextStats, setContextStats,
+    ...composer, messages, setMessages, contextStats, setContextStats,
     pendingApprovals, setPendingApprovals, pendingQuestions, setPendingQuestions, effects, setEffects,
-    resolvingEffect, setResolvingEffect, input, setInput, attachments, setAttachments, uploadingFiles,
-    setUploadingFiles, compacting, setCompacting, selectedProviderId, setSelectedProviderId,
+    resolvingEffect, setResolvingEffect, compacting, setCompacting, selectedProviderId, setSelectedProviderId,
     selectedModel, setSelectedModel, turnEffort, setTurnEffort, composerDefaults,
     persistComposerDefaults, resolveEffortForModel, defaultPermission,
     setDefaultPermission, streaming, setStreaming, streamingMsg, setStreamingMsg, activeRunId,

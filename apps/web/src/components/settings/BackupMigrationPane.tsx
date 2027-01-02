@@ -279,7 +279,7 @@ export function BackupMigrationPane({ onToast }: PaneProps) {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <button
+            <button data-oa-tip="" aria-label="刷新备份列表"
               type="button"
               onClick={() => void loadBackups()}
               className="p-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-zinc-500"

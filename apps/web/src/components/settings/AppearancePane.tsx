@@ -429,7 +429,7 @@ export function AppearancePane({
                     onClick={() =>
                       void savePatch(
                         { wallpaperPath: item.path, wallpaperEnabled: true },
-                        `已切换壁纸：${item.name}`,
+                        `已切换壁纸：${item.projectTitle || item.name}`,
                       )
                     }
                     className={`flex items-center gap-2.5 p-2 rounded-xl border text-left transition ${
@@ -447,7 +447,7 @@ export function AppearancePane({
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-medium text-zinc-800 dark:text-zinc-200 truncate">
-                        {item.name}
+                        {item.projectTitle || item.name}
                       </div>
                       <div className="text-[10px] text-zinc-400 font-mono flex items-center gap-1.5 mt-0.5">
                         <span>{item.mediaKind === 'video' ? '视频' : '图片'}</span>

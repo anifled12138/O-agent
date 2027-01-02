@@ -5,10 +5,11 @@ import { appendBullet } from './markdown';
 
 export type MemoryTab = MemorySlot | 'advanced';
 const tabs = [
-  ['user', '关于我'], ['project', '当前项目'], ['daily', '每日日志'], ['advanced', '高级索引与卡片'],
+  ['user', '关于我'], ['soul', '协作方式'], ['project', '当前项目'], ['daily', '每日日志'], ['advanced', '高级索引与卡片'],
 ] as const;
 const preferences = ['中文简明回复', '优先展示代码 Diff', '复杂任务先列简短计划', '使用 pnpm 管理依赖'];
 const placeholders = {
+  soul: '例如，先给结论，遇到不确定的事实先核实。留空时沿用默认协作方式。',
   user: '写下你希望我记住的偏好，例如你喜欢的回复方式。',
   project: '写下项目约定、常用命令和需要注意的事项。',
   daily: '记录今天的进展、决定和待办。',
@@ -206,13 +207,15 @@ export function MarkdownMemory({ workspaceDir, tab, setTab, onToast }: {
       <div className="flex items-center gap-2">
         <FileText className="size-4 shrink-0 text-zinc-500" />
         <code className="break-all rounded-md bg-zinc-100 px-2 py-1 text-xs dark:bg-zinc-800">{file.filePath}</code>
-        <button type="button" disabled={saving} onClick={refresh} title="重新读取" aria-label="重新读取"
+        <button type="button" disabled={saving} onClick={refresh} data-oa-tip="" aria-label="重新读取"
           className="ml-auto rounded-md p-2 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800">
           <RefreshCw className="size-4" />
         </button>
       </div>
       <p className="text-zinc-500 dark:text-zinc-400">
         {tab === 'daily' ? '这里保留了压缩上下文前的摘要和你写下的日志，日期按 UTC 划分。'
+          : tab === 'soul' ? '你的协作约定从下一轮生效，不改变权限和审批规则。'
+          : tab === 'user' ? '手写偏好从下一轮生效。对话中自动记住的偏好可在高级索引与卡片中查看。'
           : '纯 Markdown 文件，可直接用任意编辑器修改，会话开始自动生效。'}
       </p>
       {tab === 'project' && files.instructions.length > 0 && (

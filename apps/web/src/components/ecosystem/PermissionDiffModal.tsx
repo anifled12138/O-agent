@@ -61,7 +61,7 @@ export function PermissionDiffModal({
               </div>
             </div>
           </div>
-          <button
+          <button data-oa-tip="" aria-label="关闭权限对比"
             type="button"
             onClick={onClose}
             className="p-1 rounded-lg text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100"

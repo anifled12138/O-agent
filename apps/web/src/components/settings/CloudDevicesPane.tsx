@@ -394,7 +394,7 @@ export function CloudDevicesPane({
             type="button"
             onClick={() => void onRefresh()}
             className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-            title="刷新设备状态"
+            aria-label="刷新设备状态" data-oa-tip=""
           >
             <RefreshCw className="w-4 h-4" />
           </button>

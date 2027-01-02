@@ -1,3 +1,4 @@
+import { AttachmentPreview } from '../AttachmentPreview';
 import { PermissionSelector } from '../PermissionSelector';
 import { ModelEffortPopover } from './ModelEffortPopover';
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
@@ -7,8 +8,6 @@ import {
   Check,
   CornerDownRight,
   FileCode2,
-  FileText,
-  Image as ImageIcon,
   ListPlus,
   Loader2,
   Minimize2,
@@ -88,6 +87,7 @@ export function MinimalComposer({
   onInputChange,
   attachments,
   uploading,
+  sessionId,
   onAddFiles,
   onRemoveAttachment,
   providers,
@@ -126,7 +126,8 @@ export function MinimalComposer({
   onInputChange: (val: string) => void;
   attachments: MessageAttachment[];
   uploading: boolean;
-  onAddFiles: (files: File[]) => void;
+  sessionId?: string;
+  onAddFiles: (files: File[], replaceId?: string) => Promise<boolean>;
   onRemoveAttachment: (id: string) => void;
   providers: ProviderItem[];
   modelOrder: string[];
@@ -250,7 +251,7 @@ export function MinimalComposer({
   }
 
   function submitCompact() {
-    if (!streaming && !compacting) onInputChange('');
+    if (!compacting) onInputChange('');
     onCompact(compactCommand?.[1]?.trim());
   }
 
@@ -479,8 +480,8 @@ export function MinimalComposer({
         : 'stroke-zinc-900 dark:stroke-zinc-100';
 
   return (
-    <div className="oa-chat-gutter oa-chat-footer pb-[5px] shrink-0">
-      <div className="relative max-w-3xl mx-auto">
+    <div className="oa-chat-gutter oa-chat-footer pb-[5px] shrink-0 relative z-30">
+      <div className="relative oa-chat-column">
         {/* Floating @ Mention / Slash Command Menu */}
         {popupMode && (
           <div className="absolute bottom-full left-0 right-0 mb-2 z-30 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-lg overflow-hidden py-1">
@@ -637,7 +638,7 @@ export function MinimalComposer({
                             disabled={isBusy || !editingSteerText.trim()}
                             onClick={() => void saveSteerEdit(item)}
                             aria-label="保存修改"
-                            title="保存修改"
+                            data-oa-tip=""
                             className="p-1 rounded-md text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
                           >
                             <Check className="w-3.5 h-3.5" />
@@ -650,7 +651,7 @@ export function MinimalComposer({
                               setEditingSteerText('');
                             }}
                             aria-label="取消编辑"
-                            title="取消编辑"
+                            data-oa-tip=""
                             className="p-1 rounded-md text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
                           >
                             <X className="w-3.5 h-3.5" />
@@ -687,8 +688,8 @@ export function MinimalComposer({
                                 setEditingSteerText(item.content);
                               }}
                               aria-label="编辑队列消息"
-                              title="编辑"
-                              className="p-1 rounded-md text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+                              data-oa-tip="编辑"
+                              className="p-1 rounded-md text-zinc-500 dark:text-zinc-300 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
@@ -707,8 +708,8 @@ export function MinimalComposer({
                                 }
                               }}
                               aria-label="撤回队列消息"
-                              title="撤回"
-                              className="p-1 rounded-md text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+                              data-oa-tip="撤回"
+                              className="p-1 rounded-md text-zinc-500 dark:text-zinc-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -740,21 +741,10 @@ export function MinimalComposer({
                   key={att.id}
                   className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-xs"
                 >
-                  {att.kind === 'image' && att.dataUrl ? (
-                    <img src={att.dataUrl} alt={att.name} className="w-6 h-6 rounded-md object-cover" />
-                  ) : att.kind === 'image' ? (
-                    <ImageIcon className="w-4 h-4 text-zinc-500 shrink-0" />
-                  ) : (
-                    <FileText className="w-4 h-4 text-zinc-500 shrink-0" />
-                  )}
-                  <div className="min-w-0 max-w-[150px]">
-                    <div className="truncate text-zinc-800 dark:text-zinc-200 font-medium">{att.name}</div>
-                    <div className="text-[10px] text-zinc-400 font-mono tabular-nums">
-                      {att.size < 1024 ? `${att.size}B` : `${(att.size / 1024).toFixed(1)}KB`}
-                    </div>
-                  </div>
-                  <button
+                  <AttachmentPreview attachment={att} sessionId={sessionId} onAddFiles={onAddFiles} />
+                  <button data-oa-tip="移除附件"
                     type="button"
+                    aria-label={'移除 ' + att.name}
                     onClick={() => onRemoveAttachment(att.id)}
                     className="p-0.5 rounded-full text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
                   >
@@ -812,8 +802,8 @@ export function MinimalComposer({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-                title="附加文件或图片"
+                className="p-1.5 rounded-lg text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+                aria-label="附加文件或图片" data-oa-tip=""
               >
                 <Paperclip className="w-4 h-4" />
               </button>
@@ -841,7 +831,7 @@ export function MinimalComposer({
                     onClick={() => setCompactOpen((v) => !v)}
                     aria-expanded={compactOpen}
                     aria-label={`上下文总量 ${formatTotalWindow(totalWindow)}，剩余 ${remainingPct}%`}
-                    title={`上下文剩余 ${remainingPct}%（已用 ${formatK(estimatedUsed)} / 总计 ${formatTotalWindow(totalWindow)}），点击管理压缩`}
+                    data-oa-tip={`上下文剩余 ${remainingPct}%（已用 ${formatK(estimatedUsed)} / 总计 ${formatTotalWindow(totalWindow)}），点击管理压缩`}
                     className={`relative inline-flex items-center justify-center w-8 h-8 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800/80 transition ${
                       compacting ? 'animate-pulse' : ''
                     }`}
@@ -979,7 +969,7 @@ export function MinimalComposer({
                         />
                         <button
                           type="button"
-                          disabled={!canCompact || compacting || streaming}
+                          disabled={!canCompact || compacting}
                           onClick={() => {
                             const f = compactFocus.trim() || undefined;
                             setCompactFocus('');
@@ -988,7 +978,7 @@ export function MinimalComposer({
                           }}
                           className="w-full rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 py-2 font-medium hover:opacity-90 disabled:opacity-40 transition"
                         >
-                          {compacting ? '压缩中…' : '立即压缩'}
+                          {compacting ? '压缩中…' : streaming ? '本轮结束后压缩' : '立即压缩'}
                         </button>
                       </div>
                     </div>
@@ -1042,7 +1032,7 @@ export function MinimalComposer({
                     type="button"
                     onClick={onStop}
                     aria-label="停止生成"
-                    title="停止生成"
+                    data-oa-tip=""
                     className="relative inline-flex items-center justify-center w-8 h-8 rounded-full bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 active:scale-95 transition shadow-xs"
                   >
                     <span
@@ -1056,9 +1046,9 @@ export function MinimalComposer({
                 <button
                   type="button"
                   onClick={compactCommand ? submitCompact : onSend}
-                  disabled={compacting || (!input.trim() && attachments.length === 0)}
+                  disabled={uploading || compacting || (!input.trim() && attachments.length === 0)}
                   aria-label={compactCommand ? '压缩上下文' : '发送消息'}
-                  title={compactCommand ? '压缩上下文 (Enter)' : '发送消息 (Enter)'}
+                  data-oa-tip={compactCommand ? '压缩上下文 (Enter)' : '发送消息 (Enter)'}
                   className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 active:scale-95 disabled:opacity-30 disabled:scale-100 transition shadow-xs"
                 >
                   {compactCommand ? (

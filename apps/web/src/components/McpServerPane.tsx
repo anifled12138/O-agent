@@ -120,7 +120,7 @@ export function McpServerPane({
                 以标准内核插件形式挂载外部 MCP Server（支持 stdio 与 Streamable HTTP），停用或删除时自动清理进程与工具。
               </p>
             </div>
-            <button type="button" onClick={onCancelCreate} className="p-1.5 text-zinc-400 hover:text-zinc-700">
+            <button data-oa-tip="" aria-label="取消添加 MCP 服务" type="button" onClick={onCancelCreate} className="p-1.5 text-zinc-400 hover:text-zinc-700">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -283,7 +283,7 @@ export function McpServerPane({
               disabled={busy || !server.enabled}
               onClick={() => void handleSyncTools()}
               className="p-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40"
-              title="重新拉取 MCP 工具"
+              aria-label="重新拉取 MCP 工具" data-oa-tip=""
             >
               <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
             </button>
@@ -292,7 +292,7 @@ export function McpServerPane({
               disabled={busy}
               onClick={() => void handleDelete()}
               className="p-1.5 rounded-xl text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-              title="卸载该 MCP 服务"
+              aria-label="卸载该 MCP 服务" data-oa-tip=""
             >
               <Trash2 className="w-4 h-4" />
             </button>

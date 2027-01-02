@@ -27,7 +27,7 @@ export function WorkspaceFiles({
             type="button"
             onClick={() => void window.oDesktop?.openPath(session.workspaceDir)}
             className="p-1 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0"
-            title="在系统文件管理器中打开"
+            aria-label="在系统文件管理器中打开" data-oa-tip=""
           >
             <ExternalLink className="w-3.5 h-3.5" />
           </button>

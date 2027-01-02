@@ -80,7 +80,7 @@ export function DeclarativeWidgetRenderer({
             disabled={busyAction !== null}
             onClick={() => void runTool('__refresh__', schema.refreshTool!)}
             className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
-            title="刷新面板数据"
+            aria-label="刷新面板数据" data-oa-tip=""
           >
             <RefreshCw className={`w-3.5 h-3.5 ${busyAction === '__refresh__' ? 'animate-spin' : ''}`} />
           </button>

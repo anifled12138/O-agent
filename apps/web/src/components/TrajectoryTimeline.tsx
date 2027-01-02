@@ -577,7 +577,7 @@ export function TrajectoryTimeline({
               onClick={onClose}
               aria-label="关闭执行轨迹"
               className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-              title="关闭 (Esc)"
+              data-oa-tip="关闭 (Esc)"
             >
               <X className="w-4 h-4" />
             </button>

@@ -40,7 +40,11 @@ export function ModelEffortPopover({
   const currentEntry = orderedModels.find((e) => e.key === selectedKey) ?? null;
   const currentModel = currentEntry?.model;
   const efforts = useMemo(
-    () => (currentModel?.supportsReasoning ? effortChoices(currentModel.limits?.efforts) ?? [] : []),
+    () => {
+      if (!currentModel) return [];
+      const levels = currentModel.supportsReasoning ? effortChoices(currentModel.limits?.efforts) : undefined;
+      return [...(levels ?? ['']), 'adaptive'];
+    },
     [currentModel],
   );
   const hasReasoning = efforts.length > 0;
@@ -80,13 +84,12 @@ export function ModelEffortPopover({
     setOpen((prev) => {
       const next = !prev;
       if (next) {
-        setPanelView(hasReasoning ? 'effort' : 'models');
+        setPanelView(hasReasoning && (currentModel?.supportsReasoning || effort === 'adaptive') ? 'effort' : 'models');
       }
       return next;
     });
   }
 
-  const sliderFrac = efforts.length > 1 ? activeIdx / (efforts.length - 1) : 1;
 
   return (
     <div ref={rootRef} className="relative">
@@ -149,79 +152,27 @@ export function ModelEffortPopover({
               </div>
 
               {hasReasoning ? (
-                /* Tactile Pill Track Slider */
-                <div className="space-y-2">
-                  <div className="relative h-8 rounded-full bg-zinc-100 dark:bg-zinc-800 p-1 flex items-center select-none">
-                    <div
-                      aria-hidden="true"
-                      className="absolute left-1 top-1 bottom-1 rounded-full bg-zinc-900 dark:bg-zinc-100 transition-all duration-150"
-                      style={{
-                        width:
-                          efforts.length <= 1
-                            ? 'calc(100% - 8px)'
-                            : `calc(24px + (100% - 32px) * ${sliderFrac})`,
+                <div role="group" aria-label="思考强度"
+                  className="grid grid-flow-col auto-cols-fr gap-1 rounded-xl bg-zinc-100 dark:bg-white/[.06] p-1">
+                  {efforts.map((lv, idx) => (
+                    <button key={lv} type="button" aria-pressed={idx === activeIdx} disabled={disabled}
+                      title={lv === 'adaptive' ? '每轮额外请求当前模型判断思考深度、工具范围和验收方式' : undefined}
+                      onClick={() => onEffort(lv)}
+                      onKeyDown={event => {
+                        const direction = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+                        if (!direction) return;
+                        event.preventDefault();
+                        const next = event.currentTarget.parentElement?.children[idx + direction] as HTMLButtonElement | undefined;
+                        next?.focus();
+                        next?.click();
                       }}
-                    />
-                    <div className="relative z-10 w-full flex items-center justify-between px-2.5 pointer-events-none">
-                      {efforts.map((lv, idx) => (
-                        <span
-                          key={lv}
-                          className={`w-1.5 h-1.5 rounded-full transition ${
-                            idx === activeIdx
-                              ? 'opacity-0'
-                              : idx < activeIdx
-                                ? 'bg-white/60 dark:bg-zinc-900/50'
-                                : 'bg-zinc-400/70 dark:bg-zinc-500'
-                          }`}
-                        />
-                      ))}
-                    </div>
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-1 z-20 w-6 h-6 rounded-full bg-white dark:bg-zinc-900 shadow-md ring-1 ring-black/10 dark:ring-white/15 transition-all duration-150"
-                      style={{
-                        left:
-                          efforts.length <= 1
-                            ? 'calc(100% - 28px)'
-                            : `calc(4px + (100% - 32px) * ${sliderFrac})`,
-                      }}
-                    />
-                    <input
-                      type="range"
-                      aria-label="思考强度"
-                      min={0}
-                      max={Math.max(0, efforts.length - 1)}
-                      step={1}
-                      disabled={disabled}
-                      value={activeIdx}
-                      onChange={(e) => {
-                        const next = efforts[Number(e.target.value)];
-                        if (next) onEffort(next);
-                      }}
-                      className="absolute inset-0 z-30 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-1 px-0.5">
-                    {efforts.map((lv, idx) => {
-                      const isSelected = idx === activeIdx;
-                      return (
-                        <button
-                          key={lv}
-                          type="button"
-                          disabled={disabled}
-                          onClick={() => onEffort(lv)}
-                          className={`text-[11px] px-1 py-0.5 rounded transition ${
-                            isSelected
-                              ? 'text-zinc-900 dark:text-zinc-100 font-semibold'
-                              : 'text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200'
-                          }`}
-                        >
-                          {effortNames[lv] ?? lv}
-                        </button>
-                      );
-                    })}
-                  </div>
+                      className={`rounded-lg py-2 text-xs font-medium transition-colors focus-visible:outline-offset-2
+                        ${idx === activeIdx
+                          ? 'bg-white shadow-sm ring-1 ring-black/5 text-zinc-950 dark:bg-zinc-100 dark:text-zinc-950'
+                          : 'text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/10'}`}>
+                      {effortNames[lv] ?? lv}
+                    </button>
+                  ))}
                 </div>
               ) : (
                 <div className="text-center text-[11px] text-zinc-400 dark:text-zinc-500">
@@ -246,7 +197,7 @@ export function ModelEffortPopover({
                     const displayEffort =
                       isSelected && effectiveEffort
                         ? effectiveEffort
-                        : savedForModel && modelEfforts.includes(savedForModel)
+                        : savedForModel && (savedForModel === 'adaptive' || modelEfforts.includes(savedForModel))
                           ? savedForModel
                           : recommendedEffortForModel(entry.model);
                     const effortLabel = displayEffort ? effortNames[displayEffort] ?? displayEffort : '';

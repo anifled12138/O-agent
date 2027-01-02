@@ -89,9 +89,16 @@ it.runIf(process.env.HARNESS_BROWSER_UI === '1')('discloses delivery evidence on
     const success = card('Ran tests').getByRole('button', { name: '已验证', exact: true });
     await success.waitFor();
     expect(await success.getAttribute('aria-expanded')).toBe('false');
+    // Verified is an action icon in the same row as Copy. Its neutral surface
+    // appears on hover only, unlike the persistent warning pills below.
+    const copy = card('Ran tests').getByRole('button', { name: '复制', exact: true });
+    const idle = await copy.evaluate(el => getComputedStyle(el).backgroundColor);
+    expect(await success.evaluate(el => getComputedStyle(el).backgroundColor)).toBe(idle);
+    await success.hover();
+    await success.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
     const style = await success.evaluate((el, dark) => {
       const sample = document.createElement('span');
-      sample.style.color = dark ? 'var(--color-zinc-300)' : 'var(--color-zinc-600)';
+      sample.style.color = dark ? 'var(--color-zinc-100)' : 'var(--color-zinc-800)';
       sample.style.backgroundColor = dark ? 'var(--color-zinc-800)' : 'var(--color-zinc-100)';
       document.body.append(sample);
       const { color, backgroundColor } = getComputedStyle(sample);

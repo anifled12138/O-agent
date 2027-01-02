@@ -16,7 +16,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
   } = params;
   const {
     activeSessionId, setMessages, setContextStats,
-    setPendingApprovals, setPendingQuestions, setEffects, setAttachments,
+    setPendingApprovals, setPendingQuestions, setEffects,
     setSelectedProviderId, setSelectedModel, setTurnEffort, resolveEffortForModel,
     streaming, setStreaming, setStreamingMsg,
     setActiveRunId, setPendingSteering, setLastRecoveryReport, setLastCompactSavings, setSessionFailure,
@@ -27,7 +27,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
   const loadSessionDetailRef = useRef<(id: string) => Promise<void>>(async () => {});
 
   const createStreamDispatcher = useCallback(
-    (sessionId: string, options?: { isReconnect?: boolean }) => {
+    (sessionId: string) => {
       let draft: ChatMessageItem = {
         id: 'streaming_draft',
         sessionId,
@@ -47,6 +47,13 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
         if (ev.type === 'user_message') {
           // appendMessage deduplicates strictly by message ID, so newly injected mid-turn
           // steering bubbles also appear immediately on reconnected SSE streams.
+          if (ev.steering && !draft.steeringCuts?.some(c => c.id === ev.message.id)) {
+            draft = { ...draft, steeringCuts: [...(draft.steeringCuts ?? []), {
+              id: ev.message.id, text: draft.content.length, reasoning: draft.reasoning?.length ?? 0,
+              tools: draft.toolCalls.length,
+            }] };
+            setStreamingMsg(draft);
+          }
           setMessages((prev) => appendMessage(prev, ev.message));
         } else if (ev.type === 'context_compacted') {
           const savedTokens = Math.max(0, ev.beforeTokens - ev.afterTokens);
@@ -75,7 +82,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
           setActiveRunId(ev.runId);
           const nextStatus = mapRunStatusToSessionStatus(ev.status);
           const pauseReason =
-            ev.status === 'budget_exhausted' || ev.status === 'interrupted'
+            ev.status === 'budget_exhausted' || ev.status === 'interrupted' || ev.status === 'failed'
               ? ev.reason ?? null
               : null;
           setSessions((prev) =>
@@ -83,9 +90,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
               s.id === sessionId ? { ...s, status: nextStatus, lastPauseReason: pauseReason } : s,
             ),
           );
-          if (ev.status === 'budget_exhausted' || ev.status === 'interrupted') {
-            showToast(ev.reason || '任务已按预算或中断边界暂停，可随时一键恢复');
-          }
+
         } else if (ev.type === 'run_guidance') {
           // Only show genuinely user-facing operational notices as toasts;
           // internal LLM coaching prompts ('plugin', 'repetition', 'cycle', etc.) stay for the model only.
@@ -128,6 +133,11 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
           );
         } else if (ev.type === 'wakeup_triggered') {
           showToast('后台任务完成，已自动唤醒主 Agent 接续执行');
+        } else if (ev.type === 'stream_rewind') {
+          const thought = draft.reasoning ?? '';
+          draft = { ...draft, content: draft.content.slice(0, Math.max(0, draft.content.length - ev.text)),
+            reasoning: thought.slice(0, Math.max(0, thought.length - ev.reasoning)) };
+          setStreamingMsg(draft);
         } else if (ev.type === 'reasoning_delta') {
           draft = { ...draft, reasoning: (draft.reasoning ?? '') + ev.delta };
           setStreamingMsg(draft);
@@ -219,7 +229,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
             );
           }
           setMessages((prev) =>
-            appendMessage(prev, ev.message),
+            appendMessage(prev, { ...ev.message, runStatus: ev.runStatus }),
           );
           if (ev.runStatus !== 'cancelled') {
             const summaryTitle =
@@ -228,7 +238,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
                 : ev.runStatus === 'budget_exhausted' || ev.runStatus === 'interrupted'
                   ? 'O-Agent 任务已暂停'
                   : 'O-Agent 任务已完成';
-            const snippet = (ev.message.content || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+            const snippet = ev.runStatus === 'completed' ? (ev.message.content || '').replace(/\s+/g, ' ').trim().slice(0, 100) : '';
             void dispatchDesktopNotification({
               kind: 'task_complete',
               title: summaryTitle,
@@ -304,7 +314,7 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
           const ctrl = new AbortController();
           reconnectAbortRef.current = ctrl;
           setStreaming(true);
-          const onEvent = createStreamDispatcher(id, { isReconnect: true });
+          const onEvent = createStreamDispatcher(id);
           void subscribeSessionStream(id, onEvent, ctrl.signal, 0)
             .catch((err) => {
               if (!ctrl.signal.aborted && activeSessionIdRef.current === id) setSessionFailure(domainFailure(err));
@@ -342,7 +352,6 @@ export function useSessionStream(params: SessionParams, state: SessionState) {
     setPendingSteering([]);
     setLastRecoveryReport(null);
     setLastCompactSavings(null);
-    setAttachments([]);
     setSessionFailure(undefined);
     setMessages([]);
     if (activeSessionId) {

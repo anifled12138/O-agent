@@ -42,6 +42,8 @@ export interface RuntimeNodeInfo {
 }
 
 export const effortNames: Record<string, string> = {
+  adaptive: '智能',
+  '': '默认',
   none: '关闭',
   off: '关闭',
   minimal: '最低',
@@ -168,6 +170,8 @@ export interface PlanStep {
 }
 
 export interface ToolCallTrace {
+  position?: { text: number; reasoning: number };
+  startedAt?: string;
   id: string;
   name: string;
   args: Record<string, unknown>;
@@ -668,6 +672,10 @@ export interface ChatSession {
 }
 
 export interface ChatMessageItem {
+  runStatus?: string;
+  steeringCuts?: { id: string; text: number; reasoning: number; tools: number; progress?: string }[];
+  intermediate?: boolean;
+  elapsedMs?: number;
   id: string;
   sessionId: string;
   role: 'user' | 'assistant';
@@ -767,7 +775,7 @@ export interface HealthInfo {
 }
 
 export type ChatStreamEvent =
-  | { type: 'user_message'; message: ChatMessageItem }
+  | { type: 'user_message'; message: ChatMessageItem; steering?: boolean }
   | { type: 'checkpoint'; checkpointId: string }
   | { type: 'run_status'; runId: string; status: RunStatus; reason?: string }
   | { type: 'run_guidance'; runId: string; stepIndex: number; reason: string; message: string }
@@ -777,6 +785,7 @@ export type ChatStreamEvent =
   | { type: 'context_usage'; promptTokens: number; contextWindow: number }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
+  | { type: 'stream_rewind'; text: number; reasoning: number }
   | { type: 'plan_update'; steps: PlanStep[] }
   | { type: 'approval_required'; approval: PendingApproval }
   | { type: 'approval_resolved'; approvalId: string; decision: string; permissionProfile?: PermissionProfile }

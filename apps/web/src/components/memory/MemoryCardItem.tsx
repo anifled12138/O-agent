@@ -229,7 +229,7 @@ export function MemoryCardItem({
               setSuperseding(false);
             }}
             className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-            title="编辑"
+            aria-label="编辑" data-oa-tip=""
           >
             <Pencil className="w-3 h-3" />
           </button>
@@ -238,7 +238,7 @@ export function MemoryCardItem({
             disabled={busy}
             onClick={() => void handleToggleHistory()}
             className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-            title="查看版本历史"
+            aria-label="查看版本历史" data-oa-tip=""
           >
             <History className="w-3 h-3" />
           </button>
@@ -248,7 +248,7 @@ export function MemoryCardItem({
               disabled={busy}
               onClick={() => void handleCounterexample()}
               className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-500 hover:text-amber-600"
-              title="记录反例（内容已过时或不适用）"
+              aria-label="记录反例（内容已过时或不适用）" data-oa-tip=""
             >
               <AlertTriangle className="w-3 h-3" />
             </button>
@@ -259,7 +259,7 @@ export function MemoryCardItem({
               disabled={busy}
               onClick={() => setConfirmHardDelete(true)}
               className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-400 hover:text-rose-500"
-              title="彻底物理删除"
+              aria-label="彻底物理删除" data-oa-tip=""
             >
               <Trash2 className="w-3 h-3" />
             </button>

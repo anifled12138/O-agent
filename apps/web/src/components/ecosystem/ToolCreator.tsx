@@ -141,7 +141,7 @@ export function ToolCreator({
               自动通过安全审计与沙箱试跑并纳入插件包版本管理。
             </p>
           </div>
-          <button
+          <button data-oa-tip=""
             type="button"
             disabled={busy}
             onClick={() => setCreating(false)}

@@ -185,7 +185,7 @@ export function WorkspacePresets({
                         type="button"
                         onClick={() => void handleDismissCandidate(c.id)}
                         className="p-0.5 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                        title="忽略建议"
+                        aria-label="忽略建议" data-oa-tip=""
                       >
                         <X className="w-3 h-3" />
                       </button>

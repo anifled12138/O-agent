@@ -487,7 +487,7 @@ export function InsightsPane({
                         type="button"
                         onClick={() => void handleInboxDecision(item.id, 'dismiss')}
                         className="p-1 rounded text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100"
-                        title="忽略"
+                        aria-label="忽略" data-oa-tip=""
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>

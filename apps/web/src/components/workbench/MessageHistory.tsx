@@ -64,7 +64,7 @@ export const MessageHistory = memo(function MessageHistory({ messages, scrollRef
             flashId === message.id ? 'ring-2 ring-zinc-400/70 dark:ring-zinc-500/70' : ''
           }`}
         >
-          <ChatMessageCard message={message} {...actions} />
+          <ChatMessageCard message={message} {...actions} {...(message.intermediate ? { onFork: undefined, onSaveNote: undefined } : {})} />
         </div>
       ))}
     </>

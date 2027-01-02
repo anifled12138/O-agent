@@ -126,7 +126,7 @@ export function WikiHistory({
                   <span className="text-sm font-medium">
                     {editing ? `编辑知识 (v${editing.version})` : '新增知识'}
                   </span>
-                  <button type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
+                  <button data-oa-tip="" aria-label="取消创建" type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
                     <X className="w-4 h-4" />
                   </button>
                 </div>
@@ -206,7 +206,7 @@ export function WikiHistory({
                         >
                           {n.enabled ? '生效中' : '已停用'}
                         </button>
-                        <button
+                        <button data-oa-tip="" aria-label="删除笔记"
                           type="button"
                           onClick={() => void handleDelete(n.id)}
                           className="text-zinc-400 hover:text-rose-500"

@@ -172,7 +172,7 @@ export function RuntimeOpsPane({
             <Copy className="w-3.5 h-3.5" />
             复制诊断包
           </button>
-          <button
+          <button data-oa-tip="" aria-label="刷新运行状态"
             type="button"
             onClick={() => void loadAll()}
             className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-500"

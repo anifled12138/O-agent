@@ -82,7 +82,7 @@ export function A2APeersPane({
         </div>
 
         <div className="flex items-center gap-2">
-          <button
+          <button data-oa-tip="" aria-label="刷新节点列表"
             type="button"
             onClick={() => void loadOverview()}
             className="p-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-zinc-500"
@@ -106,7 +106,7 @@ export function A2APeersPane({
         <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3 text-xs">
           <div className="flex items-center justify-between font-semibold text-sm">
             <span>连接外部 A2A Agent</span>
-            <button type="button" onClick={() => setAdding(false)} className="text-zinc-400">
+            <button data-oa-tip="" aria-label="取消添加节点" type="button" onClick={() => setAdding(false)} className="text-zinc-400">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -192,7 +192,7 @@ export function A2APeersPane({
                     <p className="text-zinc-600 dark:text-zinc-300 pt-0.5">{peer.card.description}</p>
                   )}
                 </div>
-                <button
+                <button data-oa-tip="" aria-label="删除节点"
                   type="button"
                   onClick={() => void handleDelete(peer.id)}
                   className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500"

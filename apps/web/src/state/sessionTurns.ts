@@ -23,7 +23,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
   const {
     activeSessionId, setActiveSessionId, setMessages, setContextStats, pendingApprovals,
     setPendingApprovals, pendingQuestions, setPendingQuestions, setResolvingEffect, input,
-    setInput, attachments, setAttachments, setUploadingFiles, selectedProviderId, selectedModel,
+    setInput, attachments, setAttachments, uploadingFiles, drafts, updateDraft, adoptDraft, selectedProviderId, selectedModel,
     setSelectedProviderId, setSelectedModel, turnEffort, setTurnEffort, composerDefaultsRef,
     resolveEffortForModel, defaultPermission, streaming, setStreaming, setStreamingMsg,
     activeRunId, setPendingSteering, abortRef, activeSessionIdRef, skipResetForSessionRef, creatingSessionRef, activeSession,
@@ -40,7 +40,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     }
     const existingEmpty = sessions.find(
       (s) =>
-        s.id !== activeSessionId &&
+        s.id !== activeSessionId && !drafts.has(s.id) &&
         s.status === 'idle' &&
         (s.messageCount ?? 0) === 0 &&
         s.planSteps.length === 0 &&
@@ -59,7 +59,6 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     }
     setActiveSessionId(null);
     setMessages([]);
-    setAttachments([]);
     setPendingApprovals([]);
     setPendingQuestions([]);
     setContextStats(null);
@@ -77,7 +76,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     setTurnEffort,
     setActiveSessionId,
     setMessages,
-    setAttachments,
+    drafts,
     setPendingApprovals,
     setPendingQuestions,
     setContextStats,
@@ -95,6 +94,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
           method: 'POST',
           body: JSON.stringify({
             title: cleanTitle,
+            lazyWorkspace: true,
             permissionProfile: defaultPermission,
             providerId: selectedProviderId || undefined,
             model: selectedModel || undefined,
@@ -102,10 +102,12 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
         });
         const created = res.session;
         if (created.permissionProfile !== defaultPermission) throw new Error('新会话权限与所选档位不一致');
+        adoptDraft(created.id);
+        setSessions((prev) => [created, ...prev.filter(s => s.id !== created.id)]);
+        if (activeSessionIdRef.current !== null) return created;
         if (options?.skipResetEffect) {
           skipResetForSessionRef.current = created.id;
         }
-        setSessions((prev) => [created, ...prev]);
         setActiveSessionId(created.id);
         setMessages([]);
         setPendingApprovals([]);
@@ -123,11 +125,13 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
   );
 
   const handleAddFiles = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return;
-      setUploadingFiles(true);
+    async (files: File[], replaceId?: string) => {
+      if (!files.length) return false;
+      let owner = activeSession?.id ?? null;
+      updateDraft(owner, d => ({ ...d, uploads: d.uploads + 1 }));
       try {
         const session = activeSession ?? (await createNewSession());
+        owner = session.id;
         const uploaded: MessageAttachment[] = [];
         for (const f of files) {
           const dataUrl = await fileToBase64(f);
@@ -144,15 +148,19 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
           );
           uploaded.push(res.attachment);
         }
-        setAttachments((prev) => [...prev, ...uploaded]);
-        showToast(`已附加 ${uploaded.length} 个文件`);
+        updateDraft(owner, d => ({ ...d, attachments: replaceId
+          ? d.attachments.map(a => a.id === replaceId ? uploaded[0] : a)
+          : [...d.attachments, ...uploaded] }));
+        if (!replaceId && activeSessionIdRef.current === owner) showToast(`已附加 ${uploaded.length} 个文件`);
+        return true;
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
+        return false;
       } finally {
-        setUploadingFiles(false);
+        updateDraft(owner, d => ({ ...d, uploads: d.uploads - 1 }));
       }
     },
-    [activeSession, createNewSession, showToast],
+    [activeSession, createNewSession, showToast, updateDraft],
   );
 
   const handleSend = useCallback(
@@ -163,7 +171,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     ) => {
       const text = (overrideText ?? input).trim();
       const sendAttachments = overrideText ? [] : attachments;
-      if ((!text && sendAttachments.length === 0) || streaming) return;
+      if ((!text && sendAttachments.length === 0) || streaming || uploadingFiles) return;
 
       if (providers.length === 0) {
         showToast('请先配置一个大模型 API Key', true);
@@ -186,6 +194,9 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
         const session =
           overrideSession ?? activeSession ?? (await createNewSession(text, { skipResetEffect: true }));
         targetSessionId = session.id;
+        if (activeSessionIdRef.current && activeSessionIdRef.current !== session.id) {
+          throw new Error('会话已切换，消息已保留在原草稿');
+        }
         activeSessionIdRef.current = session.id;
         ctrl = new AbortController();
         abortRef.current = ctrl;
@@ -212,8 +223,10 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
       } catch (err) {
         if (!(err instanceof Error && err.name === 'AbortError')) {
           if (!receivedAnyEvent && !overrideText) {
-            setInput(prevInput);
-            setAttachments(prevAttachments);
+            updateDraft(targetSessionId || null, d => ({ ...d,
+              input: [prevInput, d.input].filter(Boolean).join('\n'),
+              attachments: [...prevAttachments, ...d.attachments],
+            }));
           }
           showToast(err instanceof Error ? err.message : String(err), true);
         }
@@ -232,6 +245,7 @@ export function useSessionTurns(params: SessionParams, state: SessionState, { cr
     [
       input,
       attachments,
+      uploadingFiles, updateDraft, setInput, setAttachments,
       streaming,
       providers.length,
       activeSession,

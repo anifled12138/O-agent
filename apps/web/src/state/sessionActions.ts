@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   apiFetch, permissionLabels, type ChatMessageItem, type ChatSession, type PermissionProfile,
 } from '../api';
@@ -87,10 +87,11 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
     }
   }, [activeSessionId, savingCompressAt, setSessions, showToast]);
 
-  const handleCompact = useCallback(async (focus?: string) => {
+  const pendingCompactions = useRef(new Map<string, string | undefined>());
+  const compactNow = useCallback(async (activeSessionId: string, focus?: string) => {
     if (compacting) return;
-    if (!activeSessionId || streaming) {
-      showToast(streaming ? '请等待本轮结束后再压缩' : '请先打开有历史消息的会话');
+    if (!activeSessionId) {
+      showToast('请先打开有历史消息的会话');
       return;
     }
     setCompacting(true);
@@ -104,7 +105,7 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
         method?: string;
       }>(
         `/api/v2/sessions/${activeSessionId}/compact`,
-        { method: 'POST', body: JSON.stringify({ focus }) },
+        { method: 'POST', body: JSON.stringify({ focus, keepRecentCount: 0 }) },
       );
       if (activeSessionIdRef.current !== activeSessionId) return;
       await loadSessionDetail(activeSessionId);
@@ -125,14 +126,36 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
             : '已完成上下文整理';
         showToast(`${label}（${res.beforeTokens} -> ${res.afterTokens} tokens，节省 ${savedPercent}%）`);
       } else {
-        showToast('当前上下文无需压缩，暂无可整理的早期对话');
+        showToast('没有新的完整对话可压缩，已有摘要和原始记录已保留');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
       setCompacting(false);
     }
-  }, [activeSessionId, streaming, compacting, loadSessionDetail, showToast]);
+  }, [compacting, loadSessionDetail, showToast]);
+
+  const handleCompact = useCallback(async (focus?: string) => {
+    if (!activeSessionId) return showToast('请先打开有历史消息的会话');
+    if (streaming || activeSession?.status === 'running') {
+      pendingCompactions.current.set(activeSessionId, focus);
+      showToast('已安排压缩，本轮结束后自动执行');
+      return;
+    }
+    await compactNow(activeSessionId, focus);
+  }, [activeSessionId, activeSession?.status, streaming, compactNow, showToast]);
+
+  useEffect(() => {
+    if (compacting) return;
+    for (const [id, focus] of pendingCompactions.current) {
+      const session = params.sessions.find(s => s.id === id);
+      if (!session || (id === activeSessionId && streaming) ||
+          !['idle', 'interrupted', 'budget_exhausted', 'error'].includes(session.status)) continue;
+      pendingCompactions.current.delete(id);
+      void compactNow(id, focus);
+      break;
+    }
+  }, [params.sessions, activeSessionId, streaming, compacting, compactNow]);
 
   const handleChangePermission = useCallback(
     async (profile: PermissionProfile) => {
@@ -331,6 +354,7 @@ export function useSessionActions(params: SessionParams, state: SessionState, { 
         }
         await apiFetch(`/api/v2/sessions/${id}`, { method: 'DELETE' });
         setSessions((prev) => prev.filter((s) => s.id !== id));
+        state.updateDraft(id, () => ({ input: '', attachments: [], uploads: 0 }));
         if (activeSessionId === id) {
           setActiveSessionId(null);
           setMessages([]);

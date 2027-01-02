@@ -1,3 +1,5 @@
+import { messageTimeline } from './messageTimeline';
+import { AttachmentPreview } from './AttachmentPreview';
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -14,8 +16,6 @@ import {
   BookmarkPlus,
   Sparkles,
   Pencil,
-  FileText,
-  Image as ImageIcon,
   Brain,
   FileClock,
   AlertTriangle,
@@ -30,14 +30,24 @@ import { UiArtifactCard, type ArtifactAction } from './UiArtifactCard';
 import { PluginSlotHost } from './plugins/PluginSlotHost';
 import { MessageDecorators } from '../extensions/MessageDecorators';
 
+function ExecutionTime({ start }: { start?: string }) {
+  if (!start || !Number.isFinite(Date.parse(start))) return null;
+  const date = new Date(start);
+  return <time dateTime={start} title={date.toLocaleString()}
+    className="text-[13px] leading-none text-zinc-500 dark:text-zinc-300 tabular-nums shrink-0">
+    {date.toDateString() === new Date().toDateString() ? '' : date.toLocaleDateString() + ' '}
+    {date.toLocaleTimeString(undefined, { hour12: false, hour: '2-digit', minute: '2-digit' })}
+  </time>;
+}
+
 function formatDurationCompact(ms?: number): string {
   if (ms === undefined || ms < 0) return '';
   if (ms < 1000) return `${ms}ms`;
   const sec = ms / 1000;
   if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)}s`;
-  const min = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
+  const min = Math.floor(Math.round(sec) / 60);
+  const rem = Math.round(sec) % 60;
+  return rem > 0 ? `${min}分${rem}秒` : `${min}分钟`;
 }
 
 function CodeFenceBlock({ language, code }: { language: string; code: string }) {
@@ -234,13 +244,10 @@ function ActionIconButton({
       onClick={onClick}
       aria-label={label}
       aria-expanded={expanded}
-      title={expanded === undefined ? undefined : label}
-      className="relative group/tip inline-flex items-center justify-center p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition"
+      data-oa-tip=""
+      className="inline-flex items-center justify-center p-1.5 rounded-lg text-zinc-500 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-800 dark:hover:text-zinc-100 transition"
     >
       {children}
-      <span className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2 py-1 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-[11px] font-medium whitespace-nowrap opacity-0 group-hover/tip:opacity-100 group-focus-visible/tip:opacity-100 transition-opacity shadow-sm z-20">
-        {label}
-      </span>
     </button>
   );
 }
@@ -379,50 +386,41 @@ function isDeliveryEvidence(value: unknown): value is DeliveryEvidenceView {
   return honestStatus === (unverifiedFiles.length ? 'partially_verified' : 'verified');
 }
 
-function DeliveryEvidencePill({ message }: { message: ChatMessageItem }) {
-  const [open, setOpen] = useState(false);
+function extractDeliveryEvidence(message: ChatMessageItem): DeliveryEvidenceView | null {
   const data = fields(message);
   const metadata = fields(data.metadata);
   const evidence = fields(data.verification).deliveryEvidence ?? fields(data.verificationReport).deliveryEvidence ??
     fields(metadata.verification).deliveryEvidence ?? metadata.deliveryEvidence ?? data.deliveryEvidence;
-  if (!isDeliveryEvidence(evidence)) return null;
-  const { honestStatus, verifiedAssertions, unverifiedFiles, failedAssertions, suggestedVerificationCommands } = evidence;
+  return isDeliveryEvidence(evidence) ? evidence : null;
+}
 
+function DeliveryEvidenceDetails({ evidence, open }: { evidence: DeliveryEvidenceView; open: boolean }) {
+  const { verifiedAssertions, unverifiedFiles, failedAssertions, suggestedVerificationCommands } = evidence;
   return (
-    <div data-oa-region="delivery-evidence" className="text-xs text-zinc-600 dark:text-zinc-300">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen(v => !v)}
-        className="inline-flex items-center gap-1 rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-      >
-        {deliveryLabels[honestStatus]}
-        <ChevronDown aria-hidden className={`size-3 motion-safe:transition-transform ${open ? 'rotate-180' : ''}`} />
-      </button>
-      <div
-        aria-hidden={!open}
-        className={`grid motion-safe:transition-[grid-template-rows,visibility] ${open ? 'grid-rows-[1fr]' : 'invisible grid-rows-[0fr]'}`}
-      >
-        <div className="min-h-0 overflow-hidden">
-          <div className="mt-1.5 space-y-1.5 rounded-lg bg-zinc-50 px-3 py-2 leading-relaxed [overflow-wrap:anywhere] dark:bg-zinc-900">
-            <div>
-              已验证 {verifiedAssertions.length} 项
-              {verifiedAssertions.map(({ kind, target }, i) => <div key={i}>{assertionLabels[kind]}：{target}</div>)}
-            </div>
-            {unverifiedFiles.length > 0 && (
-              <div>未验证文件{unverifiedFiles.map(file => <div key={file}>{file}</div>)}</div>
-            )}
-            {failedAssertions.length > 0 && (
-              <div>未通过的检查{failedAssertions.map(({ target, detail }, i) => (
-                <div key={i}>{target}：{detail}</div>
-              ))}</div>
-            )}
-            {!!suggestedVerificationCommands?.length && (
-              <div>建议验证命令{suggestedVerificationCommands.map(({ command }, i) => (
-                <code key={i} className="block whitespace-pre-wrap font-mono">{command}</code>
-              ))}</div>
-            )}
+    <div
+      data-oa-region="delivery-evidence"
+      aria-hidden={!open}
+      className={`grid text-xs text-zinc-600 dark:text-zinc-300 motion-safe:transition-[grid-template-rows,visibility] ${open ? 'grid-rows-[1fr]' : 'invisible grid-rows-[0fr]'}`}
+    >
+      <div className="min-h-0 overflow-hidden">
+        <div className="mt-1.5 space-y-1.5 rounded-lg bg-zinc-50 px-3 py-2 leading-relaxed [overflow-wrap:anywhere] dark:bg-zinc-900">
+          <div>
+            已验证 {verifiedAssertions.length} 项
+            {verifiedAssertions.map(({ kind, target }, i) => <div key={i}>{assertionLabels[kind]}：{target}</div>)}
           </div>
+          {unverifiedFiles.length > 0 && (
+            <div>未验证文件{unverifiedFiles.map(file => <div key={file}>{file}</div>)}</div>
+          )}
+          {failedAssertions.length > 0 && (
+            <div>未通过的检查{failedAssertions.map(({ target, detail }, i) => (
+              <div key={i}>{target}：{detail}</div>
+            ))}</div>
+          )}
+          {!!suggestedVerificationCommands?.length && (
+            <div>建议验证命令{suggestedVerificationCommands.map(({ command }, i) => (
+              <code key={i} className="block whitespace-pre-wrap font-mono">{command}</code>
+            ))}</div>
+          )}
         </div>
       </div>
     </div>
@@ -494,6 +492,7 @@ function ToolStepRow({ tool }: { tool: ToolCallTrace }) {
               <span className="text-rose-600 dark:text-rose-400">-{diff.removed}</span>
             </span>
           )}
+
           {tool.durationMs !== undefined && (
             <span className="font-mono text-[11px] tabular-nums">{formatDurationCompact(tool.durationMs)}</span>
           )}
@@ -613,24 +612,10 @@ function ToolExecutionGroup({
   const errorCount = toolCalls.filter((tc) => tc.status === 'error' && !blockedWrite(tc)).length;
   const doneCount = toolCalls.filter((tc) => tc.status !== 'running').length;
   const totalDurationMs = toolCalls.reduce((sum, tc) => sum + (tc.durationMs ?? 0), 0);
-  const durationLabel = totalDurationMs > 0 ? formatDurationCompact(totalDurationMs) : '';
+  const durationLabel = toolCalls.some(t => t.durationMs !== undefined) ? formatDurationCompact(totalDurationMs) : '';
+  const command = toolCalls.length === 1 && toolCalls[0].name === 'run_command' &&
+    typeof toolCalls[0].args.command === 'string' && !blocked ? toolCalls[0].args.command : undefined;
 
-  // Surface explicit interactive UI artifacts & mounted plugin tool-cards outside the collapsed trace
-  const surfacedArtifacts: Array<{ key: string; artifact: UiArtifactPayload }> = [];
-  const surfacedPanels: Array<{ key: string; panel: MountedUiPanelView; payload: unknown }> = [];
-  for (const tc of toolCalls) {
-    const artifact = extractUiArtifact(tc.output);
-    if (artifact) surfacedArtifacts.push({ key: `${tc.id}:artifact`, artifact });
-    if (tc.status === 'done' && pluginCtx?.matchToolCards) {
-      for (const panel of pluginCtx.matchToolCards(tc.name)) {
-        surfacedPanels.push({
-          key: `${tc.id}:${panel.pluginId}:${panel.panelId}`,
-          panel,
-          payload: tc.output,
-        });
-      }
-    }
-  }
 
   return (
     <div className="space-y-2">
@@ -656,8 +641,9 @@ function ToolExecutionGroup({
           <span className="truncate font-medium">
             {runningCall
               ? `正在执行 ${runningCall.summary || toolFriendlyLabel(runningCall.name)}`
-              : `已执行 ${toolCalls.length} 个步骤`}
+              : toolCalls.length === 1 ? toolFriendlyLabel(toolCalls[0].name) : `已执行 ${toolCalls.length} 个步骤`}
           </span>
+          {command && <code className="min-w-0 truncate text-[11px]">{command}</code>}
           <RoutingPill labels={labels} />
           {showGuard && <TracePill label={writeGuard ? '只读保护中' : '已拦截写入'} />}
           {runningCall && (
@@ -665,9 +651,10 @@ function ToolExecutionGroup({
               {doneCount}/{toolCalls.length}
             </span>
           )}
+
           {!runningCall && durationLabel && (
             <span className="font-mono text-[11px] text-zinc-400 tabular-nums shrink-0">
-              {durationLabel}
+              {toolCalls.length > 1 ? '累计 ' : ''}{durationLabel}
             </span>
           )}
           {errorCount > 0 && (
@@ -690,6 +677,35 @@ function ToolExecutionGroup({
         )}
       </div>
 
+      <ToolSurfaces toolCalls={toolCalls} pluginCtx={pluginCtx} onArtifactAction={onArtifactAction} />
+    </div>
+  );
+}
+
+function ToolSurfaces({ toolCalls, pluginCtx, onArtifactAction }: {
+  toolCalls: ToolCallTrace[];
+  pluginCtx?: MessagePluginHostContext;
+  onArtifactAction?: ArtifactAction;
+}) {
+  // Surface explicit interactive UI artifacts & mounted plugin tool-cards outside the collapsed trace
+  const surfacedArtifacts: Array<{ key: string; artifact: UiArtifactPayload }> = [];
+  const surfacedPanels: Array<{ key: string; panel: MountedUiPanelView; payload: unknown }> = [];
+  for (const tc of toolCalls) {
+    const artifact = extractUiArtifact(tc.output);
+    if (artifact) surfacedArtifacts.push({ key: `${tc.id}:artifact`, artifact });
+    if (tc.status === 'done' && pluginCtx?.matchToolCards) {
+      for (const panel of pluginCtx.matchToolCards(tc.name)) {
+        surfacedPanels.push({
+          key: `${tc.id}:${panel.pluginId}:${panel.panelId}`,
+          panel,
+          payload: tc.output,
+        });
+      }
+    }
+  }
+
+  return (
+    <>
       {/* Interactive UI cards remain directly accessible */}
       {surfacedArtifacts.map(({ key, artifact }) => (
         <UiArtifactCard key={key} artifact={artifact} onArtifactAction={onArtifactAction} />
@@ -715,9 +731,93 @@ function ToolExecutionGroup({
           />
         </div>
       ))}
-    </div>
+    </>
   );
 }
+
+const Thought = memo(function Thought({ value }: { value: string }) {
+  const [showThinking, setShowThinking] = useState(false);
+  return (
+    <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/75 dark:bg-zinc-900/50 text-xs">
+      <button
+        type="button"
+        aria-expanded={showThinking}
+        onClick={() => setShowThinking((v) => !v)}
+        className="w-full px-3 py-2 flex items-center justify-between text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+      >
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          <Sparkles className="w-3.5 h-3.5 text-zinc-500" />
+          思考过程
+        </span>
+        {showThinking ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+      </button>
+      {showThinking && (
+        <div className="px-3 pb-3 pt-1 text-zinc-600 dark:text-zinc-400 whitespace-pre-wrap leading-relaxed border-t border-zinc-200/70 dark:border-zinc-800/70">
+          {value}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const Prose = memo(function Prose({ value }: { value: string }) {
+  return (
+    <div className="prose-chat text-[14.5px] text-zinc-800 dark:text-zinc-100 [&_:not(pre)>code]:bg-zinc-100 dark:[&_:not(pre)>code]:bg-zinc-800">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          a({ href, children, ...rest }) {
+            return (
+              <a
+                {...rest}
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-zinc-900 dark:text-zinc-100 underline decoration-zinc-400 underline-offset-2 hover:decoration-zinc-900 dark:hover:decoration-zinc-100"
+              >
+                {children}
+              </a>
+            );
+          },
+          table({ children, ...rest }) {
+            return (
+              <div className="overflow-x-auto my-2">
+                <table {...rest}>{children}</table>
+              </div>
+            );
+          },
+          img({ src, alt }) {
+            const safeSrc =
+              typeof src === 'string' &&
+              (src.startsWith('data:image/') || src.startsWith('blob:') || src.startsWith('/'))
+                ? src
+                : null;
+            if (!safeSrc) {
+              return <span className="text-xs text-zinc-400">[外部图片已屏蔽: {alt || src}]</span>;
+            }
+            return <img src={safeSrc} alt={alt || ''} className="max-w-full rounded-xl my-2" />;
+          },
+          pre({ children }) {
+            const child = Array.isArray(children) ? children[0] : children;
+            if (child && typeof child === 'object' && 'props' in child) {
+              const props = (child as { props?: { className?: string; children?: unknown } }).props;
+              const match = /language-([^\s]+)/.exec(props?.className ?? '');
+              const rawCode = String(props?.children ?? '').replace(/\n$/, '');
+              return <CodeFenceBlock language={match?.[1] ?? ''} code={rawCode} />;
+            }
+            return (
+              <pre className="p-3 rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/90 text-zinc-800 dark:text-zinc-100 overflow-x-auto">
+                {children}
+              </pre>
+            );
+          },
+        }}
+      >
+        {value}
+      </ReactMarkdown>
+    </div>
+  );
+});
 
 export const ChatMessageCard = memo(function ChatMessageCard({
   message,
@@ -725,6 +825,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   steeringGuard,
   pluginCtx,
   onArtifactAction,
+  onAddFiles,
   onEditResend,
   onRewind,
   onFork,
@@ -735,14 +836,16 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   steeringGuard?: boolean;
   pluginCtx?: MessagePluginHostContext;
   onArtifactAction?: ArtifactAction;
+  onAddFiles?: (files: File[], replaceId?: string) => Promise<boolean>;
   onEditResend?: (messageId: string, newContent: string) => void;
   onRewind?: (messageId: string) => void;
   onFork?: (messageId: string) => void;
   onSaveNote?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const [showThinking, setShowThinking] = useState(false);
+  const [processOpen, setProcessOpen] = useState(false);
   const [undoOpen, setUndoOpen] = useState(false);
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState(message.content);
   const writeGuard = isStreaming && (steeringGuard || hasWriteGuard(message) || message.toolCalls.some(blockedWrite));
@@ -792,58 +895,43 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           <>
             {attachments.length > 0 && (
               <div className="flex flex-wrap justify-end gap-2 max-w-[82%]">
-                {attachments.map((att) =>
-                  att.kind === 'image' && att.dataUrl ? (
-                    <img
-                      key={att.id}
-                      src={att.dataUrl}
-                      alt={att.name}
-                      className="max-h-36 rounded-xl border border-zinc-200 dark:border-zinc-800 object-cover shadow-2xs"
-                    />
-                  ) : (
-                    <span
-                      key={att.id}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-600 dark:text-zinc-300"
-                    >
-                      {att.kind === 'image' ? (
-                        <ImageIcon className="w-3.5 h-3.5 text-zinc-500" />
-                      ) : (
-                        <FileText className="w-3.5 h-3.5 text-zinc-500" />
-                      )}
-                      <span className="truncate max-w-[180px]">{att.name}</span>
-                    </span>
-                  ),
-                )}
+                {attachments.map(att => (
+                  <AttachmentPreview key={att.id} history attachment={att} sessionId={message.sessionId}
+                    onAddFiles={onAddFiles} />
+                ))}
               </div>
             )}
-            <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-100/95 dark:bg-zinc-800/85 border border-zinc-200/80 dark:border-zinc-700/70 text-zinc-900 dark:text-zinc-100 px-4 py-2.5 text-[14px] leading-relaxed shadow-2xs whitespace-pre-wrap">
+            <div className="oa-user-bubble max-w-[82%] rounded-2xl rounded-tr-sm bg-zinc-100/95 dark:bg-zinc-800/85 border border-zinc-200/80 dark:border-zinc-700/70 text-zinc-900 dark:text-zinc-100 px-4 py-2.5 text-[14px] leading-relaxed shadow-2xs whitespace-pre-wrap">
               {message.content}
             </div>
             <MessageDecorators message={message} position="after-content" dark={Boolean(pluginCtx?.dark)} />
-            <div className="flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-              <ActionIconButton
-                label={copied ? '已复制' : '复制'}
-                onClick={() => {
-                  void copyTextToClipboard(message.content).then((ok) => {
-                    if (!ok) return;
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1600);
-                  });
-                }}
-              >
-                {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-              </ActionIconButton>
-              {onEditResend && (
+            <div className="flex items-center justify-end gap-1.5">
+              <ExecutionTime start={message.createdAt} />
+              <div className="oa-hover-actions flex items-center gap-0.5 transition-opacity">
                 <ActionIconButton
-                  label="编辑重发"
+                  label={copied ? '已复制' : '复制'}
                   onClick={() => {
-                    setEditText(message.content);
-                    setEditing(true);
+                    void copyTextToClipboard(message.content).then((ok) => {
+                      if (!ok) return;
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1600);
+                    });
                   }}
                 >
-                  <Pencil className="w-3.5 h-3.5" />
+                  {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
                 </ActionIconButton>
-              )}
+                {onEditResend && (
+                  <ActionIconButton
+                    label="编辑重发"
+                    onClick={() => {
+                      setEditText(message.content);
+                      setEditing(true);
+                    }}
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </ActionIconButton>
+                )}
+              </div>
             </div>
           </>
         )}
@@ -851,139 +939,119 @@ export const ChatMessageCard = memo(function ChatMessageCard({
     );
   }
 
+  const stopped = !isStreaming && /_（(?:已由用户手动停止生成|已停止生成)）_\s*$/.test(message.content);
+  const body = stopped ? message.content.slice(0, message.content.lastIndexOf('_（')).trimEnd() : message.content;
+  const { parts, final } = messageTimeline({ content: body, toolCalls: message.toolCalls }, isStreaming);
+  const progress = !isStreaming && !final && (message.intermediate || stopped) && message.toolCalls.length > 0;
+  const latest = progress ? parts.filter(p => p.type === 'text').at(-1)?.value : undefined;
+  const collapsible = Boolean(final || progress);
+  const failures = message.toolCalls.filter(t => t.status === 'error').length;
+  const deliveryEvidence = !isStreaming ? extractDeliveryEvidence(message) : null;
   return (
     <div data-oa-region="chat-message" data-role="assistant" className="group flex flex-col gap-2.5">
       <MessageDecorators message={message} position="before-content" dark={Boolean(pluginCtx?.dark)} />
-      {message.reasoning && (
-        <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/75 dark:bg-zinc-900/50 text-xs">
-          <button
-            type="button"
-            onClick={() => setShowThinking((v) => !v)}
-            className="w-full px-3 py-2 flex items-center justify-between text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
-          >
-            <span className="inline-flex items-center gap-1.5 font-medium">
-              <Sparkles className="w-3.5 h-3.5 text-zinc-500" />
-              思考过程
-            </span>
-            {showThinking ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-          </button>
-          {showThinking && (
-            <div className="px-3 pb-3 pt-1 text-zinc-600 dark:text-zinc-400 whitespace-pre-wrap leading-relaxed border-t border-zinc-200/70 dark:border-zinc-800/70">
-              {message.reasoning}
-            </div>
-          )}
-        </div>
+      {message.reasoning && <Thought value={message.reasoning} />}
+      {collapsible && (
+        <button type="button" aria-expanded={processOpen} onClick={() => setProcessOpen(open => !open)}
+          className="inline-flex self-start items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-500/10 transition-colors">
+          {processOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <span>执行过程</span>
+          <span className="tabular-nums text-zinc-500 dark:text-zinc-400">{message.toolCalls.length} 个步骤</span>
+          {failures > 0 && <span className="text-rose-500">{failures} 次失败</span>}
+        </button>
       )}
-
-      {message.toolCalls.length > 0 && (
-        <ToolExecutionGroup toolCalls={message.toolCalls} writeGuard={writeGuard} pluginCtx={pluginCtx} onArtifactAction={onArtifactAction} />
+      {(!collapsible || processOpen) && parts.map((part, i) => {
+        if (part.type === 'tools') return (
+          <ToolExecutionGroup key={'tools-' + part.calls[0].id} toolCalls={part.calls}
+            writeGuard={writeGuard} pluginCtx={pluginCtx} onArtifactAction={onArtifactAction} />
+        );
+        return <Prose key={'text-' + i} value={part.value} />;
+      })}
+      {collapsible && !processOpen && (
+        <ToolSurfaces toolCalls={message.toolCalls} pluginCtx={pluginCtx} onArtifactAction={onArtifactAction} />
       )}
-      {writeGuard && !message.toolCalls.length && message.content && (
-        <div className="flex"><TracePill label="只读保护中" /></div>
+      {final && <Prose value={final} />}
+      {!processOpen && latest && <Prose value={latest} />}
+      {message.intermediate && !body.trim() && !message.toolCalls.length && (
+        <span className="text-xs opacity-75">已与下一条输入合并处理</span>
       )}
-
-      <div className="prose-chat text-[14.5px] text-zinc-800 dark:text-zinc-100 [&_:not(pre)>code]:bg-zinc-100 dark:[&_:not(pre)>code]:bg-zinc-800">
-        {message.content ? (
-          <ReactMarkdown
-            remarkPlugins={[remarkGfm]}
-            components={{
-              a({ href, children, ...rest }) {
-                return (
-                  <a
-                    {...rest}
-                    href={href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-zinc-900 dark:text-zinc-100 underline decoration-zinc-400 underline-offset-2 hover:decoration-zinc-900 dark:hover:decoration-zinc-100"
-                  >
-                    {children}
-                  </a>
-                );
-              },
-              table({ children, ...rest }) {
-                return (
-                  <div className="overflow-x-auto my-2">
-                    <table {...rest}>{children}</table>
-                  </div>
-                );
-              },
-              img({ src, alt }) {
-                const safeSrc =
-                  typeof src === 'string' &&
-                  (src.startsWith('data:image/') || src.startsWith('blob:') || src.startsWith('/'))
-                    ? src
-                    : null;
-                if (!safeSrc) {
-                  return <span className="text-xs text-zinc-400">[外部图片已屏蔽: {alt || src}]</span>;
-                }
-                return <img src={safeSrc} alt={alt || ''} className="max-w-full rounded-xl my-2" />;
-              },
-              pre({ children }) {
-                const child = Array.isArray(children) ? children[0] : children;
-                if (child && typeof child === 'object' && 'props' in child) {
-                  const props = (child as { props?: { className?: string; children?: unknown } }).props;
-                  const match = /language-([^\s]+)/.exec(props?.className ?? '');
-                  const rawCode = String(props?.children ?? '').replace(/\n$/, '');
-                  return <CodeFenceBlock language={match?.[1] ?? ''} code={rawCode} />;
-                }
-                return (
-                  <pre className="p-3 rounded-xl border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/90 text-zinc-800 dark:text-zinc-100 overflow-x-auto">
-                    {children}
-                  </pre>
-                );
-              },
-            }}
-          >
-            {message.content}
-          </ReactMarkdown>
-        ) : isStreaming ? (
-          <span className="inline-flex items-center gap-2 text-zinc-400 text-sm">
-            <Loader2 className="w-4 h-4 animate-spin" />
-            正在思考...
-            {writeGuard && !message.toolCalls.length && <TracePill label="只读保护中" />}
-          </span>
-        ) : null}
-      </div>
+      {stopped && <span className="text-xs opacity-75">已停止生成</span>}
+      {writeGuard && !message.toolCalls.length && <div className="flex"><TracePill label="只读保护中" /></div>}
+      {isStreaming && !message.content && !message.toolCalls.length && (
+        <span className="inline-flex items-center gap-2 text-zinc-400 text-sm">
+          <Loader2 className="w-4 h-4 animate-spin" />正在思考...
+        </span>
+      )}
 
       <MessageDecorators message={message} position="after-content" dark={Boolean(pluginCtx?.dark)} />
 
-      {!isStreaming && <DeliveryEvidencePill message={message} />}
       {!isStreaming && (
-        <div className="flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs text-zinc-400">
-          <ActionIconButton
-            label={copied ? '已复制' : '复制'}
-            onClick={() => {
-              void copyTextToClipboard(message.content).then((ok) => {
-                if (!ok) return;
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1600);
-              });
-            }}
-          >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-          </ActionIconButton>
-          {onFork && (
-            <ActionIconButton label="从此分叉" onClick={() => onFork(message.id)}>
-              <GitFork className="w-3.5 h-3.5" />
+        <div className="flex flex-wrap items-center gap-2 min-h-[28px]">
+          <div className="flex items-center gap-0.5 opacity-75 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+            <ActionIconButton
+              label={copied ? '已复制' : '复制'}
+              onClick={() => {
+                void copyTextToClipboard(!processOpen ? final || latest || body : body).then((ok) => {
+                  if (!ok) return;
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1600);
+                });
+              }}
+            >
+              {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
             </ActionIconButton>
+            {onFork && (
+              <ActionIconButton label="从此分叉" onClick={() => onFork(message.id)}>
+                <GitFork className="w-3.5 h-3.5" />
+              </ActionIconButton>
+            )}
+            {onRewind && message.checkpointId && (
+              <ActionIconButton label="撤回此步并恢复文件" onClick={() => onRewind(message.id)}>
+                <RotateCcw className="w-3.5 h-3.5" />
+              </ActionIconButton>
+            )}
+            {message.checkpointId && message.sessionId && (
+              <ActionIconButton label="按文件精准撤回" expanded={undoOpen} onClick={() => setUndoOpen(open => !open)}>
+                <FileClock className="w-3.5 h-3.5" />
+              </ActionIconButton>
+            )}
+            {onSaveNote && (
+              <ActionIconButton label="总结为经验笔记" onClick={onSaveNote}>
+                <BookmarkPlus className="w-3.5 h-3.5" />
+              </ActionIconButton>
+            )}
+            {deliveryEvidence?.honestStatus === 'verified' && (
+              <ActionIconButton
+                label="已验证"
+                expanded={evidenceOpen}
+                onClick={() => setEvidenceOpen(open => !open)}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              </ActionIconButton>
+            )}
+          </div>
+          {deliveryEvidence && deliveryEvidence.honestStatus !== 'verified' && (
+            <button
+              type="button"
+              aria-expanded={evidenceOpen}
+              onClick={() => setEvidenceOpen(open => !open)}
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition ${
+                deliveryEvidence.honestStatus === 'failed'
+                  ? 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-900/60'
+                  : 'bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60'
+              }`}
+            >
+              {deliveryLabels[deliveryEvidence.honestStatus]}
+              <ChevronDown aria-hidden className={`size-3 motion-safe:transition-transform ${evidenceOpen ? 'rotate-180' : ''}`} />
+            </button>
           )}
-          {onRewind && message.checkpointId && (
-            <ActionIconButton label="撤回此步并恢复文件" onClick={() => onRewind(message.id)}>
-              <RotateCcw className="w-3.5 h-3.5" />
-            </ActionIconButton>
-          )}
-          {message.checkpointId && message.sessionId && (
-            <ActionIconButton label="按文件精准撤回" expanded={undoOpen} onClick={() => setUndoOpen(open => !open)}>
-              <FileClock className="w-3.5 h-3.5" />
-            </ActionIconButton>
-          )}
-          {onSaveNote && (
-            <ActionIconButton label="总结为经验笔记" onClick={onSaveNote}>
-              <BookmarkPlus className="w-3.5 h-3.5" />
-            </ActionIconButton>
+          {message.elapsedMs !== undefined && message.elapsedMs > 0 && (
+            <span className="text-[13px] leading-none text-zinc-500 dark:text-zinc-300 tabular-nums shrink-0">
+              用时 {formatDurationCompact(message.elapsedMs)}
+            </span>
           )}
           {message.usage && message.usage.totalTokens > 0 && (
-            <span className="ml-auto font-mono text-[11px] text-zinc-400 whitespace-nowrap shrink-0">
+            <span className="ml-auto font-mono text-[12px] leading-none text-zinc-500 dark:text-zinc-400 whitespace-nowrap shrink-0">
               {message.usage.totalTokens.toLocaleString()} tokens
               {message.usage.cachedPromptTokens > 0
                 ? ` | 缓存命中 ${message.usage.cachedPromptTokens.toLocaleString()}`
@@ -992,6 +1060,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           )}
         </div>
       )}
+      {deliveryEvidence && <DeliveryEvidenceDetails evidence={deliveryEvidence} open={evidenceOpen} />}
       {!isStreaming && undoOpen && message.checkpointId && message.sessionId && (
         <CheckpointFileUndoPopover
           key={message.checkpointId}

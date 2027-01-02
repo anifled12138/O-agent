@@ -111,14 +111,7 @@ export interface ExtensionMediaHost {
     mediaUrl: string | null;
   }>;
   listLibrary: () => Promise<{
-    items: Array<{
-      name: string;
-      path: string;
-      mediaKind: 'image' | 'video';
-      size: number;
-      source: 'library' | 'uploaded';
-      previewUrl: string;
-    }>;
+    items: import('../state/useAppearance').AppearanceLibraryItem[];
     libraryDir: string;
     uploadedDir: string;
   }>;

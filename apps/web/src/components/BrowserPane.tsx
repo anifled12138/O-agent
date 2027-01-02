@@ -117,7 +117,7 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
           'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900':'bg-zinc-100 dark:bg-zinc-900')}>
           <button className="truncate px-2 py-2" type="button" title={tab.url} aria-pressed={tab.active}
             disabled={agent || busy} onClick={()=>void send('switch_tab',{tabId:tab.id})}>#{tab.id} {tab.url.replace(/^https?:\/\//,'')}</button>
-          {(frame.tabs?.length ?? 0)>1 && <button disabled={busy || agent} type="button" className="px-2"
+          {(frame.tabs?.length ?? 0)>1 && <button data-oa-tip="" disabled={busy || agent} type="button" className="px-2"
             aria-label={'关闭标签 '+tab.id} onClick={()=>void send('close_tab',{tabId:tab.id})}>×</button>}
         </div>)}
       </div>}
@@ -125,7 +125,7 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
         e.preventDefault();
         if (!busy && !agent) void send(frame.open ? 'navigate' : 'open',{url:url.trim(),origins:origins.split(/[\n,，]/).map(s=>s.trim()).filter(Boolean), ...(frame.open ? {} : {profileMode})});
       }}>
-        {frame.open && <button type="button" title="刷新网页" className={button} disabled={busy || agent} onClick={()=>void send('reload')}><RefreshCw size={14}/></button>}
+        {frame.open && <button type="button" aria-label="刷新网页" data-oa-tip="" className={button} disabled={busy || agent} onClick={()=>void send('reload')}><RefreshCw size={14}/></button>}
         <input type="url" aria-label="测试页面地址" placeholder={frame.cloud ? '已授权的站点地址' : 'http://localhost:5173'} required className={field}
           value={agent ? frame.url : url} onChange={e=>setUrl(e.target.value)} disabled={agent} />
         <button className={primary} disabled={!url.trim() || busy || agent}>{busy ? '处理中' : frame.open ? '前往' : '打开'}<ArrowRight size={14}/></button>
@@ -200,7 +200,7 @@ export default function BrowserPane({sessionId, onEnabled}: {sessionId: string; 
             }}/>}
           <div className="flex items-center gap-1 p-1.5">
             <div className="min-w-0 flex-1 truncate text-[11px] text-zinc-500 px-1" title={frame.url}>{frame.url}</div>
-            {[-480,480].map(dy=><button key={dy} className={button} disabled={busy || agent} title={dy<0?'上滚':'下滚'} onClick={()=>void send('scroll',{dy})}>{dy<0?<ArrowUp size={14}/>:<ArrowDown size={14}/>}</button>)}
+            {[-480,480].map(dy=><button key={dy} className={button} disabled={busy || agent} aria-label={dy<0?'上滚':'下滚'} data-oa-tip="" onClick={()=>void send('scroll',{dy})}>{dy<0?<ArrowUp size={14}/>:<ArrowDown size={14}/>}</button>)}
           </div>
         </div>
         {!agent && <form className="space-y-1.5" onSubmit={e=>{e.preventDefault();if(text && !busy) void send('type',{text});}}>

@@ -12,10 +12,6 @@ const DEFAULT_SETTINGS: DesktopNotificationSettingsView = {
 let cachedSettings: DesktopNotificationSettingsView = { ...DEFAULT_SETTINGS };
 let audioCtx: AudioContext | null = null;
 
-export function getNotificationSettingsSnapshot(): DesktopNotificationSettingsView {
-  return cachedSettings;
-}
-
 export function setNotificationSettingsCache(next: DesktopNotificationSettingsView): void {
   cachedSettings = { ...next };
 }

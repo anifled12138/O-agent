@@ -315,7 +315,7 @@ export function SandboxIframeHost({
             type="button"
             onClick={() => setReloadSeq((n) => n + 1)}
             className="p-1 rounded text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100"
-            title="刷新插件沙箱"
+            aria-label="刷新插件沙箱" data-oa-tip=""
           >
             <RefreshCw className="w-3 h-3" />
           </button>

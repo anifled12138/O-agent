@@ -114,7 +114,7 @@ export function RuntimeBranchPane({
           type="button"
           onClick={() => void loadAll()}
           className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition"
-          title="刷新运行状态与分支数据"
+          aria-label="刷新运行状态与分支数据" data-oa-tip=""
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
         </button>

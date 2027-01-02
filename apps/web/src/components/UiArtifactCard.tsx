@@ -150,7 +150,7 @@ export function UiArtifactCard({ artifact, onArtifactAction }: {
             type="button"
             onClick={() => setShowCode((v) => !v)}
             className="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200"
-            title={showCode ? '切换为渲染视图' : '查看源码'}
+            aria-label={showCode ? '切换为渲染视图' : '查看源码'} data-oa-tip=""
           >
             <Code2 className="w-3.5 h-3.5" />
           </button>
@@ -158,7 +158,7 @@ export function UiArtifactCard({ artifact, onArtifactAction }: {
             type="button"
             onClick={() => setExpanded((v) => !v)}
             className="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200"
-            title={expanded ? '恢复默认高度' : '放大高度'}
+            aria-label={expanded ? '恢复默认高度' : '放大高度'} data-oa-tip=""
           >
             {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
@@ -166,7 +166,7 @@ export function UiArtifactCard({ artifact, onArtifactAction }: {
             type="button"
             onClick={handleDownload}
             className="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200"
-            title="下载为独立 HTML"
+            aria-label="下载为独立 HTML" data-oa-tip=""
           >
             <Download className="w-3.5 h-3.5" />
           </button>

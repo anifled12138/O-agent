@@ -93,8 +93,8 @@ export function ChangedFiles({
                       e.stopPropagation();
                       setConfirmRevertPath(f.relPath);
                     }}
-                    className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-zinc-400 hover:text-rose-500 transition"
-                    title="撤销该文件修改"
+                    className="oa-hover-actions p-0.5 rounded text-zinc-400 hover:text-rose-500 transition"
+                    aria-label="撤销该文件修改" data-oa-tip=""
                   >
                     <RotateCcw className="w-3 h-3" />
                   </button>

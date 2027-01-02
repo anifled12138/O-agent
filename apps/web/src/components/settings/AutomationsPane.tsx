@@ -170,7 +170,7 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
         >
           <div className="flex items-center justify-between">
             <span className="font-medium text-zinc-800 dark:text-zinc-200">配置定时任务</span>
-            <button type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
+            <button data-oa-tip="" aria-label="取消创建自动化" type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -320,7 +320,7 @@ function CronSchedules({ onOpenSession, onToast }: Parameters<typeof Automations
                     >
                       {job.enabled ? '已启用' : '已暂停'}
                     </button>
-                    <button
+                    <button data-oa-tip="" aria-label="删除自动化任务"
                       type="button"
                       disabled={busyId !== null}
                       onClick={() => void handleDelete(job)}

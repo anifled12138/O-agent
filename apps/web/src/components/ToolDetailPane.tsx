@@ -303,7 +303,7 @@ export function ToolDetailPane({
             disabled={busy}
             onClick={() => void handleDelete()}
             className="p-1.5 rounded-xl text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition"
-            title="卸载该工具"
+            aria-label="卸载该工具" data-oa-tip=""
           >
             <Trash2 className="w-4 h-4" />
           </button>

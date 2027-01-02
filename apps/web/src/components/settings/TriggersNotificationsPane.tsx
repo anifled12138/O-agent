@@ -344,7 +344,7 @@ export function TriggersNotificationsPane({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <button
+            <button data-oa-tip="" aria-label="刷新通知与触发器"
               type="button"
               onClick={() => void loadAll()}
               className="p-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-zinc-500"
@@ -366,7 +366,7 @@ export function TriggersNotificationsPane({
           <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3.5">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-sm">新增通知与远程审批渠道</span>
-              <button type="button" onClick={() => setAddingChannel(false)} className="text-zinc-400">
+              <button data-oa-tip="" aria-label="取消添加渠道" type="button" onClick={() => setAddingChannel(false)} className="text-zinc-400">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -522,7 +522,7 @@ export function TriggersNotificationsPane({
                   >
                     {ch.enabled ? '已启用' : '已停用'}
                   </button>
-                  <button
+                  <button data-oa-tip="" aria-label="删除通知渠道"
                     type="button"
                     onClick={() => void applyChange(opsApi.deleteChannel(ch.id))}
                     className="p-1 rounded text-zinc-400 hover:text-rose-500"
@@ -615,7 +615,7 @@ export function TriggersNotificationsPane({
               <span className="font-semibold text-emerald-900 dark:text-emerald-200">
                 请立即保存 Webhook HMAC 签名密钥（仅显示这一次）
               </span>
-              <button type="button" onClick={() => setNewTriggerSecret(null)} className="text-zinc-400">
+              <button data-oa-tip="" aria-label="关闭密钥提示" type="button" onClick={() => setNewTriggerSecret(null)} className="text-zinc-400">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -648,7 +648,7 @@ export function TriggersNotificationsPane({
           <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-sm">新建入站触发器</span>
-              <button type="button" onClick={() => setAddingTrigger(false)} className="text-zinc-400">
+              <button data-oa-tip="" aria-label="取消添加触发器" type="button" onClick={() => setAddingTrigger(false)} className="text-zinc-400">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -757,7 +757,7 @@ export function TriggersNotificationsPane({
                 >
                   {t.enabled ? '监听中' : '已暂停'}
                 </button>
-                <button
+                <button data-oa-tip="" aria-label="删除触发器"
                   type="button"
                   onClick={() => void applyChange(opsApi.deleteTrigger(t.id))}
                   className="p-1.5 rounded text-zinc-400 hover:text-rose-500"

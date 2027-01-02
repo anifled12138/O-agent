@@ -42,6 +42,36 @@ async function inWorkbench(run: (page: Page, origin: string, dir: string, server
   }
 }
 
+browserTest('attributes click failures after activation and blocks publication until a clean revision', () =>
+  inWorkbench(async (page, origin) => {
+    const base = origin + '/api/v2/client-extensions';
+    const id = 'example.click';
+    const entryCode = `export function activate(ctx) {
+      const button = document.createElement('button');
+      button.textContent = 'Click probe';
+      button.onclick = () => missingClickHandler();
+      ctx.mount('topbar-actions', button, {position:'after'});
+    }`;
+    const result = await page.request.post(base + '/scaffold', { data: { id, name: 'Click probe', entryCode } });
+    expect(result.ok(), await result.text()).toBe(true);
+    const { devDir } = await result.json();
+    const report = async () => {
+      const list: ClientExtensionListResponse = await (await page.request.get(base)).json();
+      const ext = list.extensions.find(e => e.id === id)!;
+      return ext.reports.find(r => r.attemptedRevision === ext.revision && r.source === 'dev');
+    };
+    await page.goto(origin);
+    await expect.poll(report).toMatchObject({ phase: 'active' });
+    await page.getByRole('button', { name: 'Click probe', exact: true }).click();
+    await expect.poll(report).toMatchObject({ phase: 'degraded',
+      lastError: { message: expect.stringMatching(/^ReferenceError in client\/entry\.mjs L/) } });
+    const publish = () => page.request.post(base + '/' + id + '/publish-dev');
+    expect((await publish()).status()).toBe(400);
+    await writeFile(join(devDir, 'client/entry.mjs'), entryCode.replace('missingClickHandler()', 'button.focus()'));
+    await expect.poll(report).toMatchObject({ phase: 'active' });
+    expect((await publish()).status()).toBe(200);
+  }), 30000);
+
 browserTest('checks an AI-created topbar extension through reload, failure and publication', () =>
   inWorkbench(async (page, origin) => {
     const base = origin + '/api/v2/client-extensions';
@@ -83,6 +113,27 @@ browserTest('checks an AI-created topbar extension through reload, failure and p
     await expect.poll(status, { timeout: 23000 }).toMatchObject({ phase: 'degraded',
       lastError: { message: expect.stringMatching(/撤销|保留原样/) } });
     expect(await label.evaluate(el => getComputedStyle(el).display)).toBe('none');
+    // Simulate the plugin clearing its label between CSSOM mutation and the
+    // next paint. The host must restore the rule and cannot certify this build.
+    await page.evaluate(() => {
+      const original = CSSStyleDeclaration.prototype.removeProperty;
+      CSSStyleDeclaration.prototype.removeProperty = function (property) {
+        const old = original.call(this, property);
+        if (property === 'visibility' && this.parentRule instanceof CSSStyleRule &&
+            this.parentRule.selectorText === '.example-build') {
+          CSSStyleDeclaration.prototype.removeProperty = original;
+          document.querySelector('.example-build')!.textContent = '';
+        }
+        return old;
+      };
+    });
+    await writeFile(css, '.example-build { visibility:hidden!important }');
+    await expect.poll(status, { timeout: 23000 }).toMatchObject({ phase: 'degraded',
+      lastError: { message: expect.stringContaining('目标已变化') } });
+    const target = page.locator('.example-build');
+    expect(await target.evaluate(el => getComputedStyle(el).visibility)).toBe('hidden');
+    expect((await publish()).status()).toBe(400);
+    await target.evaluate(el => { el.textContent = 'Build ready'; });
     await writeFile(css, '.example-build { display:block; color:green }');
     await expect.poll(status).toMatchObject({ phase: 'active' });
     expect((await status())?.repair).toBeUndefined();

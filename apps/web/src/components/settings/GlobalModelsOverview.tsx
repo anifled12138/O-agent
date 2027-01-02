@@ -195,7 +195,7 @@ export function GlobalModelsOverview({
                     onClick={() => moveItem(idx, 0)}
                     disabled={idx === 0}
                     className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 disabled:opacity-25 transition"
-                    title="置顶"
+                    aria-label="置顶" data-oa-tip=""
                   >
                     <ArrowUpToLine className="w-3.5 h-3.5" />
                   </button>
@@ -204,7 +204,7 @@ export function GlobalModelsOverview({
                     onClick={() => moveItem(idx, idx - 1)}
                     disabled={idx === 0}
                     className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 disabled:opacity-25 transition"
-                    title="上移"
+                    aria-label="上移" data-oa-tip=""
                   >
                     <ArrowUp className="w-3.5 h-3.5" />
                   </button>
@@ -213,7 +213,7 @@ export function GlobalModelsOverview({
                     onClick={() => moveItem(idx, idx + 1)}
                     disabled={idx === ordered.length - 1}
                     className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 disabled:opacity-25 transition"
-                    title="下移"
+                    aria-label="下移" data-oa-tip=""
                   >
                     <ArrowDown className="w-3.5 h-3.5" />
                   </button>
@@ -222,7 +222,7 @@ export function GlobalModelsOverview({
                     onClick={() => void handleTest(entry)}
                     disabled={testingKey === entry.key}
                     className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition"
-                    title="测试连通性"
+                    aria-label="测试连通性" data-oa-tip=""
                   >
                     {testingKey === entry.key ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-600 dark:text-zinc-300" />
@@ -234,7 +234,7 @@ export function GlobalModelsOverview({
                     type="button"
                     onClick={() => void handleHideModel(entry)}
                     className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition"
-                    title="从对话框隐藏"
+                    aria-label="从对话框隐藏" data-oa-tip=""
                   >
                     <EyeOff className="w-3.5 h-3.5" />
                   </button>

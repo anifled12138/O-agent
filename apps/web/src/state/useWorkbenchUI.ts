@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ErrorBannerState } from '../components/ErrorBanner';
 
 export type PageKey = 'chat' | 'tools' | 'notes' | 'settings' | 'plugin';
 export type BuiltinDrawerTab = 'changes' | 'browser' | 'tasks' | 'insights';
@@ -22,16 +23,26 @@ export function useWorkbenchUI() {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
+  const [errorBanner, setErrorBanner] = useState<ErrorBannerState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const errorSeqRef = useRef(0);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     localStorage.setItem('o_agent_theme', dark ? 'dark' : 'light');
   }, [dark]);
 
+  const dismissErrorBanner = useCallback(() => {
+    setErrorBanner(null);
+  }, []);
+
   const showToast = useCallback((msg: string, err = false) => {
+    if (err) {
+      setErrorBanner({ id: ++errorSeqRef.current, message: msg, timestamp: Date.now() });
+      return;
+    }
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    setToast({ msg, err });
+    setToast({ msg, err: false });
     toastTimerRef.current = setTimeout(() => {
       toastTimerRef.current = null;
       setToast(null);
@@ -123,5 +134,7 @@ export function useWorkbenchUI() {
     maybePromptOnboarding,
     toast,
     showToast,
+    errorBanner,
+    dismissErrorBanner,
   };
 }

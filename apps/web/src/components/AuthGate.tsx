@@ -61,7 +61,7 @@ export function AuthGate({
               autoFocus
               className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 pl-9 pr-9 py-2.5 text-sm font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600"
             />
-            <button
+            <button data-oa-tip="" aria-label={show ? '隐藏口令' : '显示口令'}
               type="button"
               onClick={() => setShow((v) => !v)}
               className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"

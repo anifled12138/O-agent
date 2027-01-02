@@ -79,7 +79,7 @@ export function ImmunityCards({
                     type="button"
                     onClick={() => void handleToggleImmunity(card)}
                     className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-                    title={card.status === 'active' ? '停用卡片' : '立即激活卡片'}
+                    aria-label={card.status === 'active' ? '停用卡片' : '立即激活卡片'} data-oa-tip=""
                   >
                     <Power className="w-3 h-3" />
                   </button>
@@ -87,7 +87,7 @@ export function ImmunityCards({
                     type="button"
                     onClick={() => void handleDeleteImmunity(card.id)}
                     className="p-1 rounded hover:bg-rose-100 dark:hover:bg-rose-950/40 text-zinc-400 hover:text-rose-600"
-                    title="删除卡片"
+                    aria-label="删除卡片" data-oa-tip=""
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>

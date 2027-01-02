@@ -94,7 +94,7 @@ export function SubagentRolesPane({
         </div>
 
         <div className="flex items-center gap-2">
-          <button
+          <button data-oa-tip="" aria-label="刷新角色列表"
             type="button"
             onClick={() => void loadRoles()}
             className="p-2 rounded-xl border border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
@@ -118,7 +118,7 @@ export function SubagentRolesPane({
         <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#16161a] p-5 space-y-3 text-xs">
           <div className="flex items-center justify-between font-semibold text-sm">
             <span>新建子代理角色</span>
-            <button type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
+            <button data-oa-tip="" aria-label="取消创建角色" type="button" onClick={() => setCreating(false)} className="text-zinc-400 hover:text-zinc-700">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -190,7 +190,7 @@ export function SubagentRolesPane({
                       type="button"
                       onClick={() => void handleDelete(role.id)}
                       className="p-1 rounded-md text-zinc-400 hover:text-rose-500"
-                      title="删除自定义角色"
+                      aria-label="删除自定义角色" data-oa-tip=""
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
