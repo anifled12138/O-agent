@@ -71,7 +71,8 @@ it('checks live privacy, revision and policy before any write', () => {
   expect(evolution.adopt({ ...change, evidenceIds: ['turn-a', 'turn-a'] })).toBe('insufficient_evidence');
   expect(evolution.adopt({ ...change, proposal: { ...change.proposal, executable: true } })).toBe('approval_required');
   expect(memory.interactionTopic('comparison')).toHaveLength(0);
-  expect(evolution.activity().decisions).toHaveLength(0);
+  expect(evolution.activity().decisions).toHaveLength(1);
+  expect(evolution.activity().decisions[0]?.action).toBe('approval_required');
 });
 
 it('runs an unfamiliar advisory target with no domain dispatch in the engine', () => {

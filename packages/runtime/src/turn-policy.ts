@@ -25,15 +25,14 @@ skill 只选和当前工作匹配的候选名称，无匹配用 null。不要因
 export async function inferTurnPolicy(client: ModelClient, question: string, skills: SkillHint[], signal?: AbortSignal, context?: string,
   prior: readonly ReflectionTrace[] = [], methods: readonly LearnedMethod[] = []) {
   const input = { question, context, skills: skills.map(({ name, description }) => ({ name, description })) };
-  const reviewInput = methods.length ? JSON.stringify({ ...input, methods,
-    lastOutcome: prior.length ? prior.map(t => ({ outcome: t.outcome,
-      problems: t.tools.filter(c => c.denied || c.errors || c.repeatedInputs) })) : undefined }) : '';
-  const reviewable = !!reviewInput && estimateTextTokens(instruction + methodInstruction + reviewInput) < client.config.contextWindow;
-  const enriched = !reviewable && prior.length ? JSON.stringify({ ...input, prior }) : '';
-  const reflect = !!enriched && estimateTextTokens(instruction + reflectionInstruction + enriched) < client.config.contextWindow;
+  const fits = (review: boolean, reflect: boolean) => estimateTextTokens(instruction +
+    (review ? methodInstruction : '') + (reflect ? reflectionInstruction : '') +
+    JSON.stringify({ ...input, ...(review ? { methods } : {}), ...(reflect ? { prior } : {}) })) < client.config.contextWindow;
+  const reflect = prior.length > 0 && fits(false, true);
+  const reviewable = methods.length > 0 && fits(true, reflect);
   const response = await client.complete({ purpose: 'distillation', signal, messages: [
-    { role: 'system', content: instruction + (reviewable ? methodInstruction : reflect ? reflectionInstruction : '') },
-    { role: 'user', content: reviewable ? reviewInput : reflect ? enriched : JSON.stringify(input) },
+    { role: 'system', content: instruction + (reviewable ? methodInstruction : '') + (reflect ? reflectionInstruction : '') },
+    { role: 'user', content: JSON.stringify({ ...input, ...(reviewable ? { methods } : {}), ...(reflect ? { prior } : {}) }) },
   ] });
   let review: Review | undefined;
   let reflection: Reflection | undefined;

@@ -13,7 +13,7 @@ import type { ExperienceNote } from './store.js';
 
 export type StoredMemory = MemoryRecord & MemoryCard & {
   version: number;
-  inference?: { model: string; messageIds: string[]; quoteDigests: string[]; policy?: Policy };
+  inference?: { model: string; sources?: { sessionId: string; model: string; messageId: string; projectId: string }[]; messageIds: string[]; quoteDigests: string[]; policy?: Policy };
   needsReverification?: boolean;
   evidenceFiles?: string[];
   lastHitAt?: string;
@@ -131,6 +131,14 @@ export class MemoryStore {
       );
       CREATE INDEX IF NOT EXISTS inbox_by_context ON evolution_inbox(workspace_hash,status);
     `);
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='outcome_exposures'").get()) this.db.exec(`
+      CREATE TRIGGER IF NOT EXISTS outcome_memory_deleted AFTER DELETE ON memories BEGIN
+        UPDATE outcome_exposures SET withdrawn=1 WHERE target_id=OLD.id AND kind<>'method';
+      END;
+      CREATE TRIGGER IF NOT EXISTS outcome_memory_withdrawn AFTER UPDATE OF data ON memories
+      WHEN json_extract(NEW.data,'$.enabled')=0 OR json_extract(NEW.data,'$.status')<>'active' BEGIN
+        UPDATE outcome_exposures SET withdrawn=1 WHERE target_id=NEW.id AND kind<>'method';
+      END;`);
     // Generated columns keep the original JSON snapshots authoritative. table_info omits virtual columns.
     const columns = new Set(this.db.prepare('PRAGMA table_xinfo(memories)').all().map(r => r.name));
     if (!columns.has('needs_reverification'))
@@ -464,9 +472,16 @@ export class MemoryStore {
       args: active.args,
     }).map(row => row.card).filter(card => {
       const policy = card.inference?.policy;
-      return policy && this.effective(card, now).enabled && applies(policy.active, query) &&
+      return policy && this.isInteractionEvidenceVisible(card) && this.effective(card, now).enabled && applies(policy.active, query) &&
         !this.interactionNegatives(card.id).some(text => text.trim() === query.trim());
     });
+  }
+
+  isInteractionEvidenceVisible(card: StoredMemory) {
+    const privacy = this.getPrivacySettings();
+    return (card.inference?.sources ?? []).every(source =>
+      !privacy.isolatedProjectIds.includes(source.projectId) &&
+      !!this.db.prepare("SELECT 1 FROM messages WHERE id=? AND session_id=? AND role='user'").get(source.messageId, source.sessionId));
   }
 
   interactionTopic(topic: string) {
@@ -656,17 +671,19 @@ export class MemoryStore {
     if (!sessionId.trim()) throw new MemoryInputError('缺少来源会话');
     const counts = this.transaction(() => {
       this.syncImmunityCards();
-      const derived = "source_session_id=? AND json_extract(data,'$.source')='auto_distilled'";
-      const ids = this.db.prepare(`SELECT id FROM memories WHERE ${derived}`).all(sessionId).map(r => String(r.id));
+      const derived = "(source_session_id=? OR EXISTS (SELECT 1 FROM json_each(memories.data,'$.inference.sources') WHERE json_extract(value,'$.sessionId')=?)) AND json_extract(data,'$.source')='auto_distilled'";
+      const ids = this.db.prepare(`SELECT id FROM memories WHERE ${derived}`).all(sessionId, sessionId).map(r => String(r.id));
       if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").get())
         this.db.prepare('DELETE FROM interaction_feedback WHERE run_id IN (SELECT id FROM runs WHERE session_id=?)')
           .run(sessionId);
       if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reflection_methods'").get())
         this.db.prepare(`DELETE FROM reflection_methods WHERE source IN (SELECT id FROM runs WHERE session_id=?)
           OR revision IN (SELECT id FROM runs WHERE session_id=?)`).run(sessionId, sessionId);
+      if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_revocations'").get())
+        this.db.prepare('INSERT OR IGNORE INTO learning_revocations SELECT id FROM runs WHERE session_id=?').run(sessionId);
       const result = this.purge(ids, sessionId);
       if (result.deletedMemories !== ids.length ||
-          this.db.prepare(`SELECT 1 FROM memories WHERE ${derived}`).get(sessionId))
+          this.db.prepare(`SELECT 1 FROM memories WHERE ${derived}`).get(sessionId, sessionId))
         throw new Error('会话衍生记忆撤销失败');
       return result;
     });
@@ -865,6 +882,7 @@ export class MemoryStore {
   }
 
   private effective(record: StoredMemory, now: number) {
+    if (record.inference && !this.isInteractionEvidenceVisible(record)) return { ...record, enabled: false };
     const staleReason = decayReason(record, record.lastHitAt, record.counterexamples, now);
     return record.enabled && staleReason ? { ...record, enabled: false, staleReason } : record;
   }

@@ -67,6 +67,9 @@ export async function requestTurn(
       return;
     }
     try {
+      const method = scope?.method;
+      params.persistence?.recordOutcomeExposure?.(runRecord.id, [...prompt.knowledge,
+        ...(method?.methodId && method.revision ? [{ id: method.methodId, version: method.revision, kind: 'method' }] : [])]);
       const turn = await consumeModelTurn(step, prompt);
       return { ...turn, prompt };
     } catch (error) {

@@ -41,6 +41,8 @@ export interface RuntimeStrategyRegistryPort {
  * Storage port consumed by `@harness/runtime`, decoupling core agent execution from SQLite.
  */
 export interface RuntimePersistencePort {
+  /** Records references actually dispatched in a model request; observational, never causal. */
+  recordOutcomeExposure?(runId: string, uses: readonly { id: string; version: string; kind: string }[]): void;
   saveRun(run: RunRecord): void;
   getRun(runId: string): RunRecord | undefined;
   listRunsBySession(sessionId: string, limit?: number): RunRecord[];

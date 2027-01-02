@@ -498,8 +498,9 @@ export async function runRealAgentTurn(params: AgentTurnParams): Promise<AgentTu
     const baseline = conversationScope?.router?.prior?.[0];
     try {
       const router = conversationScope?.router;
-      if (!signal.aborted && result.run.status === 'completed' && result.verification?.status === 'passed' &&
-          result.verification.checks.some(c => c.passed) && router?.eligible?.() && conversationScope?.plan?.tools &&
+      if (!signal.aborted && (conversationScope?.review?.action === 'drop' ||
+          (result.run.status === 'completed' && result.verification?.status === 'passed' &&
+          result.verification.checks.some(c => c.passed))) && router?.eligible?.() && conversationScope?.plan?.tools &&
           conversationScope.plan.tools !== 'none') {
         const decision = router.observe?.(runId, combinedUsage.totalTokens, conversationScope.review, conversationScope.plan.skill);
         if (decision) kernel.events.append({ taskId: session.id, kind: 'run.guidance',

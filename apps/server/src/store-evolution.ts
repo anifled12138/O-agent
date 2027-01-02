@@ -138,7 +138,7 @@ export interface AbortIntent {
   issue?: string;
 }
 
-type DecisionAction = 'auto_activated' | 'suspended' | 'reconciled' | 'pruned_stale' | 'crystallized_skill' | 'refined' | 'retired';
+type DecisionAction = 'approval_required' | 'auto_activated' | 'suspended' | 'reconciled' | 'pruned_stale' | 'crystallized_skill' | 'refined' | 'retired';
 type DecisionKind = 'immunity_card' | 'advisory_sop' | 'inbox' | 'preference' | 'memory' | 'skill';
 
 function fingerprint(card: ImmunityCard) {
@@ -652,7 +652,7 @@ export class EvolutionStore {
 
   adopt(change: EvolutionChange & { kind: DecisionKind; reason: string; action?: 'refined' | 'retired' | 'crystallized_skill' }) {
     const receipt = this.db.prepare('SELECT * FROM evolution_receipts WHERE evidence_key=?');
-    return commitEvolution({
+    const result = commitEvolution({
       transaction: work => this.memory.transaction(work),
       privacy: () => this.memory.getPrivacySettings(),
       recorded: key => !!receipt.get(key),
@@ -664,11 +664,13 @@ export class EvolutionStore {
           throw Error('Evolution receipt readback failed');
       },
     }, change);
+    if (result === 'approval_required') this.recordDecision(change.workspace, change.subject, change.kind, 'approval_required', change.reason);
+    return result;
   }
 
   recordDecision(workspace: string, targetId: string, kind: DecisionKind, action: DecisionAction, reason: string) {
     const id = newId('decision');
-    const reversible = !['reconciled','refined','retired'].includes(action);
+    const reversible = !['reconciled','refined','retired','approval_required'].includes(action);
     this.db.prepare(`UPDATE evolution_decisions SET reversible=0 WHERE target_id=? AND target_kind=?
       AND (workspace_hash=? OR target_kind='preference') AND reversible=1`).run(targetId, kind, workspace);
     this.db.prepare('INSERT INTO evolution_decisions VALUES(?,?,?,?,?,?,1,?,NULL,?)')

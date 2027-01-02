@@ -1,4 +1,4 @@
-import type { ToolInvocationRecord } from '@harness/protocol';
+import { computeDigest, type ToolInvocationRecord } from '@harness/protocol';
 
 export type Observation = Pick<ToolInvocationRecord, 'toolName' | 'status' | 'argsDigest'> & { resourceName?: unknown };
 export interface ReflectionTrace {
@@ -61,6 +61,11 @@ export interface MethodSample {
   denied: number;
 }
 export interface LearnedMethod {
+  methodId?: string;
+  revision?: string;
+  fingerprint?: string;
+  capabilityVersions?: Record<string, string>;
+  sequence?: string[];
   skill?: string;
   tools: string[];
   sample: MethodSample;
@@ -69,10 +74,12 @@ export interface LearnedMethod {
 export type Review = { index: number; action: 'keep' | 'drop' };
 
 export function verifiedMethod(calls: Observation[], known: ReadonlySet<string>, tokens: number,
-  skill?: string): LearnedMethod | undefined {
+  skill?: string, capabilityVersions?: Record<string, string>): LearnedMethod | undefined {
   const tools = [...new Set(calls.filter(c => c.status === 'done' && known.has(c.toolName)).map(c => c.toolName))];
   if (!tools.length || !Number.isSafeInteger(tokens) || tokens <= 0) return;
-  return { ...(skill ? { skill } : {}), tools, sample: { tokens, calls: calls.length,
+  const sequence = calls.filter(c => c.status === 'done' && known.has(c.toolName)).map(c => c.toolName);
+  return { ...(skill ? { skill } : {}), sequence, capabilityVersions,
+    fingerprint: computeDigest([skill, sequence, capabilityVersions]), tools, sample: { tokens, calls: calls.length,
     errors: calls.filter(c => c.status === 'error').length, denied: calls.filter(c => c.status === 'denied').length } };
 }
 

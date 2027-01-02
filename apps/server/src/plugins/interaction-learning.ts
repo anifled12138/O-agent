@@ -14,7 +14,7 @@ const instruction = `从用户在两个不同回合的实际选择中推断可�
 两条均反驳旧推测时用 retire 与原主题、证据。已有建议仍适用时用 refine 提议改进分类和加载条件，给出新的 rule 和两段证据。不要改写正文或自行决定策略上线。`;
 
 export type InteractionSignal = { topic: string; decision: string; kind: 'choice' | 'correction' | 'misapplied' };
-type Pending = { id: string; digest: string; decision: string; release: () => void };
+type Pending = { session: ChatSession; model: string; runId: string; id: string; digest: string; decision: string; release: () => void };
 export type ObserveInteraction = (session: ChatSession, message: StoredMessage, runId: string,
   client: ModelClient, signal: InteractionSignal, previousRunId?: string) => void;
 type Review = { action: 'learn' | 'retire' | 'refine'; topic: string; preference?: string; evidence: string[]; rule?: Rule };
@@ -52,9 +52,9 @@ export function interactionObserver(store: HarnessStore, enqueue: (work: () => P
     const id = session.id;
     const text = message.content;
     if (!canLearn(memory, session) || message.attachments?.length || !safe(text)) return;
-    const { model, baseUrl, contextWindow } = client.config;
-    const key = computeDigest([id, memory.getPrivacySettings().updatedAt, session.workspaceDir, model,
-      baseUrl, client.config.id, signal.topic]);
+    const { model, contextWindow } = client.config;
+    const privacyVersion = memory.getPrivacySettings().updatedAt;
+    const key = computeDigest([privacyVersion, signal.topic]);
     const digest = computeDigest(text.trim());
     const project = resolveProjectIdentity(session.workspaceDir);
     const previous = pending.get(key);
@@ -71,18 +71,21 @@ export function interactionObserver(store: HarnessStore, enqueue: (work: () => P
     }
     if (!previous) {
       const job = memory.trackDistillation('evidence:' + runId, id, project.projectId);
-      job.signal.addEventListener('abort', () => { pending.delete(key); job.release(); }, { once: true });
-      pending.set(key, { id: message.id, digest, decision: computeDigest(signal.decision), release: job.release });
+      job.signal.addEventListener('abort', () => { if (pending.get(key)?.id === message.id) pending.delete(key); job.release(); }, { once: true });
+      pending.set(key, { session: { ...session }, model, runId, id: message.id, digest, decision: computeDigest(signal.decision), release: job.release });
       return;
     }
     if (previous.digest === digest || previous.decision === computeDigest(signal.decision)) return;
-    previous.release();
     pending.delete(key);
     const messageIds = [previous.id, message.id];
     const read = () => {
-      if (!canLearn(memory, session) || store.getSession(id)?.workspaceDir !== session.workspaceDir) return;
+      if (memory.getPrivacySettings().updatedAt !== privacyVersion) return;
+      for (const source of [session, previous.session]) {
+        if (!canLearn(memory, source) || store.getSession(source.id)?.workspaceDir !== source.workspaceDir) return;
+      }
+      if (memory.db.prepare('SELECT 1 FROM learning_revocations WHERE run_id IN (?,?)').get(previous.runId, runId)) return;
       const lookup = memory.db.prepare("SELECT content FROM messages WHERE id=? AND session_id=? AND role='user'");
-      const pair = messageIds.map(key => String(lookup.get(key, id)?.content ?? ''));
+      const pair = [String(lookup.get(previous.id, previous.session.id)?.content ?? ''), String(lookup.get(message.id, id)?.content ?? '')];
       if (computeDigest(pair[0].trim()) === previous.digest && pair[1] === text) return pair;
     };
     const job = memory.trackDistillation('interaction:' + runId, id, project.projectId);
@@ -94,7 +97,7 @@ export function interactionObserver(store: HarnessStore, enqueue: (work: () => P
         const existing = current();
         const revision = () => computeDigest(current().map(c => [c.id, c.version]));
         const before = revision();
-        const known = existing.filter(c => c.sourceSessionId === id && c.inference?.model === model);
+        const known = existing.filter(c => memory.isInteractionEvidenceVisible(c));
         if (known.length !== existing.length) return;
         const evidence = [previous.digest, digest, previous.decision, computeDigest(signal.decision)];
         const trialEvidence = existing[0]?.inference?.policy?.trialEvidence;
@@ -143,10 +146,14 @@ export function interactionObserver(store: HarnessStore, enqueue: (work: () => P
           return;
         }
         if (review.action === 'learn') submit(() => memory.learnInteraction(review.topic, review.preference!, id, runId,
-          { model, messageIds, quoteDigests: review.evidence.map(q => computeDigest(q)), policy: { active: rule } }));
+          { model, sources: [
+            { sessionId: previous.session.id, model: previous.model, messageId: previous.id, projectId: resolveProjectIdentity(previous.session.workspaceDir).projectId },
+            { sessionId: id, model, messageId: message.id, projectId: project.projectId },
+          ], messageIds, quoteDigests: review.evidence.map(q => computeDigest(q)), policy: { active: rule } }));
       } catch {
         if (!job.signal.aborted) report(id, runId);
       } finally {
+        previous.release();
         job.release();
       }
     });

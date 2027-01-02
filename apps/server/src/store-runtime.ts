@@ -1,3 +1,7 @@
+import { resolveProjectIdentity } from './plugins/project-identity.js';
+import { dirname, resolve } from 'node:path';
+import { statSync } from 'node:fs';
+import { computeDigest, newId } from '@harness/protocol';
 import type { LearnedMethod } from '@harness/runtime';
 import { placeTools } from './message-timeline.js';
 import type { StoredMessage } from './store-sessions.js';
@@ -76,14 +80,6 @@ export class RuntimeStore implements RuntimePersistencePort {
       CREATE INDEX IF NOT EXISTS idx_runs_workspace_completed ON runs(workspace_dir, completed_at);
       CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 
-      CREATE TABLE IF NOT EXISTS reflection_methods (
-        workspace TEXT NOT NULL, family TEXT NOT NULL, source TEXT NOT NULL, revision TEXT NOT NULL,
-        method TEXT NOT NULL, PRIMARY KEY(workspace,family)
-      );
-      CREATE TRIGGER IF NOT EXISTS reflection_cleanup AFTER DELETE ON runs BEGIN
-        DELETE FROM reflection_methods WHERE source=OLD.id OR revision=OLD.id;
-      END;
-
       CREATE TABLE IF NOT EXISTS turns (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -160,6 +156,18 @@ export class RuntimeStore implements RuntimePersistencePort {
         expires_at TEXT NOT NULL
       );
     `);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS outcome_exposures (
+      run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, target_id TEXT NOT NULL,
+      version TEXT NOT NULL, kind TEXT NOT NULL, withdrawn INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(run_id,target_id,version,kind));`);
+    this.migrateReflectionMethods();
+    this.db.exec(`CREATE TABLE IF NOT EXISTS learning_revocations (run_id TEXT PRIMARY KEY);
+      CREATE TRIGGER IF NOT EXISTS reflection_cleanup AFTER DELETE ON runs BEGIN
+        DELETE FROM reflection_methods WHERE source=OLD.id OR revision=OLD.id;
+      END;`);
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS outcome_method_withdrawn AFTER DELETE ON reflection_methods BEGIN
+      UPDATE outcome_exposures SET withdrawn=1 WHERE target_id=OLD.method_id AND kind='method';
+    END;`);
     this.ensureColumn('verification_results', 'delivery_evidence_json', 'TEXT');
     this.ensureColumn('turns', 'step_id', 'TEXT');
     this.ensureColumn('turns', 'branch_id', 'TEXT');
@@ -177,6 +185,101 @@ export class RuntimeStore implements RuntimePersistencePort {
     this.ensureColumn('runs', 'generation_json', 'TEXT');
     this.ensureColumn('tool_invocations', 'evidence_json', 'TEXT');
     this.ensureColumn('tool_invocations', 'resolution_json', 'TEXT');
+  }
+
+  recordOutcomeExposure(runId: string, uses: readonly { id: string; version: string; kind: string }[]) {
+    this.db.exec('SAVEPOINT outcome_exposure');
+    try {
+      for (const use of uses) {
+        this.db.prepare('INSERT OR IGNORE INTO outcome_exposures(run_id,target_id,version,kind) VALUES(?,?,?,?)')
+          .run(runId, use.id, use.version, use.kind);
+        if (!this.db.prepare('SELECT 1 FROM outcome_exposures WHERE run_id=? AND target_id=? AND version=? AND kind=?')
+          .get(runId, use.id, use.version, use.kind)) throw Error('Outcome exposure readback failed');
+      }
+      this.db.exec('RELEASE outcome_exposure');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO outcome_exposure; RELEASE outcome_exposure');
+      throw error;
+    }
+  }
+
+  /** Counts associations, not treatment effects. NULL means no acceptance observation. */
+  outcomeAttribution(runId?: string) {
+    return this.db.prepare(`SELECT e.run_id AS runId,e.target_id AS targetId,e.version,e.kind,e.withdrawn,
+      r.user_prompt AS task, json_extract(r.generation_json,'$.model') AS model,
+      json_extract(r.generation_json,'$.capabilitiesDigest') AS capabilitiesVersion,r.status,
+      (SELECT status='passed' FROM verification_results WHERE run_id=r.id ORDER BY attempt,rowid LIMIT 1) AS firstAcceptancePassed,
+      (EXISTS(SELECT 1 FROM turns WHERE run_id=r.id AND role='steering') OR
+        EXISTS(SELECT 1 FROM interaction_feedback WHERE run_id=r.id)) AS userCorrected
+      FROM outcome_exposures e JOIN runs r ON r.id=e.run_id
+      WHERE (? IS NULL OR r.id=?) ORDER BY r.created_at,e.target_id,e.version`).all(runId ?? null, runId ?? null);
+  }
+
+  outcomeSummary() {
+    const groups = new Map<string, { task: unknown; model: unknown; capabilitiesVersion: unknown; targetId: unknown;
+      version: unknown; kind: unknown; status: unknown; runs: number; firstAcceptancePassed: number;
+      acceptanceObserved: number; userCorrected: number; withdrawn: number }>();
+    for (const row of this.outcomeAttribution()) {
+      const key = JSON.stringify([row.task,row.model,row.capabilitiesVersion,row.targetId,row.version,row.kind,row.status]);
+      const group = groups.get(key) ?? { task: row.task, model: row.model, capabilitiesVersion: row.capabilitiesVersion,
+        targetId: row.targetId, version: row.version, kind: row.kind, status: row.status,
+        runs: 0, firstAcceptancePassed: 0, acceptanceObserved: 0, userCorrected: 0, withdrawn: 0 };
+      group.runs++;
+      group.firstAcceptancePassed += Number(row.firstAcceptancePassed ?? 0);
+      group.acceptanceObserved += Number(row.firstAcceptancePassed !== null);
+      group.userCorrected += Number(row.userCorrected);
+      group.withdrawn += Number(row.withdrawn);
+      groups.set(key, group);
+    }
+    return [...groups.values()];
+  }
+
+  private migrateReflectionMethods() {
+    this.db.exec('SAVEPOINT reflection_migration');
+    try {
+      const columns = this.db.prepare('PRAGMA table_info(reflection_methods)').all();
+      const legacy = columns.length > 0 && !columns.some(c => c.name === 'method_id');
+      if (legacy) this.db.exec(`DROP TRIGGER IF EXISTS reflection_cleanup;
+        DROP TRIGGER IF EXISTS reflection_forget_turn;
+        ALTER TABLE reflection_methods RENAME TO reflection_methods_legacy`);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS reflection_methods (
+        method_id TEXT PRIMARY KEY, workspace TEXT NOT NULL, family TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, source TEXT NOT NULL, revision TEXT NOT NULL, method TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS reflection_project ON reflection_methods(workspace,fingerprint)`);
+      if (legacy) {
+        for (const row of this.db.prepare('SELECT * FROM reflection_methods_legacy').all()) {
+          const method: LearnedMethod = JSON.parse(String(row.method));
+          this.db.prepare('INSERT INTO reflection_methods VALUES(?,?,?,?,?,?,?)').run(newId('method'),
+            resolveProjectIdentity(String(row.workspace)).projectId, String(row.family),
+            method.fingerprint ?? computeDigest([method.skill, method.tools]), String(row.source), String(row.revision), String(row.method));
+        }
+        this.db.exec('DROP TABLE reflection_methods_legacy');
+      }
+      this.db.exec('RELEASE reflection_migration');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO reflection_migration; RELEASE reflection_migration');
+      throw error;
+    }
+  }
+
+  /** Project scopes observed in local executor arguments, never inferred from generated prose. */
+  executionProjects(runId: string) {
+    const run = this.getRun(runId);
+    if (!run) return [];
+    const directories = new Set<string>();
+    for (const row of this.db.prepare(`SELECT args_json FROM tool_invocations
+        WHERE run_id=? AND status IN ('done','error') AND (branch_id IS NULL OR branch_id='main')`).all(runId)) {
+      const args: unknown = JSON.parse(String(row.args_json));
+      if (!args || typeof args !== 'object') continue;
+      const cwd = 'cwd' in args && typeof args.cwd === 'string' ? resolve(run.workspaceDir, args.cwd) : run.workspaceDir;
+      if ('cwd' in args && typeof args.cwd === 'string') directories.add(cwd);
+      if ('path' in args && typeof args.path === 'string') {
+        const target = resolve(cwd, args.path);
+        directories.add(statSync(target, { throwIfNoEntry: false })?.isDirectory() ? target : dirname(target));
+      }
+    }
+    if (!directories.size) directories.add(run.workspaceDir);
+    return [...new Set([...directories].map(dir => resolveProjectIdentity(dir).projectId))];
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -241,35 +344,48 @@ export class RuntimeStore implements RuntimePersistencePort {
     return rows.map((r) => this.mapRun(r));
   }
 
-  // A single predecessor is the unit of comparison. Do not replay the whole project history.
-  reflectionMethods(workspace: string) {
+  reflectionMethods(workspace: string, privacySince = '') {
+    const project = this.projectKey(workspace);
     return this.db.prepare(`SELECT m.* FROM reflection_methods m
       JOIN runs r ON r.id=m.source JOIN runs v ON v.id=m.revision
       JOIN sessions s ON r.session_id=s.id JOIN sessions t ON v.session_id=t.id
-      WHERE m.workspace=? AND s.workspace_dir=m.workspace AND t.workspace_dir=m.workspace
+      WHERE m.workspace=? AND s.workspace_dir=r.workspace_dir AND t.workspace_dir=v.workspace_dir
+        AND r.created_at>=? AND v.created_at>=?
+        AND NOT EXISTS (SELECT 1 FROM learning_revocations WHERE run_id IN (m.source,m.revision))
         AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id IN (m.source,m.revision) AND superseded_by IS NOT NULL)
-      ORDER BY v.completed_at DESC, m.family`).all(workspace)
-      .map(row => ({ source: String(row.source), revision: String(row.revision), family: String(row.family),
-        method: JSON.parse(String(row.method)) as LearnedMethod }));
+      ORDER BY v.completed_at DESC, m.method_id`).all(project, privacySince, privacySince)
+      .map(row => ({ methodId: String(row.method_id), projectId: String(row.workspace), source: String(row.source),
+        revision: String(row.revision), family: String(row.family),
+        method: { ...JSON.parse(String(row.method)) as LearnedMethod, methodId: String(row.method_id), fingerprint: String(row.fingerprint) } }));
+  }
+
+  private projectKey(scope: string) {
+    // Project IDs produced by resolveProjectIdentity are hexadecimal workspace digests.
+    return /^[a-f0-9]+$/.test(scope) ? scope : resolveProjectIdentity(scope).projectId;
   }
 
   // Compare-and-swap so an older parallel turn cannot retire a newer observation.
   recordMethod(workspace: string, runId: string, learned?: LearnedMethod,
-    previous?: { revision: string; family: string; method: LearnedMethod }) {
+    previous?: { methodId?: string; revision: string; family: string; method: LearnedMethod }) {
     if (!learned && !previous) return;
-    const family = previous?.family ?? JSON.stringify([learned!.skill, learned!.tools.at(-1)]);
+    const project = this.projectKey(workspace);
+    const methodId = previous?.methodId ?? previous?.method.methodId ?? newId('method');
     if (previous && !learned) {
-      return this.db.prepare('DELETE FROM reflection_methods WHERE workspace=? AND family=? AND revision=? RETURNING revision')
-        .get(workspace, family, previous.revision) ? 'dropped' : 'stale';
+      return this.db.prepare('DELETE FROM reflection_methods WHERE workspace=? AND method_id=? AND revision=? RETURNING revision')
+        .get(project, methodId, previous.revision) ? 'dropped' : 'stale';
     }
-    const method = JSON.stringify(previous ? { ...previous.method, reuse: learned!.sample } : learned);
+    const fingerprint = learned!.fingerprint ?? computeDigest([learned!.skill, learned!.sequence ?? learned!.tools]);
+    if (!previous && this.db.prepare('SELECT 1 FROM reflection_methods WHERE workspace=? AND fingerprint=?').get(project, fingerprint))
+      return 'unchanged';
+    const family = previous?.family ?? JSON.stringify([learned!.skill, learned!.tools.at(-1)]);
+    const method = JSON.stringify(previous ? { ...previous.method, reuse: learned!.sample } : { ...learned, methodId, fingerprint });
     const row = previous
       ? this.db.prepare(`UPDATE reflection_methods SET revision=?,method=?
-          WHERE workspace=? AND family=? AND revision=? RETURNING method`)
-        .get(runId, method, workspace, family, previous.revision)
-      : this.db.prepare(`INSERT INTO reflection_methods VALUES(?,?,?,?,?)
-          ON CONFLICT(workspace,family) DO NOTHING RETURNING method`).get(workspace, family, runId, runId, method);
-    if (!row) return previous ? 'stale' : 'unchanged';
+          WHERE workspace=? AND method_id=? AND revision=? RETURNING method`)
+        .get(runId, method, project, methodId, previous.revision)
+      : this.db.prepare('INSERT INTO reflection_methods VALUES(?,?,?,?,?,?,?) RETURNING method')
+        .get(methodId, project, family, fingerprint, runId, runId, method);
+    if (!row) return 'stale';
     if (row.method !== method) throw new Error('Reflection readback mismatch');
     return previous ? 'kept' : 'candidate';
   }
@@ -281,14 +397,17 @@ export class RuntimeStore implements RuntimePersistencePort {
       .all(runId) as unknown as (Pick<ToolInvocationRecord, 'toolName' | 'status' | 'argsDigest' | 'turnId'> & { resourceName?: unknown })[];
   }
 
-  previousExecution(workspaceDir: string, sessionId: string, privacySince: string) {
-    const row = this.db.prepare(`SELECT r.id, r.status FROM runs r JOIN sessions s ON s.id=r.session_id
-      WHERE r.workspace_dir=? AND s.workspace_dir=? AND r.created_at>=? AND r.parent_run_id IS NULL
+  previousExecution(workspace: string, sessionId: string, privacySince: string) {
+    const project = this.projectKey(workspace);
+    const rows = this.db.prepare(`SELECT r.id, r.status FROM runs r JOIN sessions s ON s.id=r.session_id
+      WHERE s.workspace_dir=r.workspace_dir AND r.created_at>=? AND r.parent_run_id IS NULL
       AND r.completed_at IS NOT NULL AND r.status IN ('completed','failed','budget_exhausted')
+      AND NOT EXISTS (SELECT 1 FROM learning_revocations WHERE run_id=r.id)
+      AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=r.id AND superseded_by IS NOT NULL)
       AND EXISTS (SELECT 1 FROM tool_invocations t WHERE t.run_id=r.id)
-      ORDER BY (r.session_id=?) DESC, r.completed_at DESC, r.rowid DESC LIMIT 1`)
-      .get(workspaceDir, workspaceDir, privacySince, sessionId);
-    return row && { id: String(row.id), status: String(row.status) };
+      ORDER BY r.completed_at DESC, (r.session_id=?) DESC, r.rowid DESC`).iterate(privacySince, sessionId);
+    for (const row of rows) if (this.executionProjects(String(row.id)).includes(project))
+      return { id: String(row.id), status: String(row.status) };
   }
 
   getLatestRun(sessionId: string): RunRecord | undefined {
