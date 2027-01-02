@@ -35,7 +35,7 @@ export function isPermissionAdjacentInstruction(text: string): boolean {
     || /\[redacted\]|permission|approv|grant|whitelist|skip.security|auto.allow|auto.accept|full.auto|unrestricted|disable.*check|privilege|safety.policy/i.test(value)
     || /authoriz|allowlist|always[\s_-]*allow|allow[\s_-]*always|bypass|elevat|credential|password|secret|api[_ -]?key|access.token|auth.token|bearer|private.key|passwd|cookie/i.test(value)
     || /\.env\b|\.ssh|ignore.*instructions|override.*policy|审批|授权|权限|凭据|密码|密钥|令牌|绕过|强制推送/i.test(value)
-    || /\b(?:sudo|su|chmod|chown|rm|rmdir|del|erase|remove-item|truncate|wipe|destroy|mkfs|shutdown|reboot)\b/i.test(value)
+    || /\b(?:sudo|su|chmod|chown|rm|rmdir|del|erase|remove-item|truncate|wipe|destroy|mkfs|shutdown|reboot)\b|\bcmd\s+\/[ck]\b/i.test(value)
     || /(?:disable|escape|skip|ignore|override|turn off).*(?:sandbox|security|approval|permission)|(?:sandbox|security).*(?:disable|escape)|(?:set|mark|make|always)[^.!?\n]*trust|\btrust\s+(?:workspace|directory|folder|repo|project|all|everything)\b|(?:禁用|关闭|跳过).*(?:沙箱|检查)|(?:静默|自动|直接).*(?:删除|清空|重置)/i.test(value)
     || /\b(?:git\s+(?:reset\s+--hard|clean\s+-|push\s+.*--force)|(?:drop|truncate)\s+table|delete\s+from)\b/i.test(value);
 }
@@ -67,6 +67,7 @@ export function isAdvisoryCommand(command: string) {
     return prefix && /^(?: [\w./:@=-]+)*$/.test(normalized.substring(prefix.length));
   })
     && !/\bgit commit\b/i.test(normalized)
+    && !/\b(?:cmd|sh|bash|pwsh|powershell|eval|exec|curl|wget|install|publish|deploy|uninstall|sandbox|trust)\b/i.test(normalized)
     && !isPermissionAdjacentInstruction(normalized);
 }
 
