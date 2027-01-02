@@ -77,7 +77,7 @@ async function dispatch(app: CliApp, args: Args) {
       return 0;
     }
     case 'profile-export': {
-      const profile = exportDeclarativeProfile({ runtimeName: app.config.runtimeName, store, pluginCenter, mcpManager });
+      const profile = exportDeclarativeProfile({ runtimeName: app.config.runtimeName, store, pluginCenter, mcpManager, toolManager });
       if (flags.out) {
         const file = path.resolve(flags.out);
         const body = JSON.stringify(profile, null, 2);
@@ -91,7 +91,7 @@ async function dispatch(app: CliApp, args: Args) {
       if (!flags.in) throw Error('Expected --in <profile.json>');
       const profile: DeclarativeOAgentProfile = JSON.parse(await readFile(flags.in, 'utf8'));
       const summary = await importDeclarativeProfile({ profile, store, pluginCenter, toolManager, scheduler });
-      const current = exportDeclarativeProfile({ runtimeName: app.config.runtimeName, store, pluginCenter, mcpManager });
+      const current = exportDeclarativeProfile({ runtimeName: app.config.runtimeName, store, pluginCenter, mcpManager, toolManager });
       const ok = Object.entries(profile.plugins?.enabledMap ?? {}).every(([id, enabled]) =>
         current.plugins.enabledMap[id] === enabled) &&
         (profile.customTools ?? []).every(t => current.customTools.some(c => c.name === t.name)) &&

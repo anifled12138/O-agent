@@ -129,7 +129,7 @@ it('suspends a failing pure version after distinct runs and supports explicit re
       failureClass:'execution_error',argsJson:'{}',argsDigest:'args',evidence:{epoch:1,knowledge:[],outcome:'unknown',
         capability:{id:tool.id,digest:tool.digest,version:tool.version}}});
     await server.toolManager.reviewToolHealth(runId);
-    expect(server.store.getCustomTool(tool.id)?.enabled).toBe(runId!=='c');
+    expect(server.toolManager.listPublishedTools().find(t => t.id === tool.id || t.name === tool.id)?.enabled).toBe(runId!=='c');
   }
   expect(server.kernel.listActiveCapabilities().some(c=>c.id===tool.id)).toBe(false);
   await server.toolManager.setEnabled(tool.id,true);

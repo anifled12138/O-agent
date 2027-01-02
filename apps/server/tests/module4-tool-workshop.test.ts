@@ -53,6 +53,7 @@ describe('Module 4: Practical Self-Bootstrapping Tool Workshop', () => {
     };
     expect(created.ok).toBe(true);
     expect(created.sampleOutput).toEqual({ count: 3, sum: 12 });
+    expect(server1.store.listCustomTools()).toEqual([]);
     const toolId = created.tool.id;
     const v1Version = created.tool.version;
 
@@ -128,10 +129,13 @@ describe('Module 4: Practical Self-Bootstrapping Tool Workshop', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ permissions: { fsReadPaths: ['.'], fsWritePaths: ['out'] } }),
     });
-    expect(l3Res.status).toBe(200);
-    const l3Data = (await l3Res.json()) as { tool: { tier: string; permissions: { fsWritePaths: string[] } } };
+    expect(l3Res.status).toBe(202);
+    const pending = await l3Res.json() as { preview: { pluginId: string; targetVersion: string } };
+    expect(server1.kernel.listActiveCapabilities().find(c => c.id === toolId)?.tier).toBe('L2_CAPSULE');
+    await server1.pluginBundleManager.approveUpgrade(pending.preview.pluginId, pending.preview.targetVersion);
+    const l3Data = { tool: server1.toolManager.listAllTools().find(t => t.id === toolId)! };
     expect(l3Data.tool.tier).toBe('L3_RELEASE');
-    expect(l3Data.tool.permissions.fsWritePaths).toEqual(['out']);
+    expect(l3Data.tool.permissions!.fsWritePaths).toEqual(['out']);
 
     // 6. Rollback to v1Version
     const rbRes = await server1.app.request(`/api/v2/tools/${toolId}/rollback`, {

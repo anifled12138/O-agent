@@ -3,7 +3,7 @@ import type { KernelPlugin, Microkernel, executeWebFetch } from '@harness/kernel
 import { HostResourceBroker, runBrokeredCapability, runPureFragment } from '@harness/sandbox';
 import type { SecretVault } from '@harness/provider';
 import type { HarnessStore } from './store.js';
-import { legacyBundleKey, readToolSecrets } from './tool-manager-runtime.js';
+import { bundleSecretKey } from './plugin-bundle-grants.js';
 import { toolEffectClass } from './tool-manager-definitions.js';
 import { dependency, validateField } from './plugins/extensions/track9-plugin-lifecycle.js';
 import type { InternalBundleRecord } from './plugin-bundle-types.js';
@@ -79,7 +79,9 @@ export class BundleRuntime {
     for (const field of schema) {
       const key = field.key;
       if (field.type === 'secret') {
-        secretHints[key] = saved.encrypted[key] ? { configured: true, hint: '••••••••' } : { configured: false };
+        const consumers = this.requireBundle(id).toolSources.filter(t => t.permissions.secretNames.includes(key));
+        const configured = consumers.length ? consumers.every(t => !!saved.encrypted[bundleSecretKey(t.spec.name, t.sourceCode, t.permissions, key)]) : !!saved.encrypted[key];
+        secretHints[key] = configured ? { configured: true, hint: '••••••••' } : { configured: false };
       } else {
         const value = saved.values[key] ?? field.default;
         if (value !== undefined) values[key] = value;
@@ -104,7 +106,10 @@ export class BundleRuntime {
           next.encrypted[k] ? this.vault?.decrypt(next.encrypted[k]) : undefined;
         const value = rawSecret === null ? undefined : rawSecret;
         validateField(f, value);
-        if (value === '' || value === undefined) delete next.encrypted[k];
+        if (value === '' || value === undefined) {
+          delete next.encrypted[k];
+          for (const binding of Object.keys(next.encrypted)) if (binding.startsWith('grant:' + encodeURIComponent(k) + ':')) delete next.encrypted[binding];
+        }
         else {
           if (!this.vault || typeof value !== 'string') throw new Error('插件密钥不可用');
           next.encrypted[k] = this.vault.encrypt(value);
@@ -117,6 +122,14 @@ export class BundleRuntime {
         else next.values[k] = value as string | number | boolean;
       }
     }
+    for (const item of this.requireBundle(id).toolSources) {
+      for (const name of item.permissions.secretNames) {
+        if (!Object.hasOwn(secrets, name)) continue;
+        const binding = bundleSecretKey(item.spec.name, item.sourceCode, item.permissions, name);
+        if (next.encrypted[name]) next.encrypted[binding] = next.encrypted[name];
+        else delete next.encrypted[binding];
+      }
+    }
     return this.dao.atomic(() => {
       this.dao.saveSettings(id, next);
       return this.getSettings(id);
@@ -127,20 +140,23 @@ export class BundleRuntime {
     contract: CapabilityContract, ctx: Parameters<typeof executeWebFetch>[1], args: Record<string, unknown>) {
     const { id } = rec.manifest;
     const { schema, values, secretHints } = this.getSettings(id);
-    // A converted tool retains grants only for the same code, permissions and selected bundle.
-    const original = item.permissions.secretNames.length && this.store.getCustomTool(item.spec.name);
-    const secrets = original && this.store.getSetting(legacyBundleKey(original.id), '') === id
-      ? readToolSecrets(this.store, this.vault, original.id, item.sourceCode, item.permissions)
-      : new Map<string, string>();
+    const secrets = new Map<string, string>();
     const { encrypted } = this.dao.settings(id);
+    for (const name of item.permissions.secretNames) {
+      const binding = bundleSecretKey(item.spec.name, item.sourceCode, item.permissions, name);
+      if (!encrypted[binding]) continue;
+      if (!this.vault) throw Error('Plugin vault unavailable');
+      secrets.set(name, this.vault.decrypt(encrypted[binding]));
+    }
     for (const field of schema) {
       const key = field.key;
       if (field.type !== 'secret') validateField(field, values[key]);
       else {
         if (field.required && !secretHints[key].configured) throw new Error('插件密钥尚未配置');
-        if (item.permissions.secretNames.includes(key) && encrypted[key]) {
+        const binding = bundleSecretKey(item.spec.name, item.sourceCode, item.permissions, key);
+        if (item.permissions.secretNames.includes(key) && encrypted[binding]) {
           if (!this.vault) throw new Error('插件 Vault 不可用');
-          const value = this.vault.decrypt(encrypted[key]);
+          const value = this.vault.decrypt(encrypted[binding]);
           validateField(field, value);
           secrets.set(key, value);
         }
@@ -185,7 +201,8 @@ export class BundleRuntime {
       throw new Error('Host bridge permission denied: verified system fork required');
   }
 
-  async mountRecord(rec: InternalBundleRecord, suspended = false): Promise<void> {
+  async mountRecord(rec: InternalBundleRecord, suspended = false, deferred = false): Promise<() => void> {
+    let publish: () => void = () => { throw Error('Plugin setup did not run'); };
     this.assertHostBridgeGrant(rec);
     const plugin: KernelPlugin = {
       id: rec.manifest.id,
@@ -200,67 +217,78 @@ export class BundleRuntime {
         scope.effect('forget-release', () => {
           if (this.releases.get(id) === release) this.releases.delete(id);
         });
-        for (const item of rec.toolSources) {
-          const { spec, sourceCode, permissions } = item;
-          const now = new Date().toISOString();
-          const tier = spec.tier ?? 'L1_FRAGMENT';
-          if (tier === 'L2_CAPSULE') {
-            // A portable manifest alone cannot confer local replay verification.
-            const proof = computeDigest({ tier, name: spec.name, version: rec.manifest.version, sourceCode, permissions });
-            if (!this.store.getSetting('verified:' + proof, false) && this.store.getCustomTool(spec.name)?.digest !== proof)
-              throw new Error('L2 工具缺少本地回放验证记录');
-          }
-          const contract: CapabilityContract = {
-            id: `bundle.${rec.manifest.id}.${spec.name}`,
-            name: spec.name,
-            version: rec.manifest.version,
-            tier,
-            exposure: 'deferred',
-            digest: computeDigest({ version: rec.manifest.version, bundleId: rec.manifest.id, name: spec.name, sourceCode, permissions }),
-            runtimeScope: 'portable',
-            effectClass: spec.effectClass ?? toolEffectClass(tier, permissions),
-            description: spec.inputSchema ? spec.description : `[插件包:${rec.manifest.name}] ${spec.description}`,
-            tags: ['plugin-bundle', rec.manifest.id, tier.toLowerCase()],
-            inputSchema: spec.inputSchema ?? { type: 'object' },
-            outputSchema: { type: 'object' },
-            permissions,
-            status: 'active',
-            sourceCode,
-            evidenceCount: 1,
-            createdAt: now,
-            updatedAt: now,
-          };
-
-          kernel.registerScopedCapability(scope, contract, (args, ctx) => release.execute(async () => {
-            if (this.bundles.get(id) !== rec || kernel.getPluginState(id) !== 'mounted')
-              throw new Error('插件版本已失效');
-            const res = tier === 'L3_RELEASE'
-              ? await this.invokeRelease(rec, item, contract, ctx, args)
-              : await runPureFragment({
-                  sourceCode,
-                  input: args,
-                  timeoutMs: permissions.timeoutMs,
-                  maxMemoryMb: permissions.maxMemoryMb,
-                });
-            if (permissions.hostBridges?.includes('web_fetch')) {
-              const { output, summary, artifactOutput } = res.output;
-              if (!output || typeof output !== 'object' || Array.isArray(output) || typeof summary !== 'string' ||
-                  (artifactOutput !== undefined && typeof artifactOutput !== 'string')) throw new Error('Invalid web_fetch result');
-              return { output: output as Record<string, unknown>, summary, artifactOutput };
+        publish = () => {
+          for (const item of rec.toolSources) {
+            const { spec, sourceCode, permissions } = item;
+            const now = new Date().toISOString();
+            const tier = spec.tier ?? 'L1_FRAGMENT';
+            if (tier === 'L2_CAPSULE') {
+              // A portable manifest alone cannot confer local replay verification.
+              const proof = computeDigest({ tier, name: spec.name, version: rec.manifest.version, sourceCode, permissions });
+              if (!this.store.getSetting('verified:' + proof, false))
+                throw new Error('L2 工具缺少本地回放验证记录');
             }
-            return { output: res.output, summary: `调用插件包工具 ${spec.name} (${res.durationMs}ms)` };
-          }));
-        }
+            const contract: CapabilityContract = {
+              id: `bundle.${rec.manifest.id}.${spec.name}`,
+              name: spec.name,
+              version: rec.manifest.version,
+              tier,
+              exposure: 'deferred',
+              digest: computeDigest({ version: rec.manifest.version, bundleId: rec.manifest.id, name: spec.name, sourceCode, permissions }),
+              runtimeScope: 'portable',
+              effectClass: spec.effectClass ?? toolEffectClass(tier, permissions),
+              description: spec.inputSchema ? spec.description : `[插件包:${rec.manifest.name}] ${spec.description}`,
+              tags: ['plugin-bundle', rec.manifest.id, tier.toLowerCase()],
+              inputSchema: spec.inputSchema ?? { type: 'object' },
+              outputSchema: { type: 'object' },
+              permissions,
+              status: 'active',
+              sourceCode,
+              evidenceCount: 1,
+              createdAt: now,
+              updatedAt: now,
+            };
+
+            kernel.registerScopedCapability(scope, contract, (args, ctx) => release.execute(async () => {
+              if (this.bundles.get(id) !== rec || kernel.getPluginState(id) !== 'mounted')
+                throw new Error('插件版本已失效');
+              const res = tier === 'L3_RELEASE'
+                ? await this.invokeRelease(rec, item, contract, ctx, args)
+                : await runPureFragment({
+                    sourceCode,
+                    input: args,
+                    timeoutMs: permissions.timeoutMs,
+                    maxMemoryMb: permissions.maxMemoryMb,
+                  });
+              if (permissions.hostBridges?.includes('web_fetch')) {
+                const { output, summary, artifactOutput } = res.output;
+                if (!output || typeof output !== 'object' || Array.isArray(output) || typeof summary !== 'string' ||
+                    (artifactOutput !== undefined && typeof artifactOutput !== 'string')) throw new Error('Invalid web_fetch result');
+                return { output: output as Record<string, unknown>, summary, artifactOutput };
+              }
+              return { output: res.output, summary: `调用插件包工具 ${spec.name} (${res.durationMs}ms)` };
+            }));
+          }
+          const active = kernel.listActiveCapabilities();
+          for (const item of rec.toolSources) {
+            const contract = active.find(c => c.id === `bundle.${id}.${item.spec.name}`);
+            if (contract?.version !== rec.manifest.version || contract.sourceCode !== item.sourceCode ||
+                computeDigest(contract.permissions) !== computeDigest(item.permissions))
+              throw Error('Published capability readback failed');
+          }
+        };
+        if (!deferred) publish();
       },
     };
     await this.kernel.mountPlugin(plugin);
     const expected = suspended ? 'suspended' : 'mounted';
     const active = this.kernel.listActiveCapabilities();
-    if (this.kernel.getPluginState(plugin.id) !== expected || (!suspended && rec.toolSources.some(item =>
+    if (this.kernel.getPluginState(plugin.id) !== expected || (!suspended && !deferred && rec.toolSources.some(item =>
         !active.some(c => c.id === `bundle.${plugin.id}.${item.spec.name}` && c.name === item.spec.name &&
           c.version === rec.manifest.version && c.status === 'active' && c.sourceCode === item.sourceCode)))) {
       await this.unmount(plugin.id);
       throw new Error('内核挂载状态校验失败');
     }
+    return publish;
   }
 }

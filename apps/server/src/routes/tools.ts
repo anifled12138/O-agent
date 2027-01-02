@@ -40,15 +40,6 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
       };
       if (body.asBundle !== undefined && typeof body.asBundle !== 'boolean')
         return c.json({ error: 'asBundle 必须是布尔值' }, 400);
-      if (body.asBundle) {
-        const result = await ctx.pluginBundleManager.publishDraft('create', {
-          name: body.name, description: body.description, sourceCode: body.sourceCode,
-          tier: body.tier, permissions: body.permissions, sampleInput: body.sampleInput, version: body.version,
-        }, c.req.raw.signal);
-        if (result.status !== 'active')
-          return c.json({ ok: false, ...result }, result.status === 'pending_approval' ? 202 : 409);
-        return c.json({ ok: true, ...result });
-      }
       const res = await ctx.toolManager.createTool({
         name: body.name,
         description: body.description,
@@ -60,10 +51,13 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
       return c.json({
         ok: true,
         tool: res.tool,
+        bundle: ctx.pluginBundleManager.listBundles().find(b => b.tools.includes(res.tool.name)),
         sampleOutput: res.sampleOutput,
         durationMs: res.durationMs,
       });
     } catch (err) {
+      if (err && typeof err === 'object' && 'result' in err && err.result && typeof err.result === 'object')
+        return c.json({ ok: false, ...err.result }, 202);
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
@@ -82,10 +76,13 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
       return c.json({
         ok: true,
         tool: res.tool,
+        bundle: ctx.pluginBundleManager.listBundles().find(b => b.tools.includes(res.tool.name)),
         sampleOutput: res.sampleOutput,
         durationMs: res.durationMs,
       });
     } catch (err) {
+      if (err && typeof err === 'object' && 'result' in err && err.result && typeof err.result === 'object')
+        return c.json({ ok: false, ...err.result }, 202);
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
@@ -108,6 +105,8 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
       });
       return c.json(res);
     } catch (err) {
+      if (err && typeof err === 'object' && 'result' in err && err.result && typeof err.result === 'object')
+        return c.json({ ok: false, ...err.result }, 202);
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
@@ -125,6 +124,8 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
       });
       return c.json({ ok: true, tool: res.tool, replayPassed: res.replayPassed });
     } catch (err) {
+      if (err && typeof err === 'object' && 'result' in err && err.result && typeof err.result === 'object')
+        return c.json({ ok: false, ...err.result }, 202);
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
@@ -137,6 +138,8 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
       ctx.toolManager.setAssertions(id, body.assertions);
       return c.json({ ok: true });
     } catch (err) {
+      if (err && typeof err === 'object' && 'result' in err && err.result && typeof err.result === 'object')
+        return c.json({ ok: false, ...err.result }, 202);
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
@@ -148,9 +151,11 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
       if (typeof body.name !== 'string' || !body.name.trim())
         return c.json({ error: 'name 必须是非空字符串' }, 400);
       if (typeof body.value !== 'string') return c.json({ error: 'value 必须是字符串' }, 400);
-      ctx.toolManager.setSecret(id, body.name, body.value);
+      await ctx.toolManager.setSecret(id, body.name, body.value);
       return c.json({ ok: true });
     } catch (err) {
+      if (err && typeof err === 'object' && 'result' in err && err.result && typeof err.result === 'object')
+        return c.json({ ok: false, ...err.result }, 202);
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
@@ -163,6 +168,8 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
       const tool = await ctx.toolManager.setEnabled(id, body.enabled);
       return c.json({ ok: true, tool });
     } catch (err) {
+      if (err && typeof err === 'object' && 'result' in err && err.result && typeof err.result === 'object')
+        return c.json({ ok: false, ...err.result }, 202);
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
@@ -176,6 +183,8 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
       const tool = await ctx.toolManager.rollbackTool(id, body.version.trim());
       return c.json({ ok: true, tool });
     } catch (err) {
+      if (err && typeof err === 'object' && 'result' in err && err.result && typeof err.result === 'object')
+        return c.json({ ok: false, ...err.result }, 202);
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
@@ -185,6 +194,8 @@ export function registerToolRoutes(app: Hono, ctx: ServerRouteContext): void {
     try {
       await ctx.toolManager.deleteTool(id);
     } catch (err) {
+      if (err && typeof err === 'object' && 'result' in err && err.result && typeof err.result === 'object')
+        return c.json({ ok: false, ...err.result }, 202);
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
     if (ctx.toolManager.listAllTools().some((tool) => tool.id === id))

@@ -29,7 +29,7 @@ describe('V32 tool route validation', () => {
     }));
     expect(response.status).toBe(200);
     const { tool } = await response.json() as { tool: { id: string; version: string } };
-    expect(server.store.getCustomTool(tool.id)?.enabled).toBe(true);
+    expect(server.toolManager.listPublishedTools().find(t => t.id === tool.id || t.name === tool.id)?.enabled).toBe(true);
     return tool;
   }
 
@@ -45,14 +45,14 @@ describe('V32 tool route validation', () => {
   });
 
   it.each(['null', '[]', '"str"', 'false', '42', '{', ' '])('rejects %j on every JSON route', async (body) => {
-    const before = server.store.getCustomTool(id);
+    const before = server.toolManager.listPublishedTools().find(t => t.id === id || t.name === id);
     for (const route of ['create', id, ...['test', 'promote', 'toggle', 'secrets', 'rollback', 'assertions']
       .map((action) => id + '/' + action)]) {
       const response = await request(route, body, route === id ? 'PATCH' : 'POST');
       expect(response.status, route).toBe(400);
       expect(await response.json(), route).toEqual({ error: '需要 JSON 对象' });
     }
-    expect(server.store.getCustomTool(id)).toEqual(before);
+    expect(server.toolManager.listPublishedTools().find(t => t.id === id || t.name === id)).toEqual(before);
   });
 
   it.each([
@@ -67,11 +67,11 @@ describe('V32 tool route validation', () => {
     ['assertions', { assertions: {} }, 'assertions 必须是数组'],
     ['assertions', {}, 'assertions 必须是数组'],
   ] as const)('rejects %s with %j before mutation', async (action, payload, error) => {
-    const before = server.store.getCustomTool(id)!;
+    const before = server.toolManager.listPublishedTools().find(t => t.id === id || t.name === id)!;
     const response = await request(id + '/' + action, JSON.stringify(payload));
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error });
-    expect(server.store.getCustomTool(id)).toEqual(before);
+    expect(server.toolManager.listPublishedTools().find(t => t.id === id || t.name === id)).toEqual(before);
     expect(server.store.getSetting('assertions:' + before.digest, null)).toBeNull();
   });
 
@@ -114,7 +114,7 @@ describe('V32 tool route validation', () => {
     await server.shutdown();
     await start();
     expect(present()).toBe(false);
-    expect(server.store.getCustomTool(tool.id)).toBeUndefined();
+    expect(server.toolManager.listPublishedTools().find(t => t.id === tool.id || t.name === tool.id)).toBeUndefined();
     expect(server.kernel.listActiveCapabilities().some((c) => c.name === 'validate_inputs')).toBe(true);
   });
 });

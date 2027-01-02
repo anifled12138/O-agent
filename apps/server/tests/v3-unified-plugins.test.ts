@@ -1,3 +1,6 @@
+import { computeDigest } from '@harness/protocol';
+import { prepareNewTool } from '../src/tool-manager-definitions.js';
+import { toolSecretKey } from '../src/legacy-tool-import.js';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,15 +54,22 @@ async function invoke(name = script.name, args: Record<string, unknown> = script
 }
 const manage = (action: string, args = {}) => invoke('manage_plugin', { action, ...args });
 
+function legacy(input: Parameters<typeof prepareNewTool>[2] = script) {
+  const tool = prepareNewTool(server.kernel, server.store, input);
+  tool.id = 'legacy_' + tool.name;
+  server.store.saveCustomTool(tool);
+  return tool;
+}
+
 it('converts a live tool exactly once, preserves grants and reads the verified portable source after restart', async () => {
-  const { tool } = await request('/api/v2/tools/create', { ...script, tier: 'L3_RELEASE',
+  const tool = legacy({ ...script, tier: 'L3_RELEASE',
     permissions: { fsReadPaths: ['docs'], fsWritePaths: ['out'], secretNames: ['key'], timeoutMs: 2400 },
     sourceCode: '(input, broker) => ({ value: input.check ? broker.secret.get("key").length : input.x * 2 })' });
-  server.toolManager.setSecret(tool.id, 'key', 'fixture-private');
+  server.store.setSetting(toolSecretKey(tool.id, tool.sourceCode, tool.permissions, 'key'), server.vault.encrypt('fixture-private'));
   const first = await request(migrate, {});
   expect(first).toMatchObject({ ok: true, migrated: 1, skipped: 0,
     bundles: [{ id, version: tool.version, tools: [script.name], lifecycleState: 'mounted' }] });
-  expect(server.store.getCustomTool(tool.id)).toMatchObject({ enabled: false, sourceCode: tool.sourceCode });
+  expect(server.store.getCustomTool(tool.id)).toEqual(tool);
   expect(server.kernel.listActiveCapabilities().filter(c => c.name === tool.name)).toMatchObject([
     { id: 'bundle.' + id + '.' + tool.name, permissions: tool.permissions, tier: tool.tier },
   ]);
@@ -77,16 +87,16 @@ it('converts a live tool exactly once, preserves grants and reads the verified p
   expect(server.pluginBundleManager.lifecycle(id)).toMatchObject({ activeVersion: tool.version,
     versions: [{ version: tool.version, status: 'active', isActive: true, digestSha256: expect.stringMatching(/^[a-f0-9]{64}$/) }] });
   await server.pluginBundleManager.toggleBundle(id, false);
-  await expect(server.toolManager.setEnabled(tool.id, true)).rejects.toThrow(/已迁移/);
+  expect(server.pluginBundleManager.getBundle(id)?.enabled).toBe(false);
   await expect(invoke()).rejects.toThrow(/not found/);
 });
 
 it('auto-migrates newly saved legacy tools on boot without re-enabling disabled or deleted plugins', async () => {
-  const { tool } = await server.toolManager.createTool(script);
-  const off = await server.toolManager.createTool({ ...script, name: 'r3_disabled' });
-  await server.toolManager.setEnabled(off.tool.id, false);
+  const tool = legacy();
+  const off = legacy({ ...script, name: 'r3_disabled' });
+  server.store.saveCustomTool({ ...off, enabled: false });
   await restart();
-  expect(server.store.getCustomTool(tool.id)?.enabled).toBe(false);
+  expect(server.store.getCustomTool(tool.id)?.enabled).toBe(true);
   expect(await invoke()).toEqual({ value: 6 });
   expect(server.pluginBundleManager.getBundle('ext.tool.r3_disabled')).toMatchObject({
     enabled: false, lifecycleState: 'unmounted',
@@ -98,14 +108,14 @@ it('auto-migrates newly saved legacy tools on boot without re-enabling disabled 
   await expect(invoke()).rejects.toThrow();
 });
 
-it('restores the live legacy handler on transaction failure and retries the same archive safely', async () => {
-  const { tool } = await server.toolManager.createTool(script);
-  vi.spyOn(server.store, 'saveCustomTool').mockImplementationOnce(() => { throw new Error('injected'); });
+it('leaves interrupted migration unmounted and retries the same archive safely', async () => {
+  const tool = legacy();
+  vi.spyOn(server.store.plugins, 'saveSettings').mockImplementationOnce(() => { throw new Error('injected'); });
   expect((await request(migrate, {}, 400)).error).toContain('injected');
-  expect(server.store.getCustomTool(tool.id)?.enabled).toBe(true);
+  expect(server.store.getCustomTool(tool.id)).toEqual(tool);
   expect(server.store.getSetting('legacy_custom_tools_migrated', true)).toBe(false);
   expect(server.kernel.getPluginState(id)).toBe('unmounted');
-  expect(await invoke()).toEqual({ value: 6 });
+  await expect(invoke()).rejects.toThrow();
   const results = await Promise.all([request(migrate, {}), request(migrate, {})]);
   expect(results.map(r => r.migrated).sort()).toEqual([0, 1]);
   expect(server.pluginBundleManager.lifecycle(id).versions).toHaveLength(1);
@@ -131,13 +141,11 @@ it('retains the verified L2 tier and pure execution on restart without promoting
 });
 
 it('skips an existing bundle ID and preserves the installed script when an old row is restored', async () => {
-  const { tool } = await server.toolManager.createTool(script);
-  await server.toolManager.setEnabled(tool.id, false);
+  const tool = legacy();
   await manage('create', { ...script, sourceCode: '() => ({ selected: true })' });
-  server.store.saveCustomTool(tool);
   await restart();
   expect(await request(migrate, {})).toMatchObject({ migrated: 0, skipped: 1 });
-  expect(server.store.getCustomTool(tool.id)?.enabled).toBe(false);
+  expect(server.store.getCustomTool(tool.id)?.enabled).toBe(true);
   expect(server.pluginBundleManager.lifecycle(id).versions).toHaveLength(1);
   expect(await invoke()).toEqual({ selected: true });
 });

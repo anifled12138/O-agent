@@ -1,6 +1,5 @@
 import {
   computeDigest,
-  newId,
   type CapabilityContract,
   type JsonSchema,
   type PermissionManifest,
@@ -102,7 +101,7 @@ export function bumpPatchVersion(version: string, tier: StoredCustomTool['tier']
   if (!m) {
     return tier === 'L1_FRAGMENT' ? '0.1.1-l1' : tier === 'L2_CAPSULE' ? '1.0.1-l2' : '2.0.1';
   }
-  return `${m[1]}.${m[2]}.${Number(m[3]) + 1}${suffix}`;
+  return `${m[1]}.${m[2]}.${BigInt(m[3]) + 1n}${suffix}`;
 }
 
 export function toolEffectClass(tier: StoredCustomTool['tier'], permissions: PermissionManifest): CapabilityContract['effectClass'] {
@@ -138,7 +137,7 @@ export function versionSnapshot(tool: StoredCustomTool, note: string): ToolVersi
   return { version, digest, tier, sourceCode, permissions, sampleInput, note, savedAt: updatedAt };
 }
 
-export function prepareNewTool(kernel: Microkernel, store: HarnessStore, params: NewToolInput): StoredCustomTool {
+export function prepareNewTool(kernel: Microkernel, _store: HarnessStore, params: NewToolInput): StoredCustomTool {
   const name = params.name.trim();
   validateToolName(name);
   const activeBuiltIn = kernel
@@ -147,10 +146,6 @@ export function prepareNewTool(kernel: Microkernel, store: HarnessStore, params:
   if (activeBuiltIn) {
     throw new Error(`基座插件已启用同名工具 "${name}"；如需替换，请先在「基座插件」中停用原插件`);
   }
-  if (store.getCustomTool(name)) {
-    throw new Error(`已存在同名工具 "${name}"，请直接编辑原工具或更换名称`);
-  }
-
   const tier: StoredCustomTool['tier'] = params.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT';
   const permissions = normalizePermissions(tier, params.permissions);
   const sampleInput =
@@ -160,7 +155,7 @@ export function prepareNewTool(kernel: Microkernel, store: HarnessStore, params:
   const outputSchema: JsonSchema = { type: 'object' };
 
   const now = new Date().toISOString();
-  const id = newId('cap');
+  const id = `bundle.${toolBundleId(name)}.${name}`;
   const version = tier === 'L3_RELEASE' ? '2.0.0' : '0.1.0-l1';
   const digest = computeDigest({
     tier,

@@ -1,6 +1,6 @@
 import { parseSkillFrontmatter } from './workspace-context.js';
 import { promises as fs } from 'node:fs';
-import { lstatSync, readdirSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { canonicalJSON, sha256Hex } from '@harness/protocol';
 import { auditCapabilitySource } from '@harness/sandbox';
@@ -179,6 +179,35 @@ export class BundleArchive {
     const versions = path.join(base, 'versions');
     await directory(versions, create);
     return versions;
+  }
+
+  checkedSync(row: BundleVersion) {
+    const dir = path.join(this.root(row.pluginId), 'versions', relativeFile(row.version));
+    for (const parent of [this.pluginsRootDir, this.root(row.pluginId), path.dirname(dir)]) {
+      const stat = lstatSync(parent);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw Error('Invalid archive directory');
+    }
+    const files: Files = Object.create(null);
+    const visit = (current: string, prefix: string) => {
+      const stat = lstatSync(current);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw Error('Invalid archive directory');
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const rel = relativeFile(prefix + entry.name);
+        const file = path.join(current, entry.name);
+        if (entry.isSymbolicLink()) throw Error('Invalid archive link');
+        if (entry.isDirectory()) visit(file, rel + '/');
+        else if (entry.isFile()) {
+          const bytes = readFileSync(file);
+          const text = bytes.toString('utf8');
+          files[rel] = Buffer.from(text).equals(bytes) ? text : bytes;
+        } else throw Error('Invalid archive entry');
+      }
+    };
+    visit(dir, '');
+    if (digest(files) !== row.digestSha256) throw Error('Archive SHA-256 mismatch');
+    const rec = prepare(files, dir);
+    if (rec.manifest.id !== row.pluginId || rec.manifest.version !== row.version) throw Error('Archive identity mismatch');
+    return rec;
   }
 
   async checked(row: BundleVersion) {

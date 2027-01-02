@@ -193,6 +193,7 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
       store: ctx.store,
       pluginCenter: ctx.pluginCenter,
       mcpManager: ctx.mcpManager,
+      toolManager: ctx.toolManager,
     });
     return c.json({ ok: true, profile });
   });

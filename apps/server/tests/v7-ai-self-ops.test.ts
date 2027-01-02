@@ -122,7 +122,7 @@ it('tracks real failures per run, hints once, rejects unsafe or regressing draft
   expect(prompts.at(-1)?.content).toContain('[工具诊断]');
   expect(prompts.at(-1)?.content).toContain('heal_capability');
   const events = () => server.store.plugins.db.prepare(
-    'SELECT level,message FROM plugin_health_events WHERE plugin_id=? ORDER BY rowid').all(tool.id);
+    'SELECT level,message FROM plugin_health_events WHERE plugin_id=? ORDER BY rowid').all('ext.tool.' + toolName);
   expect(events()).toHaveLength(2);
   expect(JSON.stringify(events())).not.toContain('private123');
   expect(await invoke('diagnose_capabilities')).toMatchObject({ capabilities: expect.arrayContaining([
@@ -131,7 +131,7 @@ it('tracks real failures per run, hints once, rejects unsafe or regressing draft
   for (const sourceCode of ['input => process.env', 'input => ({ ok: !input.bad })', broken.replace('value: 1', 'value: 3'),
     'input => { if (!input.bad) throw new Error("sample"); return {} }']) {
     expect(await heal({ sourceCode, failedInput })).toMatchObject({ ok: false, error: expect.any(String) });
-    expect(server.store.getCustomTool(tool.id)).toEqual(tool);
+    expect(server.toolManager.listPublishedTools().find(t => t.id === tool.id || t.name === tool.id)).toEqual(tool);
     await expect(invoke(toolName, failedInput)).rejects.toThrow('bad input');
   }
   const result = await invoke('heal_capability', { action: 'patch', capabilityId: tool.id, sourceCode: fixed, failedInput });

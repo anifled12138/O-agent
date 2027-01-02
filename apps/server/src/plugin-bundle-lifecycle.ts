@@ -1,3 +1,4 @@
+import { computeDigest } from '@harness/protocol';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { PluginBundleLifecycleSummary, PluginUpgradePreview } from '@harness/protocol';
@@ -6,7 +7,8 @@ import { VersionRetentionPolicyStore, deletionTime, nonnegative, object } from '
 import type { Microkernel } from '@harness/kernel';
 import type { SecretVault } from '@harness/provider';
 import type { HarnessStore, StoredCustomTool } from './store.js';
-import { legacyBundleKey } from './tool-manager-runtime.js';
+import { legacyBundleKey, readToolSecrets } from './legacy-tool-import.js';
+import { bundleSecretKey } from './plugin-bundle-grants.js';
 import type { WorkspacePresetScript } from './plugins/trace-crystallizer.js';
 import { DEFAULT_PLUGIN_KV_QUOTA_BYTES, type BundleVersion } from './store-plugins.js';
 import { dependency, permissionDiff, satisfiesVersion } from './plugins/extensions/track9-plugin-lifecycle.js';
@@ -29,7 +31,7 @@ export class BundleLifecycle {
     private readonly kernel: Microkernel,
     private readonly store: HarnessStore,
     private readonly pluginsRootDir: string,
-    vault: SecretVault | undefined,
+    private readonly vault: SecretVault | undefined,
     private readonly notifyChange: (event: PluginBundleChangeEvent) => void,
     drainTimeoutMs?: number,
   ) {
@@ -311,6 +313,37 @@ export class BundleLifecycle {
     }
   }
 
+  // Import format v2 removes the historical runtime dependency on custom_tools and toolSecret:*.
+  importLegacyGrants(original: StoredCustomTool, rec: InternalBundleRecord) {
+    const id = rec.manifest.id;
+    const marker = 'legacy_tool_grants_v2:' + original.id;
+    if (this.store.getSetting(marker, '') === id) return;
+    this.dao.atomic(() => {
+      const settings = this.dao.settings(id);
+      for (const item of rec.toolSources) {
+        if (item.spec.name !== original.name || item.sourceCode !== original.sourceCode ||
+            computeDigest(item.permissions) !== computeDigest(original.permissions)) continue;
+        for (const [name, value] of readToolSecrets(this.store, this.vault, original.id, original.sourceCode, original.permissions)) {
+          if (!this.vault) throw Error('Missing migration vault');
+          const binding = bundleSecretKey(item.spec.name, item.sourceCode, item.permissions, name);
+          if (settings.encrypted[binding]) continue;
+          const encrypted = this.vault.encrypt(value);
+          if (this.vault.decrypt(encrypted) !== value) throw Error('Migration secret verification failed');
+          settings.encrypted[name] = encrypted;
+          settings.encrypted[binding] = encrypted;
+        }
+      }
+      this.dao.saveSettings(id, settings);
+      this.store.setSetting(marker, id);
+      if (this.store.getSetting(marker, '') !== id) throw Error('Migration grant marker readback failed');
+    });
+  }
+
+  upgradeLegacyGrants(original: StoredCustomTool, id: string) {
+    const rec = this.bundles.get(id);
+    if (rec) this.importLegacyGrants(original, rec);
+  }
+
   async switchTo(row: BundleVersion, rollback = false, original?: StoredCustomTool, initialEnabled = true): Promise<LoadedPluginBundleView> {
     const { pluginId: id, version } = row;
     const { rec } = await this.archive.checked(row);
@@ -330,6 +363,12 @@ export class BundleLifecycle {
     try {
       if (prior) dependents = await this.runtime.unmount(id);
       const enabled = original?.enabled ?? this.getEnabledOverrides()[id] ?? initialEnabled;
+      if (original?.tier === 'L2_CAPSULE') {
+        const proof = computeDigest({ tier: original.tier, name: original.name, version: original.version,
+          sourceCode: original.sourceCode, permissions: original.permissions });
+        if (proof !== original.digest || !this.store.getSetting('verified:' + proof, false))
+          throw Error('Legacy L2 verification is missing');
+      }
       if (enabled) await this.runtime.mountRecord(rec);
       if (dependents.some(dep => this.kernel.getPluginState(dep) !== 'mounted'))
         throw new Error('下游依赖恢复失败');
@@ -342,10 +381,9 @@ export class BundleLifecycle {
           const latest = this.store.getCustomTool(original.id);
           if (latest?.digest !== original.digest || latest.enabled !== original.enabled)
             throw new Error('迁移期间旧工具已变化');
-          this.store.saveCustomTool({ ...latest, enabled: false });
+          this.importLegacyGrants(original, rec);
           this.store.setSetting(key, id);
-          if (this.store.getCustomTool(original.id)?.enabled !== false ||
-              this.store.getSetting(key, '') !== id ||
+          if (this.store.getSetting(key, '') !== id ||
               this.kernel.listActiveCapabilities().some(c => c.id === original.id))
             throw new Error('旧工具未正确停用');
         }
@@ -366,6 +404,44 @@ export class BundleLifecycle {
     this.bundles.set(id, rec);
     this.notifyChange({ kind: rollback ? 'rolled_back' : prior ? 'upgraded' : 'loaded', pluginId: id, version });
     return this.toView(rec);
+  }
+
+  // Prepare mounts without exposing capabilities. Publication and branch metadata share one SQLite transaction.
+  async commitStaged<T>(packages: PortablePluginBundlePackage[], commit: () => T): Promise<T> {
+    const prepared: Array<{ row: BundleVersion; rec: InternalBundleRecord; publish: () => void }> = [];
+    try {
+      for (const pkg of packages) {
+        const id = pkg.manifest.id;
+        if (this.bundles.has(id) || Object.hasOwn(this.getEnabledOverrides(), id)) throw Error('Plugin already exists: ' + id);
+        const files = packageFiles(pkg);
+        const row = await this.archive.save(files, pkg.manifest);
+        const { rec } = await this.archive.checked(row);
+        const publish = await this.runtime.mountRecord(rec, false, true);
+        prepared.push({ row, rec, publish });
+      }
+      const result = this.dao.atomic(() => {
+        const value = commit();
+        for (const { row, publish } of prepared) {
+          this.dao.mark(row.pluginId, row.version, 'active');
+          this.setEnabledOverride(row.pluginId, true);
+          publish();
+        }
+        return value;
+      });
+      for (const { rec } of prepared) {
+        this.bundles.set(rec.manifest.id, rec);
+        this.notifyChange({ kind: 'loaded', pluginId: rec.manifest.id, version: rec.manifest.version });
+      }
+      return result;
+    } catch (error) {
+      const failures: unknown[] = [error];
+      for (const { row } of prepared.reverse()) {
+        try { await this.runtime.unmount(row.pluginId); }
+        catch (cleanup) { failures.push(cleanup); }
+      }
+      if (failures.length > 1) throw new AggregateError(failures, 'Branch publication rollback failed');
+      throw error;
+    }
   }
 
   async installPrepared(files: Files, manifest: PluginBundleManifest, approveEscalation: boolean, initialEnabled = true) {

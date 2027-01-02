@@ -327,7 +327,6 @@ export abstract class ServerBootstrap {
     await this.pluginCenter.init();
     await this.pluginBundleManager.init();
     await this.mcpManager.init();
-    await this.toolManager.hydrateFromStore();
     await this.branchManager.hydrateActiveBranches(!!options?.readOnly);
     if (!options?.readOnly) {
       this.scheduler.start();

@@ -1,5 +1,5 @@
 import { computeDigest, type PermissionManifest } from '@harness/protocol';
-import type { Microkernel, Scope } from '@harness/kernel';
+import type { Microkernel } from '@harness/kernel';
 import type { BootstrapEngine } from '@harness/bootstrap';
 import type { SecretVault } from '@harness/provider';
 import type { HarnessStore, StoredCustomTool } from './store.js';
@@ -7,13 +7,12 @@ import {
   bumpPatchVersion, DEFAULT_L3_PERMS, makeContract, normalizePermissions as permissionDefaults, prepareNewTool as prepareDefaults, versionSnapshot,
   type NewToolInput, type WorkshopToolView, type ToolAssertion,
 } from './tool-manager-definitions.js';
-import { WorkshopRuntime } from './tool-manager-runtime.js';
+import { CanonicalToolAuthoring } from './tool-authoring.js';
 
 export {
   DEFAULT_L1_PERMS, DEFAULT_L3_PERMS, toolBundleId, validateToolName,
   type WorkshopToolView, type ToolAssertion,
 } from './tool-manager-definitions.js';
-export { legacyBundleKey, replaceLegacyTool, toolSecretKey } from './tool-manager-runtime.js';
 
 function normalizePermissions(tier: StoredCustomTool['tier'], raw?: Partial<PermissionManifest>) {
   const permissions = permissionDefaults(tier, raw);
@@ -34,46 +33,38 @@ function prepareNewTool(kernel: Microkernel, store: HarnessStore, params: NewToo
 }
 
 export class ToolWorkshopManager {
-  private readonly runtime: WorkshopRuntime;
+  private readonly authoring: CanonicalToolAuthoring;
 
   constructor(
     private readonly kernel: Microkernel,
-    private readonly bootstrap: BootstrapEngine,
+    _bootstrap: BootstrapEngine,
     private readonly store: HarnessStore,
     private readonly defaultTestWorkspaceDir: string,
     vault?: SecretVault,
   ) {
-    this.runtime = new WorkshopRuntime(kernel, store, defaultTestWorkspaceDir, vault);
+    this.authoring = new CanonicalToolAuthoring(kernel, store, defaultTestWorkspaceDir, vault);
   }
 
   setSecret(id: string, name: string, value: string) {
-    this.runtime.setSecret(id, name, value);
+    return this.authoring.setSecret(id, name, value);
   }
 
   setAssertions(id: string, cases: ToolAssertion[]) {
-    const tool = this.store.getCustomTool(id);
+    const tool = this.authoring.getTool(id);
     if (!tool) throw new Error('Missing tool');
     this.store.setSetting('assertions:' + tool.digest, cases);
   }
 
-  async hydrateFromStore(): Promise<void> {
-    await this.runtime.hydrateFromStore();
-  }
+  listPublishedTools() { return this.authoring.listPublishedTools(); }
 
   listAllTools(): WorkshopToolView[] {
-    return this.runtime.listAllTools();
-  }
-
-  // Branch staging already ran the sample. Publishing must never repeat its side effects.
-  publishStagedTool(params: NewToolInput, scope: Scope): void {
-    const stored = prepareNewTool(this.kernel, this.store, params);
-    this.store.saveCustomTool(stored);
-    this.kernel.registerScopedCapability(scope, makeContract(stored), this.runtime.toolHandler(stored));
+    return this.authoring.listAllTools();
   }
 
   async createTool(params: NewToolInput) {
     const stored = prepareNewTool(this.kernel, this.store, params);
-    const testRes = await this.runtime.executeInSandbox({
+    this.authoring.assertNewName(stored.name);
+    const testRes = await this.authoring.executeInSandbox({
       capabilityId: `probe_${stored.name}`,
       tier: stored.tier,
       sourceCode: stored.sourceCode,
@@ -81,11 +72,11 @@ export class ToolWorkshopManager {
       permissions: stored.permissions,
       workspaceDir: params.workspaceDir ?? this.defaultTestWorkspaceDir,
     });
-    await this.runtime.persist(stored, undefined, params.taskId);
+    const published = await this.authoring.publishRevision(stored);
 
     return {
-      tool: stored,
-      contract: makeContract(stored),
+      tool: published,
+      contract: makeContract(published),
       sampleOutput: testRes.output,
       durationMs: testRes.durationMs,
     };
@@ -102,9 +93,9 @@ export class ToolWorkshopManager {
       workspaceDir?: string;
     },
   ): Promise<{ tool: StoredCustomTool; sampleOutput: Record<string, unknown>; durationMs: number }> {
-    const existing = this.store.getCustomTool(id);
+    const existing = this.authoring.getTool(id);
     if (!existing) throw new Error('工具不存在');
-    this.runtime.assertWritable(existing.id);
+    this.authoring.assertWritable(existing.id);
 
     const nextSource = patch.sourceCode !== undefined ? patch.sourceCode : existing.sourceCode;
     const nextSample =
@@ -117,7 +108,7 @@ export class ToolWorkshopManager {
       patch.description !== undefined ? patch.description.trim() || existing.name : existing.description;
 
     // Always verify in real sandbox before committing or hot-swapping
-    const testRes = await this.runtime.executeInSandbox({
+    const testRes = await this.authoring.executeInSandbox({
       capabilityId: existing.id,
       tier: existing.tier,
       sourceCode: nextSource,
@@ -138,11 +129,11 @@ export class ToolWorkshopManager {
         }
         if (computeDigest(input) === row.argsDigest) expected.set(row.argsDigest, { input, digest: row.evidence.outputDigest });
       }
-      const assertions = this.store.getSetting<ToolAssertion[]>('replay:' + existing.digest, []);
+      const assertions = this.store.getSetting<ToolAssertion[]>('replay:' + computeDigest({ tier: existing.tier, name: existing.name, version: existing.version, sourceCode: existing.sourceCode, permissions: existing.permissions }), []);
       for (const a of assertions) expected.set(computeDigest(a.input), { input: a.input, digest: computeDigest(a.expected) });
       if (expected.size < 2) throw new Error('缺少独立回放样本，请保留当前版本并新建候选工具');
       for (const sample of expected.values()) {
-        const candidate = await this.runtime.executeInSandbox({ capabilityId: existing.id, tier: existing.tier,
+        const candidate = await this.authoring.executeInSandbox({ capabilityId: existing.id, tier: existing.tier,
           sourceCode: nextSource, input: sample.input, permissions: nextPerms, workspaceDir: this.defaultTestWorkspaceDir });
         if (computeDigest(candidate.output) !== sample.digest) throw new Error('差分回放失败，已保留原版本');
       }
@@ -151,7 +142,7 @@ export class ToolWorkshopManager {
     const now = new Date().toISOString();
     const prevSnapshot = versionSnapshot(existing, patch.note?.trim() || '修改前快照');
 
-    const nextVersion = bumpPatchVersion(existing.version, existing.tier);
+    const nextVersion = this.authoring.availableVersion(existing.id, bumpPatchVersion(existing.version, existing.tier), existing.tier);
     const nextDigest = computeDigest({
       tier: existing.tier,
       name: existing.name,
@@ -174,11 +165,11 @@ export class ToolWorkshopManager {
     };
 
     if (existing.tier === 'L2_CAPSULE') {
-      this.store.setSetting('replay:' + nextDigest, this.store.getSetting('replay:' + existing.digest, []));
+      this.store.setSetting('replay:' + nextDigest, this.store.getSetting('replay:' + computeDigest({ tier: existing.tier, name: existing.name, version: existing.version, sourceCode: existing.sourceCode, permissions: existing.permissions }), []));
       this.store.setSetting('verified:' + nextDigest, true);
     }
-    await this.runtime.persist(updated, existing);
-    return { tool: updated, sampleOutput: testRes.output, durationMs: testRes.durationMs };
+    const published = await this.authoring.publishRevision(updated, existing);
+    return { tool: published, sampleOutput: testRes.output, durationMs: testRes.durationMs };
   }
 
   async testTool(
@@ -190,7 +181,7 @@ export class ToolWorkshopManager {
       workspaceDir?: string;
     },
   ): Promise<{ ok: true; output: Record<string, unknown>; durationMs: number; evidenceCount: number }> {
-    const existing = this.store.getCustomTool(id);
+    const existing = this.authoring.getTool(id);
     if (!existing) throw new Error('工具不存在');
 
     const sourceCode = params.sourceCode !== undefined ? params.sourceCode : existing.sourceCode;
@@ -201,7 +192,7 @@ export class ToolWorkshopManager {
         : existing.permissions;
     const testInput = params.input && typeof params.input === 'object' ? params.input : existing.sampleInput;
 
-    const res = await this.runtime.executeInSandbox({
+    const res = await this.authoring.executeInSandbox({
       capabilityId: existing.id,
       tier: existing.tier,
       sourceCode,
@@ -212,11 +203,11 @@ export class ToolWorkshopManager {
 
     let evidenceCount = existing.evidenceCount;
     if (!isDraft) {
-      const latest = this.store.getCustomTool(existing.id);
+      const latest = this.authoring.getTool(existing.id);
       if (latest?.digest !== existing.digest) throw new Error('Concurrent tool change');
       evidenceCount = ++latest.evidenceCount;
       latest.updatedAt = new Date().toISOString();
-      this.store.saveCustomTool(latest);
+      this.store.setSetting('toolEvidence:' + latest.digest, evidenceCount);
     }
 
     return { ok: true, output: res.output, durationMs: res.durationMs, evidenceCount };
@@ -230,9 +221,9 @@ export class ToolWorkshopManager {
       workspaceDir?: string;
     },
   ): Promise<{ tool: StoredCustomTool; replayPassed?: boolean }> {
-    const existing = this.store.getCustomTool(id);
+    const existing = this.authoring.getTool(id);
     if (!existing) throw new Error('工具不存在');
-    this.runtime.assertWritable(existing.id);
+    this.authoring.assertWritable(existing.id);
 
     if (existing.tier === 'L3_RELEASE') {
       throw new Error('该工具已经是最高等级（正式插件 L3）');
@@ -250,7 +241,7 @@ export class ToolWorkshopManager {
         throw new Error('Promotion requires at least two distinct input/output assertions');
       for (const sample of cases) {
         for (let trial = 0; trial < 2; trial++) {
-          const result = await this.runtime.executeInSandbox({
+          const result = await this.authoring.executeInSandbox({
             capabilityId: existing.id,
             tier: 'L1_FRAGMENT',
             sourceCode: existing.sourceCode,
@@ -262,7 +253,7 @@ export class ToolWorkshopManager {
             throw new Error('Tool assertion failed');
         }
       }
-      const nextVersion = '1.0.0-l2';
+      const nextVersion = this.authoring.availableVersion(id, '1.0.0-l2', 'L2_CAPSULE');
       const nextDigest = computeDigest({
         tier: 'L2_CAPSULE',
         name: existing.name,
@@ -281,13 +272,13 @@ export class ToolWorkshopManager {
       };
       this.store.setSetting('verified:' + nextDigest, true);
       this.store.setSetting('replay:' + nextDigest, cases);
-      await this.runtime.persist(promoted, existing);
-      return { tool: promoted, replayPassed: true };
+      const published = await this.authoring.publishRevision(promoted, existing);
+      return { tool: published, replayPassed: true };
     }
 
     // L2_CAPSULE -> L3_RELEASE
     const nextPerms = normalizePermissions('L3_RELEASE', params?.permissions ?? DEFAULT_L3_PERMS);
-    await this.runtime.executeInSandbox({
+    await this.authoring.executeInSandbox({
       capabilityId: existing.id,
       tier: 'L3_RELEASE',
       sourceCode: existing.sourceCode,
@@ -296,7 +287,7 @@ export class ToolWorkshopManager {
       workspaceDir: params?.workspaceDir ?? this.defaultTestWorkspaceDir,
     });
 
-    const nextVersion = '2.0.0';
+    const nextVersion = this.authoring.availableVersion(id, '2.0.0', 'L3_RELEASE');
     const nextDigest = computeDigest({
       tier: 'L3_RELEASE',
       name: existing.name,
@@ -314,8 +305,8 @@ export class ToolWorkshopManager {
       versions: [prevSnapshot, ...existing.versions],
       updatedAt: now,
     };
-    await this.runtime.persist(promoted, existing);
-    return { tool: promoted };
+    const published = await this.authoring.publishRevision(promoted, existing);
+    return { tool: published };
   }
 
   /** Evaluate once per run after all turn leases have drained. Never replay L3 side effects. */
@@ -327,7 +318,7 @@ export class ToolWorkshopManager {
       const cap = call.evidence?.capability;
       if (!cap || call.branchId || checked.has(cap.digest)) continue;
       checked.add(cap.digest);
-      const tool = this.store.getCustomTool(cap.id);
+      const tool = this.authoring.getTool(cap.id);
       if (!tool?.enabled || tool.digest !== cap.digest || tool.tier === 'L3_RELEASE') continue;
       const attempts = calls.filter(i => i.evidence?.capability?.digest === cap.digest);
       const key = 'failureRuns:' + cap.digest;
@@ -347,68 +338,16 @@ export class ToolWorkshopManager {
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<StoredCustomTool> {
-    const existing = this.store.getCustomTool(id);
-    if (!existing) throw new Error('工具不存在');
-    existing.enabled = enabled;
-    existing.updatedAt = new Date().toISOString();
-    await this.runtime.persist(existing, this.store.getCustomTool(id));
-    if (enabled) this.store.setSetting('failureRuns:' + existing.digest, []);
-    return existing;
+    const tool = await this.authoring.setEnabled(id, enabled);
+    if (enabled) this.store.setSetting('failureRuns:' + tool.digest, []);
+    return tool;
   }
 
   async rollbackTool(id: string, targetVersion: string): Promise<StoredCustomTool> {
-    const existing = this.store.getCustomTool(id);
-    if (!existing) throw new Error('工具不存在');
-    this.runtime.assertWritable(existing.id);
-    const target = existing.versions.find((v) => v.version === targetVersion);
-    if (!target) throw new Error(`未找到历史版本 ${targetVersion}`);
-
-    const now = new Date().toISOString();
-    const currentSnapshot = versionSnapshot(existing, `回滚至 ${target.version} 前的备份`);
-
-    const rolledVersion = bumpPatchVersion(existing.version, target.tier);
-    const rolled: StoredCustomTool = {
-      ...existing,
-      tier: target.tier,
-      version: rolledVersion,
-      digest: computeDigest({
-        tier: target.tier,
-        name: existing.name,
-        version: rolledVersion,
-        sourceCode: target.sourceCode,
-        permissions: target.permissions,
-      }),
-      sourceCode: target.sourceCode,
-      permissions: target.permissions,
-      sampleInput: target.sampleInput,
-      versions: [currentSnapshot, ...existing.versions],
-      updatedAt: now,
-    };
-
-    if (target.tier === 'L2_CAPSULE') {
-      if (!this.store.getSetting('verified:' + target.digest, false)) throw new Error('目标历史版本缺少验证记录');
-      const key = 'verified:' + rolled.digest;
-      const replay = 'replay:' + rolled.digest;
-      const previous = this.store.getSetting(key, false);
-      const priorReplay = this.store.getSetting(replay, []);
-      try {
-        this.store.setSetting(replay, this.store.getSetting('replay:' + target.digest, []));
-        this.store.setSetting(key, true);
-        if (!this.store.getSetting(key, false)) throw new Error('回滚验证记录未保存');
-        await this.runtime.persist(rolled, existing);
-      } catch (error) {
-        this.store.setSetting(key, previous);
-        this.store.setSetting(replay, priorReplay);
-        throw error;
-      }
-    } else await this.runtime.persist(rolled, existing);
-    if (this.store.getCustomTool(id)?.digest !== rolled.digest) throw new Error('回滚后工具版本不一致');
-    return rolled;
+    return this.authoring.rollback(id, targetVersion);
   }
 
   async deleteTool(id: string): Promise<void> {
-    await this.bootstrap.disposeL1Fragment(id);
-    await this.kernel.unregisterCapability(id);
-    this.store.deleteCustomTool(id);
+    await this.authoring.deleteTool(id);
   }
 }

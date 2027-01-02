@@ -47,8 +47,10 @@ const tool = {
 };
 
 it('excludes configured secrets and ciphertext and detaches portable arrays', async () => {
-  const app = await open();
-  const { store, vault, mcpManager, pluginCenter } = app;
+  const directory = await mkdtemp(join(tmpdir(), 'profile-export-'));
+  dirs.add(directory);
+  const app = await open(directory);
+  const { store, vault, mcpManager, pluginCenter, toolManager } = app;
   const key = vault.encrypt('provider-private');
   store.saveProvider({
     id: 'demo', name: 'Demo', model: 'test', kind: 'openai-compatible',
@@ -77,15 +79,13 @@ it('excludes configured secrets and ciphertext and detaches portable arrays', as
   ];
   const now = new Date().toISOString();
   store.saveNote({ ...profile().notes[0], id: 'note', createdAt: now, updatedAt: now });
-  store.saveCustomTool({
-    ...tool, id: 'tool', version: '1', digest: 'digest', inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
-    versions: [], evidenceCount: 0, createdAt: now, updatedAt: now,
-  });
+  await toolManager.createTool({ ...tool, tier: 'L3_RELEASE', sourceCode: 'input => input',
+    permissions: { fsReadPaths: ['docs'] } });
   // Reuse the same source objects so independent store queries cannot mask aliasing.
   vi.spyOn(store, 'listNotes').mockReturnValue(store.listNotes());
-  vi.spyOn(store, 'listCustomTools').mockReturnValue(store.listCustomTools());
+  vi.spyOn(toolManager, 'listPublishedTools').mockReturnValue(toolManager.listPublishedTools());
   vi.spyOn(mcpManager, 'listServers').mockReturnValue(mcpManager.listServers());
-  const snapshot = () => exportDeclarativeProfile({ store, pluginCenter, mcpManager, runtimeName: 'test' });
+  const snapshot = () => exportDeclarativeProfile({ store, pluginCenter, mcpManager, toolManager, runtimeName: 'test' });
   const exported = snapshot();
   const json = JSON.stringify(exported);
   expect(json).not.toMatch(/-private|encrypted|apiKey|botToken/i);

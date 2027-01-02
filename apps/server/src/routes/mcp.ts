@@ -122,9 +122,9 @@ export function registerMcpRoutes(root: Hono, ctx: ServerRouteContext): void {
     const lease = ctx.kernel.acquireLease();
     try {
       // Exclude substrate, external bridges and privileged tools even when names collide.
-      const workshop = lease.listContracts().filter(t => t.tags.includes('bootstrapped') &&
+      const workshop = lease.listContracts().filter(t => t.tags.includes('plugin-bundle') &&
         t.tier === 'L1_FRAGMENT' && t.effectClass === 'read_only' && t.status === 'active' &&
-        ctx.store.getCustomTool(t.id)?.enabled);
+        ctx.toolManager.listPublishedTools().some(tool => tool.id === t.id && tool.enabled));
       const actions = [
         ['task_submit', 'Submit an isolated, budgeted O-Agent task. Poll task_get for its final state.', 'prompt'],
         ['task_get', 'Read status and the final text of an O-Agent task.', 'id'],

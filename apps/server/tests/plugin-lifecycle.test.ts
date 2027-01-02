@@ -121,6 +121,8 @@ it('previews without writes, gates all grants, approves, rolls back and checks e
   await request(item + '/settings', settings, 200, 'PUT');
   const approved = await request(item + '/approve-upgrade', { version: '1.2.0' });
   expect(approved.summary.activeVersion).toBe('1.2.0');
+  await expect(invoke()).rejects.toThrow();
+  await request(item + '/settings', settings, 200, 'PUT');
   expect(await invoke({ settings: { name: 'spoof' } })).toMatchObject({ version: '1.2.0', name: 'alpha',
     limit: 7, length: secret.length, frozen: true });
   await expect(invoke({ echo: true })).rejects.toThrow(/受保护/);

@@ -59,9 +59,10 @@ function makeMetaContract(params: {
 
 /**
  * Full 6-tool Self-Bootstrapping Meta-Suite (`core:bootstrap` plugin).
- * Enables the Agent to forge L1 pure functions and user-approved L3 brokered plugins,
+ * Publishes canonical bundle revisions for L1 functions and user-approved L3 plugins,
  * inspect & self-heal existing tools, promote verified tools to L2, crystallize Skills,
- * and register approved recurring automations.
+ * and register approved recurring automations. Branch drafts stay isolated until commit.
+ * Authoring samples run in isolation; publishing never repeats their live side effects.
  */
 export function buildBootstrapMetaContracts(): CapabilityContract[] {
   return [
@@ -300,7 +301,7 @@ export async function executeBootstrapMetaTool(params: {
         version: created.tool.version,
         sampleOutput: created.sampleOutput,
         durationMs: created.durationMs,
-        message: `工具 "${created.tool.name}" (${created.tool.tier}) 已通过安全审计与沙箱验证、永久保存并热挂载，下一轮可直接调用。`,
+        message: `工具 "${created.tool.name}" (${created.tool.tier}) 已通过安全审计与隔离验证，canonical bundle revision 已持久发布并核验挂载，下一轮可直接调用。`,
       },
       summary: `自举并挂载新工具：${created.tool.name} (${created.tool.tier})`,
     };

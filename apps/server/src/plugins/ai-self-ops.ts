@@ -1,5 +1,3 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeCoreContract, type KernelPlugin, type Scope } from '@harness/kernel';
 import { computeDigest, newId, type CapabilityContract, type JsonSchema } from '@harness/protocol';
@@ -11,7 +9,7 @@ import type { HeartbeatEngine } from '../heartbeat.js';
 import type { PluginLifecycleCoordinator } from '../plugin-registry/index.js';
 import { BundleArchive, digest, directory, packageFiles, portableFiles, prepare, relativeFile, snapshot } from '../plugin-bundle-archive.js';
 import type { InternalBundleRecord } from '../plugin-bundle-types.js';
-import { legacyBundleKey, type ToolWorkshopManager } from '../tool-manager.js';
+import type { ToolWorkshopManager } from '../tool-manager.js';
 import type { TrackPluginExtensionContext as Host } from './extensions/types.js';
 import { runContexts } from './meta-tools.js';
 
@@ -80,11 +78,7 @@ function healthLog({ store }: Host) {
   function read({ id, version, toolName }: Identity, runId: string | null = null): Health | undefined {
     const row = latest.get(id, version, toolName, runId, runId);
     if (row) return JSON.parse(String(row.message));
-    // Startup may have converted the workshop row into a bundle without changing the version.
-    const original = toolName && store.getCustomTool(toolName);
-    if (original && original.id !== id && original.version === version &&
-        store.getSetting(legacyBundleKey(original.id), '') === id)
-      return read({ id: original.id, toolName, version }, runId);
+
   }
   function record(event: Observation) {
     return dao.atomic(() => {
@@ -116,7 +110,6 @@ function identify(contract: CapabilityContract | undefined, host: Host): Identit
   const { name: toolName, version, id } = contract;
   if (id.startsWith('bundle.') && id.endsWith('.' + toolName))
     return { id: id.substring('bundle.'.length, id.length - toolName.length - 1), version, toolName };
-  if (host.store.getCustomTool(id)) return { id, version, toolName };
 }
 
 function monitor(host: Host, log: Log, scope: Scope, ops: ReturnType<typeof doctor>) {
@@ -176,9 +169,7 @@ async function probe(tool: BundleTool, input: Args) {
   checkProbe({ output: await isolatedProbe(candidate(tool), input) });
 }
 
-function workshopDigest({ tier, name, version, sourceCode, permissions }: Pick<CapabilityContract, 'tier' | 'name' | 'version' | 'sourceCode' | 'permissions'>) {
-  return computeDigest({ tier, name, version, sourceCode, permissions });
-}
+
 
 function doctor(host: Host, log: Log) {
   const { kernel, store } = host;
@@ -203,46 +194,32 @@ function doctor(host: Host, log: Log) {
   // without replaying effects or guessing which domain inputs should be rejected.
   function recordPublication(action: string, output?: Args) {
     if (output?.ok !== true || typeof output.version !== 'string') return;
-    const id = action === 'manage_plugin' ? output.pluginId : output.id;
+    const toolRecord = action === 'manage_plugin' ? undefined : bundles?.listToolRecords().find(r => r.tool.id === output.id);
+    const id = action === 'manage_plugin' ? output.pluginId : toolRecord?.bundleId;
     if (typeof id !== 'string') return;
     const saved = state(id);
-    if (action === 'manage_plugin') {
-      const row = store.plugins.version(id, output.version);
-      if (!row.isActive || bundles?.getBundle(id)?.version !== output.version) return;
-      saved.publishedDigest = row.digestSha256;
-      saved.baselines = {};
-      for (const spec of row.manifest.tools ?? []) {
-        const active = mounted('bundle.' + id + '.' + spec.name);
-        if (active?.version !== output.version) throw Error('Bundle publication readback failed');
-        saved.baselines[spec.name] = { smokeCase: { input: spec.sampleInput ?? {} },
-          permissionsScope: permissionScope(active) };
-      }
-    } else {
-      const tool = store.getCustomTool(id);
-      if (!tool || tool.version !== output.version || mounted(id)?.digest !== tool.digest) return;
-      saved.publishedDigest = tool.digest;
-      saved.baselines = { [tool.name]: { smokeCase: { input: tool.sampleInput,
-        expectKeys: Object.keys(output.sampleOutput ?? {}) }, permissionsScope: permissionScope(tool) } };
+    const row = store.plugins.version(id, output.version);
+    if (!row.isActive || bundles?.getBundle(id)?.version !== output.version) return;
+    saved.publishedDigest = row.digestSha256;
+    saved.baselines = {};
+    for (const spec of row.manifest.tools ?? []) {
+      const active = mounted('bundle.' + id + '.' + spec.name);
+      if (active?.version !== output.version) throw Error('Bundle publication readback failed');
+      saved.baselines[spec.name] = { smokeCase: { input: spec.sampleInput ?? {},
+        ...(toolRecord && { expectKeys: Object.keys(output.sampleOutput ?? {}) }) }, permissionsScope: permissionScope(active) };
     }
     delete saved.userModifiedHash;
     persist(id, saved);
   }
 
-  function migratedState(item: Identity) {
-    const original = store.getCustomTool(item.toolName);
-    if (original && store.getSetting(legacyBundleKey(original.id), '') === item.id)
-      return { original, previous: state(original.id) };
-  }
   function baseline(item: Identity) {
-    const records = state(item.id).baselines ?? migratedState(item)?.previous.baselines;
+    const records = state(item.id).baselines;
     return records && Object.hasOwn(records, item.toolName) ? records[item.toolName] : undefined;
   }
   function contractFor(item: Identity, spec?: unknown) {
     const saved = state(item.id).contracts;
-    const prior = migratedState(item)?.previous.contracts;
-    const migrated = prior && Object.hasOwn(prior, item.toolName) ? prior[item.toolName] : undefined;
     const value = (Object.hasOwn(saved, item.toolName) ? saved[item.toolName] : undefined)
-      ?? migrated ?? (spec as Verification | undefined)?.verifyContract;
+      ?? (spec as Verification | undefined)?.verifyContract;
     return value === undefined ? undefined : parseVerifyContract(value);
   }
 
@@ -256,9 +233,7 @@ function doctor(host: Host, log: Log) {
   }
 
   function inventory(args: Args) {
-    const items = store.listCustomTools().filter(t => !store.getSetting(legacyBundleKey(t.id), ''))
-      .map(tool => ({ id: tool.id, capabilityId: tool.id, toolName: tool.name, version: tool.version,
-        enabled: tool.enabled, bundle: false }));
+    const items: Array<{ id: string; capabilityId: string; toolName: string; version: string; enabled: boolean; bundle: true }> = [];
     for (const b of bundles?.listBundles() ?? []) {
       for (const toolName of b.tools.length ? b.tools : ['']) items.push({
         id: b.id, capabilityId: toolName ? 'bundle.' + b.id + '.' + toolName : b.id,
@@ -284,12 +259,11 @@ function doctor(host: Host, log: Log) {
       const health = log.read(item);
       const { id, capabilityId, enabled, version, toolName } = item;
       const active = mounted(capabilityId);
-      const tool = item.bundle ? undefined : store.getCustomTool(id);
-      const current = item.bundle ? store.plugins.version(id, version) : undefined;
+      const current = store.plugins.version(id, version);
       const spec = current?.manifest.tools?.find(t => t.name === toolName);
       const unhealthy = !!health?.error || (enabled && !!toolName && active?.version !== version);
       const details = unhealthy || Object.keys(filters).length > 0;
-      let sourceCode = tool?.sourceCode ?? active?.sourceCode;
+      let sourceCode = active?.sourceCode;
       let sourceError;
       if (details && !sourceCode && bundles && spec) {
         try { sourceCode = (await bundles.exportBundle(id)).files[spec.entry]; }
@@ -298,10 +272,9 @@ function doctor(host: Host, log: Log) {
       let contractStatus;
       if (details) {
         try {
-          const contract = contractFor(item, spec ?? tool);
-          const publication = current ? { liveDigest: digest(await liveFiles(id, version)),
-            publishedDigest: state(id).publishedDigest ?? current.digestSha256 }
-            : tool && { liveDigest: workshopDigest(tool), publishedDigest: state(id).publishedDigest ?? tool.digest };
+          const contract = contractFor(item, spec);
+          const publication = { liveDigest: digest(await liveFiles(id, version)),
+            publishedDigest: state(id).publishedDigest ?? current.digestSha256 };
           contractStatus = publication && preservedEdit(publication, contract?.userModifiedHash);
           if (!contractStatus) contractStatus = { status: contract ? 'configured' : baseline(item) ? 'needs_negative_case' : 'legacy_sample',
             checks: contract ? ['smokeCase', 'negativeCase', 'permissionsScope'] : ['sampleInput'] };
@@ -309,9 +282,9 @@ function doctor(host: Host, log: Log) {
       }
       capabilities.push({ ...item, mounted: !!active, unhealthy, failureStreak: health?.failureStreak ?? 0,
         lastEvent: health, sourceError,
-        archivedVersions: item.bundle ? archived(id).map(v => v.version) : tool?.versions.map(v => v.version),
+        archivedVersions: archived(id).map(v => v.version),
         ...(details && { contractStatus, sourceCode: sourceCode && redactMemory(sourceCode),
-          sampleInput: redactMemory(JSON.stringify(tool?.sampleInput ?? spec?.sampleInput ?? {})) }) });
+          sampleInput: redactMemory(JSON.stringify(spec?.sampleInput ?? {})) }) });
     }
     return { capabilities, ...guidance };
   }
@@ -371,41 +344,6 @@ function doctor(host: Host, log: Log) {
     signal?.throwIfAborted();
     let version: string;
     let names = [toolName];
-    if (!item.bundle) {
-      if (action !== 'patch') throw Error('Rollback requires a plugin bundle');
-      const { toolManager } = services();
-      const prior = store.getCustomTool(id);
-      if (!prior) throw Error('Missing workshop tool');
-      const contract = enroll(toolName, prior);
-      const publication = { liveDigest: workshopDigest(prior), publishedDigest: saved.publishedDigest ?? prior.digest,
-        forceOverwriteUserEdit };
-      const edit = protect(publication, contract?.userModifiedHash);
-      if (edit) return edit;
-      if (prior.digest !== mounted(id)?.digest || prior.sourceCode === sourceCode)
-        throw Error('Expected changed source and a mounted custom tool');
-      // Workshop probes inherit live grants. Do not give draft code secrets or network access.
-      if (prior.tier === 'L3_RELEASE' && (prior.permissions.netHttpsHosts.length || prior.permissions.secretNames.length))
-        throw Error('Migrate privileged tools to bundles for isolated draft verification');
-      const scratch = await mkdtemp(join(tmpdir(), 'self-ops-workshop-'));
-      try {
-        await gate(toolName, { ...prior, sourceCode: patch.sourceCode }, contract, publication);
-        // updateTool checks exceptions but does not reject explicit failure objects.
-        for (const input of [sampleInput ?? prior.sampleInput, failedInput]) {
-          if (input) checkProbe(await toolManager.testTool(id, { sourceCode: patch.sourceCode, input, workspaceDir: scratch }));
-        }
-        signal?.throwIfAborted();
-        const latest = store.getCustomTool(id);
-        if (!latest || workshopDigest(latest) !== publication.liveDigest || latest.digest !== prior.digest)
-          throw Error('Concurrent tool change');
-        // updateTool audits and runs the sample, then persists with mount rollback and digest checks.
-        const { tool } = await toolManager.updateTool(id, { ...patch, workspaceDir: scratch });
-        version = tool.version;
-        if (store.getCustomTool(id)?.digest !== tool.digest || mounted(id)?.digest !== tool.digest ||
-            tool.sourceCode !== sourceCode || version === previousVersion) throw Error('Workshop readback mismatch');
-      } finally {
-        await rm(scratch, { recursive: true, force: true });
-      }
-    } else {
       if (!bundles) throw Error('Bundle manager unavailable');
       const lifecycle = registry();
       const prior = lifecycle.require(id);
@@ -416,10 +354,6 @@ function doctor(host: Host, log: Log) {
       const publication = { liveDigest: digest(files), publishedDigest: saved.publishedDigest ?? row.digestSha256,
         forceOverwriteUserEdit };
       const pinned = new Map((row.manifest.tools ?? []).map(spec => [spec.name, enroll(spec.name, spec)]));
-      const migration = migratedState(item);
-      if (!saved.publishedDigest && migration?.previous.publishedDigest &&
-          migration.previous.publishedDigest !== workshopDigest(migration.original))
-        publication.publishedDigest = migration.previous.publishedDigest;
       const edit = protect(publication, [...pinned.values()].find(c => c?.userModifiedHash)?.userModifiedHash);
       if (edit) return edit;
       if (action === 'rollback') {
@@ -502,10 +436,9 @@ function doctor(host: Host, log: Log) {
           names.some(name => mounted('bundle.' + id + '.' + name)?.version !== version) ||
           (action === 'patch' && mounted(capabilityId)?.sourceCode !== sourceCode))
         throw Error('Bundle readback mismatch');
-    }
     try {
       store.plugins.atomic(() => {
-        saved.publishedDigest = item.bundle ? store.plugins.version(id, version).digestSha256 : store.getCustomTool(id)!.digest;
+        saved.publishedDigest = store.plugins.version(id, version).digestSha256;
         delete saved.userModifiedHash;
         persist(id, saved);
         for (const name of names.length ? names : ['']) log.record({ id, toolName: name, version,

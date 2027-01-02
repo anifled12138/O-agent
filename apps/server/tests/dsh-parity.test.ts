@@ -246,6 +246,6 @@ describe('DeepSeek Harness Parity: bwrap Fail-Closed Sandbox, Persisted EventLog
     expect(impData.importedTools).toBe(1);
     expect(impData.importedNotes).toBe(1);
     expect(impData.importedAutomations).toBe(1);
-    expect(serverB.store.getCustomTool('square_num')).toBeDefined();
+    expect(serverB.toolManager.listPublishedTools().find(t => t.id === 'square_num' || t.name === 'square_num')).toBeDefined();
   });
 });

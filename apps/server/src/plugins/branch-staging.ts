@@ -1,3 +1,4 @@
+import { BUNDLE_MANAGER_SERVICE, type PluginBundleManager } from '../plugin-bundle.js';
 import { realpathSync } from 'node:fs';
 import { manifestHash, recordStep, restoreWorkspaceSnapshot, type WorkspaceManifest } from '@harness/dag';
 import {
@@ -565,31 +566,20 @@ export class BranchStagingManager {
       throw new Error('Workspace changed since verification');
     }
     for (const staged of this.store.evolution.listStagedTools(branchId)) {
-      if (staged.status === 'staged' && this.store.getCustomTool(staged.name)) {
+      if (staged.status === 'staged' && this.toolManager.listAllTools().some(t => t.name === staged.name)) {
         throw new Error(`Tool already exists: ${staged.name}`);
       }
     }
     if (!branch.baseManifest) throw new Error('缺少分支基线快照');
     const changedFiles = recordStep('commit', branch.baseManifest, postManifest, []).writes.sort();
 
-    const scopes: Scope[] = [];
-    let published;
-    try {
-      published = this.store.evolution.publishBranch(() => {
+    const bundles = this.kernel.services.require<PluginBundleManager>(BUNDLE_MANAGER_SERVICE);
+    const stagedTools = this.store.evolution.listStagedTools(branchId).filter(t => t.status === 'staged');
+    const published = await bundles.commitStagedTools(stagedTools, () => this.store.evolution.publishBranch(() => {
         const now = new Date().toISOString();
         const promotedTools: string[] = [];
         for (const st of this.store.evolution.listStagedTools(branchId)) {
           if (st.status !== 'staged') continue;
-          const scope = this.kernel.rootScope.fork(`published:${st.name}`);
-          scopes.push(scope);
-          this.toolManager.publishStagedTool({
-            name: st.name,
-            description: st.description,
-            sourceCode: st.sourceCode,
-            sampleInput: st.sampleInput,
-            tier: st.tier,
-            permissions: st.permissions,
-          }, scope);
           st.status = 'committed';
           st.updatedAt = now;
           this.store.evolution.saveStagedTool(st);
@@ -681,11 +671,7 @@ export class BranchStagingManager {
           changedFiles,
           squashedTurns,
         };
-      });
-    } catch (error) {
-      await Promise.all(scopes.map((scope) => scope.dispose()));
-      throw error;
-    }
+      }));
     const overlay = this.branchScopes.get(branchId);
     this.branchScopes.delete(branchId);
     await overlay?.dispose();

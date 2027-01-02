@@ -55,8 +55,9 @@ export function exportDeclarativeProfile(params: {
   store: HarnessStore;
   pluginCenter: PluginCenter;
   mcpManager: McpManager;
+  toolManager: ToolWorkshopManager;
 }): DeclarativeOAgentProfile {
-  const { runtimeName, store, pluginCenter, mcpManager } = params;
+  const { runtimeName, store, pluginCenter, mcpManager, toolManager } = params;
   const enabledMap: Record<string, boolean> = {};
   for (const p of pluginCenter.listPlugins()) {
     enabledMap[p.id] = p.enabled;
@@ -86,7 +87,7 @@ export function exportDeclarativeProfile(params: {
       url: m.url && publicEndpoint(m.url),
       enabled: m.enabled,
     })),
-    customTools: store.listCustomTools().map((t) => ({
+    customTools: toolManager.listPublishedTools().map((t) => ({
       name: t.name,
       description: t.description,
       tier: t.tier,
@@ -171,7 +172,7 @@ export async function importDeclarativeProfile(params: {
       skip('tool', t.name, 'Missing tool name or source code.');
       continue;
     }
-    if (store.getCustomTool(t.name)) {
+    if (toolManager.listAllTools().some(tool => tool.name === t.name)) {
       skip('tool', t.name, 'Duplicate tool name.');
       continue;
     }

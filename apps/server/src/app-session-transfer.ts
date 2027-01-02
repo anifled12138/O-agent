@@ -69,7 +69,7 @@ export async function exportSessionBundle(ctx: TransferContext, sessionId: strin
       messages: ctx.store.listMessages(session.id).map((m) => ({ ...m, checkpointId: undefined })),
       workspaceTreeHash: snap.workspaceTreeHash,
       workspaceFiles: snap.workspaceSnapshot,
-      customTools: ctx.store.listCustomTools(),
+      customTools: ctx.toolManager.listPublishedTools(),
       notes: ctx.store.listNotes().filter((n) => n.enabled),
     };
   });
@@ -134,7 +134,7 @@ export async function importSessionBundle(
   let importedToolCount = 0;
   for (const t of bundle.customTools ?? []) {
     if (!t?.name || !t?.sourceCode) continue;
-    if (ctx.store.getCustomTool(t.name)) continue;
+    if (ctx.toolManager.listAllTools().some(tool => tool.name === t.name)) continue;
     try {
       await ctx.toolManager.createTool({
         name: t.name,

@@ -1,3 +1,4 @@
+import { PluginBundleManager } from '../src/plugin-bundle.js';
 import { policyAuthorizer } from '../src/approval.js';
 import { vi } from 'vitest';
 import { it, expect, afterEach } from 'vitest';
@@ -267,6 +268,8 @@ it('H11/H12 rejects constant output, verifies multiple cases and preserves the w
   const dir = await tmp();
   const store = new HarnessStore(path.join(dir, 'test.sqlite'));
   const kernel = new Microkernel('workshop');
+  const bundles = new PluginBundleManager(kernel, store, path.join(dir, 'plugins'), new SecretVault('test-only'));
+  await bundles.init();
   const mgr = new ToolWorkshopManager(
     kernel,
     new BootstrapEngine(kernel),
@@ -289,7 +292,7 @@ it('H11/H12 rejects constant output, verifies multiple cases and preserves the w
     await mgr.updateTool(tool.id, { sourceCode: 'input=>({y:input.x*2})' });
     await mgr.promoteTool(tool.id, { assertions });
     await expect(mgr.updateTool(tool.id, { sourceCode: 'input=>({y:999})' })).rejects.toThrow(/差分回放/);
-    vi.spyOn(store, 'saveCustomTool').mockImplementationOnce(() => {
+    vi.spyOn(store.plugins, 'mark').mockImplementationOnce(() => {
       throw new Error('storage unavailable');
     });
     await expect(mgr.updateTool(tool.id, { sourceCode: 'input=>({y:input.x+input.x})' })).rejects.toThrow(
@@ -306,19 +309,16 @@ it('H11/H12 rejects constant output, verifies multiple cases and preserves the w
         { workspaceDir: dir, taskId: 't', nodeId: 'n', toolCallId: 'c', runtimeId: 'rt' },
       );
       expect(r.output.y).toBe(14);
-      expect(store.getCustomTool(tool.id)?.tier).toBe('L2_CAPSULE');
-      expect(mgr.listAllTools().find((t) => t.id === tool.id)).toMatchObject({
-        trust: 'Verified',
-        stats: { successes: 1, failures: 0 },
-      });
+      expect(mgr.listPublishedTools().find(t => t.id === tool.id)?.tier).toBe('L2_CAPSULE');
+      expect(kernel.listActiveCapabilities().find(t => t.id === tool.id)?.tier).toBe('L2_CAPSULE');
     } finally {
       await lease.release();
     }
-    const capsule = store.getCustomTool(tool.id)!;
+    const capsule = mgr.listPublishedTools().find(t => t.id === tool.id)!;
     await mgr.updateTool(tool.id, { sourceCode: 'input=>({y:input.x+input.x})' });
     const restored = await mgr.rollbackTool(tool.id, capsule.version);
-    expect(store.getSetting('verified:' + restored.digest, false)).toBe(true);
-    expect(mgr.listAllTools().find(t => t.id === tool.id)).toMatchObject({ trust: 'Verified' });
+    expect(restored.tier).toBe('L2_CAPSULE');
+    expect(mgr.listAllTools().find(t => t.id === tool.id)).toMatchObject({ tier: 'L2_CAPSULE' });
     expect(kernel.listActiveCapabilities().find(t => t.id === tool.id)?.digest).toBe(restored.digest);
     const secret = await mgr.createTool({
       name: 'secret_probe',
@@ -328,17 +328,14 @@ it('H11/H12 rejects constant output, verifies multiple cases and preserves the w
       sourceCode:
         "(input,broker)=>({valid:input.check ? broker.secret.get('probe') === 'test-fixture' : false})",
     });
-    mgr.setSecret(secret.tool.id, 'probe', 'test-fixture');
-    const fresh = new ToolWorkshopManager(
-      kernel,
-      new BootstrapEngine(kernel),
-      store,
-      dir,
-      new SecretVault('test-only'),
-    );
-    expect((await fresh.testTool(secret.tool.id, { input: { check: true } })).output).toEqual({
-      valid: true,
-    });
+    await mgr.setSecret(secret.tool.id, 'probe', 'test-fixture');
+    const secretLease = kernel.acquireLease();
+    try {
+      const result = await secretLease.invoke('secret_probe', { check: true },
+        { workspaceDir: dir, taskId: 't', nodeId: 'n', toolCallId: 'secret', runtimeId: 'rt' });
+      expect(result.output).toEqual({ valid: true });
+    } finally { await secretLease.release(); }
+
   } finally {
     await kernel.shutdown();
     store.close();

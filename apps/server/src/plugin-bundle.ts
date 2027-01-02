@@ -6,8 +6,11 @@ import type { Microkernel } from '@harness/kernel';
 import type { PluginVersionDeprecation, PluginVersionPruneOptions, PluginVersionRetentionUpdate } from '@harness/protocol';
 import { HostResourceBroker, runBrokeredCapability, runPureFragment } from '@harness/sandbox';
 import type { SecretVault } from '@harness/provider';
-import type { HarnessStore } from './store.js';
-import { legacyBundleKey, replaceLegacyTool, toolBundleId, validateToolName } from './tool-manager.js';
+import type { HarnessStore, StoredCustomTool } from './store.js';
+import { computeDigest } from '@harness/protocol';
+import { effectivePermissions } from './plugins/extensions/track9-plugin-lifecycle.js';
+import { legacyBundleKey, replaceLegacyTool } from './legacy-tool-import.js';
+import { toolBundleId, validateToolName } from './tool-manager-definitions.js';
 import { bundleLimit, checkPath, fileLimit, scanUi, validPanel } from './plugins/ui-plugin-files.js';
 import type { WorkspacePresetScript } from './plugins/trace-crystallizer.js';
 import type { BundleVersion } from './store-plugins.js';
@@ -169,6 +172,7 @@ function singleToolBundle(input: BundleDraft, previous?: PortablePluginBundlePac
     manifest: {
       ...prior, id: input.pluginId ?? input.id ?? toolBundleId(name), name: prior?.name ?? name,
       version: input.version ?? '1.0.0', description: prior?.description ?? description, apiVersion: 2,
+      settingsSchema: prior?.settingsSchema ?? (input.permissions?.secretNames ?? []).map(key => ({ key, type: 'secret' as const, label: key })),
       tools: [{ name, description, entry, tier: input.tier ?? (tool?.tier === 'L3_RELEASE' ? 'L3_RELEASE' : 'L1_FRAGMENT'),
         sampleInput: input.sampleInput ?? tool?.sampleInput ?? {}, permissions: input.permissions ?? tool?.permissions }],
     },
@@ -258,7 +262,7 @@ export class PluginBundleManager {
     try {
       await this.migrateLegacyCustomTools(this.store);
     } catch (error) {
-      // Hydration will still load the enabled originals for any failed conversions.
+      // Failed legacy rows remain read-only and can be retried; never mount a second runtime.
       console.warn('旧工具自动迁移未完成', error);
     }
   }
@@ -272,8 +276,12 @@ export class PluginBundleManager {
         const id = toolBundleId(tool.name);
         const rows = this.dao.versions(id);
         // Keep a per-row marker as well, so deleting a migrated bundle is durable.
-        if (store.getSetting(legacyBundleKey(tool.id), '') || rows.some(r => r.status !== 'quarantined')) {
-          skipped++;
+        const importedId = store.getSetting(legacyBundleKey(tool.id), '');
+        if (importedId || rows.some(r => r.status !== 'quarantined')) {
+          try {
+            if (importedId) this.versions.upgradeLegacyGrants(tool, importedId);
+            skipped++;
+          } catch (error) { failures.push(error); }
           continue;
         }
         try {
@@ -416,6 +424,18 @@ export class PluginBundleManager {
     });
   }
 
+  commitStagedTools<T>(tools: BundleDraft[], commit: () => T): Promise<T> {
+    return this.exclusive(() => {
+      const packages = tools.map(tool => {
+        validateToolName(tool.name ?? '');
+        const pkg = singleToolBundle(tool);
+        prepare(packageFiles(pkg), '');
+        return pkg;
+      });
+      return this.versions.commitStaged(packages, commit);
+    });
+  }
+
   async approveUpgrade(id: string, version: string) {
     return this.exclusive(async () => {
       const row = this.dao.version(id, version);
@@ -503,6 +523,37 @@ export class PluginBundleManager {
 
   async deleteBundle(id: string): Promise<void> {
     return this.exclusive(() => this.versions.deleteBundle(id));
+  }
+
+  // HTTP workshop DTOs are projections of the selected canonical archive, never custom_tools rows.
+  listToolRecords(): Array<{ bundleId: string; tool: StoredCustomTool }> {
+    return this.listBundles().flatMap(bundle => {
+      const rec = this.versions.runtime.requireBundle(bundle.id);
+      return rec.toolSources.map(item => {
+        const { spec, sourceCode, permissions } = item;
+        const tier = spec.tier ?? 'L1_FRAGMENT';
+        const row = this.dao.version(bundle.id, bundle.version);
+        const id = `bundle.${bundle.id}.${spec.name}`;
+        const toolDigest = computeDigest({ version: bundle.version, bundleId: bundle.id, name: spec.name, sourceCode, permissions });
+        const versions = this.dao.versions(bundle.id).filter(v => v.status === 'archived').flatMap(v => {
+          const previous = v.manifest.tools?.find(t => t.name === spec.name);
+          if (!previous) return [];
+          const code = this.versions.archive.checkedSync(v).toolSources.find(t => t.spec.name === spec.name)!.sourceCode;
+          const perms = effectivePermissions(previous);
+          return [{ version: v.version, tier: previous.tier ?? 'L1_FRAGMENT' as const,
+            sourceCode: code, permissions: perms, sampleInput: previous.sampleInput ?? {},
+            digest: computeDigest({ version: v.version, bundleId: bundle.id, name: spec.name, sourceCode: code, permissions: perms }),
+            note: v.manifest.changelog ?? '', savedAt: v.installedAt }];
+        });
+        return { bundleId: bundle.id, tool: {
+          id, name: spec.name, description: spec.description, version: bundle.version, tier,
+          digest: toolDigest,
+          sourceCode, permissions, inputSchema: spec.inputSchema ?? { type: 'object' }, outputSchema: { type: 'object' },
+          sampleInput: spec.sampleInput ?? {}, enabled: bundle.enabled, evidenceCount: this.store.getSetting('toolEvidence:' + toolDigest, 1), versions,
+          createdAt: row.installedAt, updatedAt: row.installedAt,
+        } };
+      });
+    });
   }
 
   getBundle(id: string): LoadedPluginBundleView | undefined {

@@ -258,13 +258,13 @@ describe('Stage D: Full Agent Self-Bootstrapping Closed Loop (L1->Self-Heal->L2,
     expect(approvalsTriggered[2]).toContain('register_automation');
 
     // Verify `parse_scores` evolved v1 -> v2 (self-healed) -> L2_CAPSULE with version history preserved
-    const parseTool = server.store.getCustomTool('parse_scores')!;
+    const parseTool = server.toolManager.listPublishedTools().find(t => t.id === 'parse_scores' || t.name === 'parse_scores')!;
     expect(parseTool.tier).toBe('L2_CAPSULE');
     expect(parseTool.versions.length).toBe(2);
     expect(parseTool.sourceCode).toContain('avg');
 
     // Verify `read_csv_stats` L3 tool was persisted & executed cleanly (rows === 3)
-    const l3Tool = server.store.getCustomTool('read_csv_stats')!;
+    const l3Tool = server.toolManager.listPublishedTools().find(t => t.id === 'read_csv_stats' || t.name === 'read_csv_stats')!;
     expect(l3Tool.tier).toBe('L3_RELEASE');
     const l3Trace = assistantMsg.toolCalls.find((t) => t.name === 'read_csv_stats');
     expect(l3Trace?.status).toBe('done');
