@@ -1,4 +1,4 @@
-import type { ClientExtensionManifestSpec, PermissionManifest, PluginSettingFieldSchema, PluginUiPanelSpec } from '@harness/protocol';
+import type { CapabilityContract, ClientExtensionManifestSpec, PermissionManifest, PluginSettingFieldSchema, PluginUiPanelSpec } from '@harness/protocol';
 import type { PluginLifecycleState } from '@harness/kernel';
 import type { StoredCustomTool } from './store.js';
 import type { WorkspacePresetScript } from './plugins/trace-crystallizer.js';
@@ -10,6 +10,8 @@ export interface PluginBundleToolSpec {
   tier?: StoredCustomTool['tier'];
   sampleInput?: Record<string, unknown>;
   permissions?: Partial<PermissionManifest>;
+  inputSchema?: CapabilityContract['inputSchema'];
+  effectClass?: CapabilityContract['effectClass'];
 }
 
 export interface PluginBundleManifest {

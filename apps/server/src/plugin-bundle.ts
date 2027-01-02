@@ -319,7 +319,8 @@ export class PluginBundleManager {
   }
 
   /** Authoring path shared by manage_plugin and tools/create with asBundle. */
-  async publishDraft(action: 'create' | 'update', input: BundleDraft, signal?: AbortSignal) {
+  async publishDraft(action: 'create' | 'update', input: BundleDraft, signal?: AbortSignal,
+    fork?: { toolNames: readonly string[] }) {
     return this.exclusive(async () => {
       signal?.throwIfAborted();
       const manifest = input.bundle?.manifest ?? input.manifest;
@@ -355,16 +356,20 @@ export class PluginBundleManager {
       const rec = prepare(files, '');
       if (rec.manifest.uiPanels?.some(p => !validPanel(p))) throw new Error('无效的 UI 面板');
       const active = this.kernel.listActiveCapabilities();
+      const enabled = this.versions.getEnabledOverrides()[id] ?? !fork;
       for (const item of rec.toolSources) {
-        validateToolName(item.spec.name);
-        if (active.some(c => c.name === item.spec.name && c.id !== `bundle.${id}.${item.spec.name}`))
+        // Only the trusted coordinator can introduce reserved portable names.
+        // Later revisions may retain a name already present in the checked archive.
+        if (!fork?.toolNames.includes(item.spec.name) && !previous?.manifest.tools?.some(t => t.name === item.spec.name))
+          validateToolName(item.spec.name);
+        if (enabled && active.some(c => c.name === item.spec.name && c.id !== `bundle.${id}.${item.spec.name}`))
           throw new Error('已挂载同名工具：' + item.spec.name);
         if (item.spec.tier === 'L2_CAPSULE') throw new Error('新脚本请使用 L1_FRAGMENT，L2 需要独立回放验证');
         signal?.throwIfAborted();
         await probeTool(item);
       }
       signal?.throwIfAborted();
-      return this.versions.installPrepared(files, rec.manifest, false);
+      return this.versions.installPrepared(files, rec.manifest, false, !fork);
     });
   }
 

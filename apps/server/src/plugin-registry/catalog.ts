@@ -3,7 +3,7 @@
 import type { TrackPluginExtensionContext } from '../plugins/extensions/types.js';
 import type { PluginBundleManager } from '../plugin-bundle.js';
 import { BundleArchive, digest, type Files } from '../plugin-bundle-archive.js';
-import { wallpaper } from '../plugins/builtin-wallpaper-extension.js';
+import { builtinPortableSources, type PortablePluginSource } from './portable-source.js';
 import { rendererEvidence } from '../plugins/client-extension-evidence.js';
 
 export interface ClientAdapter {
@@ -29,6 +29,20 @@ export class PluginCatalog {
   summary(id: string) { return this.manager.lifecycle(id); }
   settings(id: string) { return this.manager.getSettings(id); }
   operation(id: string) { return this.dao.operation(id); }
+
+  getPortableSource(pluginId: string): PortablePluginSource | undefined {
+    const source = this.ctx.pluginCenter.getPortableSource(pluginId) ?? builtinPortableSources.get(pluginId);
+    if (!source) return undefined;
+    return { files: Object.fromEntries(Object.entries(source.files).map(([name, value]) =>
+      [name, Buffer.isBuffer(value) ? Buffer.from(value) : value])), tools: structuredClone(source.tools) };
+  }
+
+  private systemDigest(meta: Metadata) {
+    const source = this.getPortableSource(meta.id);
+    return sha256Hex(canonicalJSON({ ...meta, ...(source ? {
+      sourceDigest: digest(source.files), toolDefinitions: source.tools ?? [],
+    } : {}) }));
+  }
 
   attachClients(adapter: ClientAdapter) { this.adapter = adapter; }
   async refresh() {
@@ -65,9 +79,9 @@ export class PluginCatalog {
     for (const p of pluginCenter.listPlugins()) {
       const s = states.get(p.id);
       const meta: Metadata = { id: p.id, name: p.name, description: p.description, category: p.category,
-        origin: 'system', kind: 'substrate', version: process.env.O_AGENT_ENGINE_VERSION ?? '2.3.0',
+        origin: 'system', kind: 'substrate', version: p.version,
         tools: p.tools, requires: p.requires ?? [], configurable: !!p.configurable, replaceable: !!p.replaceable };
-      add(meta, defaults[p.id] ?? p.enabled, s?.state ?? 'unmounted', sha256Hex(canonicalJSON(meta)), 1, s?.lastError);
+      add(meta, defaults[p.id] ?? p.enabled, s?.state ?? 'unmounted', this.systemDigest(meta), 1, s?.lastError);
     }
     for (const id of this.dao.pluginIds()) {
       if (items.has(id)) continue;
@@ -137,10 +151,11 @@ export class PluginCatalog {
     }));
     const client = this.clients.find(p => p.id === id);
     const spec = this.ctx.pluginCenter.listPlugins().find(p => p.id === id);
-    const hash = client ? client.activeSource === 'builtin' ? digest(wallpaper.files) : sha256Hex(client.revision)
-      : sha256Hex(canonicalJSON({ id, name: item.name, description: item.description, category: item.category,
-        version: item.version, origin: item.origin, kind: item.kind, tools: spec?.tools, requires: item.requires,
-        configurable: item.configurable, replaceable: item.replaceable }));
+    const source = this.getPortableSource(id);
+    const hash = client ? client.activeSource === 'builtin' && source ? digest(source.files) : sha256Hex(client.revision)
+      : this.systemDigest({ id, name: item.name, description: item.description, category: item.category,
+        version: item.version, origin: item.origin, kind: item.kind, tools: spec?.tools ?? item.tools, requires: item.requires,
+        configurable: item.configurable, replaceable: item.replaceable });
     return [{ id: id + '@' + item.version, pluginId: id, version: item.version, digestSha256: hash,
       origin: item.origin, status: item.lifecycle, createdAt: this.started,
       sourceKind: client ? 'client_extension' : 'builtin' }];
@@ -148,10 +163,12 @@ export class PluginCatalog {
 
   async diff(id: string, fromVersion: string, toVersion: string) {
     const history = this.history(id);
+    const item = this.require(id);
+    const archived = item.kind !== 'substrate' && this.dao.versions(id).length > 0;
     const archive = new BundleArchive(this.manager.pluginsRootDir, this.dao);
     const read = async (version: string): Promise<Files> => {
       if (!history.some(r => r.version === version)) throw new RegistryError('Revision not found', 404);
-      if (!this.dao.versions(id).length) return {};
+      if (!archived) return this.getPortableSource(id)?.files ?? {};
       return (await archive.checked(this.dao.version(id, version))).files;
     };
     const before = await read(fromVersion), after = await read(toVersion);

@@ -1,6 +1,8 @@
 import type { PluginPermissionDiff, PluginSettingFieldSchema, PluginUiPermission } from '@harness/protocol';
 import type { PluginBundleManifest, PluginBundleToolSpec } from '../../plugin-bundle.js';
 import { DEFAULT_L1_PERMS, DEFAULT_L3_PERMS } from '../../tool-manager.js';
+import { schemaFor } from '@harness/kernel';
+import { toolEffectClass } from '../../tool-manager-definitions.js';
 import { PluginLifecycleCoordinator } from '../../plugin-registry/index.js';
 import type { TrackPluginExtensionContext } from './types.js';
 
@@ -158,5 +160,12 @@ export function validateManifest(m: PluginBundleManifest) {
       throw new Error('无效的工具名称或等级');
     keys.add(t.name);
     effectivePermissions(t);
+    if (t.inputSchema !== undefined) schemaFor(t.inputSchema);
+    if (t.effectClass !== undefined) {
+      const effects = ['read_only', 'idempotent', 'compensatable', 'irreversible'];
+      const minimum = toolEffectClass(t.tier ?? 'L1_FRAGMENT', effectivePermissions(t));
+      if (!effects.includes(t.effectClass) || effects.indexOf(t.effectClass) < effects.indexOf(minimum))
+        throw new Error('Tool effectClass cannot weaken its permission-derived effect');
+    }
   }
 }

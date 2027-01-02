@@ -1,6 +1,6 @@
 import { contextCompactorPlugin } from './plugins/context-compactor.js';
 import { runtimeEnginePlugins, runtimeRegistry } from './plugins/runtime-engines.js';
-import { bootstrapPlugin, interactionPlugin, planPlugin, subagentsPlugin, uiArtifactsPlugin } from './plugins/meta-tools.js';
+import { bootstrapPlugin, interactionPlugin, planPlugin, subagentsPlugin, uiArtifactsPlugin, uiArtifactsPortableSource } from './plugins/meta-tools.js';
 import type { VisionModels } from './plugins/vision-model.js';
 import type { ApprovalBroker } from './approval.js';
 import type { InteractionBroker } from './interaction.js';
@@ -45,6 +45,8 @@ import {
 import { TRACK_PLUGIN_REGISTRARS } from './plugins/extensions/index.js';
 import { withDeferredTools } from './plugins/extensions/track2-code-intel.js';
 import { createToolSearchPlugin } from './plugins/tool-search.js';
+import type { PortablePluginSource } from './plugin-registry/portable-source.js';
+import { satisfiesVersion } from './plugins/extensions/track9-plugin-lifecycle.js';
 
 export interface WebSearchPublicSettings {
   provider: WebSearchProviderKind;
@@ -82,6 +84,7 @@ interface StoredWebFetchConfig {
 
 export interface SubstratePluginInfo {
   origin: 'system';
+  version: string;
   id: string;
   name: string;
   description: string;
@@ -101,6 +104,9 @@ export interface SubstratePluginInfo {
 
 export interface RegisteredPluginSpec {
   origin?: 'system';
+  /** Independently released system version; legacy specs fall back to the host version. */
+  version?: string;
+  portableSource?: PortablePluginSource;
   id: string;
   name: string;
   description: string;
@@ -126,7 +132,7 @@ function maskKeyHint(key: string): string | undefined {
  * and can be toggled, configured, or hot-replaced without touching the agent loop.
  */
 export class PluginCenter {
-  private readonly specs = new Map<string, RegisteredPluginSpec & { origin: 'system' }>();
+  private readonly specs = new Map<string, RegisteredPluginSpec & { origin: 'system'; version: string }>();
   private lifecycle = Promise.resolve();
 
   constructor(
@@ -206,6 +212,7 @@ export class PluginCenter {
 
     this.registerSpec({
       id: 'core:web-fetch',
+      version: '1.0.0',
       name: '网页正文抓取',
       description: '抓取公开网页并返回干净 Markdown / 文本（支持 DeepSeek Fetch 引擎与本地直连自动回退，内置内网 SSRF 防护）。',
       category: 'web',
@@ -268,6 +275,8 @@ export class PluginCenter {
 
     this.registerSpec({
       id: 'core:ui-artifacts',
+      version: '1.0.0',
+      portableSource: uiArtifactsPortableSource(),
       name: '交互式视图自举 (UI Artifact)',
       description:
         '允许助手在对话中现场生成受控沙箱 HTML/SVG/JS 交互式卡片（实验图表、数据筛选表、架构图等），无需改宿主机前端代码。',
@@ -437,6 +446,9 @@ export class PluginCenter {
   }
 
   registerSpec(spec: RegisteredPluginSpec): void {
+    const version = spec.version ?? process.env.O_AGENT_ENGINE_VERSION ?? '2.3.0';
+    satisfiesVersion(version, version);
+    spec = { ...spec, version };
     if (spec.id === 'core:subagent') {
       spec = { ...spec, name: '子代理调度运行时', tools: [],
         description: '负责角色调度与任务执行，工具由子代理工具入口提供。' + spec.description };
@@ -447,7 +459,14 @@ export class PluginCenter {
       const { factory } = spec;
       spec = { ...spec, factory: () => withDeferredTools(factory()) };
     }
-    this.specs.set(spec.id, { ...spec, origin: 'system' });
+    this.specs.set(spec.id, { ...spec, origin: 'system', version });
+  }
+
+  getPortableSource(pluginId: string): PortablePluginSource | undefined {
+    const source = this.specs.get(pluginId)?.portableSource;
+    if (!source) return undefined;
+    return { files: Object.fromEntries(Object.entries(source.files).map(([name, value]) =>
+      [name, Buffer.isBuffer(value) ? Buffer.from(value) : value])), tools: structuredClone(source.tools) };
   }
 
   // Serialize lifecycle changes, including compensation, across dependent plugins.
@@ -533,6 +552,7 @@ export class PluginCenter {
       const lifecycleState = this.kernel.getPluginState(spec.id);
       return {
         id: spec.id,
+        version: spec.version,
         origin: spec.origin,
         name: spec.name,
         description: spec.description,

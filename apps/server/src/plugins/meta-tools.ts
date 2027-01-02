@@ -24,6 +24,8 @@ import { Script } from 'node:vm';
 import { checkPath, scanUi } from './ui-plugin-files.js';
 import { registerTrack8UiPlugins } from './extensions/track8-ui-plugins.js';
 import { installUiBundle } from './ui-plugin-install.js';
+import { renderUiOutput } from './portable-ui-artifact.js';
+import type { PortablePluginSource } from '../plugin-registry/portable-source.js';
 
 // Run the original UI installer through its audit and locking stages. The read-only
 // view stops at the import boundary and has no access to any persistent mutator.
@@ -492,13 +494,10 @@ const updatePlan: RunHandler = async ({ session, store, emit, remoteToolExecutor
 };
 
 const renderUi: RunHandler = async (_run, args) => {
-  const title = String(args.title ?? '交互式视图').trim() || '交互式视图';
-  const html = String(args.html ?? '').trim();
-  if (!html) throw new Error('render_ui 需要提供 html 内容');
-  if (html.length > 200_000) throw new Error('render_ui HTML 大小不能超过 200 KB');
-  const height = Math.min(Math.max(Number(args.height ?? 340), 160), 720);
+  const output = renderUiOutput(args);
+  const { title, html } = output.uiArtifact;
   return {
-    output: { ok: true, uiArtifact: { title, html, height } },
+    output,
     llmOverrideOutput: {
       ok: true,
       rendered: true,
@@ -655,6 +654,14 @@ function metaPlugin(id: string, name: string, tools: [CapabilityContract, RunHan
 export const planPlugin = () => metaPlugin('core:plan', '任务计划', [[buildUpdatePlanContract(), updatePlan]]);
 export const interactionPlugin = () => metaPlugin('core:interaction', '结构化用户反问', [[buildAskUserContract(), askUser]]);
 export const uiArtifactsPlugin = () => metaPlugin('core:ui-artifacts', '交互式视图', [[buildRenderUiContract(), renderUi]]);
+export function uiArtifactsPortableSource(): PortablePluginSource {
+  const { name, description, inputSchema, effectClass, permissions } = buildRenderUiContract();
+  const entry = 'tools/render-ui.js';
+  return { files: { [entry]: renderUiOutput.toString() }, tools: [{
+    name, description, inputSchema, effectClass, permissions, entry, tier: 'L3_RELEASE',
+    sampleInput: { title: 'Preview', html: '<p>Preview</p>' },
+  }] };
+}
 export const subagentsPlugin = () => metaPlugin('core:subagents', '子代理工具', [
   [buildSpawnSubagentContract(), spawnSubagent], [buildMessageSubagentContract(), messageSubagent],
 ]);

@@ -1,6 +1,5 @@
 ﻿import { randomUUID } from 'node:crypto';
 import type { PluginOperationInput as Input, PluginOperationView, PluginRegistryItemView as Item } from '@harness/protocol';
-import { wallpaper } from '../plugins/builtin-wallpaper-extension.js';
 import { portableFiles } from '../plugin-bundle-archive.js';
 import { permissionDiff } from '../plugins/extensions/track9-plugin-lifecycle.js';
 import { PluginCatalog, RegistryError } from './catalog.js';
@@ -48,18 +47,21 @@ export class PluginLifecycleCoordinator extends PluginCatalog {
   private async fork(p: Item, input: Input, undo: Undo[]) {
     if (p.origin !== 'system') throw Error('A system plugin is required');
     const id = 'fork.' + randomUUID();
+    const source = this.getPortableSource(p.id);
     const manifest = { id, name: input.forkName?.trim() || p.name + ' (fork)', description: p.description,
-      version: '1.0.0', forkOf: p.id };
+      version: '1.0.0', forkOf: p.id, ...(source?.tools ? { tools: source.tools } : {}) };
     // Native factories and renderer trust never cross the fork boundary.
-    const files = { 'origin.json': JSON.stringify({ id: p.id, name: p.name, description: p.description,
+    const files = { ...(source ? portableFiles(source.files) : {}), ...input.sourceFiles,
+      'origin.json': JSON.stringify({ id: p.id, name: p.name, description: p.description,
       category: p.category, tools: p.tools, requires: p.requires, version: p.version }, null, 2),
-      ...(p.id === wallpaper.manifest.id ? portableFiles(wallpaper.files) : {}), ...input.sourceFiles };
-    const result = await this.manager.publishDraft('create', { manifest, files });
-    if (result.status !== 'active') throw Error('Fork was not installed: ' + result.status);
+    };
     undo.push(async () => {
       await this.manager.deleteBundle(id);
       if (this.manager.getBundle(id) || this.dao.versions(id).length) throw Error('Fork cleanup failed');
     });
+    const result = await this.manager.publishDraft('create', { manifest, files }, undefined,
+      { toolNames: source?.tools?.map(t => t.name) ?? [] });
+    if (result.status !== 'active') throw Error('Fork was not installed: ' + result.status);
     await this.manager.toggleBundle(id, false);
     const checked = await this.manager.checkedBundle(id);
     const fork = this.require(id);

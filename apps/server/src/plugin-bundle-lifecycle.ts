@@ -188,7 +188,7 @@ export class BundleLifecycle {
 
   listLifecycle() { return this.dao.pluginIds().map(id => this.lifecycle(id)); }
 
-  async switchTo(row: BundleVersion, rollback = false, original?: StoredCustomTool): Promise<LoadedPluginBundleView> {
+  async switchTo(row: BundleVersion, rollback = false, original?: StoredCustomTool, initialEnabled = true): Promise<LoadedPluginBundleView> {
     const { pluginId: id, version } = row;
     const { rec } = await this.archive.checked(row);
     const reason = this.incompatibility(rec.manifest);
@@ -200,7 +200,7 @@ export class BundleLifecycle {
     let dependents: string[] = [];
     try {
       if (prior) dependents = await this.runtime.unmount(id);
-      const enabled = original?.enabled ?? this.getEnabledOverrides()[id] ?? true;
+      const enabled = original?.enabled ?? this.getEnabledOverrides()[id] ?? initialEnabled;
       if (enabled) await this.runtime.mountRecord(rec);
       if (dependents.some(dep => this.kernel.getPluginState(dep) !== 'mounted'))
         throw new Error('下游依赖恢复失败');
@@ -238,7 +238,7 @@ export class BundleLifecycle {
     return this.toView(rec);
   }
 
-  async installPrepared(files: Files, manifest: PluginBundleManifest, approveEscalation: boolean) {
+  async installPrepared(files: Files, manifest: PluginBundleManifest, approveEscalation: boolean, initialEnabled = true) {
     const { id, version } = manifest;
     if (!this.bundles.has(id) && this.kernel.getPluginState(id) !== 'unmounted')
       throw new Error('插件 ID 已被占用');
@@ -253,7 +253,7 @@ export class BundleLifecycle {
       return { status: 'pending_approval' as const, preview };
     }
     let bundle: LoadedPluginBundleView;
-    try { bundle = await this.switchTo(row); }
+    try { bundle = await this.switchTo(row, false, undefined, initialEnabled); }
     catch (err) {
       if (row.status === 'quarantined') this.dao.mark(id, version, 'quarantined', String(err));
       throw err;
