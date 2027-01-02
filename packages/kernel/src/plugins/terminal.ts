@@ -16,12 +16,11 @@ const waitMsSchema = {
   description: 'start 最多等待的毫秒数，进程关闭时提前返回',
 } as const;
 // Foreground run_command handoff window when no explicit timeoutMs is set
-// (aligned with Claude Code's BASH_DEFAULT_TIMEOUT_MS = 120_000ms):
-// instead of killing a still-running build or dev server, promote it to manage_process.
-// Silent compilers (tsc, cargo, pytest) can run >30s without stdout, so never trigger early on silence alone.
+// (Antigravity-style sync-first with graceful async promotion: 10s default keeps fast commands
+// synchronous in 1 turn while promoting long builds/tests cleanly to reactive background tasks).
 const FOREGROUND_DEFAULT_WAIT_MS = (() => {
   const env = Number(process.env.O_AGENT_COMMAND_WAIT_MS);
-  return Number.isSafeInteger(env) && env >= 0 ? env : 120_000;
+  return Number.isSafeInteger(env) && env >= 0 ? env : 10_000;
 })();
 
 // Only the host that writes and reads back the artifact can confirm the final log status.
@@ -92,14 +91,19 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           onOutput: foreground ? ctx.onOutput : undefined,
         });
       };
-      const adopt = async (cmd: Awaited<ReturnType<typeof execute>>, ctx: Ctx, isDaemon: boolean) => {
+      const adopt = async (
+        cmd: Awaited<ReturnType<typeof execute>>,
+        ctx: Ctx,
+        isDaemon: boolean,
+        notificationTimeoutSec?: number,
+      ) => {
         const h = cmd.handle;
         try {
           ctx.signal?.throwIfAborted();
           if (cmd.temporaryLog) throw new Error('Artifact directory unavailable. Capture retained at ' + cmd.temporaryLog);
           const coordinator = port();
           if (coordinator) {
-            const entry = await coordinator.adoptCommand(h, { isDaemon });
+            const entry = await coordinator.adoptCommand(h, { isDaemon, notificationTimeoutSec });
             return h.settled && entry.status === 'running' ? await coordinator.getCommand(h.sessionId, h.id) : entry;
           }
           processes.set(h.id, h);
@@ -135,25 +139,34 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           pluginId,
           effectClass: 'irreversible',
           description:
-            '前台非零退出时，已识别的命令错误提供 recoveryHint，长日志提供 diagnosticSummary（退出码、日志路径、首条错误和末尾行）。' +
-            '在工作区执行命令。runInBackground 或 isDaemon 立即转后台，返回相同的 processId 和 taskId。实时流式输出，长日志返回首尾预览和 truncated，完整标准输出和错误按多行纯文本交给运行时保存。未传 timeoutMs 时不会强杀长耗时或常驻进程：超过前台等待窗口（默认 120s，可用 waitMs 调整）时自动转入后台 manage_process 并返回 processId 与当前输出；显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
+            '在工作区执行命令（同步优先、超时自动无缝转异步）。' +
+            '快命令在等待窗口内同步完成直接返回；超过等待窗口（默认 10s，可用 waitMsBeforeAsync 或 waitMs 调整；已知长耗时命令可传 500 或 runInBackground=true；常驻开发服务器/监听进程传 isDaemon=true）时不会强杀，而是自动转入后台任务并返回 taskId/processId 与当前输出，结束后系统会自动唤醒你，禁止循环轮询或 sleep。长耗时有限任务建议传 notificationTimeoutSec 作为停滞提醒看门狗。' +
+            '前台非零退出时，已识别的命令错误提供 recoveryHint，长日志提供 diagnosticSummary（退出码、日志路径、首条错误和末尾行）；显式传入 timeoutMs 超时时返回 timedOut 和 timeoutMs。',
           inputSchema: {
             type: 'object',
             properties: {
               command: { type: 'string', description: '要执行的命令字符串' },
               purpose: { type: 'string', enum: ['explore', 'verify'],
                 description: '仅可选的只读信息探查标 explore。任务交付、修改和验证命令均按 verify 处理。' },
-              runInBackground: { type: 'boolean' },
-              isDaemon: { type: 'boolean' },
+              runInBackground: { type: 'boolean', description: '立即转后台运行并返回 taskId/processId' },
+              isDaemon: { type: 'boolean', description: '是否为常驻后台服务（如 dev server / watcher），常驻服务不阻塞结束且正常退出时不触发唤醒' },
               timeoutMs: {
                 type: 'integer',
                 description:
                   '可选硬超时正整数毫秒（超时终止进程）；省略时不强杀，超时后自动转为后台进程' +
                   (readCfg().maxTimeoutMs ? '，策略上限 ' + readCfg().maxTimeoutMs : ''),
               },
+              waitMsBeforeAsync: {
+                type: 'integer',
+                description: '可选同步等待毫秒数（>=0，默认 10000；超过后自动无缝转后台并在完成时主动唤醒）',
+              },
               waitMs: {
                 type: 'integer',
-                description: '可选前台等待毫秒数（>=0，默认 120000，同 Claude Code）；未传 timeoutMs 且超时仍在运行时自动转后台',
+                description: 'waitMsBeforeAsync 的兼容别名（>=0，默认 10000）',
+              },
+              notificationTimeoutSec: {
+                type: 'number',
+                description: '可选看门狗秒数：转后台后超过该时长仍未结束时推送一条进度提醒（替代轮询；常驻 isDaemon 无需设置）',
               },
             },
             required: ['command'],
@@ -169,9 +182,13 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
           const timeout = rawTimeout === undefined ? undefined : Number(rawTimeout);
           if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > maximum))
             throw new Error('Timeout outside configured bounds');
-          const rawWait = args.waitMs === undefined ? undefined : Number(args.waitMs);
+          const rawWaitArg = args.waitMsBeforeAsync !== undefined ? args.waitMsBeforeAsync : args.waitMs;
+          const rawWait = rawWaitArg === undefined ? undefined : Number(rawWaitArg);
           if (rawWait !== undefined && (!Number.isSafeInteger(rawWait) || rawWait < 0))
             throw new Error('waitMs must be an integer >= 0');
+          const rawWatch = args.notificationTimeoutSec === undefined ? undefined : Number(args.notificationTimeoutSec);
+          if (rawWatch !== undefined && (!Number.isFinite(rawWatch) || rawWatch < 0))
+            throw new Error('notificationTimeoutSec must be a finite number >= 0');
           const immediate = args.runInBackground === true || args.isDaemon === true;
           const cmd = await launch(ctx, command, !immediate, timeout);
           const { handle } = cmd;
@@ -180,12 +197,12 @@ export function createTerminalPlugin(getConfig?: () => TerminalSandboxConfig): K
             ? await waitForCommand(handle, rawWait ?? FOREGROUND_DEFAULT_WAIT_MS) : await handle.completion;
           if (!done) {
             const preview = cmd.preview;
-            const entry = await adopt(cmd, ctx, args.isDaemon === true);
+            const entry = await adopt(cmd, ctx, args.isDaemon === true, rawWatch);
             return {
               output: {
                 ...await stats(handle.sessionId, entry), ...preview, backgrounded: true,
                 platform: process.platform, handoffReason: immediate ? 'requested' : 'long_running',
-                hint: 'Use manage_process or manage_task with ID ' + entry.id,
+                hint: 'Task promoted to background (' + entry.id + '). Do NOT poll; you will be woken up automatically on completion. Use manage_process or manage_task to inspect/send_input/kill.',
               },
               summary: '后台命令 ' + entry.id + ' [' + entry.status + '] ' + command,
             };
