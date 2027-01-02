@@ -176,6 +176,12 @@ export function createWorkspaceFsPlugin(options?: { includeLegacyAlias?: boolean
         }),
         async (args, ctx) => {
           const rel = String(args.path ?? '');
+          if (rel.toLowerCase().endsWith('.pdf')) {
+            const lease = kernel.acquireLease();
+            try {
+              if (lease.getCapability('read_pdf')) return await lease.invoke('read_pdf', { path: rel }, ctx);
+            } finally { await lease.release(); }
+          }
           const target = await resolveFsPath(ctx.workspaceDir, rel, ctx.allowOutsideWorkspace);
           const st = await statWithHints(ctx.workspaceDir, target);
           if (!st.isFile()) throw new Error(`"${rel}" 不是常规文件`);

@@ -83,6 +83,7 @@ const INSTALL = String.raw`
     return promise;
   }
   const broker = record({
+    hostBridge: record({ web_fetch: freeze(args => callBroker('host.web_fetch', [args])) }),
     fs: record({
       read: freeze(p => callBroker('fs.read', [String(p)])),
       write: freeze((p, c) => callBroker('fs.write', [String(p), String(c)])),
@@ -351,6 +352,8 @@ export async function runBrokeredCapability(params: {
               (a[1] ?? undefined) as Parameters<HostResourceBroker['httpsFetch']>[1],
               rpcSignal,
             );
+          } else if (msg.method === 'host.web_fetch') {
+            value = await params.broker.webFetch(a[0], rpcSignal);
           } else if (msg.method === 'secret.get') {
             value = params.broker.getSecret(String(a[0] ?? ''));
           } else {

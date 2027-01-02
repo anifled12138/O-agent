@@ -32,6 +32,8 @@ export interface JsonSchema {
 }
 
 export interface PermissionManifest {
+  /** Narrow host operations; declaration alone never grants execution authority. */
+  hostBridges?: Array<'web_fetch'>;
   fsReadPaths: string[];
   fsWritePaths: string[];
   netHttpsHosts: string[];

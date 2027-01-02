@@ -80,12 +80,16 @@ export function effectivePermissions(tool: PluginBundleToolSpec) {
   }
   if (![permissions.maxMemoryMb, permissions.timeoutMs].every(v => Number.isSafeInteger(v) && v > 0))
     throw new Error('无效的资源限制');
-  return permissions;
+  const bridges = tool.permissions?.hostBridges ?? [];
+  if (!Array.isArray(bridges) || bridges.some(value => value !== 'web_fetch') || (!elevated && bridges.length))
+    throw new Error('Invalid hostBridges permission');
+  return { ...permissions, hostBridges: bridges };
 }
 
 export function permissionDiff(from: PluginBundleManifest | undefined, to: PluginBundleManifest): PluginPermissionDiff {
   const added = { fsReadPaths: new Set<string>(), fsWritePaths: new Set<string>(),
     netHttpsHosts: new Set<string>(), secretNames: new Set<string>() };
+  const addedHostBridges: string[] = [];
   const tierUpgrades: PluginPermissionDiff['tierUpgrades'] = [];
   const addedUiPermissions: PluginPermissionDiff['addedUiPermissions'] = [];
   // Compare grants per tool/panel. Moving a grant to another tool is also an escalation.
@@ -94,6 +98,8 @@ export function permissionDiff(from: PluginBundleManifest | undefined, to: Plugi
       const before = from.tools?.find(t => t.name === tool.name);
       const prior = before && effectivePermissions(before);
       const next = effectivePermissions(tool);
+      for (const bridge of next.hostBridges) if (!prior?.hostBridges.includes(bridge))
+        addedHostBridges.push(tool.name + ':' + bridge);
       if (tool.tier === 'L3_RELEASE' && before?.tier !== 'L3_RELEASE')
         tierUpgrades.push({ toolName: tool.name, from: before ? 'L1_FRAGMENT' : 'none', to: tool.tier });
       for (const key of lists) {
@@ -106,12 +112,12 @@ export function permissionDiff(from: PluginBundleManifest | undefined, to: Plugi
       if (permissions.length) addedUiPermissions.push({ panelId: panel.id, permissions });
     }
   }
-  const count = lists.reduce((n, k) => n + added[k].size, 0) + tierUpgrades.length +
+  const count = addedHostBridges.length + lists.reduce((n, k) => n + added[k].size, 0) + tierUpgrades.length +
     addedUiPermissions.reduce((n, p) => n + p.permissions.length, 0);
   return { hasEscalation: count > 0, tierUpgrades, addedUiPermissions,
     addedFsReadPaths: [...added.fsReadPaths], addedFsWritePaths: [...added.fsWritePaths],
     addedNetHttpsHosts: [...added.netHttpsHosts], addedSecretNames: [...added.secretNames],
-    summary: count ? '新增权限或工具提权共 ' + count + ' 项，需审批' : '无新增权限' };
+    summary: addedHostBridges.length ? 'Host bridge permission approval required: ' + addedHostBridges.join(', ') : count ? '新增权限或工具提权共 ' + count + ' 项，需审批' : '无新增权限' };
 }
 
 export function validateField(field: PluginSettingFieldSchema, value: unknown): void {

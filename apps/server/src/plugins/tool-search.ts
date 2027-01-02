@@ -7,6 +7,9 @@ interface SearchPlugin {
   tools: string[];
 }
 
+const legacyAliases = new Set(['run_async_command', 'start_background_command',
+  'read_background_output', 'stop_background_command', 'list_files']);
+
 const keywords: Record<string, string> = {
   manage_plugin: '插件管理 管理插件 plugin management manage plugins',
   recall_memory: '历史记忆 长期记忆 历史事实 历史决策 historical facts decisions preferences memory recall',
@@ -68,6 +71,7 @@ export function createToolSearchPlugin(plugins: () => Iterable<SearchPlugin> = (
         const tokens = term.split(/\s+/).map(token => token.replace(/\*$/, '')).filter(Boolean);
         const exact = tools.find(tool => tool.name.toLowerCase() === query);
         const hits = exact ? [exact] : tools.filter(({ id, name, description, tags }) => {
+          if (legacyAliases.has(name)) return false;
           const family = name.startsWith('lsp_') ? '语言服务 代码诊断 language server'
             : name.startsWith('git_') ? '版本控制 版本管理 version control' : '';
           const haystack = [id, name, name.replaceAll('_', ' '), description, ...tags, ...tags.map(tag => pluginNames.get(tag) ?? ''),

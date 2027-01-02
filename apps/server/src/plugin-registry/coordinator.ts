@@ -60,7 +60,8 @@ export class PluginLifecycleCoordinator extends PluginCatalog {
       if (this.manager.getBundle(id) || this.dao.versions(id).length) throw Error('Fork cleanup failed');
     });
     const result = await this.manager.publishDraft('create', { manifest, files }, undefined,
-      { toolNames: source?.tools?.map(t => t.name) ?? [] });
+      { toolNames: source?.tools?.map(t => t.name) ?? [],
+        hostBridgeTools: p.id === 'core:web-fetch' ? ['web_fetch'] : [] });
     if (result.status !== 'active') throw Error('Fork was not installed: ' + result.status);
     await this.manager.toggleBundle(id, false);
     const checked = await this.manager.checkedBundle(id);

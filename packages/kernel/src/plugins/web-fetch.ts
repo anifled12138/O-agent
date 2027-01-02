@@ -12,6 +12,7 @@ export async function pinnedFetch(
     body?: string;
     signal: AbortSignal;
     redirect: 'manual' | 'error';
+    runtimeKind?: 'local' | 'cloud';
   },
 ) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password)
@@ -20,7 +21,7 @@ export async function pinnedFetch(
   if (!/^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/i.test(init.method))
     throw new Error('Unsupported HTTP method');
   const records = await dns.lookup(host, { all: true });
-  if (!records.length || records.some((r) => isPrivateIp(r.address)))
+  if (!records.length || records.some((r) => blockedAddress(host, r.address, init.runtimeKind)))
     throw new Error('Blocked non-public address');
   init.signal.throwIfAborted();
   const headers = new Headers(init.headers);
@@ -107,13 +108,14 @@ export async function pinnedFetch(
 }
 import dns from 'node:dns/promises';
 import net from 'node:net';
-import type { KernelPlugin } from '../microkernel.js';
+import type { CapabilityExecutionContext, KernelPlugin } from '../microkernel.js';
 import { makeCoreContract, coreMemoryMb, inlineBudget } from './shared.js';
 
 export type WebFetchMode = 'auto' | 'deepseek' | 'direct';
 
 export interface WebFetchConfig {
   mode: WebFetchMode;
+  runtimeKind?: 'local' | 'cloud';
   deepseekApiKey?: string;
   deepseekBaseUrl?: string;
 }
@@ -197,7 +199,16 @@ export async function readWebText(res: Response) {
   }
 }
 
-export async function assertPublicUrl(rawUrl: string): Promise<URL> {
+function explicitLoopback(host: string) {
+  return ['localhost', '127.0.0.1', '::1'].includes(host);
+}
+
+function blockedAddress(host: string, address: string, runtimeKind = 'cloud') {
+  return isPrivateIp(address) && !(runtimeKind === 'local' && explicitLoopback(host) &&
+    ['127.0.0.1', '::1'].includes(address));
+}
+
+export async function assertPublicUrl(rawUrl: string, runtimeKind: 'local' | 'cloud' = 'cloud'): Promise<URL> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -211,11 +222,11 @@ export async function assertPublicUrl(rawUrl: string): Promise<URL> {
     throw new Error('URL 中不允许包含认证凭据');
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+  if ((host === 'localhost' && runtimeKind !== 'local') || host.endsWith('.localhost') || host.endsWith('.local')) {
     throw new Error(`安全拦截：禁止访问本地/内网主机 ${host}`);
   }
   if (net.isIP(host)) {
-    if (isPrivateIp(host)) throw new Error(`安全拦截：禁止访问内网 IP ${host}`);
+    if (blockedAddress(host, host, runtimeKind)) throw new Error(`安全拦截：禁止访问内网 IP ${host}`);
     return parsed;
   }
   let addrs: Array<{ address: string }>;
@@ -228,7 +239,7 @@ export async function assertPublicUrl(rawUrl: string): Promise<URL> {
     throw new Error(`安全拦截：目标域名 ${host} 无可用解析记录`);
   }
   for (const a of addrs) {
-    if (isPrivateIp(a.address)) {
+    if (blockedAddress(host, a.address, runtimeKind)) {
       throw new Error(`安全拦截：域名 ${host} 解析到私有地址 ${a.address}`);
     }
   }
@@ -307,7 +318,7 @@ async function fetchViaDeepSeek(
     };
 }
 
-async function fetchDirect(parsed: URL, signal: AbortSignal) {
+async function fetchDirect(parsed: URL, signal: AbortSignal, runtimeKind: 'local' | 'cloud' = 'cloud') {
     let currentUrl = parsed;
     let res: Response | null = null;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -318,6 +329,7 @@ async function fetchDirect(parsed: URL, signal: AbortSignal) {
           'User-Agent': 'O-Agent/1.0',
         },
         redirect: 'manual',
+        runtimeKind,
         signal,
       });
       if (res.status >= 300 && res.status < 400) {
@@ -326,7 +338,7 @@ async function fetchDirect(parsed: URL, signal: AbortSignal) {
         const loc = res.headers.get('location');
         if (!loc) throw new Error('网页重定向缺少 Location');
         const nextUrl = new URL(loc, currentUrl);
-        currentUrl = await assertPublicUrl(nextUrl.toString());
+        currentUrl = await assertPublicUrl(nextUrl.toString(), runtimeKind);
         continue;
       }
       break;
@@ -367,7 +379,16 @@ export function createWebFetchPlugin(getConfig?: () => WebFetchConfig): KernelPl
     setup(kernel, scope) {
       kernel.registerScopedCapability(
         scope,
-        makeCoreContract({
+        buildWebFetchContract(),
+        (args, ctx) => executeWebFetch(args, ctx, getConfig),
+      );
+    },
+  };
+}
+
+export function buildWebFetchContract() {
+  const pluginId = 'core:web-fetch';
+  return makeCoreContract({
           id: 'core.web_fetch',
           name: 'web_fetch',
           pluginId,
@@ -383,19 +404,23 @@ export function createWebFetchPlugin(getConfig?: () => WebFetchConfig): KernelPl
             required: ['url'],
           },
           timeoutMs: webTimeoutMs,
-        }),
-        async (args, ctx) => {
+        });
+}
+
+export async function executeWebFetch(args: Record<string, unknown>, ctx: CapabilityExecutionContext, getConfig?: () => WebFetchConfig) {
+
           const timeout = AbortSignal.timeout(webTimeoutMs);
           const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
-          const parsed = await assertPublicUrl(String(args.url ?? '').trim());
+          const cfg: WebFetchConfig = getConfig?.() ?? { mode: 'direct' };
+          const parsed = await assertPublicUrl(String(args.url ?? '').trim(), cfg.runtimeKind);
+          const loopback = explicitLoopback(parsed.hostname.replace(/^\[|\]$/g, ''));
           signal.throwIfAborted();
           const budget = Math.min(inlineBudget(ctx), Number(args.maxChars ?? Infinity));
           if (budget < 0) throw new Error('Invalid maxChars');
-          const cfg: WebFetchConfig = getConfig?.() ?? { mode: 'direct' };
           const key = cfg.deepseekApiKey?.trim();
-          if (!key && cfg.mode === 'deepseek') throw new Error('尚未配置 DeepSeek API Key');
+          if (!key && cfg.mode === 'deepseek' && !loopback) throw new Error('尚未配置 DeepSeek API Key');
           let page, fallbackError: string | undefined;
-          if (key && cfg.mode !== 'direct') {
+          if (key && cfg.mode !== 'direct' && !loopback) {
             try {
               page = await fetchViaDeepSeek(parsed.href, key, cfg.deepseekBaseUrl || DEEPSEEK_FETCH_URL, signal);
             } catch (error) {
@@ -405,15 +430,11 @@ export function createWebFetchPlugin(getConfig?: () => WebFetchConfig): KernelPl
             }
           }
           signal.throwIfAborted();
-          page ??= await fetchDirect(parsed, signal);
+          page ??= await fetchDirect(parsed, signal, cfg.runtimeKind);
           const truncated = page.content.length > budget;
           return {
             output: { ...page, truncated, content: page.content.slice(0, budget), fallbackError },
             artifactOutput: truncated ? page.content : undefined,
             summary: '抓取网页 ' + parsed.hostname + ' (' + page.provider + ')',
           };
-        },
-      );
-    },
-  };
 }

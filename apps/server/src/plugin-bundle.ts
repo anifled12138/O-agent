@@ -199,7 +199,11 @@ async function probeTool(item: InternalBundleRecord['toolSources'][number]) {
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'o-agent-probe-'));
   try {
     const broker = new HostResourceBroker('probe.' + spec.name, scratch,
-      { ...permissions, netHttpsHosts: [], secretNames: [] });
+      { ...permissions, netHttpsHosts: [], secretNames: [] }, new Map(), undefined,
+      permissions.hostBridges?.includes('web_fetch') ? {
+        // Authoring probe is explicitly synthetic, with no live network or credentials.
+        webFetch: async () => ({ output: { content: 'Sandbox probe fixture', provider: 'probe' }, summary: 'probe' }),
+      } : undefined);
     return await runBrokeredCapability({ ...params, broker });
   } finally {
     await fs.rm(scratch, { recursive: true, force: true });
@@ -346,7 +350,7 @@ export class PluginBundleManager {
 
   /** Authoring path shared by manage_plugin and tools/create with asBundle. */
   async publishDraft(action: 'create' | 'update', input: BundleDraft, signal?: AbortSignal,
-    fork?: { toolNames: readonly string[] }) {
+    fork?: { toolNames: readonly string[]; hostBridgeTools?: readonly string[] }) {
     return this.exclusive(async () => {
       signal?.throwIfAborted();
       const manifest = input.bundle?.manifest ?? input.manifest;
@@ -383,7 +387,10 @@ export class PluginBundleManager {
       if (rec.manifest.uiPanels?.some(p => !validPanel(p))) throw new Error('无效的 UI 面板');
       const active = this.kernel.listActiveCapabilities();
       const enabled = this.versions.getEnabledOverrides()[id] ?? !fork;
+      const bridgeTools = fork?.hostBridgeTools ?? this.store.getSetting<string[]>('plugin_host_bridge:' + id, []);
       for (const item of rec.toolSources) {
+        if (item.permissions.hostBridges?.length && !bridgeTools.includes(item.spec.name))
+          throw new Error('Host bridge permission denied: verified system fork required');
         // Only the trusted coordinator can introduce reserved portable names.
         // Later revisions may retain a name already present in the checked archive.
         if (!fork?.toolNames.includes(item.spec.name) && !previous?.manifest.tools?.some(t => t.name === item.spec.name))
@@ -395,7 +402,17 @@ export class PluginBundleManager {
         await probeTool(item);
       }
       signal?.throwIfAborted();
-      return this.versions.installPrepared(files, rec.manifest, false, !fork);
+      if (!fork?.hostBridgeTools?.length) return this.versions.installPrepared(files, rec.manifest, false, !fork);
+      const key = 'plugin_host_bridge:' + id;
+      this.store.setSetting(key, [...fork.hostBridgeTools]);
+      try {
+        if (JSON.stringify(this.store.getSetting(key, [])) !== JSON.stringify(fork.hostBridgeTools))
+          throw new Error('Host bridge grant persistence failed');
+        return await this.versions.installPrepared(files, rec.manifest, false, false);
+      } catch (error) {
+        this.store.setSetting(key, []);
+        throw error;
+      }
     });
   }
 

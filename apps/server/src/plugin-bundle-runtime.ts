@@ -1,5 +1,5 @@
 import { computeDigest, type CapabilityContract, type PluginPublicSettingsView } from '@harness/protocol';
-import type { KernelPlugin, Microkernel } from '@harness/kernel';
+import type { KernelPlugin, Microkernel, executeWebFetch } from '@harness/kernel';
 import { HostResourceBroker, runBrokeredCapability, runPureFragment } from '@harness/sandbox';
 import type { SecretVault } from '@harness/provider';
 import type { HarnessStore } from './store.js';
@@ -124,7 +124,7 @@ export class BundleRuntime {
   }
 
   private async invokeRelease(rec: InternalBundleRecord, item: InternalBundleRecord['toolSources'][number],
-    contract: CapabilityContract, workspace: string, args: Record<string, unknown>) {
+    contract: CapabilityContract, ctx: Parameters<typeof executeWebFetch>[1], args: Record<string, unknown>) {
     const { id } = rec.manifest;
     const { schema, values, secretHints } = this.getSettings(id);
     // A converted tool retains grants only for the same code, permissions and selected bundle.
@@ -146,7 +146,15 @@ export class BundleRuntime {
         }
       }
     }
-    const broker = new HostResourceBroker(contract.id, workspace, item.permissions, secrets);
+    this.assertHostBridgeGrant(rec);
+    const broker = new HostResourceBroker(contract.id, ctx.workspaceDir, item.permissions, secrets, undefined,
+      item.permissions.hostBridges?.includes('web_fetch') ? {
+        webFetch: (input, signal) => {
+          this.assertHostBridgeGrant(rec);
+          const execute = this.kernel.services.require<typeof executeWebFetch>('host.web_fetch');
+          return execute(input, { ...ctx, signal: ctx.signal && signal ? AbortSignal.any([ctx.signal, signal]) : signal ?? ctx.signal });
+        },
+      } : undefined);
     // JSON worker transfer drops frozen descriptors. Freeze the scalar-only schema
     // snapshot inside the worker. Only the broker receives the scoped secret map.
     const sourceCode = schema.length ? `(input, broker) => {
@@ -157,7 +165,7 @@ export class BundleRuntime {
     try {
       const result = await runBrokeredCapability({ sourceCode, broker,
         input: schema.length ? { ...args, settings: values } : args,
-        timeoutMs: item.permissions.timeoutMs, maxMemoryMb: item.permissions.maxMemoryMb });
+        timeoutMs: item.permissions.timeoutMs, maxMemoryMb: item.permissions.maxMemoryMb, signal: ctx.signal });
       if (secrets.size) {
         const serialized = JSON.stringify(result.output);
         for (const value of secrets.values()) {
@@ -171,7 +179,14 @@ export class BundleRuntime {
     }
   }
 
+  assertHostBridgeGrant(rec: InternalBundleRecord) {
+    const allowed = this.store.getSetting<string[]>('plugin_host_bridge:' + rec.manifest.id, []);
+    for (const item of rec.toolSources) if (item.permissions.hostBridges?.length && !allowed.includes(item.spec.name))
+      throw new Error('Host bridge permission denied: verified system fork required');
+  }
+
   async mountRecord(rec: InternalBundleRecord, suspended = false): Promise<void> {
+    this.assertHostBridgeGrant(rec);
     const plugin: KernelPlugin = {
       id: rec.manifest.id,
       name: rec.manifest.name,
@@ -220,13 +235,19 @@ export class BundleRuntime {
             if (this.bundles.get(id) !== rec || kernel.getPluginState(id) !== 'mounted')
               throw new Error('插件版本已失效');
             const res = tier === 'L3_RELEASE'
-              ? await this.invokeRelease(rec, item, contract, ctx.workspaceDir, args)
+              ? await this.invokeRelease(rec, item, contract, ctx, args)
               : await runPureFragment({
                   sourceCode,
                   input: args,
                   timeoutMs: permissions.timeoutMs,
                   maxMemoryMb: permissions.maxMemoryMb,
                 });
+            if (permissions.hostBridges?.includes('web_fetch')) {
+              const { output, summary, artifactOutput } = res.output;
+              if (!output || typeof output !== 'object' || Array.isArray(output) || typeof summary !== 'string' ||
+                  (artifactOutput !== undefined && typeof artifactOutput !== 'string')) throw new Error('Invalid web_fetch result');
+              return { output: output as Record<string, unknown>, summary, artifactOutput };
+            }
             return { output: res.output, summary: `调用插件包工具 ${spec.name} (${res.durationMs}ms)` };
           }));
         }
